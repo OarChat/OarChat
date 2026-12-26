@@ -119,12 +119,12 @@ fn copy_clip(store: ClientStore, val: String, ok_key: &'static str) {
 
 pub(crate) fn format_invite_code_spaced(code: &str) -> String {
     let trimmed = code.trim();
-    if trimmed.is_ascii() {
-        let stripped: String = trimmed
-            .chars()
-            .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
-            .collect::<String>()
-            .to_ascii_uppercase();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if stripped.is_ascii() {
         if stripped.len() == 8 {
             return format!("{}-{}", &stripped[..4], &stripped[4..]);
         }

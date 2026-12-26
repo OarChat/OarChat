@@ -784,7 +784,10 @@ impl FcmClient {
     /// against `token_uri` to verify Service Account credentials without sending
     /// any notification.
     pub async fn probe_oauth_token(&self) -> Result<(), String> {
-        self.bearer_token().await.map(|_| ()).map_err(|(_, msg)| msg)
+        self.bearer_token()
+            .await
+            .map(|_| ())
+            .map_err(|(_, msg)| msg)
     }
 
     pub async fn prepare_bearer_token(&self) -> Result<String, ApnsDeliveryResult> {

@@ -248,6 +248,7 @@ define_types! {
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
+        WorkspaceOverviewSubView { Sso, Scim, WhiteLabel }
         FilesViewMode { List, Grid }
         FilesSortOrder { Newest, Oldest, Largest, NameAsc }
         RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook }
@@ -361,6 +362,9 @@ define_types! {
             InviteGuest,
             ConfirmRevokeGuest { user_id: Uuid, name: String },
             ConfirmRevokeScimToken { token_id: Uuid, name: String },
+            WorkspaceSsoConfig,
+            WorkspaceScimTokens,
+            WorkspaceWhiteLabel,
             ConnectIntegration { provider: String },
             ImportWizard { source: String },
             ConfirmCancelImport { job_id: Uuid, label: String },
@@ -1710,6 +1714,7 @@ define_client_store! {
         scim_token_name_input: String,
         scim_last_created_token: Option<String>,
         scim_busy: bool,
+        workspace_subview: Option<WorkspaceOverviewSubView>,
         sso_discover_result: Option<oarchat_protocol::models::SsoDiscoverResponse>,
         client_tos_url: Option<String>, client_privacy_url: Option<String>,
         advanced_resyncing: Option<u64>, advanced_clearing_cache: bool,
@@ -2588,19 +2593,28 @@ impl_store_inlines! {
             .min(self.effective_max_upload_bytes_untracked())
     }
 
-    // Total bytes currently in flight across main & thread composer upload queues
-    // (mirrors server-side pending-upload quota reservation).
+    // Total bytes currently in flight across active AND stashed main & thread composer
+    // upload queues (mirrors server-side pending-upload quota reservation).
     pub fn in_flight_reserved_upload_bytes_untracked(self) -> u64 {
+        let sum_slice = |items: &[ComposerUploadItem]| -> u64 {
+            items
+                .iter()
+                .filter(|u| u.phase != ComposerUploadPhase::Failed)
+                .fold(0u64, |acc, u| acc.saturating_add(u.size_bytes))
+        };
         let sum_active = |sig: Signal<Vec<ComposerUploadItem>>| -> u64 {
-            sig.with_untracked(|items| {
-                items
-                    .iter()
-                    .filter(|u| u.phase != ComposerUploadPhase::Failed)
-                    .fold(0u64, |acc, u| acc.saturating_add(u.size_bytes))
+            sig.with_untracked(|items| sum_slice(items))
+        };
+        let sum_stashed = |map_sig: Signal<HashMap<Uuid, ChannelAttachmentDraft>>| -> u64 {
+            map_sig.with_untracked(|m| {
+                m.values()
+                    .fold(0u64, |acc, d| acc.saturating_add(sum_slice(&d.upload_items)))
             })
         };
         sum_active(self.upload_items_signal(ComposerScope::Main))
             .saturating_add(sum_active(self.upload_items_signal(ComposerScope::Thread)))
+            .saturating_add(sum_stashed(self.channel_attachment_drafts))
+            .saturating_add(sum_stashed(self.thread_attachment_drafts))
     }
 
     // Returns whether the active workspace is currently frozen in read-only lifecycle state.
@@ -2695,6 +2709,14 @@ impl_store_inlines! {
 
     // Fast O(1) size pre-filter + SHA-256 verification checking whether `bytes` matches an
     // already-known file in `workspace_id` that will instant-reuse with zero storage delta.
+    pub fn has_known_workspace_file_size(self, workspace_id: Uuid, sz: u64) -> bool {
+        if workspace_id.is_nil() || sz == 0 {
+            return false;
+        }
+        self.known_workspace_file_sizes
+            .with(|sizes| sizes.contains(&(workspace_id, sz)))
+    }
+
     pub fn is_known_workspace_file_bytes(self, workspace_id: Uuid, bytes: &[u8]) -> bool {
         let sz = bytes.len() as u64;
         if workspace_id.is_nil() || sz == 0 {
@@ -3881,6 +3903,55 @@ impl_store_inlines! {
             }
         }
     }
+    pub(crate) fn remove_upload_item_for_target(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+        upload_id: Uuid,
+    ) {
+        let mut release_preview: Option<SharedString> = None;
+        if self.is_upload_target_displayed_untracked(scope, channel_id, thread_root_id) {
+            if scope == ComposerScope::Main {
+                retain_vec_if(self.uploading_files, |(id, _)| *id != upload_id);
+            }
+            self.upload_items_signal(scope).update(|items| {
+                if let Some(pos) = items.iter().position(|u| u.id == upload_id) {
+                    release_preview = items.remove(pos).preview_uri;
+                }
+            });
+        } else {
+            match scope {
+                ComposerScope::Main => {
+                    self.channel_attachment_drafts.update(|m| {
+                        if let Some(draft) = m.get_mut(&channel_id) {
+                            draft.uploading_files.retain(|(id, _)| *id != upload_id);
+                            if let Some(pos) =
+                                draft.upload_items.iter().position(|u| u.id == upload_id)
+                            {
+                                release_preview = draft.upload_items.remove(pos).preview_uri;
+                            }
+                        }
+                    });
+                }
+                ComposerScope::Thread => {
+                    if let Some(rid) = thread_root_id {
+                        self.thread_attachment_drafts.update(|m| {
+                            if let Some(draft) = m.get_mut(&rid)
+                                && let Some(pos) =
+                                    draft.upload_items.iter().position(|u| u.id == upload_id)
+                            {
+                                release_preview = draft.upload_items.remove(pos).preview_uri;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(uri) = release_preview {
+            revoke_blob_url_if_needed(&uri);
+        }
+    }
     pub(crate) fn remove_legacy_uploading_file_for_target(self, channel_id: Uuid, upload_id: Uuid) {
         if self.active_channel_id.get_untracked() == channel_id {
             retain_vec_if(self.uploading_files, |(id, _)| *id != upload_id);
@@ -4203,6 +4274,8 @@ impl_store_inlines! {
             self.pad_sidebar_drawer_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
+            self.workspace_subview.set(None);
+            self.clear_workspace_subview_ephemeral();
             self.settings_open.set(true);
         });
     }
@@ -4229,6 +4302,8 @@ impl_store_inlines! {
         dismiss_keyboard();
         batch(|| {
             self.settings_section.set(section);
+            self.workspace_subview.set(None);
+            self.clear_workspace_subview_ephemeral();
             self.mobile_settings_direct_detail.set(true);
             self.mobile_settings_detail_open.set(true);
             self.settings_open.set(true);
@@ -4241,16 +4316,67 @@ impl_store_inlines! {
     // `UINavigationController` performs at most one pop transition.
     pub fn close_settings(self) {
         batch(|| {
+            self.workspace_subview.set(None);
+            self.clear_workspace_subview_ephemeral();
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
             self.settings_open.set(false);
         });
     }
+    pub fn is_workspace_subview_busy_untracked(self) -> bool {
+        match self.workspace_subview.get_untracked() {
+            Some(WorkspaceOverviewSubView::Sso | WorkspaceOverviewSubView::WhiteLabel) => {
+                self.sso_busy.get_untracked()
+            }
+            Some(WorkspaceOverviewSubView::Scim) => self.scim_busy.get_untracked(),
+            None => false,
+        }
+    }
+    pub(crate) fn clear_workspace_subview_ephemeral(self) {
+        batch(|| {
+            self.sso_oidc_client_secret.set(String::new());
+            self.scim_last_created_token.set(None);
+            self.scim_token_name_input.set(String::new());
+        });
+        crate::live_api_ext::reset_sso_form_signals_from_config(self);
+    }
+    pub fn dismiss_workspace_subview(self) -> bool {
+        let Some(subview) = self.workspace_subview.get_untracked() else {
+            return false;
+        };
+        if self.is_workspace_subview_busy_untracked() {
+            return false;
+        }
+        self.workspace_subview.set(None);
+        match subview {
+            WorkspaceOverviewSubView::Sso | WorkspaceOverviewSubView::WhiteLabel => {
+                self.sso_oidc_client_secret.set(String::new());
+                crate::live_api_ext::reset_sso_form_signals_from_config(self);
+            }
+            WorkspaceOverviewSubView::Scim => {
+                batch(|| {
+                    self.scim_last_created_token.set(None);
+                    self.scim_token_name_input.set(String::new());
+                });
+            }
+        }
+        true
+    }
+    // Unconditionally syncs `workspace_subview = None` and scrubs ephemeral secrets/drafts
+    // (invoked by native NavStack `.on_dismiss` after a screen has already popped so Rust
+    // route state can never desync from `UINavigationController`).
+    pub fn force_dismiss_workspace_subview(self) {
+        self.workspace_subview.set(None);
+        self.clear_workspace_subview_ephemeral();
+    }
     // Handles a single back action from mobile `SettingsDetail`: returns
-    // directly to the caller when opened via a shortcut, or back to
-    // `SettingsIndex` when drilled down from the index.
+    // to Workspace Overview when inside a Level-4 subview, directly to the
+    // caller when opened via a shortcut, or back to `SettingsIndex` when
+    // drilled down from the index.
     pub fn back_from_mobile_settings_detail(self) {
-        if self.mobile_settings_direct_detail.get_untracked() {
+        if self.workspace_subview.with_untracked(Option::is_some) {
+            let _ = self.dismiss_workspace_subview();
+        } else if self.mobile_settings_direct_detail.get_untracked() {
             self.close_settings();
         } else {
             self.mobile_settings_detail_open.set(false);
@@ -5150,7 +5276,9 @@ impl_store_inlines! {
             if ws_exists {
                 self.switch_workspace_auto(target_ws_id);
             }
-            return false;
+            if self.active_workspace_id.get_untracked() != target_ws_id {
+                return false;
+            }
         }
         if !self
             .channels
@@ -5340,8 +5468,7 @@ compact_items! {
     }
     pub const MAX_WORKSPACE_NAME_LEN: usize = 60;
     pub fn has_invalid_workspace_name_control_chars(raw: &str) -> bool {
-        raw.chars()
-            .any(|c| ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || c == '\x7F')
+        raw.chars().any(|c| c.is_control() && !c.is_whitespace())
     }
     pub fn normalize_workspace_name_input(raw: &str) -> String {
         raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -5893,7 +6020,7 @@ compact_items! {
                             if is_muted {
                                 return (t, ch, dm, m, mob, b);
                             }
-                            let is_dm = c.kind == "dm";
+                            let is_dm = c.is_direct();
                             let dm_eff = c.unread_count.max(c.mention_count);
                             let (ch, dm, t_add) = if is_dm {
                                 (ch, dm.saturating_add(dm_eff), dm_eff)
@@ -6377,6 +6504,25 @@ compact_items! {
                         self.close_overlay();
                     }
                 }
+                ActiveOverlay::WorkspaceSsoConfig | ActiveOverlay::WorkspaceWhiteLabel => {
+                    if !self.sso_busy.get_untracked() {
+                        self.close_overlay();
+                    }
+                }
+                ActiveOverlay::WorkspaceScimTokens => {
+                    if !self.scim_busy.get_untracked() {
+                        self.close_overlay();
+                    }
+                }
+                ActiveOverlay::ConfirmRevokeScimToken { .. } => {
+                    if !crate::settings::settings_uses_single_column(self)
+                        || self.workspace_subview.with_untracked(Option::is_none)
+                    {
+                        self.overlay.set(Some(ActiveOverlay::WorkspaceScimTokens));
+                    } else {
+                        self.close_overlay();
+                    }
+                }
                 ActiveOverlay::ManageSessions => {
                     if !self.sessions_loading.get_untracked()
                         && !self.sessions_revoking_others.get_untracked()
@@ -6444,6 +6590,14 @@ compact_items! {
                     Some(ActiveOverlay::ConnectIntegration { .. }) => {
                         self.integration_secret_input.set(String::new());
                         self.integration_created_url.set(None);
+                    }
+                    Some(ActiveOverlay::WorkspaceSsoConfig | ActiveOverlay::WorkspaceWhiteLabel) => {
+                        self.sso_oidc_client_secret.set(String::new());
+                        crate::live_api_ext::reset_sso_form_signals_from_config(self);
+                    }
+                    Some(ActiveOverlay::WorkspaceScimTokens) => {
+                        self.scim_last_created_token.set(None);
+                        self.scim_token_name_input.set(String::new());
                     }
                     Some(ActiveOverlay::ImportWizard { .. }) => {
                         self.import_wizard_upload_seq
@@ -6913,7 +7067,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.meeting_cards, self.notebook_cards,
+                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards,
             );
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
@@ -8162,6 +8316,8 @@ compact_items! {
                                     m.channel_id == cid
                                         && m.parent_id.is_none()
                                         && m.seq > ch_read_floor
+                                        && (m.is_webhook
+                                            || me_uid.is_none_or(|me| m.sender_id != Some(me)))
                                 })
                                 .min_by_key(|m| m.seq)
                                 .map(|m| m.id)
@@ -8187,6 +8343,12 @@ compact_items! {
                 let had_thread_unread = self
                     .thread_unread_counts
                     .with_untracked(|m| m.get(&pid).copied().unwrap_or(0));
+                let thread_floor = self
+                    .thread_read_sync
+                    .with(|sync| sync.get(&pid).map_or(0, |st| st.confirmed_seq))
+                    .max(ch_read_floor);
+                let deleted_unread_reply =
+                    deleted_unread_reply_seq.is_some_and(|r_seq| r_seq > thread_floor);
                 if parent_reply_count == Some(0) {
                     if had_thread_unread > 0 {
                         self.thread_unread_counts.update(|m| {
@@ -8194,26 +8356,23 @@ compact_items! {
                         });
                     }
                 } else if had_thread_unread > 0 {
-                    if let Some(r_seq) = deleted_unread_reply_seq {
-                        let thread_floor = self
-                            .thread_read_sync
-                            .with(|sync| sync.get(&pid).map_or(0, |st| st.confirmed_seq))
-                            .max(ch_read_floor);
-                        if r_seq > thread_floor {
-                            self.thread_unread_counts.update(|m| {
-                                if let Some(cnt) = m.get_mut(&pid) {
-                                    *cnt = cnt.saturating_sub(1);
-                                    if *cnt == 0 {
-                                        m.remove(&pid);
-                                    }
+                    if deleted_unread_reply {
+                        self.thread_unread_counts.update(|m| {
+                            if let Some(cnt) = m.get_mut(&pid) {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    m.remove(&pid);
                                 }
-                            });
-                        }
-                    } else if !existed && self.is_live_connected_untracked() {
+                            }
+                        });
+                    } else if deleted_unread_reply_seq.is_none()
+                        && !existed
+                        && self.is_live_connected_untracked()
+                    {
                         crate::live_api::fetch_threads(self);
                     }
                 }
-                if deleted_unread_reply_seq.is_some()
+                if deleted_unread_reply
                     && self.active_thread_root_id.get_untracked() == Some(pid)
                     && self.thread_unread_below_count.get_untracked() > 0
                 {
@@ -10979,6 +11138,9 @@ compact_items! {
                     | ActiveOverlay::InviteGuest
                     | ActiveOverlay::ConfirmRevokeGuest { .. }
                     | ActiveOverlay::ConfirmRevokeScimToken { .. }
+                    | ActiveOverlay::WorkspaceSsoConfig
+                    | ActiveOverlay::WorkspaceScimTokens
+                    | ActiveOverlay::WorkspaceWhiteLabel
                     | ActiveOverlay::ConnectIntegration { .. }
                     | ActiveOverlay::ImportWizard { .. }
                     | ActiveOverlay::ConfirmCancelImport { .. }

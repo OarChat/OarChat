@@ -49,14 +49,16 @@ impl<T> Default for AsyncEventQueue<T> {
 }
 
 impl<T> AsyncEventQueue<T> {
-    pub(crate) fn push(&mut self, item: T) {
+    pub(crate) fn push_take_wakers(&mut self, item: T) -> Vec<Waker> {
         if self.items.len() >= 32 {
             self.items.pop_front();
         }
         self.items.push_back(item);
-        for w in self.wakers.drain(..) {
-            w.wake();
-        }
+        std::mem::take(&mut self.wakers)
+    }
+
+    pub(crate) fn clear_items(&mut self) {
+        self.items.clear();
     }
 
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<T> {
@@ -149,19 +151,42 @@ pub fn record_fcm_registration(
     *latest_fcm_registration_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(reg.clone());
+    let wakers = {
+        let mut q = fcm_token_queue().lock().unwrap_or_else(|e| e.into_inner());
+        q.push_take_wakers(reg.clone())
+    };
+    for w in wakers {
+        w.wake();
+    }
+    Some(reg)
+}
+
+/// Clears cached in-memory FCM registration & queued token/deep-link events (used for clean test isolation).
+pub fn clear_cached_fcm_registration() {
+    *latest_fcm_registration_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     fcm_token_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(reg.clone());
-    Some(reg)
+        .clear_items();
+    push_deep_link_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_items();
 }
 
 /// Queues a parsed push notification deep-link target for the main client store.
 pub fn enqueue_push_deep_link(target: PushDeepLinkTarget) {
-    push_deep_link_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(target);
+    let wakers = {
+        let mut q = push_deep_link_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.push_take_wakers(target)
+    };
+    for w in wakers {
+        w.wake();
+    }
 }
 
 /// Returns the most recently acquired Android FCM registration, if any.
@@ -220,18 +245,39 @@ pub fn start_android_fcm_registration() -> bool {
     }
 }
 
+/// Returns `true` when Android Firebase Messaging classes are confirmed absent
+/// (FOSS build packaged without Firebase AARs), suppressing fruitless registration retries.
+pub fn is_android_fcm_unavailable() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_fcm::is_bridge_class_missing()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android_fcm {
     use super::{enqueue_push_deep_link, parse_push_deep_link_extras, record_fcm_registration};
     use jni::JNIEnv;
-    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
     use nsh::notifications::{
         ForeignNotification, ForeignNotificationHandler, set_foreign_handler,
     };
     use std::mem::ManuallyDrop;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const BRIDGE_CLASS: &str = "com/oarchat/fcm/OarChatFcmBridge";
+    const BRIDGE_CLASS_DOT: &str = "com.oarchat.fcm.OarChatFcmBridge";
+
+    static BRIDGE_CLASS_REF: OnceLock<GlobalRef> = OnceLock::new();
+    static BRIDGE_CLASS_MISSING: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn is_bridge_class_missing() -> bool {
+        BRIDGE_CLASS_MISSING.load(Ordering::Acquire)
+    }
 
     struct OarChatForeignNotificationHandler;
 
@@ -272,11 +318,69 @@ mod android_fcm {
         out.ok()
     }
 
-    fn read_device_name(env: &mut JNIEnv<'_>) -> String {
+    /// Loads `com.oarchat.fcm.OarChatFcmBridge` through the Application Context's
+    /// `ClassLoader` so class resolution succeeds on native Rust threads attached via
+    /// `vm.attach_current_thread()` (where JNI `FindClass` only searches the system boot
+    /// ClassLoader and always throws `ClassNotFoundException` for APK/AAR classes).
+    fn load_bridge_class<'local>(
+        env: &mut JNIEnv<'local>,
+        app_ctx: &JObject<'local>,
+    ) -> Option<JClass<'local>> {
+        if let Some(cached) = BRIDGE_CLASS_REF.get() {
+            return env.new_local_ref(cached.as_obj()).ok().map(JClass::from);
+        }
+        if BRIDGE_CLASS_MISSING.load(Ordering::Acquire) {
+            return None;
+        }
+        let loader = env
+            .call_method(app_ctx, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+            .and_then(|v| v.l())
+            .ok()?;
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        if loader.is_null() {
+            return None;
+        }
+        let cls_name = env.new_string(BRIDGE_CLASS_DOT).ok()?;
+        let cls_obj = match env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&cls_name)],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(obj) => obj,
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                BRIDGE_CLASS_MISSING.store(true, Ordering::Release);
+                return None;
+            }
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            BRIDGE_CLASS_MISSING.store(true, Ordering::Release);
+            return None;
+        }
+        if cls_obj.is_null() {
+            return None;
+        }
+        if let Ok(gref) = env.new_global_ref(&cls_obj) {
+            let _ = BRIDGE_CLASS_REF.set(gref);
+        }
+        Some(JClass::from(cls_obj))
+    }
+
+    fn read_device_name(env: &mut JNIEnv<'_>, bridge_cls: &JClass<'_>) -> String {
         let res: jni::errors::Result<String> = (|| {
             let s_obj = env
                 .call_static_method(
-                    BRIDGE_CLASS,
+                    bridge_cls,
                     "getDeviceDisplayName",
                     "()Ljava/lang/String;",
                     &[],
@@ -295,9 +399,12 @@ mod android_fcm {
 
     pub(super) fn init_and_fetch_token() -> bool {
         with_android_ctx(|env, app_ctx| {
+            let Some(bridge_cls) = load_bridge_class(env, app_ctx) else {
+                return Ok(false);
+            };
             let ok = env
                 .call_static_method(
-                    BRIDGE_CLASS,
+                    &bridge_cls,
                     "initAndFetchToken",
                     "(Landroid/content/Context;)Z",
                     &[JValue::Object(app_ctx)],
@@ -310,9 +417,12 @@ mod android_fcm {
 
     pub(super) fn read_cached_token_and_device_name() -> Option<(String, String)> {
         with_android_ctx(|env, app_ctx| {
+            let Some(bridge_cls) = load_bridge_class(env, app_ctx) else {
+                return Ok(None);
+            };
             let tok_obj = env
                 .call_static_method(
-                    BRIDGE_CLASS,
+                    &bridge_cls,
                     "getCachedToken",
                     "(Landroid/content/Context;)Ljava/lang/String;",
                     &[JValue::Object(app_ctx)],
@@ -322,7 +432,7 @@ mod android_fcm {
                 return Ok(None);
             }
             let tok = String::from(env.get_string(&JString::from(tok_obj))?);
-            let name = read_device_name(env);
+            let name = read_device_name(env, &bridge_cls);
             Ok(Some((tok, name)))
         })
         .flatten()
@@ -332,7 +442,7 @@ mod android_fcm {
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_oarchat_fcm_OarChatFcmBridge_nativeOnFcmToken(
         mut env: JNIEnv<'_>,
-        _class: JClass<'_>,
+        class: JClass<'_>,
         token: JString<'_>,
     ) {
         if token.is_null() {
@@ -344,7 +454,7 @@ mod android_fcm {
             }
             return;
         };
-        let device_name = read_device_name(&mut env);
+        let device_name = read_device_name(&mut env, &class);
         let _ = record_fcm_registration(tok, device_name);
     }
 }

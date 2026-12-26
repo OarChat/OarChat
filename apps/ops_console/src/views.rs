@@ -395,7 +395,7 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                         if !state.finish_auth_request(epoch, seq) {
                             return;
                         }
-                        if e.status == 401 {
+                        if OpsConsoleState::is_session_expired_error(&e) {
                             state.report_err(e);
                         } else {
                             state.totp_error.set(Some(e.message));
@@ -458,7 +458,7 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                         if !state.finish_auth_request(epoch, seq) {
                             return;
                         }
-                        if e.status == 401 {
+                        if OpsConsoleState::is_session_expired_error(&e) {
                             state.report_err(e);
                         } else {
                             state.totp_error.set(Some(e.message));

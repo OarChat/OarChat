@@ -102,7 +102,7 @@ cfg_domains! {
         str(push_apns_key_id, "cfg-push-key-id", "APNs Key ID", "KEYID12345", "apns_key_id", false),
         secret(secret_apns_p8_key, "cfg-secret-apns", "APNs .p8 私钥", "-----BEGIN PRIVATE KEY-----", "apns_p8_key"),
         bool(push_fcm_enabled, "cfg-push-fcm-en", "启用直连 Google FCM 推送", "fcm_enabled"),
-        str(push_fcm_project_id, "cfg-push-fcm-project", "Firebase Project ID", "oarchat-518516", "fcm_project_id", false),
+        str(push_fcm_project_id, "cfg-push-fcm-project", "Firebase Project ID", "oarchat-example", "fcm_project_id", false),
         secret(secret_fcm_service_account_json, "cfg-secret-fcm", "Firebase Service Account JSON", "{\"type\":\"service_account\",...}", "fcm_service_account_json"),
     ];
     "storage" => [
@@ -882,7 +882,7 @@ fn render_domain_sections(s: OpsConsoleState, dom: &str) -> View {
                         "fcm_project_id",
                         "cfg-push-fcm-project",
                         s.push_fcm_project_id,
-                        "oarchat-518516（留空默认取 JSON 中 project_id）",
+                        "oarchat-example（留空默认取 JSON 中 project_id）",
                         true,
                         false,
                         false,

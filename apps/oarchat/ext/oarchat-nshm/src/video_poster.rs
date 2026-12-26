@@ -699,24 +699,48 @@ mod android_impl {
         out.ok().flatten()
     }
 
+    fn clear_jni_exception(env: &mut JNIEnv<'_>) -> bool {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn recycle_bitmap_safely(env: &mut JNIEnv<'_>, bmp: &JObject<'_>) {
+        clear_jni_exception(env);
+        let _ = env.call_method(bmp, "recycle", "()V", &[]);
+        clear_jni_exception(env);
+    }
+
+    fn release_retriever_safely(env: &mut JNIEnv<'_>, retriever: &JObject<'_>) {
+        clear_jni_exception(env);
+        let _ = env.call_method(retriever, "release", "()V", &[]);
+        clear_jni_exception(env);
+    }
+
     fn bitmap_is_blank_fade(env: &mut JNIEnv<'_>, bmp: &JObject<'_>, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
         let mut lumas = Vec::with_capacity(16);
-        for gy in 0..4 {
+        'outer: for gy in 0..4 {
             let y = ((gy * 2 + 1) * h / 8).clamp(0, h - 1);
             for gx in 0..4 {
                 let x = ((gx * 2 + 1) * w / 8).clamp(0, w - 1);
-                if let Ok(val) =
-                    env.call_method(bmp, "getPixel", "(II)I", &[JValue::Int(x), JValue::Int(y)])
-                    && let Ok(argb) = val.i()
-                {
-                    let r = ((argb >> 16) & 0xFF) as u32;
-                    let g = ((argb >> 8) & 0xFF) as u32;
-                    let b = (argb & 0xFF) as u32;
-                    lumas.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+                let px_res =
+                    env.call_method(bmp, "getPixel", "(II)I", &[JValue::Int(x), JValue::Int(y)]);
+                if clear_jni_exception(env) {
+                    break 'outer;
                 }
+                let Ok(argb) = px_res.and_then(|val| val.i()) else {
+                    break 'outer;
+                };
+                let r = ((argb >> 16) & 0xFF) as u32;
+                let g = ((argb >> 8) & 0xFF) as u32;
+                let b = (argb & 0xFF) as u32;
+                lumas.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
             }
         }
         is_blank_fade_luma_samples(&lumas)
@@ -730,21 +754,29 @@ mod android_impl {
         let sdk_int = env
             .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
             .i()?;
-        let dur_secs: Option<f64> = env
-            .call_method(
-                retriever,
-                "extractMetadata",
-                "(I)Ljava/lang/String;",
-                &[JValue::Int(METADATA_KEY_DURATION)],
-            )
-            .ok()
-            .and_then(|v| v.l().ok())
-            .filter(|o| !o.is_null())
-            .and_then(|o| {
-                let js = JString::from(o);
-                let s: String = env.get_string(&js).ok()?.into();
-                s.trim().parse::<f64>().ok().map(|ms| ms / 1000.0)
-            });
+        let dur_res = env.call_method(
+            retriever,
+            "extractMetadata",
+            "(I)Ljava/lang/String;",
+            &[JValue::Int(METADATA_KEY_DURATION)],
+        );
+        let dur_secs: Option<f64> = if clear_jni_exception(env) {
+            None
+        } else {
+            dur_res
+                .ok()
+                .and_then(|v| v.l().ok())
+                .filter(|o| !o.is_null())
+                .and_then(|o| {
+                    let js = JString::from(o);
+                    let s_res = env.get_string(&js);
+                    if clear_jni_exception(env) {
+                        return None;
+                    }
+                    let s: String = s_res.ok()?.into();
+                    s.trim().parse::<f64>().ok().map(|ms| ms / 1000.0)
+                })
+        };
 
         let candidates = candidate_probe_seconds(dur_secs);
         let max_i32 = i32::try_from(max_dim).unwrap_or(960);
@@ -773,8 +805,7 @@ mod android_impl {
                     &[JValue::Long(time_us), JValue::Int(OPTION_CLOSEST_SYNC)],
                 )
             };
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+            if clear_jni_exception(env) {
                 continue;
             }
             let Ok(bmp) = frame_res.and_then(|v| v.l()) else {
@@ -783,8 +814,23 @@ mod android_impl {
             if bmp.is_null() {
                 continue;
             }
-            let bw = env.call_method(&bmp, "getWidth", "()I", &[])?.i()?;
-            let bh = env.call_method(&bmp, "getHeight", "()I", &[])?.i()?;
+            let dims = (|| -> Option<(i32, i32)> {
+                let w_res = env.call_method(&bmp, "getWidth", "()I", &[]);
+                if clear_jni_exception(env) {
+                    return None;
+                }
+                let bw = w_res.and_then(|v| v.i()).ok()?;
+                let h_res = env.call_method(&bmp, "getHeight", "()I", &[]);
+                if clear_jni_exception(env) {
+                    return None;
+                }
+                let bh = h_res.and_then(|v| v.i()).ok()?;
+                Some((bw, bh))
+            })();
+            let Some((bw, bh)) = dims else {
+                recycle_bitmap_safely(env, &bmp);
+                continue;
+            };
             if !bitmap_is_blank_fade(env, &bmp, bw, bh) {
                 chosen = Some(bmp);
                 break;
@@ -792,7 +838,7 @@ mod android_impl {
             if fallback.is_none() {
                 fallback = Some(bmp);
             } else {
-                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+                recycle_bitmap_safely(env, &bmp);
             }
         }
 
@@ -800,12 +846,12 @@ mod android_impl {
             return Ok(None);
         };
         if let Some(fb) = fallback {
-            let _ = env.call_method(&fb, "recycle", "()V", &[]);
+            recycle_bitmap_safely(env, &fb);
         }
 
-        let bw = env.call_method(&bmp, "getWidth", "()I", &[])?.i()?;
-        let bh = env.call_method(&bmp, "getHeight", "()I", &[])?.i()?;
         let result = (|| -> jni::errors::Result<Option<ExtractedVideoPoster>> {
+            let bw = env.call_method(&bmp, "getWidth", "()I", &[])?.i()?;
+            let bh = env.call_method(&bmp, "getHeight", "()I", &[])?.i()?;
             if bw <= 0 || bh <= 0 {
                 return Ok(None);
             }
@@ -848,7 +894,7 @@ mod android_impl {
                 height: bh as u32,
             }))
         })();
-        let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+        recycle_bitmap_safely(env, &bmp);
         result
     }
 
@@ -866,13 +912,13 @@ mod android_impl {
                 "(Ljava/lang/String;)V",
                 &[JValue::Object(&jpath)],
             );
-            let out = if set_res.is_ok() && !env.exception_check().unwrap_or(false) {
+            let out = if set_res.is_ok() && !clear_jni_exception(env) {
                 extract_from_retriever(env, &retriever, max_dim)
             } else {
-                let _ = env.exception_clear();
+                clear_jni_exception(env);
                 Ok(None)
             };
-            let _ = env.call_method(&retriever, "release", "()V", &[]);
+            release_retriever_safely(env, &retriever);
             out
         })
     }
@@ -888,29 +934,37 @@ mod android_impl {
             let retriever = env.new_object("android/media/MediaMetadataRetriever", "()V", &[])?;
             let jurl = env.new_string(&url_s)?;
             let headers = env.new_object("java/util/HashMap", "()V", &[])?;
+            let mut headers_ok = true;
             if let Some(ref tok) = tok_s {
                 let k = env.new_string("Authorization")?;
                 let v = env.new_string(format!("Bearer {tok}"))?;
-                let _ = env.call_method(
+                let put_res = env.call_method(
                     &headers,
                     "put",
                     "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(&k), JValue::Object(&v)],
                 );
+                if put_res.is_err() || clear_jni_exception(env) {
+                    headers_ok = false;
+                }
             }
-            let set_res = env.call_method(
-                &retriever,
-                "setDataSource",
-                "(Ljava/lang/String;Ljava/util/Map;)V",
-                &[JValue::Object(&jurl), JValue::Object(&headers)],
-            );
-            let out = if set_res.is_ok() && !env.exception_check().unwrap_or(false) {
-                extract_from_retriever(env, &retriever, max_dim)
+            let out = if headers_ok {
+                let set_res = env.call_method(
+                    &retriever,
+                    "setDataSource",
+                    "(Ljava/lang/String;Ljava/util/Map;)V",
+                    &[JValue::Object(&jurl), JValue::Object(&headers)],
+                );
+                if set_res.is_ok() && !clear_jni_exception(env) {
+                    extract_from_retriever(env, &retriever, max_dim)
+                } else {
+                    clear_jni_exception(env);
+                    Ok(None)
+                }
             } else {
-                let _ = env.exception_clear();
                 Ok(None)
             };
-            let _ = env.call_method(&retriever, "release", "()V", &[]);
+            release_retriever_safely(env, &retriever);
             out
         })
     }
@@ -1099,9 +1153,48 @@ mod windows_impl {
     }
 }
 
+/// Rejects playlist / manifest URLs (HLS, DASH, PLS, ASX, XSPF) before passing
+/// unauthenticated URLs to `ffmpeg` so playlist demuxers cannot trigger secondary fetches.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn is_playlist_video_url(url: &str) -> bool {
+    let path_part = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim()
+        .to_ascii_lowercase();
+    [".m3u8", ".m3u", ".mpd", ".pls", ".asx", ".xspf", ".sdp"]
+        .iter()
+        .any(|ext| path_part.ends_with(ext))
+}
+
+/// Rejects playlist payloads disguised with a `.mp4`/`.mov` filename before invoking `ffmpeg`.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn is_playlist_payload_prefix(head: &[u8]) -> bool {
+    let trimmed = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &head[i..]);
+    let upper: Vec<u8> = trimmed
+        .iter()
+        .take(32)
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    upper.starts_with(b"#EXTM3U")
+        || upper.starts_with(b"#EXT-X-")
+        || upper.starts_with(b"FFCONCAT")
+        || upper.starts_with(b"<MPD")
+        || upper.starts_with(b"<ASX")
+        || upper.starts_with(b"[PLAYLIST]")
+        || upper.starts_with(b"<PLAYLIST")
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod ffmpeg_impl {
-    use super::{ExtractedVideoPoster, parse_jpeg_dimensions};
+    use super::{
+        ExtractedVideoPoster, is_playlist_payload_prefix, is_playlist_video_url,
+        parse_jpeg_dimensions,
+    };
     use std::io::Read as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -1109,11 +1202,15 @@ mod ffmpeg_impl {
 
     const MAX_OUT_BYTES: usize = 4 * 1024 * 1024;
     const FFMPEG_TIMEOUT: Duration = Duration::from_secs(6);
+    /// Strict container demuxer allowlist: blocks `hls`, `concat`, `dash`, `sdp`, `crypto`,
+    /// `subfile`, and other playlist/indirect demuxers even if disguised as `.mp4`.
+    const SAFE_DEMUXER_WHITELIST: &str =
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpeg,mpegts,ogg";
 
     fn run_ffmpeg_probe(
         input: &str,
         seek_secs: &str,
-        bearer_token: Option<&str>,
+        protocol_whitelist: &str,
         max_dim: u32,
     ) -> Option<ExtractedVideoPoster> {
         let scale = format!(
@@ -1123,27 +1220,30 @@ mod ffmpeg_impl {
         cmd.stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
-            .args(["-hide_banner", "-loglevel", "error"]);
-        if let Some(tok) = bearer_token {
-            cmd.args(["-headers", &format!("Authorization: Bearer {tok}\r\n")]);
-        }
-        cmd.args([
-            "-ss",
-            seek_secs,
-            "-i",
-            input,
-            "-frames:v",
-            "1",
-            "-vf",
-            &scale,
-            "-q:v",
-            "4",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ]);
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                protocol_whitelist,
+                "-format_whitelist",
+                SAFE_DEMUXER_WHITELIST,
+                "-ss",
+                seek_secs,
+                "-i",
+                input,
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale,
+                "-q:v",
+                "4",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt as _;
@@ -1192,9 +1292,14 @@ mod ffmpeg_impl {
     }
 
     pub(super) fn extract_from_path(path: &Path, max_dim: u32) -> Option<ExtractedVideoPoster> {
+        let mut head = [0u8; 64];
+        let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+        if n == 0 || is_playlist_payload_prefix(&head[..n]) {
+            return None;
+        }
         let s = path.to_str()?;
-        run_ffmpeg_probe(s, "0.5", None, max_dim)
-            .or_else(|| run_ffmpeg_probe(s, "0", None, max_dim))
+        run_ffmpeg_probe(s, "0.5", "file", max_dim)
+            .or_else(|| run_ffmpeg_probe(s, "0", "file", max_dim))
     }
 
     pub(super) fn extract_from_url(
@@ -1202,8 +1307,15 @@ mod ffmpeg_impl {
         bearer_token: Option<&str>,
         max_dim: u32,
     ) -> Option<ExtractedVideoPoster> {
-        run_ffmpeg_probe(url, "0.5", bearer_token, max_dim)
-            .or_else(|| run_ffmpeg_probe(url, "0", bearer_token, max_dim))
+        // Security: NEVER pass Authorization Bearer JWTs via `ffmpeg -headers` (leaks into
+        // `/proc/<pid>/cmdline` & Windows process command lines). Authenticated callers on
+        // Linux/Windows fetch a bounded prefix in-process (no cross-origin redirects) and pass
+        // the bytes to `extract_video_poster_from_bytes` (0600 private temp file + `file` whitelist).
+        if bearer_token.is_some() || is_playlist_video_url(url) {
+            return None;
+        }
+        run_ffmpeg_probe(url, "0.5", "https,http,tcp,tls", max_dim)
+            .or_else(|| run_ffmpeg_probe(url, "0", "https,http,tcp,tls", max_dim))
     }
 }
 
@@ -1239,6 +1351,34 @@ mod tests {
         assert!(cands.len() >= 3);
         assert!((cands[0] - 1.0).abs() < 0.01);
         assert_eq!(*cands.last().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn ffmpeg_playlist_url_and_payload_guards_block_hls_and_concat() {
+        assert!(is_playlist_video_url(
+            "https://cdn.example.com/stream.m3u8?token=1"
+        ));
+        assert!(is_playlist_video_url(
+            "https://cdn.example.com/manifest.MPD#v=1"
+        ));
+        assert!(is_playlist_video_url("https://cdn.example.com/list.pls"));
+        assert!(!is_playlist_video_url(
+            "https://cdn.example.com/video.mp4?sig=abc"
+        ));
+        assert!(!is_playlist_video_url("https://cdn.example.com/clip.webm"));
+
+        assert!(is_playlist_payload_prefix(b"#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert!(is_playlist_payload_prefix(
+            b"  \r\n#ext-x-stream-inf:BANDWIDTH=1"
+        ));
+        assert!(is_playlist_payload_prefix(
+            b"ffconcat version 1.0\nfile 'a.mp4'\n"
+        ));
+        assert!(is_playlist_payload_prefix(b"<MPD xmlns=\"urn:mpeg:dash\">"));
+        assert!(is_playlist_payload_prefix(b"[playlist]\nFile1=http://evil"));
+        assert!(!is_playlist_payload_prefix(
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        ));
     }
 
     #[test]

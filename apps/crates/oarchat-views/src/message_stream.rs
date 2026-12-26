@@ -596,7 +596,7 @@ fn render_meeting_card_view(
         )
         .child(
             text(host)
-                .flex_1()
+                .w_full()
                 .min_w(px(0.0))
                 .text_size(px(T::CAPTION))
                 .line_height(px(17.0))
@@ -2634,6 +2634,7 @@ ms_fns! {
         let floating_date_label: Signal<Option<String>> = signal(None);
         let floating_date_visible: Signal<bool> = signal(false);
         let floating_date_gen: Stored<u64> = stored(0);
+        let floating_date_timer_running: Stored<bool> = stored(false);
         let top_row_has_inline_date: Stored<bool> = stored(true);
         let sched_keys: Stored<ScheduledMsgKeys> = stored((Uuid::nil(), false, false, FifoSet::new(1024)));
 
@@ -3547,20 +3548,37 @@ ms_fns! {
                 if !floating_date_visible.get_untracked() {
                     floating_date_visible.set(true);
                 }
-                let g = floating_date_gen.with(|n| {
-                    *n = n.wrapping_add(1);
-                    *n
+                floating_date_gen.with(|n| *n = n.wrapping_add(1));
+                let should_spawn = floating_date_timer_running.with(|running| {
+                    if *running {
+                        false
+                    } else {
+                        *running = true;
+                        true
+                    }
                 });
-                stream_owner.run(|| {
-                    drop(nsh_core::prelude::spawn(async move {
-                        nsh_core::prelude::timer(std::time::Duration::from_millis(950)).await;
-                        if floating_date_gen.try_with(|n| *n == g) == Some(true)
-                            && floating_date_visible.get_untracked()
-                        {
-                            let _ = floating_date_visible.try_set(false);
-                        }
-                    }));
-                });
+                if should_spawn {
+                    stream_owner.run(|| {
+                        drop(nsh_core::prelude::spawn(async move {
+                            loop {
+                                let Some(g_before) = floating_date_gen.try_with(|n| *n) else {
+                                    return;
+                                };
+                                nsh_core::prelude::timer(std::time::Duration::from_millis(950)).await;
+                                let settled_idle = floating_date_gen.try_with(|n| *n == g_before);
+                                match settled_idle {
+                                    Some(true) => {
+                                        let _ = floating_date_timer_running.try_with(|r| *r = false);
+                                        let _ = floating_date_visible.try_set(false);
+                                        return;
+                                    }
+                                    Some(false) => continue,
+                                    None => return,
+                                }
+                            }
+                        }));
+                    });
+                }
             } else if ev.offset.y.0 <= 12.0 && floating_date_visible.get_untracked() {
                 floating_date_visible.set(false);
             }
@@ -3668,6 +3686,7 @@ ms_fns! {
                 shared_scroll_snap.replace(None);
                 let cid = store.active_channel_id.get_untracked();
                 let had_gap = !cid.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(cid);
+                let live = store.is_live_connected_untracked();
                 batch(|| {
                     store.save_channel_scroll_anchor(cid, None);
                     store.unread_below_count.set(0);
@@ -3677,14 +3696,16 @@ ms_fns! {
                     store.scroll_to_message_request.set(None);
                     store.jump_context_loading.set(None);
                     store.invalidate_jump_context_requests();
-                    if had_gap {
+                    if had_gap && live {
                         store.channel_has_newer_gap.set(None);
                     }
                     store.scroll_to_bottom_animate.set(!had_gap);
                     store.scroll_to_bottom_seq.set(store.scroll_to_bottom_seq.get_untracked().wrapping_add(1));
                 });
-                if had_gap && store.is_live_connected_untracked() {
-                    crate::live_api::fetch_channel_messages(store, cid, None);
+                if had_gap {
+                    if live {
+                        crate::live_api::fetch_channel_messages(store, cid, None);
+                    }
                 } else if !cid.is_nil() {
                     crate::live_api_ext::mark_channel_read_live(store, cid);
                 }

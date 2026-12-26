@@ -9,17 +9,17 @@ pub mod notebook_vault_key;
 pub mod share;
 pub mod video_poster;
 pub use apns::{
-    ApnsDeviceRegistration, current_ios_apns_registration,
-    detect_apns_environment_from_mobileprovision, encode_apns_token_hex,
-    install_ios_push_handlers, is_ios_ws_connected, next_apns_registration,
-    record_apns_registration, set_ios_ws_connected, start_ios_apns_registration,
+    ApnsDeviceRegistration, clear_cached_apns_registration, current_ios_apns_registration,
+    detect_apns_environment_from_mobileprovision, encode_apns_token_hex, install_ios_push_handlers,
+    is_ios_ws_connected, next_apns_registration, record_apns_registration, set_ios_ws_connected,
+    start_ios_apns_registration,
 };
 pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
 pub use fcm::{
-    FcmDeviceRegistration, PushDeepLinkTarget, current_android_fcm_registration,
-    enqueue_push_deep_link, install_android_push_handlers, next_fcm_registration,
-    next_push_deep_link, parse_push_deep_link_extras, record_fcm_registration,
-    start_android_fcm_registration,
+    FcmDeviceRegistration, PushDeepLinkTarget, clear_cached_fcm_registration,
+    current_android_fcm_registration, enqueue_push_deep_link, install_android_push_handlers,
+    is_android_fcm_unavailable, next_fcm_registration, next_push_deep_link,
+    parse_push_deep_link_extras, record_fcm_registration, start_android_fcm_registration,
 };
 pub use media_picker::{NativePickedMedia, pick_native_media};
 pub use notebook_context_menu::{
@@ -2012,8 +2012,7 @@ fn open_macos_system_url(url_str: &str) -> bool {
         let Some(ns_str) = ns_str else {
             return false;
         };
-        let ns_url: Option<Retained<AnyObject>> =
-            msg_send![ns_url_cls, URLWithString: &*ns_str];
+        let ns_url: Option<Retained<AnyObject>> = msg_send![ns_url_cls, URLWithString: &*ns_str];
         let Some(ns_url) = ns_url else {
             return false;
         };
@@ -2045,7 +2044,19 @@ pub fn open_system_notification_settings() -> bool {
     {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
 
         let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
         let target: Vec<u16> = OsStr::new("ms-settings:notifications")
@@ -2053,6 +2064,17 @@ pub fn open_system_notification_settings() -> bool {
             .chain(Some(0))
             .collect();
         let res = unsafe {
+            let hr_co = CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            );
+            // S_OK (0) or S_FALSE (1) must be paired with CoUninitialize;
+            // RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized on this thread.
+            let should_uninit = hr_co == 0 || hr_co == 1;
+            if hr_co < 0 && hr_co != -2147417850 {
+                return false;
+            }
+            let _com_guard = ComGuard(should_uninit);
             ShellExecuteW(
                 std::ptr::null_mut(),
                 verb.as_ptr(),

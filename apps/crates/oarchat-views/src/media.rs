@@ -1430,44 +1430,98 @@ mod web_avatar {
         video: &web_sys::HtmlVideoElement,
         ok_event: &str,
         timeout_ms: i32,
+        trigger: impl FnOnce(),
     ) -> bool {
         let win = match web_sys::window() {
             Some(w) => w,
             None => return false,
         };
+        let mut ok_cb_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut err_cb_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut to_cb_slot: Option<Closure<dyn FnMut()>> = None;
+        let mut timer_id_slot: Option<i32> = None;
+
         let promise = js_sys::Promise::new(&mut |resolve, reject| {
             let done = Rc::new(RefCell::new(false));
-            let res_ok = resolve.clone();
+            let res_ok = resolve;
             let done_ok = Rc::clone(&done);
-            let on_ok = Closure::once_into_js(move |_ev: web_sys::Event| {
+            let on_ok = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
                 if !*done_ok.borrow() {
                     *done_ok.borrow_mut() = true;
                     let _ = res_ok.call0(&JsValue::NULL);
                 }
-            });
+            }) as Box<dyn FnMut(web_sys::Event)>);
+
             let rej_err = reject.clone();
             let done_err = Rc::clone(&done);
-            let on_err = Closure::once_into_js(move |_ev: web_sys::Event| {
+            let on_err = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
                 if !*done_err.borrow() {
                     *done_err.borrow_mut() = true;
                     let _ = rej_err.call1(&JsValue::NULL, &JsValue::from_str("video_error"));
                 }
-            });
+            }) as Box<dyn FnMut(web_sys::Event)>);
+
             let rej_to = reject;
             let done_to = Rc::clone(&done);
-            let on_to = Closure::once_into_js(move || {
+            let on_to = Closure::wrap(Box::new(move || {
                 if !*done_to.borrow() {
                     *done_to.borrow_mut() = true;
                     let _ = rej_to.call1(&JsValue::NULL, &JsValue::from_str("video_timeout"));
                 }
-            });
-            let _ = video.add_event_listener_with_callback(ok_event, on_ok.unchecked_ref());
-            let _ = video.add_event_listener_with_callback("error", on_err.unchecked_ref());
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                on_to.unchecked_ref(),
-                timeout_ms,
-            );
+            }) as Box<dyn FnMut()>);
+
+            let _ =
+                video.add_event_listener_with_callback(ok_event, on_ok.as_ref().unchecked_ref());
+            let _ =
+                video.add_event_listener_with_callback("error", on_err.as_ref().unchecked_ref());
+            timer_id_slot = win
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    on_to.as_ref().unchecked_ref(),
+                    timeout_ms,
+                )
+                .ok();
+            ok_cb_slot = Some(on_ok);
+            err_cb_slot = Some(on_err);
+            to_cb_slot = Some(on_to);
         });
+
+        struct EventCleanupGuard {
+            win: web_sys::Window,
+            video: web_sys::HtmlVideoElement,
+            ok_event: String,
+            ok_cb: Option<Closure<dyn FnMut(web_sys::Event)>>,
+            err_cb: Option<Closure<dyn FnMut(web_sys::Event)>>,
+            _to_cb: Option<Closure<dyn FnMut()>>,
+            timer_id: Option<i32>,
+        }
+        impl Drop for EventCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(tid) = self.timer_id.take() {
+                    self.win.clear_timeout_with_handle(tid);
+                }
+                if let Some(cb) = self.ok_cb.take() {
+                    let _ = self.video.remove_event_listener_with_callback(
+                        &self.ok_event,
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+                if let Some(cb) = self.err_cb.take() {
+                    let _ = self
+                        .video
+                        .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+                }
+            }
+        }
+        let _cleanup = EventCleanupGuard {
+            win,
+            video: video.clone(),
+            ok_event: ok_event.to_string(),
+            ok_cb: ok_cb_slot,
+            err_cb: err_cb_slot,
+            _to_cb: to_cb_slot,
+            timer_id: timer_id_slot,
+        };
+        trigger();
         await_js_promise(promise).await.is_ok()
     }
 
@@ -1497,14 +1551,20 @@ mod web_avatar {
         v.set_muted(true);
         let _ = v.set_attribute("playsinline", "");
         let _ = v.set_attribute("webkit-playsinline", "");
-        v.set_preload("metadata");
+        let is_blob = url.starts_with("blob:");
+        v.set_preload(if is_blob { "auto" } else { "metadata" });
         if set_cors_anonymous {
             v.set_cross_origin(Some("anonymous"));
         }
-        v.set_src(url);
-        v.load();
 
-        if !wait_video_event(v, "loadeddata", 5000).await {
+        // Wait for `loadedmetadata` first (Safari/iOS WebKit & Firefox under `preload="metadata"`
+        // do not fire `loadeddata` until a seek or play request decodes a frame).
+        let meta_ok = wait_video_event(v, "loadedmetadata", 5000, || {
+            v.set_src(url);
+            v.load();
+        })
+        .await;
+        if !meta_ok {
             return None;
         }
         let (vw, vh) = (v.video_width(), v.video_height());
@@ -1512,12 +1572,26 @@ mod web_avatar {
             return None;
         }
         let dur = v.duration();
-        if dur.is_finite() && dur > 0.4 {
-            let target_t = (dur * 0.12).clamp(0.25, 1.0).min((dur - 0.1).max(0.0));
-            if target_t > 0.05 {
+        let target_t = if dur.is_finite() && dur > 0.4 {
+            (dur * 0.12).clamp(0.25, 1.0).min((dur - 0.1).max(0.001))
+        } else {
+            0.001
+        };
+        // Register `seeked` listener BEFORE calling `set_current_time` so fast local/cached
+        // seeks never fire before the listener is attached.
+        if target_t > 0.0 || v.ready_state() < 2 {
+            let seek_ok = wait_video_event(v, "seeked", 3500, || {
                 v.set_current_time(target_t);
-                let _ = wait_video_event(v, "seeked", 2500).await;
+            })
+            .await;
+            if !seek_ok && v.ready_state() < 2 {
+                let _ = wait_video_event(v, "loadeddata", 2500, || {}).await;
             }
+        }
+        // Require `HAVE_CURRENT_DATA` (`readyState >= 2`) before painting to canvas so we
+        // never export an all-black un-decoded frame.
+        if v.ready_state() < 2 {
+            return None;
         }
 
         let (tw, th) = compute_retina_thumbnail_dims(vw, vh, max_dim.clamp(128, 1280));

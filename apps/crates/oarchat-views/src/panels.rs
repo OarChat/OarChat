@@ -6245,15 +6245,29 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     let q5 = move |sel: Option<Uuid>| {
         let ch = sel.and_then(|id| {
             s.channels.with(|cs| {
-                cs.iter()
-                    .find(|c| c.id == id)
-                    .map(|c| (c.kind.clone(), c.name.clone()))
+                cs.iter().find(|c| c.id == id).map(|c| {
+                    (
+                        c.kind.clone(),
+                        c.is_direct(),
+                        c.is_group_direct(),
+                        c.name.clone(),
+                    )
+                })
             })
         });
-        let ic = ch.as_ref().map_or(Ic::Hash, |(k, _)| ch_kind_icon(k));
+        let ic = ch.as_ref().map_or(
+            Ic::Hash,
+            |(k, _, is_gdm, _)| {
+                if *is_gdm { Ic::Users } else { ch_kind_icon(k) }
+            },
+        );
         let lbl = match ch {
-            Some((_, n)) if !n.trim().is_empty() => n,
-            Some(_) => s.tr("channelFallback"),
+            Some((_, _, _, n)) if !n.trim().is_empty() => n,
+            Some((_, is_dm, _, _)) => s.tr(if is_dm {
+                "directMessages"
+            } else {
+                "channelFallback"
+            }),
             None if sel.is_some() => s.tr("channelFallback"),
             None => s.tr("searchFilterAllChannels"),
         };
@@ -10274,7 +10288,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
-                        .oarchat_vertical_scroll(true)
+                        .oarchat_vertical_scroll(false)
                         .child(
                             view()
                                 .w_full()
@@ -10328,7 +10342,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
-                        .oarchat_vertical_scroll(true)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(view().w_full().py(px(10.0)).child(rows_col))
                         .into_element(),
@@ -10371,7 +10385,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
-                        .oarchat_vertical_scroll(true)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(inner)
                         .into_element(),
@@ -10407,7 +10421,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
-                        .oarchat_vertical_scroll(true)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(inner)
                         .into_element(),
@@ -11816,9 +11830,18 @@ fn overlay_forward_attachment(
         };
 
         if rows.len() <= 6 {
-            return rows
+            let content = rows
                 .iter()
                 .fold(ui_col(0.0).w_full(), |col, it| col.child(render_row(it)));
+            let mut sc = scroll()
+                .w_full()
+                .max_h(px(list_h))
+                .bounces(false)
+                .oarchat_vertical_scroll(false);
+            if touch {
+                sc = sc.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+            }
+            return view().w_full().child(sc.child(content));
         }
         let arc = Arc::new(rows);
         let (cnt, k_it, r_it) = (arc.len(), arc.clone(), arc);
@@ -11828,7 +11851,7 @@ fn overlay_forward_attachment(
         })
         .estimated_item_size(px(est_h))
         .bounces(false)
-        .oarchat_vertical_scroll(touch)
+        .oarchat_vertical_scroll(false)
         .fading_edge_length(move || vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
         .key_at(move |i: usize| match k_it.get(i) {
             Some(ForwardTargetRow::SectionHeader { id, .. }) => format!("hdr:{id}"),
@@ -12064,12 +12087,7 @@ fn invite_qr_svg_view(s: S, url: String, sz: f32, pad: f32, rad: f32, rm: bool) 
                     .border_2()
                     .border_color(P::line_strong())
                     .center()
-                    .child(
-                        view()
-                            .wh(inner_sz, inner_sz)
-                            .rounded(px(3.0))
-                            .bg(P::well()),
-                    )
+                    .child(view().wh(inner_sz, inner_sz).rounded(px(3.0)).bg(P::well()))
             };
             let sk = boxed(rad, P::subtle(), P::line())
                 .key("qr-loading")
@@ -12974,6 +12992,9 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
         AO::MobileQuickActions => overlay_mobile_quick_actions(s),
         AO::InviteWorkspace => invite_workspace_dialog(s, p),
         AO::WorkspaceRename => crate::settings::overlay_rename_workspace(s, p),
+        AO::WorkspaceSsoConfig => crate::workspace_enterprise::overlay_workspace_sso(s, p),
+        AO::WorkspaceScimTokens => crate::workspace_enterprise::overlay_workspace_scim(s, p),
+        AO::WorkspaceWhiteLabel => crate::workspace_enterprise::overlay_workspace_white_label(s, p),
         AO::ConfirmDeleteMessage(mid) => {
             let q9 = "nshConfirmDeleteMsgBody";
             let q8 = ["confirm-delete-message", "nshCtxDelete", q9, "nshCtxDelete"];
@@ -13830,21 +13851,50 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             "confirmRevokeGuestAction",
             move || ext::revoke_workspace_guest(s, user_id),
         ),
-        AO::ConfirmRevokeScimToken { token_id, name } => cx.cfm(
-            "confirm-revoke-scim-token",
-            s.tr("confirmRevokeScimTitle"),
-            s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
-            "confirmRevokeScimAction",
-            move || ext::revoke_scim_token(s, token_id),
-        ),
+        AO::ConfirmRevokeScimToken { token_id, name } => {
+            if !crate::settings::settings_uses_single_column(s)
+                || s.workspace_subview.with_untracked(Option::is_none)
+            {
+                cx.cfm_back(
+                    [
+                        "confirm-revoke-scim-token",
+                        "confirmRevokeScimTitle",
+                        "confirmRevokeScimAction",
+                    ],
+                    s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
+                    AO::WorkspaceScimTokens,
+                    move || ext::revoke_scim_token(s, token_id),
+                )
+            } else {
+                cx.cfm(
+                    "confirm-revoke-scim-token",
+                    s.tr("confirmRevokeScimTitle"),
+                    s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
+                    "confirmRevokeScimAction",
+                    move || ext::revoke_scim_token(s, token_id),
+                )
+            }
+        }
         AO::ConnectIntegration { provider } => {
-            let prov_name = match provider.as_str() {
-                "github" => "GitHub",
-                "gitlab" => "GitLab",
-                "linear" => "Linear",
-                "sentry" => "Sentry",
-                _ => "Integration",
+            let (prov_name, prov_ic, sig_hdr) = match provider.as_str() {
+                "github" => ("GitHub", Ic::BrandGithub, "X-Hub-Signature-256"),
+                "gitlab" => ("GitLab", Ic::BrandGitlab, "X-Gitlab-Token"),
+                "linear" => ("Linear", Ic::BrandLinear, "Linear-Signature"),
+                "sentry" => ("Sentry", Ic::BrandSentry, "Sentry-Hook-Signature"),
+                _ => ("Integration", Ic::Link, "X-Webhook-Signature"),
             };
+            let prov_ent = provider.clone();
+            let is_entitled = computed(move || {
+                s.integration_templates.with(|ts| {
+                    if ts.is_empty() {
+                        true
+                    } else if let Some(t) = ts.iter().find(|t| t.provider == prov_ent) {
+                        t.entitled
+                    } else {
+                        ts.iter().any(|t| t.entitled)
+                    }
+                })
+            });
             let prov_submit = provider.clone();
             let channels: Vec<(Uuid, String)> = untracked(|| {
                 s.ordered_regular_channels()
@@ -13852,31 +13902,71 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     .map(|c| (c.id, c.name))
                     .collect()
             });
+            let has_channels = !channels.is_empty();
             let ch_validation_err = signal(false);
+            let plan_banner = dynamic(move || {
+                if !is_entitled.get() && !s.is_mobile_store_billing_hidden() {
+                    oarchat_ui::oarchat_dialog_banner(
+                        "dlg-integration-plan-banner",
+                        s.t("settingsIntegrationsPlanHint"),
+                        oarchat_ui::OarChatDialogBannerTone::Info,
+                    )
+                } else {
+                    view()
+                }
+            });
             let ch_picker = dynamic(move || {
+                if channels.is_empty() {
+                    return view()
+                        .test_id("dlg-integration-no-channels")
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(R::SM))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .child(
+                            ui_txt(
+                                s.t("settingsIntegrationsNoChannels"),
+                                T::CAPTION,
+                                FontWeight::NORMAL,
+                                P::ink3(),
+                            )
+                            .line_height(px(18.0)),
+                        );
+                }
                 let sel = s.integration_target_channel_id.get();
+                let locked = !is_entitled.get()
+                    || s.integration_busy.get()
+                    || s.integration_created_url.with(Option::is_some);
                 let mut row = ui_row(6.0).w_full().flex_wrap();
                 for (cid, cname) in &channels {
                     let cid_c = *cid;
                     let is_sel = sel == Some(cid_c);
-                    row = row.child(
+                    let chip = if locked {
+                        view().test_id(&format!("dlg-int-ch-{cid_c}")).opacity(0.6)
+                    } else {
                         ui_pressable(&format!("dlg-int-ch-{cid_c}"), move || {
                             ch_validation_err.set(false);
                             s.integration_target_channel_id.set(Some(cid_c));
                         })
-                        .min_h(px(if cx.p.is_touch { 44.0 } else { 30.0 }))
+                    };
+                    let chip = chip
+                        .min_h(px(if cx.p.is_touch { 44.0 } else { 32.0 }))
                         .px(px(10.0))
                         .rounded(px(R::SM))
-                        .bg(if is_sel { P::surface() } else { P::subtle() })
-                        .border_1()
-                        .border_color(if is_sel {
-                            P::selection_border()
+                        .bg(if is_sel {
+                            P::selection_card_bg()
                         } else {
-                            P::line()
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(
+                            P::subtle()
+                        });
+                    let chip = if is_sel {
+                        chip.border(px(1.5)).border_color(P::selection_border())
+                    } else {
+                        chip.border_1().border_color(P::line())
+                    };
+                    row = row.child(
+                        chip.items_center().justify_center().child(
                             ui_txt(
                                 format!("#{cname}"),
                                 T::CAPTION,
@@ -13900,8 +13990,9 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     .p(px(10.0))
                     .rounded(px(R::SM))
                     .bg(P::subtle())
-                    .border_1()
+                    .border(px(1.5))
                     .border_color(P::selection_border())
+                    .overflow_hidden()
                     .child(ui_txt(
                         s.t("settingsIntegrationsCreatedUrlLabel"),
                         T::MICRO,
@@ -13910,10 +14001,13 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     ))
                     .child(
                         text(url)
+                            .w_full()
+                            .min_w(px(0.0))
                             .font_family(oarchat_theme::TideFontFamilies::MONO)
                             .text_size(px(12.0))
                             .line_height(px(17.0))
-                            .text_color(P::accent()),
+                            .text_color(P::accent())
+                            .truncate(),
                     )
                     .child(ui_row(8.0).w_full().justify_end().child(oarchat_button(
                         "dlg-integration-copy-url",
@@ -13934,13 +14028,18 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 move || {
                     oarchat_ui::oarchat_dialog_banner(
                         "dlg-integration-channel-error",
-                        s.t("settingsIntegrationsDialogSub"),
+                        s.t("settingsIntegrationsChannelRequired"),
                         oarchat_ui::OarChatDialogBannerTone::Error,
                     )
                 },
             );
+            let secret_lbl = s.tr_args(
+                "settingsIntegrationsSecretLabelWithHeader",
+                &[("header", sig_hdr)],
+            );
             let body = ui_col(12.0)
                 .w_full()
+                .child(plan_banner)
                 .child(
                     ui_col(6.0)
                         .w_full()
@@ -13957,22 +14056,41 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     ui_col(4.0)
                         .w_full()
                         .child(ui_txt(
-                            s.t("settingsIntegrationsSecretLabel"),
+                            secret_lbl,
                             T::CAPTION,
                             FontWeight::MEDIUM,
                             P::ink2(),
                         ))
-                        .child(oarchat_input(
-                            "dlg-integration-secret-input",
-                            s.integration_secret_input,
-                            s.t("settingsIntegrationsSecretPlaceholder"),
-                            cx.p,
-                            true,
-                        )),
+                        .child(
+                            oarchat_input(
+                                "dlg-integration-secret-input",
+                                s.integration_secret_input,
+                                s.t("settingsIntegrationsSecretPlaceholder"),
+                                cx.p,
+                                true,
+                            )
+                            .w_full()
+                            .disabled(move || {
+                                !is_entitled.get()
+                                    || s.integration_busy.get()
+                                    || s.integration_created_url.with(Option::is_some)
+                            })
+                            .opacity(move || {
+                                if !is_entitled.get()
+                                    || s.integration_busy.get()
+                                    || s.integration_created_url.with(Option::is_some)
+                                {
+                                    0.65_f32
+                                } else {
+                                    1.0_f32
+                                }
+                            }),
+                        ),
                 )
                 .child(created_box);
             let foot = dynamic(move || {
                 let busy = s.integration_busy.get();
+                let entitled = is_entitled.get();
                 let created = s.integration_created_url.with(Option::is_some);
                 let prov_c = prov_submit.clone();
                 ui_row(8.0)
@@ -14000,11 +14118,12 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         s.t("settingsIntegrationsCreateBtn"),
                         V::Primary,
                         cx.p,
-                        !busy && !created,
+                        entitled && !busy && !created && has_channels,
                         false,
                         false,
                         move || {
-                            if s.integration_busy.get_untracked()
+                            if !is_entitled.get_untracked()
+                                || s.integration_busy.get_untracked()
                                 || s.integration_created_url.with_untracked(Option::is_some)
                             {
                                 return;
@@ -14023,16 +14142,23 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 "settingsIntegrationsDialogTitle",
                 &[("provider", prov_name)],
             );
-            oarchat_dialog_dismissible(
+            let dlg_sub = text(s.tr("settingsIntegrationsDialogSub"))
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .text_color(P::ink3());
+            oarchat_ui::oarchat_rich_dialog_reactive(
                 "dlg-integration-setup",
-                &dlg_title,
-                Some(s.t("settingsIntegrationsDialogSub")),
+                Some((prov_ic, oarchat_ui::OarChatDialogIconTone::Neutral)),
+                dlg_title,
+                Some(dlg_sub.into_element()),
+                520.0,
                 cx.p,
                 move || {
                     !s.integration_busy.get() && s.integration_created_url.with(Option::is_none)
                 },
                 move || s.close_overlay(),
                 body,
+                None,
                 foot,
             )
         }
@@ -14147,12 +14273,12 @@ fn is_valid_invite_email(email: &str) -> bool {
 }
 pub(crate) fn format_invite_code_display(code: &str) -> String {
     let trimmed = code.trim();
-    if trimmed.is_ascii() {
-        let stripped: String = trimmed
-            .chars()
-            .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
-            .collect::<String>()
-            .to_ascii_uppercase();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if stripped.is_ascii() {
         if stripped.len() == 8 {
             return format!("{}-{}", &stripped[..4], &stripped[4..]);
         }
@@ -14194,6 +14320,7 @@ struct InvLay {
     s: S,
     ap: IP,
     compact: bool,
+    touch: bool,
     narrow: bool,
     ultra: bool,
     rm: bool,
@@ -14201,7 +14328,7 @@ struct InvLay {
 impl InvLay {
     fn act(self, a: (&str, Option<Ic>, V, bool, bool), lbl: String, cb: impl Act) -> View {
         let (id, ic, var, exp, dis) = a;
-        let (c, d) = (self.compact as usize, dis as usize);
+        let (c, t, d) = (self.compact as usize, self.touch as usize, dis as usize);
         let (bg, fg, bc, hbg) = match var {
             V::Primary | V::Accent => {
                 if dis {
@@ -14221,7 +14348,7 @@ impl InvLay {
             V::DangerSoft => (P::red_soft(), P::red(), P::danger_border(), P::red_soft()),
         };
         let b = boxed([R::MD, R::MD][c], bg, bc).test_id(id).role(BTN);
-        let b = b.transition().min_h(px([38.0, 44.0][c]));
+        let b = b.transition().min_h(px([38.0, 44.0][t]));
         let b = b.px(px([14.0, 14.0][c])).row_c().justify_center();
         let mut b = b.gap(px(7.0));
         if exp {
@@ -14243,7 +14370,7 @@ impl InvLay {
         b.child(ui_txt(lbl, [13.5, 14.5][c], fw, fg).truncate())
     }
     fn opt(self, id: &str, ic: Ic, lbl: String, sel: bool, cb: impl Act) -> View {
-        let (c, ap) = (self.compact as usize, self.ap);
+        let (c, t, ap) = (self.compact as usize, self.touch as usize, self.ap);
         let u2 = ico(ic, [15.0, 17.0][c], P::ink2());
         let u3 = ui_txt(lbl, [13.0, 14.0][c], [NRM, SB][sel as usize], P::ink());
         let l = ui_row(9.0).c2(u2, u3);
@@ -14253,7 +14380,7 @@ impl InvLay {
             cb();
         })
         .w_full();
-        let u4 = u4.min_h(px([34.0, 44.0][c]));
+        let u4 = u4.min_h(px([34.0, 44.0][t]));
         let u4 = u4.pad_xy([9.0, 11.0][c], [5.0, 8.0][c]);
         let u4 = u4.rounded(px([R::XS, R::SM][c])).bg(P::transparent());
         u4.hov_sub().row_btw().gap(px(8.0)).c2(l, chk)
@@ -14265,11 +14392,16 @@ impl InvLay {
         lbl_fn: impl Fn() -> String + 'static,
         menu_fn: impl Fn() -> View + 'static,
     ) -> View {
-        let (c, m_id, aref) = (self.compact as usize, mid.to_string(), element_ref());
+        let (c, t, m_id, aref) = (
+            self.compact as usize,
+            self.touch as usize,
+            mid.to_string(),
+            element_ref(),
+        );
         let (e, ap) = (en as usize, self.ap);
         let el = boxed([R::SM, R::MD][c], P::surface(), P::line_strong()).test_id(id);
         let el = el.element_ref(&aref).role(BTN).transition();
-        let el = el.min_h(px([36.0, 44.0][c])).px(px(11.0)).row_btw();
+        let el = el.min_h(px([36.0, 44.0][t])).px(px(11.0)).row_btw();
         let mut el = el.gap(px(6.0));
         if exp {
             el = el.w_full();
@@ -14287,7 +14419,11 @@ impl InvLay {
             .overflow_hidden()
             .truncate();
         let (l, q3, s) = (
-            ui_row(6.0).flex_1().min_w(px(0.0)).overflow_hidden().c2(u6, u7),
+            ui_row(6.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .c2(u6, u7),
             move || en && ap.get() == Some(tgt),
             self.s,
         );
@@ -14307,7 +14443,7 @@ impl InvLay {
         el.c3(l, u9, pop)
     }
     fn rule_chip(self, id: &str, lbl: String, active: bool, cb: impl Act) -> View {
-        let c = self.compact as usize;
+        let (c, t) = (self.compact as usize, self.touch as usize);
         let bg = if active {
             P::selection_card_bg()
         } else {
@@ -14321,12 +14457,18 @@ impl InvLay {
         let fg = if active { P::ink() } else { P::ink2() };
         let fw = [MED, SB][active as usize];
         ui_pressable(id, cb)
-            .min_h(px([30.0, 36.0][c]))
+            .min_h(px([30.0, 44.0][t]))
             .pad_xy([10.0, 11.0][c], [5.0, 6.0][c])
             .rounded(px(R::SM))
             .bg(bg)
             .bdr(bdr)
-            .hover(move |st| st.border_color(if active { P::selection_border() } else { P::line_strong() }))
+            .hover(move |st| {
+                st.border_color(if active {
+                    P::selection_border()
+                } else {
+                    P::line_strong()
+                })
+            })
             .center()
             .child(ui_txt(lbl, [12.0, 12.5][c], fw, fg))
     }
@@ -14421,19 +14563,20 @@ impl InvLay {
         });
         let exp_row = dynamic(move || {
             let cur = lttl.get();
-            let chips = [1_i64, 7, 30].into_iter().fold(ui_row(6.0).flex_wrap(), |r, d| {
-                r.child(self.rule_chip(
-                    &format!("invite-link-expiry-{d}"),
-                    invite_expiry_label(s, d),
-                    cur == d,
-                    move || lttl.set(d),
-                ))
-            });
-            ui_row(8.0)
-                .w_full()
-                .justify_between()
-                .items_center()
-                .c2(ui_txt(s.tr("inviteExpiryLabel"), 12.5, MED, P::ink2()), chips)
+            let chips = [1_i64, 7, 30]
+                .into_iter()
+                .fold(ui_row(6.0).flex_wrap(), |r, d| {
+                    r.child(self.rule_chip(
+                        &format!("invite-link-expiry-{d}"),
+                        invite_expiry_label(s, d),
+                        cur == d,
+                        move || lttl.set(d),
+                    ))
+                });
+            ui_row(8.0).w_full().justify_between().items_center().c2(
+                ui_txt(s.tr("inviteExpiryLabel"), 12.5, MED, P::ink2()),
+                chips,
+            )
         });
         let uses_row = dynamic(move || {
             let cur = lmax.get();
@@ -14450,20 +14593,24 @@ impl InvLay {
                     move || lmax.set(u),
                 ))
             });
-            ui_row(8.0)
-                .w_full()
-                .justify_between()
-                .items_center()
-                .c2(ui_txt(s.tr("inviteMaxUsesLabel"), 12.5, MED, P::ink2()), chips)
+            ui_row(8.0).w_full().justify_between().items_center().c2(
+                ui_txt(s.tr("inviteMaxUsesLabel"), 12.5, MED, P::ink2()),
+                chips,
+            )
         });
-        let note_inp = cx.inp("invite-link-note-input", s.invite_link_note_input, "inviteNotePlaceholder");
+        let note_inp = cx.inp(
+            "invite-link-note-input",
+            s.invite_link_note_input,
+            "inviteNotePlaceholder",
+        );
+        let t = self.touch as usize;
         let reset_btn = active_id.map(|iid| {
             ui_pressable("invite-reset-link-btn", move || {
                 s.overlay.set(Some(AO::ConfirmResetInvite {
                     invite_id: iid.clone(),
                 }));
             })
-            .min_h(px([30.0, 38.0][self.compact as usize]))
+            .min_h(px([30.0, 44.0][t]))
             .pad_xy(8.0, 5.0)
             .rounded(px(R::SM))
             .hover(|st| st.bg(P::red_soft()))
@@ -14483,20 +14630,38 @@ impl InvLay {
                 ),
             )
         });
-        let create_btn = ui_pressable("invite-create-custom-link", move || {
-            let (r, t, m) = (lrole.get(), lttl.get(), lmax.get());
-            let note = Some(s.invite_link_note_input.get());
-            s.invite_show_link_options.set(false);
-            live_api::create_live_invite_with_options(s, r, t, m, note);
-        })
-        .min_h(px([30.0, 38.0][self.compact as usize]))
-        .pad_xy(12.0, 5.0)
-        .rounded(px(R::SM))
-        .bg(P::surface())
-        .bdr(P::line_strong())
-        .hov_sub()
-        .center()
-        .child(ui_txt(s.tr("inviteCreateWithRules"), 12.5, MED, P::ink()));
+        // Keep the rule drawer open until `create_live_invite_with_options` succeeds
+        // (`apply_created_live_invite` collapses it) and guard against re-entry while busy.
+        let create_btn = dynamic(move || {
+            let busy = s.invites_creating_quick.get();
+            let mut b = boxed(R::SM, P::surface(), P::line_strong())
+                .test_id("invite-create-custom-link")
+                .role(BTN)
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(12.0, 5.0)
+                .center();
+            b = if busy {
+                b.opacity(0.65)
+            } else {
+                b.cursor_pointer()
+                    .hov_sub()
+                    .active(|st| st.opacity(0.84))
+                    .on_press(move |_: &()| {
+                        if s.invites_creating_quick.get_untracked() {
+                            return;
+                        }
+                        let (r, ttl, m) = (lrole.get(), lttl.get(), lmax.get());
+                        let note = Some(s.invite_link_note_input.get());
+                        live_api::create_live_invite_with_options(s, r, ttl, m, note);
+                    })
+            };
+            b.child(ui_txt(
+                s.tr("inviteCreateWithRules"),
+                12.5,
+                MED,
+                if busy { P::ink3() } else { P::ink() },
+            ))
+        });
         let footer = view()
             .w_full()
             .pt(px(8.0))
@@ -14559,13 +14724,15 @@ fn invite_email_chips_view(s: S) -> View {
 }
 fn invite_workspace_dialog(s: S, p: VP) -> View {
     let compact = p.is_compact_overlay();
-    let c = compact as usize;
+    let touch = p.is_touch || compact;
+    let (c, t) = (compact as usize, touch as usize);
     let ap = signal(None);
     let cx = Cx { s, p };
     let lay = InvLay {
         s,
         ap,
         compact,
+        touch,
         narrow: compact || p.width < 460.0,
         ultra: p.width < 360.0,
         rm: p.reduce_motion,
@@ -14614,7 +14781,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
     // 1. Crisp single-line header ("邀请成员" + single-line truncated workspace subtitle)
     let cls_b = ic_btn(
         "invite-header-close",
-        px([30.0, 44.0][c]),
+        px([30.0, 44.0][t]),
         [8.0, 10.0][c],
         Ic::Close,
         [16.0, 18.0][c],
@@ -14628,38 +14795,36 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         .bg(P::ink())
         .center()
         .child(ui_txt(ws_initial, 9.5, BLD, P::surface()));
-    let ws_sub = ui_row(5.0)
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .c2(
-            ws_mini,
-            txt(ws_nm.clone(), T::scaled(12.0, p.text_scale), P::ink3())
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .truncate(),
-        );
-    let h_titles = grow_col(2.0)
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .c2(
-            ui_txt(
-                s.tr("inviteMembers"),
-                T::scaled([16.0, 16.5][c], p.text_scale),
-                SB,
-                P::ink(),
-            )
+    let ws_sub = ui_row(5.0).w_full().min_w(px(0.0)).overflow_hidden().c2(
+        ws_mini,
+        txt(ws_nm.clone(), T::scaled(12.0, p.text_scale), P::ink3())
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .truncate(),
-            ws_sub,
-        );
+    );
+    let h_titles = grow_col(2.0).min_w(px(0.0)).overflow_hidden().c2(
+        ui_txt(
+            s.tr("inviteMembers"),
+            T::scaled([16.0, 16.5][c], p.text_scale),
+            SB,
+            P::ink(),
+        )
+        .truncate(),
+        ws_sub,
+    );
     let h_icon = icon_tile(34.0, R::MD, Ic::UserPlus, 17.0, P::ink(), false);
     let hband = view()
         .w_full()
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .pad4([18.0, 16.0][c], [16.0, 14.0][c], [16.0, 14.0][c], [12.0, 10.0][c])
+        .pad4(
+            [18.0, 16.0][c],
+            [16.0, 14.0][c],
+            [16.0, 14.0][c],
+            [12.0, 10.0][c],
+        )
         .c3(h_icon, h_titles, cls_b);
 
     // 2. Clean 2-Tab Segmented Control ("链接与扫码" | "邮箱邀请")
@@ -14672,47 +14837,45 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             .child(dynamic(move || {
                 let cur = active_tab.get();
                 let ecnt = ecnt_m.get();
-                let mk_tab =
-                    |id: &str, tab: InviteDialogTab, ic: Ic, lbl: String, badge: usize| {
-                        let is_on = cur == tab;
-                        let fg = [P::ink2(), P::ink()][is_on as usize];
-                        let fw = [MED, SB][is_on as usize];
-                        let mut inner = ui_row(6.0).items_center().justify_center().c2(
-                            ico(ic, [14.0, 15.0][c], fg),
-                            ui_txt(lbl, [13.0, 14.0][c], fw, fg),
+                let mk_tab = |id: &str, tab: InviteDialogTab, ic: Ic, lbl: String, badge: usize| {
+                    let is_on = cur == tab;
+                    let fg = [P::ink2(), P::ink()][is_on as usize];
+                    let fw = [MED, SB][is_on as usize];
+                    let mut inner = ui_row(6.0).items_center().justify_center().c2(
+                        ico(ic, [14.0, 15.0][c], fg),
+                        ui_txt(lbl, [13.0, 14.0][c], fw, fg),
+                    );
+                    if badge > 0 {
+                        inner = inner.child(
+                            boxed(R::FULL, P::selection_card_bg(), P::selection_border())
+                                .pad_xy(6.0, 1.0)
+                                .child(
+                                    ui_txt(badge.to_string(), 11.0, SB, P::accent()).tabular_nums(),
+                                ),
                         );
-                        if badge > 0 {
-                            inner = inner.child(
-                                boxed(R::FULL, P::selection_card_bg(), P::selection_border())
-                                    .pad_xy(6.0, 1.0)
-                                    .child(
-                                        ui_txt(badge.to_string(), 11.0, SB, P::accent())
-                                            .tabular_nums(),
-                                    ),
-                            );
-                        }
-                        let mut b = ui_pressable(id, move || {
-                            ap.set(None);
-                            qr_expanded.set(false);
-                            active_tab.set(tab);
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px([34.0, 40.0][c]))
-                        .rounded(px(R::SM))
-                        .center()
-                        .child(inner);
-                        if is_on {
-                            b = b
-                                .bg(P::surface())
-                                .border_1()
-                                .border_color(P::line())
-                                .shadow_2xs();
-                        } else {
-                            b = b.bg(P::transparent()).hover(|st| st.bg(P::subtle()));
-                        }
-                        b
-                    };
+                    }
+                    let mut b = ui_pressable(id, move || {
+                        ap.set(None);
+                        qr_expanded.set(false);
+                        active_tab.set(tab);
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px([34.0, 44.0][t]))
+                    .rounded(px(R::SM))
+                    .center()
+                    .child(inner);
+                    if is_on {
+                        b = b
+                            .bg(P::surface())
+                            .border_1()
+                            .border_color(P::line())
+                            .shadow_2xs();
+                    } else {
+                        b = b.bg(P::transparent()).hover(|st| st.bg(P::subtle()));
+                    }
+                    b
+                };
                 view()
                     .test_id("invite-tab-bar")
                     .w_full()
@@ -14761,7 +14924,10 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             let disp_code = format_invite_code_display(&raw_code);
             let full_url = inv.invite_url.clone();
             let short_url = display_short_invite_url(&full_url);
-            let rsum = s.tr_args("inviteRoleSummary", &[("role", &invite_role_label(s, &inv.role))]);
+            let rsum = s.tr_args(
+                "inviteRoleSummary",
+                &[("role", &invite_role_label(s, &inv.role))],
+            );
             let usum = match inv.max_uses {
                 Some(m) if m < 10_000 => s.tr_args(
                     "inviteRemainingUses",
@@ -14819,7 +14985,16 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                         .gap(px(4.0))
                         .c2(
                             ico(if ok { Ic::Check } else { Ic::Copy }, 12.5, fg),
-                            ui_txt(s.tr(if ok { "copied" } else { "copy" }), 12.0, MED, fg),
+                            ui_txt(
+                                s.tr(if ok {
+                                    "copiedShortLabel"
+                                } else {
+                                    "copyShortLabel"
+                                }),
+                                12.0,
+                                MED,
+                                fg,
+                            ),
                         )
                 }),
             );
@@ -14832,9 +15007,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 .row_c()
                 .gap(px(7.0))
                 .c2(
-                    view()
-                        .flex_shrink_0()
-                        .child(ico(Ic::Link, 14.0, P::ink3())),
+                    view().flex_shrink_0().child(ico(Ic::Link, 14.0, P::ink3())),
                     ui_txt(short_url, 12.5, MED, P::ink2())
                         .font_family(F::MONO)
                         .flex_1()
@@ -14843,27 +15016,21 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                         .truncate(),
                 );
 
-            let code_hdr = ui_row(8.0)
-                .w_full()
-                .justify_between()
-                .c2(
-                    ui_txt(s.tr("inviteShortCodeLabel"), 11.5, MED, P::ink3()),
-                    ui_txt(s.tr("inviteTapToCopyHint"), 11.5, NRM, P::ink4()),
-                );
-            let left_col = ui_col(10.0)
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .c2(
-                    ui_col(4.0).w_full().c2(code_hdr, code_row),
-                    if lay.narrow {
-                        url_row
-                    } else {
-                        ui_col(4.0)
-                            .w_full()
-                            .c2(ui_txt(s.tr("inviteLinkLabel"), 11.5, MED, P::ink3()), url_row)
-                    },
-                );
+            let code_hdr = ui_row(8.0).w_full().justify_between().c2(
+                ui_txt(s.tr("inviteShortCodeLabel"), 11.5, MED, P::ink3()),
+                ui_txt(s.tr("inviteTapToCopyHint"), 11.5, NRM, P::ink4()),
+            );
+            let left_col = ui_col(10.0).flex_1().min_w(px(0.0)).overflow_hidden().c2(
+                ui_col(4.0).w_full().c2(code_hdr, code_row),
+                if lay.narrow {
+                    url_row
+                } else {
+                    ui_col(4.0).w_full().c2(
+                        ui_txt(s.tr("inviteLinkLabel"), 11.5, MED, P::ink3()),
+                        url_row,
+                    )
+                },
+            );
 
             // Hero Share Card: side-by-side with inline QR tile on desktop, clean stack on mobile
             let hero_card = if lay.narrow {
@@ -14917,49 +15084,45 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             });
 
             // 1-Line Rule Summary + Collapsible Rule Chip Drawer
-            let rule_bar = ui_row(8.0)
-                .w_full()
-                .justify_between()
-                .items_center()
+            let rule_bar = ui_row(8.0).w_full().justify_between().items_center().c2(
+                txt(meta_line, 12.0, P::ink3())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate(),
+                ui_pressable("invite-link-options-toggle", move || {
+                    s.invite_show_link_options
+                        .set(!s.invite_show_link_options.get_untracked());
+                })
+                .flex_shrink_0()
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(8.0, 4.0)
+                .rounded(px(R::SM))
+                .hover(|st| st.bg(P::subtle()))
+                .row_c()
+                .gap(px(4.0))
                 .c2(
-                    txt(meta_line, 12.0, P::ink3())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .truncate(),
-                    ui_pressable("invite-link-options-toggle", move || {
-                        s.invite_show_link_options
-                            .set(!s.invite_show_link_options.get_untracked());
-                    })
-                    .flex_shrink_0()
-                    .min_h(px([30.0, 38.0][c]))
-                    .pad_xy(8.0, 4.0)
-                    .rounded(px(R::SM))
-                    .hover(|st| st.bg(P::subtle()))
-                    .row_c()
-                    .gap(px(4.0))
-                    .c2(
-                        ui_txt(
-                            s.tr(if rules_open {
-                                "inviteDoneRules"
-                            } else {
-                                "inviteEditRules"
-                            }),
-                            [12.5, 13.0][c],
-                            MED,
-                            P::accent(),
-                        ),
-                        ico(
-                            if rules_open {
-                                Ic::ChevronUp
-                            } else {
-                                Ic::ChevronDown
-                            },
-                            13.5,
-                            P::accent(),
-                        ),
+                    ui_txt(
+                        s.tr(if rules_open {
+                            "inviteDoneRules"
+                        } else {
+                            "inviteEditRules"
+                        }),
+                        [12.5, 13.0][c],
+                        MED,
+                        P::accent(),
                     ),
-                );
+                    ico(
+                        if rules_open {
+                            Ic::ChevronUp
+                        } else {
+                            Ic::ChevronDown
+                        },
+                        13.5,
+                        P::accent(),
+                    ),
+                ),
+            );
             let rule_drawer = view_if(rules_open, || {
                 lay.rule_drawer(cx, can_adm, Some(iid.clone()), (lrole, lttl, lmax))
             });
@@ -14985,7 +15148,13 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             let actions = if lay.narrow {
                 let qr_open = qr_expanded.get();
                 let b_mob_qr = lay.act(
-                    ("invite-show-qr", Some(Ic::QrCode), V::Secondary, true, false),
+                    (
+                        "invite-show-qr",
+                        Some(Ic::QrCode),
+                        V::Secondary,
+                        true,
+                        false,
+                    ),
                     s.tr(if qr_open {
                         "inviteHideQr"
                     } else {
@@ -14994,7 +15163,13 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                     move || qr_expanded.set(!qr_expanded.get_untracked()),
                 );
                 let b_mob_share = lay.act(
-                    ("invite-copy-share", Some(Ic::Share), V::Secondary, true, false),
+                    (
+                        "invite-copy-share",
+                        Some(Ic::Share),
+                        V::Secondary,
+                        true,
+                        false,
+                    ),
                     s.tr("inviteShareShort"),
                     share_cb,
                 );
@@ -15006,7 +15181,13 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 ui_col(8.0).w_full().c2(b_copy_link, pair)
             } else {
                 let b_share = lay.act(
-                    ("invite-copy-share", Some(Ic::Share), V::Secondary, false, false),
+                    (
+                        "invite-copy-share",
+                        Some(Ic::Share),
+                        V::Secondary,
+                        false,
+                        false,
+                    ),
                     s.tr("inviteCopyShareText"),
                     share_cb,
                 );
@@ -15031,28 +15212,78 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                         icon_tile(36.0, R::SM, Ic::Link, 16.0, P::ink2(), true),
                         flex1().child(txt(s.tr("inviteQuickShareEmpty"), 13.0, P::ink2())),
                     ),
-                    lay.act(
-                        ("invite-generate-new", Some(Ic::Link), V::Primary, true, false),
-                        s.tr("inviteGenerateLink"),
-                        move || {
-                            let (r, t, m) = (lrole.get(), lttl.get(), lmax.get());
-                            let note = Some(s.invite_link_note_input.get());
-                            live_api::create_live_invite_with_options(s, r, t, m, note);
-                        },
-                    ),
+                    dynamic(move || {
+                        let busy = s.invites_creating_quick.get();
+                        lay.act(
+                            (
+                                "invite-generate-new",
+                                Some(Ic::Link),
+                                V::Primary,
+                                true,
+                                busy,
+                            ),
+                            s.tr("inviteGenerateLink"),
+                            move || {
+                                if s.invites_creating_quick.get_untracked() {
+                                    return;
+                                }
+                                let (r, ttl, m) = (lrole.get(), lttl.get(), lmax.get());
+                                let note = Some(s.invite_link_note_input.get());
+                                live_api::create_live_invite_with_options(s, r, ttl, m, note);
+                            },
+                        )
+                    }),
                 );
+            let empty_rule_bar = ui_row(8.0).w_full().justify_end().items_center().child(
+                ui_pressable("invite-link-options-toggle", move || {
+                    s.invite_show_link_options
+                        .set(!s.invite_show_link_options.get_untracked());
+                })
+                .flex_shrink_0()
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(8.0, 4.0)
+                .rounded(px(R::SM))
+                .hover(|st| st.bg(P::subtle()))
+                .row_c()
+                .gap(px(4.0))
+                .c2(
+                    ui_txt(
+                        s.tr(if rules_open {
+                            "inviteDoneRules"
+                        } else {
+                            "inviteEditRules"
+                        }),
+                        [12.5, 13.0][c],
+                        MED,
+                        P::accent(),
+                    ),
+                    ico(
+                        if rules_open {
+                            Ic::ChevronUp
+                        } else {
+                            Ic::ChevronDown
+                        },
+                        13.5,
+                        P::accent(),
+                    ),
+                ),
+            );
             let rule_drawer = view_if(rules_open, || {
                 lay.rule_drawer(cx, can_adm, None, (lrole, lttl, lmax))
             });
-            ui_col(12.0).w_full().c3(empty_card, rule_drawer, lerr)
+            ui_col(12.0)
+                .w_full()
+                .c4(empty_card, empty_rule_bar, rule_drawer, lerr)
         }
     };
 
     // 4. Tab 2: Email Invite Panel (Spacious, Calm, Single Primary CTA)
     let ws_for_email = ws_nm.clone();
     let mk_email_panel = move || {
+        let einp_ref = element_ref();
         let einp = input()
             .test_id("invite-email-input")
+            .element_ref(&einp_ref)
             .auto_correct(false)
             .cursor(Cursor::Text)
             .w_full()
@@ -15084,6 +15315,8 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             .w_full()
             .min_h(px([86.0, 92.0][c]))
             .pad_xy(12.0, 10.0)
+            .cursor(Cursor::Text)
+            .on_press(move |_: &()| einp_ref.focus())
             .flex_col()
             .c2(dynamic(move || invite_email_chips_view(s)), einp);
         let erb = lay.role_btn(erole, can_adm);
@@ -15093,7 +15326,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             ui_pressable("invite-email-note-toggle", move || {
                 show_note.set(!show_note.get_untracked());
             })
-            .min_h(px([34.0, 40.0][c]))
+            .min_h(px([34.0, 44.0][t]))
             .pad_xy(8.0, 4.0)
             .rounded(px(R::SM))
             .hov_sub()
@@ -15141,7 +15374,13 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 s.tr("inviteSendAction")
             };
             lay.act(
-                ("invite-send-email-btn", Some(Ic::Mail), V::Primary, true, n == 0),
+                (
+                    "invite-send-email-btn",
+                    Some(Ic::Mail),
+                    V::Primary,
+                    true,
+                    n == 0,
+                ),
                 lbl,
                 submit_em,
             )
@@ -15170,7 +15409,10 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         };
         let disp_code = format_invite_code_display(&inv.code);
         let full_url = inv.invite_url.clone();
-        let rsum = s.tr_args("inviteRoleSummary", &[("role", &invite_role_label(s, &inv.role))]);
+        let rsum = s.tr_args(
+            "inviteRoleSummary",
+            &[("role", &invite_role_label(s, &inv.role))],
+        );
         let usum = match inv.max_uses {
             Some(m) if m < 10_000 => s.tr_args(
                 "inviteRemainingUses",
@@ -15205,22 +15447,30 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                     .tabular_nums(),
                 txt(meta, 12.0, P::ink3()),
             )
-            .child(
-                ui_row(8.0)
-                    .mt(px(4.0))
-                    .c2(
-                        lay.act(
-                            ("invite-qr-back", Some(Ic::ArrowLeft), V::Secondary, false, false),
-                            s.tr("inviteBackAction"),
-                            move || qr_expanded.set(false),
-                        ),
-                        lay.act(
-                            ("invite-qr-copy-link", Some(Ic::Copy), V::Primary, false, false),
-                            s.tr("inviteCopyInviteLink"),
-                            move || copy_toast(s, cp_u.clone(), s.tr("nshToastCopiedInvite")),
-                        ),
+            .child(ui_row(8.0).mt(px(4.0)).c2(
+                lay.act(
+                    (
+                        "invite-qr-back",
+                        Some(Ic::ArrowLeft),
+                        V::Secondary,
+                        false,
+                        false,
                     ),
-            )
+                    s.tr("inviteBackAction"),
+                    move || qr_expanded.set(false),
+                ),
+                lay.act(
+                    (
+                        "invite-qr-copy-link",
+                        Some(Ic::Copy),
+                        V::Primary,
+                        false,
+                        false,
+                    ),
+                    s.tr("inviteCopyInviteLink"),
+                    move || copy_toast(s, cp_u.clone(), s.tr("nshToastCopiedInvite")),
+                ),
+            ))
     };
 
     let active_body = view()
@@ -15230,7 +15480,14 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         .flex_col()
         .child(dynamic(move || {
             if !lay.narrow && qr_expanded.get() {
-                return mk_desktop_qr_view();
+                let has_active_link = s.workspace_invites.with(|all| {
+                    all.iter()
+                        .any(|i| i.is_link_invite() && i.is_valid_now() && i.has_code())
+                });
+                if has_active_link {
+                    return mk_desktop_qr_view();
+                }
+                qr_expanded.set(false);
             }
             match active_tab.get() {
                 InviteDialogTab::LinkQr => mk_link_panel(),
@@ -15238,12 +15495,16 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             }
         }));
 
-    // 6. Quiet Desktop-Only Footer (ESC hint + "管理历史邀请")
+    // 6. Quiet Desktop-Only Footer (ESC hint on pointer devices + "管理历史邀请")
     let ft = view_if(!compact, || {
-        let esc = boxed(R::XS, P::surface(), P::line_strong())
-            .pad_xy(5.5, 2.0)
-            .child(ui_txt("ESC", 10.0, SB, P::ink2()).tabular_nums());
-        let left = ui_row(6.0).c2(esc, txt(s.tr("close"), 11.5, P::ink3()));
+        let left = if p.is_touch {
+            view()
+        } else {
+            let esc = boxed(R::XS, P::surface(), P::line_strong())
+                .pad_xy(5.5, 2.0)
+                .child(ui_txt("ESC", 10.0, SB, P::ink2()).tabular_nums());
+            ui_row(6.0).c2(esc, txt(s.tr("close"), 11.5, P::ink3()))
+        };
         let right = ui_pressable("invite-manage-history", move || {
             batch(|| {
                 s.overlay.set(None);
@@ -15251,6 +15512,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 s.open_settings_section_direct(crate::state::SettingsSection::Members);
             });
         })
+        .min_h(px([28.0, 44.0][t]))
         .pad_xy(6.0, 4.0)
         .rounded(px(R::XS))
         .hov_sub()
@@ -15294,7 +15556,12 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 .bounces(false)
                 .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-                .child(view().w_full().flex_col().c4(hband, tabs_shown, active_body, ft)),
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .c4(hband, tabs_shown, active_body, ft),
+                ),
         )
     } else {
         let ut = scroll()
@@ -17275,12 +17542,14 @@ fn overlay_upload_quota_blocked(
             s.tr_args("uploadQuotaMobileStoreHint", &[("limit", &limit_lbl)])
         } else if info.self_hosted_unrestricted {
             s.tr_args("uploadQuotaSelfHostedHint", &[("limit", &limit_lbl)])
-        } else if info.can_manage_billing
-            && info.billing_enabled
-            && let Some(up_bytes) = info.next_upgrade_max_file_bytes
-        {
-            let up_lbl = crate::billing_view::format_upload_limit_label(up_bytes as i64);
-            s.tr_args("uploadQuotaUpgradeHint", &[("limit", &up_lbl)])
+        } else if info.can_manage_billing && info.billing_enabled {
+            if let Some(up_bytes) = info.next_upgrade_max_file_bytes {
+                let up_lbl = crate::billing_view::format_upload_limit_label(up_bytes as i64);
+                s.tr_args("uploadQuotaUpgradeHint", &[("limit", &up_lbl)])
+            } else {
+                // Already on the highest tier: do not tell an admin to contact an admin.
+                s.tr_args("uploadQuotaMobileStoreHint", &[("limit", &limit_lbl)])
+            }
         } else {
             s.tr("uploadQuotaAdminHint")
         }),
@@ -17306,7 +17575,9 @@ fn overlay_upload_quota_blocked(
             QSource::AvatarPhoto | QSource::NotebookMarkdown
         )
         && !(info.source == QSource::ImportArchive
-            && info.primary_reason == QReason::SingleFileLimitExceeded);
+            && info.primary_reason == QReason::SingleFileLimitExceeded)
+        && !(info.primary_reason == QReason::SingleFileLimitExceeded
+            && info.next_upgrade_max_file_bytes.is_none());
     let show_files_cta =
         !show_billing_cta && info.primary_reason == QReason::WorkspaceStorageExceeded;
 

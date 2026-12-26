@@ -462,7 +462,53 @@ compact_items! {
             None => None,
         };
         let url = format!("{}{}", base_url.trim_end_matches('/'), path);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), test))]
+        let (status, resp_body) = if url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://localhost:")
+        {
+            let method_owned = method.to_string();
+            nsh_core::prelude::blocking(move || {
+                send_json_http_native_bounded(
+                    &url,
+                    &method_owned,
+                    &headers,
+                    body_bytes,
+                    MAX_API_JSON_RESPONSE_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: format!("{e:?}"),
+            })??
+        } else {
+            let req = nsh_core::platform::HttpRequest {
+                method: method.to_string(),
+                url,
+                headers,
+                body: body_bytes.map_or(
+                    nsh_core::platform::HttpBody::Empty,
+                    nsh_core::platform::HttpBody::Bytes,
+                ),
+                follow_redirects: false,
+                cache: HttpCache::NoStore,
+            };
+            let r = nsh_core::prelude::fetch(req).await.map_err(|e| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: format!("{e:?}"),
+            })?;
+            if r.body.len() > MAX_API_JSON_RESPONSE_BYTES {
+                return Err(ApiClientError {
+                    status: 413,
+                    code: "response_too_large".into(),
+                    message: "API response exceeded size limit".into(),
+                });
+            }
+            (r.status(), r.body)
+        };
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         let (status, resp_body) = {
             let method_owned = method.to_string();
             nsh_core::prelude::blocking(move || {
@@ -1459,13 +1505,47 @@ compact_items! {
                     if extracted.is_none() && valid() {
                         let fb = resolve_backend_url(&base, orig_resp.fallback_url);
                         let tok = store.access_token.get_untracked();
-                        if !fb.is_empty() && tok.is_some() {
-                            extracted = crate::media::extract_video_poster_from_url_async(
-                                fb,
-                                tok,
-                                crate::media::RETINA_PREVIEW_MAX_DIM,
-                            )
-                            .await;
+                        if !fb.is_empty()
+                            && tok.is_some()
+                            && crate::live_api_ext::is_same_api_origin(&base, &fb)
+                        {
+                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                            {
+                                // Security (H6/H8): Never pass Bearer JWT on `ffmpeg` CLI `-headers`;
+                                // fetch a bounded prefix in-process (same-origin, no cross-origin
+                                // redirects) and decode from a 0600 private temp file.
+                                const MAX_VIDEO_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+                                if let Ok(prefix_bytes) = fetch_authed_bytes_prefix_with_refresh(
+                                    store,
+                                    &base,
+                                    fb,
+                                    HttpCache::Default,
+                                    MAX_VIDEO_PREFIX_BYTES,
+                                )
+                                .await
+                                    && !prefix_bytes.is_empty()
+                                    && valid()
+                                {
+                                    let ext = crate::media::extension_for_mime(&job.mime)
+                                        .unwrap_or("mp4");
+                                    extracted = crate::media::extract_video_poster_from_bytes_async(
+                                        std::sync::Arc::new(prefix_bytes),
+                                        format!("poster.{ext}"),
+                                        job.mime.clone(),
+                                        crate::media::RETINA_PREVIEW_MAX_DIM,
+                                    )
+                                    .await;
+                                }
+                            }
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                            {
+                                extracted = crate::media::extract_video_poster_from_url_async(
+                                    fb,
+                                    tok,
+                                    crate::media::RETINA_PREVIEW_MAX_DIM,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -4088,11 +4168,20 @@ compact_items! {
     pub fn ensure_settings_section_hydrated(store: ClientStore, sec: SettingsSection) {
         if !store.is_live_connected_untracked() { return; }
         let ws_id = store.active_workspace_id.get_untracked();
-        let is_ws_admin = store.workspaces.with_untracked(|ws| {
-            ws.iter()
-                .find(|w| w.id == ws_id)
-                .is_some_and(|w| matches!(w.role.as_str(), "owner" | "admin"))
-        });
+        let my_role = store
+            .current_user_id
+            .get_untracked()
+            .and_then(|id| {
+                store
+                    .member_index_memo
+                    .with_untracked(|idx| idx.by_id(id).map(|m| m.role.clone()))
+            })
+            .or_else(|| {
+                store
+                    .workspaces
+                    .with_untracked(|ws| ws.iter().find(|w| w.id == ws_id).map(|w| w.role.clone()))
+            });
+        let is_ws_admin = matches!(my_role.as_deref(), Some("owner" | "admin"));
         match sec {
             SettingsSection::Account if store.active_sessions.with_untracked(Vec::is_empty) => fetch_active_sessions(store),
             SettingsSection::Notifications
@@ -4142,7 +4231,8 @@ compact_items! {
                 fetch_workspace_billing(store);
             }
             SettingsSection::Workspace => {
-                if store.billing_summary.with_untracked(|b| b.plan_tier.is_empty())
+                if !store.is_mobile_store_billing_hidden_untracked()
+                    && store.billing_summary.with_untracked(|b| b.plan_tier.is_empty())
                     && !store.billing_loading.get_untracked()
                 {
                     fetch_workspace_billing(store);
@@ -4152,6 +4242,9 @@ compact_items! {
                     && !store.sso_busy.get_untracked()
                 {
                     crate::live_api_ext::fetch_workspace_sso_and_scim(store);
+                }
+                if is_ws_admin && store.integration_templates.with_untracked(Vec::is_empty) {
+                    crate::live_api_ext::fetch_integration_templates(store);
                 }
             }
             _ => {}

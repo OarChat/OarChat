@@ -75,6 +75,8 @@ static LAST_SYNCED_FCM_REGISTRATION: std::sync::Mutex<Option<SyncedFcmRegistrati
     std::sync::Mutex::new(None);
 static LAST_SYNCED_APNS_REGISTRATION: std::sync::Mutex<Option<SyncedApnsRegistration>> =
     std::sync::Mutex::new(None);
+static FCM_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static APNS_SYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 macro_rules! compact_items {
     ($($item:item)*) => { $($item)* };
@@ -2242,16 +2244,25 @@ compact_items! {
         }
     }
     pub fn clear_synced_fcm_registration_cache() {
+        FCM_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         LAST_SYNCED_FCM_REGISTRATION
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
     pub fn clear_synced_apns_registration_cache() {
+        APNS_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         LAST_SYNCED_APNS_REGISTRATION
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+    }
+    #[cfg(test)]
+    pub(crate) fn has_synced_apns_registration_cache() -> bool {
+        LAST_SYNCED_APNS_REGISTRATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
     pub fn retry_mobile_push_device_sync_if_needed(store: ClientStore) {
         if store.is_live_connected_untracked()
@@ -2324,6 +2335,7 @@ compact_items! {
             auth_secret: None,
         };
         let sgen = current_session_generation();
+        let sync_gen = FCM_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         spawn_app(async move {
             let res = authed_request_typed::<oarchat_protocol::models::PushDeviceDto>(
                 store,
@@ -2332,14 +2344,18 @@ compact_items! {
                 to_val(&req),
             )
             .await;
-            if res.is_ok() && current_session_generation() == sgen {
+            if res.is_ok()
+                && current_session_generation() == sgen
+                && FCM_SYNC_GEN.load(std::sync::atomic::Ordering::Acquire) == sync_gen
+                && store.desktop_notifications_enabled.get_untracked()
+            {
                 *LAST_SYNCED_FCM_REGISTRATION
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(key);
             }
         });
     }
-    pub fn unregister_android_fcm_device(store: ClientStore) {
+    pub fn unregister_android_fcm_device_with_token(store: ClientStore, raw_token: String) {
         clear_synced_fcm_registration_cache();
         if !store.is_live_connected_untracked()
             || store.auth_stage.get_untracked() != AuthStage::Authenticated
@@ -2347,10 +2363,7 @@ compact_items! {
         {
             return;
         }
-        let Some(reg) = oarchat_nshm::current_android_fcm_registration() else {
-            return;
-        };
-        let token = reg.token.trim().to_string();
+        let token = raw_token.trim().to_string();
         if token.len() < 16 {
             return;
         }
@@ -2367,6 +2380,19 @@ compact_items! {
             )
             .await;
         });
+    }
+    pub fn unregister_android_fcm_device(store: ClientStore) {
+        clear_synced_fcm_registration_cache();
+        if !store.is_live_connected_untracked()
+            || store.auth_stage.get_untracked() != AuthStage::Authenticated
+            || store.access_token.get_untracked().is_none()
+        {
+            return;
+        }
+        let Some(reg) = oarchat_nshm::current_android_fcm_registration() else {
+            return;
+        };
+        unregister_android_fcm_device_with_token(store, reg.token);
     }
     pub fn sync_ios_apns_device(store: ClientStore, reg: oarchat_nshm::ApnsDeviceRegistration) {
         if !store.is_live_connected_untracked()
@@ -2434,6 +2460,7 @@ compact_items! {
             auth_secret: None,
         };
         let sgen = current_session_generation();
+        let sync_gen = APNS_SYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         spawn_app(async move {
             let res = authed_request_typed::<oarchat_protocol::models::PushDeviceDto>(
                 store,
@@ -2442,7 +2469,11 @@ compact_items! {
                 to_val(&req),
             )
             .await;
-            if res.is_ok() && current_session_generation() == sgen {
+            if res.is_ok()
+                && current_session_generation() == sgen
+                && APNS_SYNC_GEN.load(std::sync::atomic::Ordering::Acquire) == sync_gen
+                && store.desktop_notifications_enabled.get_untracked()
+            {
                 *LAST_SYNCED_APNS_REGISTRATION
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(key);
@@ -4648,7 +4679,13 @@ compact_items! {
         };
         store.threads_marking_all_read.set(true);
         spawn_app(async move {
-            let res = authed_request(store, "POST", "/v1/threads/read_all", to_val(&req)).await;
+            let res = authed_request_typed::<oarchat_protocol::models::MarkAllThreadsReadResponse>(
+                store,
+                "POST",
+                "/v1/threads/read_all",
+                to_val(&req),
+            )
+            .await;
             if current_session_generation() != sgen
                 || store.active_workspace_id.get_untracked() != ws_id
             {
@@ -4656,15 +4693,19 @@ compact_items! {
             }
             store.threads_marking_all_read.set(false);
             match res {
-                Ok(_) => {
-                    let meta_seqs: Vec<(Uuid, i64)> = store.threads_meta.with_untracked(|meta| {
-                        meta.iter()
-                            .filter(|(_, m)| m.last_reply_seq > 0)
-                            .map(|(&rid, m)| (rid, m.last_reply_seq))
-                            .collect()
-                    });
+                Ok(resp) => {
+                    let mut confirmed_by_root: HashMap<Uuid, i64> =
+                        HashMap::with_capacity(resp.cursors.len());
+                    for c in &resp.cursors {
+                        if c.last_read_seq > 0 {
+                            confirmed_by_root
+                                .entry(c.root_message_id)
+                                .and_modify(|v| *v = (*v).max(c.last_read_seq))
+                                .or_insert(c.last_read_seq);
+                        }
+                    }
                     store.thread_read_sync.with(|sync| {
-                        for (rid, seq) in meta_seqs {
+                        for (&rid, &seq) in &confirmed_by_root {
                             let e = sync.entry(rid).or_default();
                             e.confirmed_seq = e.confirmed_seq.max(seq);
                             if e.inflight_seq <= e.confirmed_seq {
@@ -4675,11 +4716,45 @@ compact_items! {
                             }
                         }
                     });
-                    store.thread_unread_counts.set(HashMap::new());
-                    let cleared_any_mentions =
-                        store.clear_thread_reply_mentions_up_to_local(None, None);
+                    // Clear unread counts and thread @mentions strictly up to the server-confirmed
+                    // cursor per thread so replies that arrived while the request was in flight
+                    // remain unread instead of being silently hidden.
+                    let latest_by_root: HashMap<Uuid, i64> =
+                        store.threads_meta.with_untracked(|meta| {
+                            meta.iter()
+                                .map(|(&rid, m)| (rid, m.last_reply_seq))
+                                .collect()
+                        });
+                    if !confirmed_by_root.is_empty() {
+                        store.thread_unread_counts.update(|counts| {
+                            counts.retain(|rid, _| {
+                                match confirmed_by_root.get(rid) {
+                                    Some(&conf) => latest_by_root
+                                        .get(rid)
+                                        .is_some_and(|&latest| latest > conf),
+                                    None => true,
+                                }
+                            });
+                        });
+                    } else if !use_cursors {
+                        store.thread_unread_counts.set(HashMap::new());
+                    }
+                    let mut cleared_any_mentions = false;
+                    if !confirmed_by_root.is_empty() {
+                        for (&rid, &conf) in &confirmed_by_root {
+                            if store.clear_thread_reply_mentions_up_to_local(Some(rid), Some(conf))
+                            {
+                                cleared_any_mentions = true;
+                            }
+                        }
+                    } else if !use_cursors {
+                        cleared_any_mentions =
+                            store.clear_thread_reply_mentions_up_to_local(None, None);
+                    }
                     if cleared_any_mentions
-                        || store.channels.with_untracked(|chs| chs.iter().any(|c| c.mention_count > 0))
+                        || store
+                            .channels
+                            .with_untracked(|chs| chs.iter().any(|c| c.mention_count > 0))
                     {
                         schedule_coalesced_channel_counts_refresh(store, ws_id);
                     }
@@ -8076,18 +8151,25 @@ compact_items! {
                         "file_too_large"
                             | "payload_too_large"
                             | "storage_quota_exceeded"
+                            | "workspace_read_only_frozen"
                             | "workspace_frozen"
                     );
                     if is_quota_rejection && is_still_active() {
                         // Never keep an unrecoverable oversized/over-quota card or pin huge
-                        // `retry_bytes` in RAM — dismiss the item cleanly, refresh billing
-                        // limits from server, and show the Quiet Precision quota dialog.
+                        // `retry_bytes` in RAM — dismiss the item cleanly (even if stashed in a
+                        // background channel/thread draft), refresh billing limits from server,
+                        // and show the Quiet Precision quota dialog.
                         if let Some((fid, sgen)) =
                             store.active_upload_remote_files.with(|m| m.remove(&upload_id))
                         {
                             schedule_orphan_file_delete(store, fid, sgen);
                         }
-                        retain_vec_if(store.upload_items_signal(scope), |u| u.id != upload_id);
+                        store.remove_upload_item_for_target(
+                            scope,
+                            target.channel_id,
+                            target.thread_root_id,
+                            upload_id,
+                        );
                         if let Some(ref info) = preview_info {
                             crate::state::revoke_blob_url_if_needed(info.uri.as_str());
                         }
@@ -8095,7 +8177,7 @@ compact_items! {
                             "storage_quota_exceeded" => {
                                 crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded
                             }
-                            "workspace_frozen" => {
+                            "workspace_read_only_frozen" | "workspace_frozen" => {
                                 crate::state::UploadQuotaBlockReason::WorkspaceFrozen
                             }
                             _ => crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
@@ -8261,11 +8343,26 @@ compact_items! {
                         continue;
                     }
                     if let Some(ref mut rem_bytes) = remaining_storage {
-                        let known_reusable =
-                            store.is_known_workspace_file_bytes(target.workspace_id, &bytes);
-                        if !known_reusable {
-                            if sz > *rem_bytes {
-                                storage_required_bytes = storage_required_bytes.saturating_add(sz);
+                        if sz <= *rem_bytes {
+                            *rem_bytes = rem_bytes.saturating_sub(sz);
+                        } else {
+                            // Only probe instant-reuse when remaining storage is insufficient.
+                            // For large files (> 2 MiB) that match a known workspace file size,
+                            // avoid blocking the Engine/UI thread with synchronous SHA-256 and let
+                            // the async background upload pipeline + server presign resolve reuse.
+                            const SYNC_HASH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+                            let allow_instant_reuse = if !store
+                                .has_known_workspace_file_size(target.workspace_id, sz)
+                            {
+                                false
+                            } else if sz <= SYNC_HASH_MAX_BYTES {
+                                store.is_known_workspace_file_bytes(target.workspace_id, &bytes)
+                            } else {
+                                true
+                            };
+                            if !allow_instant_reuse {
+                                storage_required_bytes =
+                                    storage_required_bytes.saturating_add(sz);
                                 quota_rejected.push(RejectedUploadFile {
                                     name,
                                     size_bytes: Some(sz),
@@ -8273,7 +8370,6 @@ compact_items! {
                                 });
                                 continue;
                             }
-                            *rem_bytes = rem_bytes.saturating_sub(sz);
                         }
                     }
                     if remaining == 0 {
@@ -8397,37 +8493,21 @@ compact_items! {
         };
         let sz = arc_bytes.len() as u64;
         let effective_max = store.effective_max_upload_bytes_untracked();
-        if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
-            if q.is_frozen {
-                store.present_upload_quota_blocked(
-                    crate::state::UploadQuotaSource::ChatAttachment,
-                    crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
-                    vec![crate::state::RejectedUploadFile {
-                        name,
-                        size_bytes: Some(sz),
-                        reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
-                    }],
-                    0,
-                    effective_max,
-                    Some(sz),
-                );
-                return;
-            }
-            if q.quota_bytes > 0 && sz > q.remaining_bytes {
-                store.present_upload_quota_blocked(
-                    crate::state::UploadQuotaSource::ChatAttachment,
-                    crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
-                    vec![crate::state::RejectedUploadFile {
-                        name,
-                        size_bytes: Some(sz),
-                        reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
-                    }],
-                    0,
-                    effective_max,
-                    Some(sz),
-                );
-                return;
-            }
+        let quota_snap = store.workspace_storage_quota_snapshot_untracked();
+        if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
+            store.present_upload_quota_blocked(
+                crate::state::UploadQuotaSource::ChatAttachment,
+                crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                vec![crate::state::RejectedUploadFile {
+                    name,
+                    size_bytes: Some(sz),
+                    reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                }],
+                0,
+                effective_max,
+                Some(sz),
+            );
+            return;
         }
         if sz > effective_max {
             store.present_upload_quota_blocked(
@@ -8443,6 +8523,35 @@ compact_items! {
                 Some(sz),
             );
             return;
+        }
+        if let Some(q) = quota_snap
+            && q.quota_bytes > 0
+            && sz > q.remaining_bytes
+        {
+            const SYNC_HASH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+            let allow_instant_reuse =
+                if !store.has_known_workspace_file_size(target.workspace_id, sz) {
+                    false
+                } else if sz <= SYNC_HASH_MAX_BYTES {
+                    store.is_known_workspace_file_bytes(target.workspace_id, arc_bytes.as_slice())
+                } else {
+                    true
+                };
+            if !allow_instant_reuse {
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                    vec![crate::state::RejectedUploadFile {
+                        name,
+                        size_bytes: Some(sz),
+                        reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                    }],
+                    0,
+                    effective_max,
+                    Some(sz),
+                );
+                return;
+            }
         }
         if store.remaining_attachment_slots_untracked(scope) == 0 {
             let max_str = crate::state::MAX_ATTACHMENTS_PER_MSG.to_string();
@@ -15944,7 +16053,10 @@ compact_items! {
         if ws_id.is_nil() || store.integration_busy.get_untracked() {
             return;
         }
-        let sgen = current_session_generation();
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
         store.integration_busy.set(true);
         let req = oarchat_protocol::models::CreateWebhookRequest {
             name: format!("{name} Integration"),
@@ -15961,6 +16073,7 @@ compact_items! {
             )
             .await;
             if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
                 || store.active_workspace_id.get_untracked() != ws_id
             {
                 return;
@@ -15984,7 +16097,48 @@ compact_items! {
         });
     }
 
-    fn hydrate_sso_form_signals(
+    pub fn fetch_integration_templates(store: ClientStore) {
+        let ws_id = store.active_workspace_id.get_untracked();
+        if ws_id.is_nil() || !store.is_live_connected_untracked() {
+            return;
+        }
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
+        spawn_app(async move {
+            let res = authed_request_typed::<Vec<oarchat_protocol::models::IntegrationTemplateDto>>(
+                store,
+                "GET",
+                &format!("/v1/workspaces/{ws_id}/integrations/templates"),
+                None,
+            )
+            .await;
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
+            if let Ok(templates) = res {
+                store.integration_templates.set(templates);
+            }
+        });
+    }
+
+    pub(crate) fn parse_sso_email_domains_input(raw: &str) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for part in raw.split([',', '，', ';', '；', '\n', '\r']) {
+            let clean = part.trim().trim_start_matches('@').to_ascii_lowercase();
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn hydrate_sso_form_signals(
         store: ClientStore,
         cfg: &oarchat_protocol::models::WorkspaceSsoConfigDto,
     ) {
@@ -16011,13 +16165,31 @@ compact_items! {
         });
     }
 
+    pub(crate) fn reset_sso_form_signals_from_config(store: ClientStore) {
+        // Always scrub unsaved client secret even when `sso_config` has not loaded yet.
+        store.sso_oidc_client_secret.set(String::new());
+        let committed = store.sso_config.get_untracked();
+        if let Some(cfg) = committed {
+            hydrate_sso_form_signals(store, &cfg);
+        }
+    }
+
     pub fn fetch_workspace_sso_and_scim(store: ClientStore) {
         let ws_id = store.active_workspace_id.get_untracked();
-        if ws_id.is_nil() || !store.is_live_connected_untracked() {
+        if ws_id.is_nil()
+            || !store.is_live_connected_untracked()
+            || store.sso_busy.get_untracked()
+        {
             return;
         }
-        store.sso_busy.set(true);
-        store.scim_busy.set(true);
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
+        batch(|| {
+            store.sso_busy.set(true);
+            store.scim_busy.set(true);
+        });
         spawn_app(async move {
             let (sso_res, scim_res) = join2(
                 authed_request_typed::<oarchat_protocol::models::WorkspaceSsoConfigDto>(
@@ -16034,26 +16206,58 @@ compact_items! {
                 ),
             )
             .await;
-            store.sso_busy.set(false);
-            store.scim_busy.set(false);
-            if store.active_workspace_id.get_untracked() != ws_id {
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
                 return;
             }
-            if let Ok(cfg) = sso_res {
-                hydrate_sso_form_signals(store, &cfg);
-                store.sso_config.set(Some(cfg));
-            }
-            if let Ok(tokens) = scim_res {
-                store.scim_tokens.set(tokens);
+            let mut sso_err_toast: Option<String> = None;
+            batch(|| {
+                store.sso_busy.set(false);
+                store.scim_busy.set(false);
+                match sso_res {
+                    Ok(cfg) => {
+                        hydrate_sso_form_signals(store, &cfg);
+                        store.sso_config.set(Some(cfg));
+                    }
+                    Err(err) if !matches!(err.status, 403 | 404) => {
+                        sso_err_toast = Some(err.localized(store.locale.get_untracked()));
+                    }
+                    Err(_) => {}
+                }
+                if let Ok(tokens) = scim_res {
+                    store.scim_tokens.set(tokens);
+                }
+            });
+            if let Some(msg) = sso_err_toast {
+                store.show_toast(msg, OpsToastTone::Error);
             }
         });
     }
 
     pub fn verify_workspace_sso_domains(store: ClientStore) {
         let ws_id = store.active_workspace_id.get_untracked();
-        if ws_id.is_nil() || !store.is_live_connected_untracked() {
+        if ws_id.is_nil()
+            || !store.is_live_connected_untracked()
+            || store.sso_busy.get_untracked()
+        {
             return;
         }
+        let saved_domains = store
+            .sso_config
+            .with_untracked(|c| c.as_ref().map(|x| x.email_domains.clone()).unwrap_or_default());
+        if saved_domains.is_empty() {
+            store.show_toast(
+                store.tr("settingsSsoDomainsSaveFirstToast"),
+                OpsToastTone::Warning,
+            );
+            return;
+        }
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
         store.sso_busy.set(true);
         spawn_app(async move {
             let res = authed_request_typed::<oarchat_protocol::models::SsoDomainVerifyResponse>(
@@ -16063,22 +16267,49 @@ compact_items! {
                 None,
             )
             .await;
-            store.sso_busy.set(false);
-            if store.active_workspace_id.get_untracked() != ws_id {
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
                 return;
             }
+            store.sso_busy.set(false);
             match res {
                 Ok(resp) => {
-                    let count_s = resp.verified_email_domains.len().to_string();
                     store.sso_config.update(|cfg_opt| {
                         if let Some(cfg) = cfg_opt.as_mut() {
                             cfg.verified_email_domains = resp.verified_email_domains.clone();
+                            if !resp.verification_token.trim().is_empty() {
+                                cfg.domain_verification_token = resp.verification_token.clone();
+                            }
                         }
                     });
-                    store.show_toast(
-                        store.tr_args("settingsSsoDomainsVerifiedToast", &[("count", &count_s)]),
-                        OpsToastTone::Success,
-                    );
+                    let verified_cnt = resp.verified_email_domains.len();
+                    let pending_s = resp.pending_email_domains.join(", ");
+                    if verified_cnt == 0 && !pending_s.is_empty() {
+                        store.show_toast(
+                            store.tr_args(
+                                "settingsSsoDomainsPendingToast",
+                                &[("domains", &pending_s)],
+                            ),
+                            OpsToastTone::Warning,
+                        );
+                    } else if !pending_s.is_empty() {
+                        let count_s = verified_cnt.to_string();
+                        store.show_toast(
+                            store.tr_args(
+                                "settingsSsoDomainsPartialToast",
+                                &[("count", &count_s), ("domains", &pending_s)],
+                            ),
+                            OpsToastTone::Info,
+                        );
+                    } else {
+                        let count_s = verified_cnt.to_string();
+                        store.show_toast(
+                            store.tr_args("settingsSsoDomainsVerifiedToast", &[("count", &count_s)]),
+                            OpsToastTone::Success,
+                        );
+                    }
                 }
                 Err(err) => {
                     store.show_toast(
@@ -16091,45 +16322,176 @@ compact_items! {
     }
 
     pub fn save_workspace_sso(store: ClientStore) {
-        let ws_id = store.active_workspace_id.get_untracked();
-        if !store.is_live_connected_untracked() {
-            store.toast_ok("settingsSsoSavedToast");
+        save_workspace_sso_scoped(store, false);
+    }
+
+    pub fn save_workspace_white_label(store: ClientStore) {
+        save_workspace_sso_scoped(store, true);
+    }
+
+    fn save_workspace_sso_scoped(store: ClientStore, white_label_only: bool) {
+        if store.sso_busy.get_untracked() {
             return;
         }
+        let toast_key = if white_label_only {
+            "settingsSsoWhiteLabelSavedToast"
+        } else {
+            "settingsSsoSavedToast"
+        };
+        let ws_id = store.active_workspace_id.get_untracked();
+        let domains = parse_sso_email_domains_input(&store.sso_domains_input.get_untracked());
+        let committed = store.sso_config.get_untracked();
+        let entitled_wl = committed.as_ref().is_none_or(|c| c.entitled_white_label);
+        if !store.is_live_connected_untracked() {
+            store.sso_config.update(|cfg_opt| {
+                if let Some(cfg) = cfg_opt.as_mut() {
+                    if white_label_only {
+                        cfg.white_label_title = store.sso_wl_title.get_untracked();
+                        cfg.white_label_subtitle = store.sso_wl_subtitle.get_untracked();
+                        cfg.white_label_logo_url = store.sso_wl_logo.get_untracked();
+                        cfg.white_label_hide_oarchat_brand =
+                            store.sso_wl_hide_brand.get_untracked();
+                    } else {
+                        cfg.protocol = if store.sso_protocol.get_untracked() == "saml" {
+                            "saml".into()
+                        } else {
+                            "oidc".into()
+                        };
+                        cfg.enabled = store.sso_enabled.get_untracked();
+                        cfg.enforce_sso = store.sso_enforce.get_untracked();
+                        cfg.email_domains = domains.clone();
+                        cfg.verified_email_domains
+                            .retain(|d| cfg.email_domains.iter().any(|x| x == d));
+                        cfg.oidc_issuer = store.sso_oidc_issuer.get_untracked();
+                        cfg.oidc_client_id = store.sso_oidc_client_id.get_untracked();
+                        cfg.oidc_authorize_url = store.sso_oidc_auth_url.get_untracked();
+                        cfg.oidc_token_url = store.sso_oidc_token_url.get_untracked();
+                        cfg.oidc_jwks_uri = store.sso_oidc_jwks_uri.get_untracked();
+                        cfg.saml_idp_entity_id = store.sso_saml_idp_entity.get_untracked();
+                        cfg.saml_idp_sso_url = store.sso_saml_sso_url.get_untracked();
+                        cfg.saml_idp_cert_pem = store.sso_saml_cert.get_untracked();
+                    }
+                }
+            });
+            store.toast_ok(toast_key);
+            return;
+        }
+        if ws_id.is_nil() {
+            return;
+        }
+        // Security (H9): Never issue an empty `PUT /sso` in live mode when `sso_config` failed
+        // to load (`None`) — doing so would wipe production SSO settings and OIDC client secret.
+        if committed.is_none() {
+            fetch_workspace_sso_and_scim(store);
+            store.show_toast(
+                store.tr("settingsSsoNotLoadedWarningToast"),
+                OpsToastTone::Warning,
+            );
+            return;
+        }
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
+        // Preserve advanced fields not edited directly in the simplified form so saving
+        // never silently wipes existing oidc_userinfo_url, inline oidc_jwks_json, or custom saml_sp_entity_id.
+        let (prev_userinfo, prev_jwks_json, prev_sp_entity_id) = committed
+            .as_ref()
+            .map(|c| {
+                let custom_sp = if c.saml_sp_entity_id.trim() == c.saml_metadata_url.trim() {
+                    String::new()
+                } else {
+                    c.saml_sp_entity_id.clone()
+                };
+                (
+                    c.oidc_userinfo_url.clone(),
+                    c.oidc_jwks_json.clone(),
+                    custom_sp,
+                )
+            })
+            .unwrap_or_default();
         store.sso_busy.set(true);
-        let domains: Vec<String> = store
-            .sso_domains_input
-            .get_untracked()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let secret_raw = store.sso_oidc_client_secret.get_untracked();
-        let oidc_client_secret = (!secret_raw.trim().is_empty()).then(|| secret_raw.trim().to_string());
-        let req = oarchat_protocol::models::UpdateWorkspaceSsoConfigRequest {
-            protocol: {
-                let p = store.sso_protocol.get_untracked();
-                if p == "saml" { "saml".into() } else { "oidc".into() }
-            },
-            enabled: store.sso_enabled.get_untracked(),
-            enforce_sso: store.sso_enforce.get_untracked(),
-            email_domains: domains,
-            oidc_issuer: store.sso_oidc_issuer.get_untracked(),
-            oidc_client_id: store.sso_oidc_client_id.get_untracked(),
-            oidc_client_secret,
-            oidc_authorize_url: store.sso_oidc_auth_url.get_untracked(),
-            oidc_token_url: store.sso_oidc_token_url.get_untracked(),
-            oidc_userinfo_url: String::new(),
-            oidc_jwks_uri: store.sso_oidc_jwks_uri.get_untracked(),
-            oidc_jwks_json: String::new(),
-            saml_idp_entity_id: store.sso_saml_idp_entity.get_untracked(),
-            saml_idp_sso_url: store.sso_saml_sso_url.get_untracked(),
-            saml_idp_cert_pem: store.sso_saml_cert.get_untracked(),
-            saml_sp_entity_id: String::new(),
-            white_label_title: store.sso_wl_title.get_untracked(),
-            white_label_subtitle: store.sso_wl_subtitle.get_untracked(),
-            white_label_logo_url: store.sso_wl_logo.get_untracked(),
-            white_label_hide_oarchat_brand: store.sso_wl_hide_brand.get_untracked(),
+        let req = if white_label_only {
+            let base = committed.as_ref();
+            oarchat_protocol::models::UpdateWorkspaceSsoConfigRequest {
+                protocol: base
+                    .map(|c| if c.protocol == "saml" { "saml" } else { "oidc" })
+                    .unwrap_or("oidc")
+                    .into(),
+                enabled: base.is_some_and(|c| c.enabled),
+                enforce_sso: base.is_some_and(|c| c.enforce_sso),
+                email_domains: base.map(|c| c.email_domains.clone()).unwrap_or_default(),
+                oidc_issuer: base.map(|c| c.oidc_issuer.clone()).unwrap_or_default(),
+                oidc_client_id: base.map(|c| c.oidc_client_id.clone()).unwrap_or_default(),
+                oidc_client_secret: None,
+                oidc_authorize_url: base
+                    .map(|c| c.oidc_authorize_url.clone())
+                    .unwrap_or_default(),
+                oidc_token_url: base.map(|c| c.oidc_token_url.clone()).unwrap_or_default(),
+                oidc_userinfo_url: prev_userinfo,
+                oidc_jwks_uri: base.map(|c| c.oidc_jwks_uri.clone()).unwrap_or_default(),
+                oidc_jwks_json: prev_jwks_json,
+                saml_idp_entity_id: base
+                    .map(|c| c.saml_idp_entity_id.clone())
+                    .unwrap_or_default(),
+                saml_idp_sso_url: base.map(|c| c.saml_idp_sso_url.clone()).unwrap_or_default(),
+                saml_idp_cert_pem: base
+                    .map(|c| c.saml_idp_cert_pem.clone())
+                    .unwrap_or_default(),
+                saml_sp_entity_id: prev_sp_entity_id,
+                white_label_title: store.sso_wl_title.get_untracked(),
+                white_label_subtitle: store.sso_wl_subtitle.get_untracked(),
+                white_label_logo_url: store.sso_wl_logo.get_untracked(),
+                white_label_hide_oarchat_brand: store.sso_wl_hide_brand.get_untracked(),
+            }
+        } else {
+            let secret_raw = store.sso_oidc_client_secret.get_untracked();
+            let oidc_client_secret =
+                (!secret_raw.trim().is_empty()).then(|| secret_raw.trim().to_string());
+            let (wl_title, wl_sub, wl_logo, wl_hide) = if entitled_wl {
+                committed
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            c.white_label_title.clone(),
+                            c.white_label_subtitle.clone(),
+                            c.white_label_logo_url.clone(),
+                            c.white_label_hide_oarchat_brand,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                (String::new(), String::new(), String::new(), false)
+            };
+            oarchat_protocol::models::UpdateWorkspaceSsoConfigRequest {
+                protocol: {
+                    let p = store.sso_protocol.get_untracked();
+                    if p == "saml" {
+                        "saml".into()
+                    } else {
+                        "oidc".into()
+                    }
+                },
+                enabled: store.sso_enabled.get_untracked(),
+                enforce_sso: store.sso_enforce.get_untracked(),
+                email_domains: domains,
+                oidc_issuer: store.sso_oidc_issuer.get_untracked(),
+                oidc_client_id: store.sso_oidc_client_id.get_untracked(),
+                oidc_client_secret,
+                oidc_authorize_url: store.sso_oidc_auth_url.get_untracked(),
+                oidc_token_url: store.sso_oidc_token_url.get_untracked(),
+                oidc_userinfo_url: prev_userinfo,
+                oidc_jwks_uri: store.sso_oidc_jwks_uri.get_untracked(),
+                oidc_jwks_json: prev_jwks_json,
+                saml_idp_entity_id: store.sso_saml_idp_entity.get_untracked(),
+                saml_idp_sso_url: store.sso_saml_sso_url.get_untracked(),
+                saml_idp_cert_pem: store.sso_saml_cert.get_untracked(),
+                saml_sp_entity_id: prev_sp_entity_id,
+                white_label_title: wl_title,
+                white_label_subtitle: wl_sub,
+                white_label_logo_url: wl_logo,
+                white_label_hide_oarchat_brand: wl_hide,
+            }
         };
         spawn_app(async move {
             let res = authed_request_typed::<oarchat_protocol::models::WorkspaceSsoConfigDto>(
@@ -16139,12 +16501,18 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
             store.sso_busy.set(false);
             match res {
                 Ok(cfg) => {
                     hydrate_sso_form_signals(store, &cfg);
                     store.sso_config.set(Some(cfg));
-                    store.toast_ok("settingsSsoSavedToast");
+                    store.toast_ok(toast_key);
                 }
                 Err(err) => {
                     store.show_toast(
@@ -16157,8 +16525,15 @@ compact_items! {
     }
 
     pub fn create_scim_token(store: ClientStore, name: String) {
+        if store.scim_busy.get_untracked() {
+            return;
+        }
         let clean = name.trim().to_string();
         if clean.is_empty() {
+            store.show_toast(
+                store.tr("settingsScimTokenNameRequiredToast"),
+                OpsToastTone::Warning,
+            );
             return;
         }
         let ws_id = store.active_workspace_id.get_untracked();
@@ -16173,12 +16548,21 @@ compact_items! {
                 last_used_at: None,
                 revoked_at: None,
             };
-            store.scim_tokens.update(|l| l.insert(0, info));
-            store.scim_last_created_token.set(Some(tok));
-            store.scim_token_name_input.set(String::new());
+            batch(|| {
+                store.scim_tokens.update(|l| l.insert(0, info));
+                store.scim_last_created_token.set(Some(tok));
+                store.scim_token_name_input.set(String::new());
+            });
             store.toast_ok("settingsScimTokenCreatedToast");
             return;
         }
+        if ws_id.is_nil() {
+            return;
+        }
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
         store.scim_busy.set(true);
         let req = oarchat_protocol::models::CreateScimTokenRequest { name: clean };
         spawn_app(async move {
@@ -16189,12 +16573,20 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
             store.scim_busy.set(false);
             match res {
                 Ok(created) => {
-                    store.scim_last_created_token.set(Some(created.token));
-                    store.scim_tokens.update(|l| l.insert(0, created.info));
-                    store.scim_token_name_input.set(String::new());
+                    batch(|| {
+                        store.scim_last_created_token.set(Some(created.token));
+                        store.scim_tokens.update(|l| l.insert(0, created.info));
+                        store.scim_token_name_input.set(String::new());
+                    });
                     store.toast_ok("settingsScimTokenCreatedToast");
                 }
                 Err(err) => {
@@ -16207,24 +16599,61 @@ compact_items! {
         });
     }
 
+    fn remove_revoked_scim_token_local(store: ClientStore, token_id: Uuid) {
+        let revoked_prefix = store.scim_tokens.with_untracked(|l| {
+            l.iter()
+                .find(|t| t.id == token_id)
+                .map(|t| t.token_prefix.clone())
+        });
+        batch(|| {
+            store.scim_tokens.update(|l| l.retain(|t| t.id != token_id));
+            if let Some(pfx) = revoked_prefix
+                && !pfx.is_empty()
+                && store
+                    .scim_last_created_token
+                    .with_untracked(|tok| tok.as_deref().is_some_and(|raw| raw.starts_with(&pfx)))
+            {
+                store.scim_last_created_token.set(None);
+            }
+        });
+    }
+
     pub fn revoke_scim_token(store: ClientStore, token_id: Uuid) {
+        if store.scim_busy.get_untracked() {
+            return;
+        }
         let ws_id = store.active_workspace_id.get_untracked();
         if !store.is_live_connected_untracked() {
-            store.scim_tokens.update(|l| l.retain(|t| t.id != token_id));
+            remove_revoked_scim_token_local(store, token_id);
             store.toast_ok("settingsScimTokenRevokedToast");
             return;
         }
+        if ws_id.is_nil() {
+            return;
+        }
+        let (sgen, me_id) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+        );
+        store.scim_busy.set(true);
         spawn_app(async move {
-            match authed_request_typed::<Value>(
+            let res = authed_request_typed::<Value>(
                 store,
                 "DELETE",
                 &format!("/v1/workspaces/{ws_id}/scim/tokens/{token_id}"),
                 None,
             )
-            .await
+            .await;
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != me_id
+                || store.active_workspace_id.get_untracked() != ws_id
             {
+                return;
+            }
+            store.scim_busy.set(false);
+            match res {
                 Ok(_) => {
-                    store.scim_tokens.update(|l| l.retain(|t| t.id != token_id));
+                    remove_revoked_scim_token_local(store, token_id);
                     store.toast_ok("settingsScimTokenRevokedToast");
                 }
                 Err(err) => {

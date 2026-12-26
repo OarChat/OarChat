@@ -1026,7 +1026,9 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                         store.trigger_haptic(nsh_core::Haptic::Impact(
                             nsh_core::HapticImpact::Medium,
                         ));
-                        store.overlay.set(Some(Ov::NotebookFolderActionsSheet(sfid)));
+                        store
+                            .overlay
+                            .set(Some(Ov::NotebookFolderActionsSheet(sfid)));
                     })
                     .flex_row()
                     .items_center()
@@ -1105,7 +1107,11 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                     .gap(px(3.0))
                     .active(|s| s.opacity(0.75))
                     .child(tide_icon(I::Plus, 13.0, P::accent()))
-                    .child(tm(store.t("notebookActionNewSubfolder"), 12.5, P::accent())),
+                    .child(tm(
+                        store.t("notebookActionNewSubfolder"),
+                        12.5,
+                        P::accent(),
+                    )),
                 );
             }
             col = col.child(ui_col(2.0).w_full().child(sub_hdr).child(sub_card));
@@ -1373,81 +1379,71 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
         ))
         .child(tide_icon(I::ArrowLeft, 20.0, P::ink2()));
 
-        let center_sub: AnyElement = if editing {
-            ui_row(5.0)
+        let center_col = if editing || trashed {
+            let center_sub: AnyElement = if editing {
+                ui_row(5.0)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::green_dot()),
+                    )
+                    .child(
+                        tc(
+                            move || match nb.sync_status.get() {
+                                NotebookSyncStatus::Synced => store.tr("notebookSynced"),
+                                NotebookSyncStatus::Syncing => store.tr("notebookSyncing"),
+                                NotebookSyncStatus::OfflineSaved => {
+                                    store.tr("notebookOfflineSaved")
+                                }
+                            },
+                            T::MICRO,
+                            P::ink3(),
+                        )
+                        .line_height(px(14.0)),
+                    )
+                    .into_element()
+            } else {
+                tc(store.t("notebookTrashBanner"), T::MICRO, P::ink3())
+                    .line_height(px(14.0))
+                    .truncate()
+                    .into_element()
+            };
+            ui_col(1.5)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .child(
-                    view()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(R::FULL))
-                        .bg(P::green_dot()),
+                    ui_txt(header_title, 14.0, FontWeight::SEMIBOLD, P::ink())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_center()
+                        .line_height(px(18.0))
+                        .truncate(),
                 )
-                .child(
-                    tc(
-                        move || match nb.sync_status.get() {
-                            NotebookSyncStatus::Synced => store.tr("notebookSynced"),
-                            NotebookSyncStatus::Syncing => store.tr("notebookSyncing"),
-                            NotebookSyncStatus::OfflineSaved => store.tr("notebookOfflineSaved"),
-                        },
-                        T::MICRO,
-                        P::ink3(),
-                    )
-                    .line_height(px(14.0)),
-                )
-                .into_element()
-        } else if trashed {
-            tc(store.t("notebookTrashBanner"), T::MICRO, P::ink3())
-                .line_height(px(14.0))
-                .truncate()
+                .child(center_sub)
                 .into_element()
         } else {
+            // Make the entire centered header block (title + E2EE badge) pressable
+            // with >= 44pt height so tapping the E2EE indicator meets touch target rules.
             ui_pressable("nb-ed-e2ee-pill", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
                 store.overlay.set(Some(Ov::NotebookSecurity));
             })
-            .max_w_full()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .active(|s| s.opacity(0.76))
-            .child(tide_icon(
-                if locked_hidden { I::Lock } else { I::Shield },
-                11.0,
-                if locked_hidden {
-                    P::amber_text()
-                } else {
-                    P::green()
-                },
-            ))
-            .child(
-                tc(
-                    e2ee_sub,
-                    T::MICRO,
-                    if locked_hidden {
-                        P::amber_text()
-                    } else {
-                        P::ink3()
-                    },
-                )
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .line_height(px(14.0))
-                .truncate(),
-            )
-            .into_element()
-        };
-
-        let center_col = ui_col(1.5)
             .flex_1()
             .min_w(px(0.0))
+            .min_h(px(44.0))
             .overflow_hidden()
+            .flex_col()
+            .gap(px(1.5))
             .items_center()
             .justify_center()
+            .active(|s| s.opacity(0.76))
             .child(
                 ui_txt(header_title, 14.0, FontWeight::SEMIBOLD, P::ink())
                     .w_full()
@@ -1456,7 +1452,40 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                     .line_height(px(18.0))
                     .truncate(),
             )
-            .child(center_sub);
+            .child(
+                ui_row(4.0)
+                    .max_w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(
+                        if locked_hidden { I::Lock } else { I::Shield },
+                        11.0,
+                        if locked_hidden {
+                            P::amber_text()
+                        } else {
+                            P::green()
+                        },
+                    ))
+                    .child(
+                        tc(
+                            e2ee_sub,
+                            T::MICRO,
+                            if locked_hidden {
+                                P::amber_text()
+                            } else {
+                                P::ink3()
+                            },
+                        )
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .line_height(px(14.0))
+                        .truncate(),
+                    ),
+            )
+            .into_element()
+        };
 
         let done_btn = when(
             move || editing,
@@ -1542,156 +1571,161 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
         let read_glass_dock = when(
             move || !editing && !trashed && !locked_hidden,
             move || {
-                let toc_btn = center_v(
-                    ui_pressable("nb-m-dock-toc", move || {
-                        store.trigger_haptic(nsh_core::Haptic::Selection);
-                        let next = !nb.toc_popover_open.get_untracked();
-                        nb.toc_popover_open.set(next);
-                    })
-                    .w(px(44.0))
-                    .h(px(44.0))
-                    .rounded(px(22.0))
-                    .active(|s| s.bg(P::subtle()).scale(0.94)),
-                )
-                .child(tide_icon(I::ListBulleted, 18.0, P::ink2()));
-
-                let star_btn = center_v(
-                    ui_pressable("nb-m-dock-star", move || {
-                        store.trigger_haptic(nsh_core::Haptic::Selection);
-                        notebook_api::toggle_note_star(store, nid);
-                    })
-                    .w(px(44.0))
-                    .h(px(44.0))
-                    .rounded(px(22.0))
-                    .active(|s| s.bg(P::subtle()).scale(0.94)),
-                )
-                .child(tide_icon(
-                    I::Star,
-                    18.0,
-                    if note_starred { P::amber() } else { P::ink2() },
-                ));
-
-                let mut left_cluster = ui_row(2.0)
-                    .flex_shrink_0()
-                    .items_center()
-                    .child(toc_btn)
-                    .child(star_btn);
-
-                if is_owner {
-                    let s_scope = share_scope.clone();
-                    let share_btn = center_v(
-                        ui_pressable("nb-m-dock-share", move || {
+                let share_scope_outer = share_scope.clone();
+                let capsule = dynamic(move || {
+                    let is_dark = match store.theme.get() {
+                        crate::state::ThemePreference::Dark => true,
+                        crate::state::ThemePreference::Light => false,
+                        crate::state::ThemePreference::System => dark(),
+                    };
+                    let toc_btn = center_v(
+                        ui_pressable("nb-m-dock-toc", move || {
                             store.trigger_haptic(nsh_core::Haptic::Selection);
-                            nb.toc_popover_open.set(false);
-                            nb.share_selected_scope.set(s_scope.clone());
-                            nb.share_selected_channel_id.set(
-                                share_ch.or_else(|| Some(store.active_channel_id.get_untracked())),
-                            );
-                            nb.share_send_card.set(true);
-                            store.overlay.set(Some(Ov::NotebookShare(nid)));
+                            let next = !nb.toc_popover_open.get_untracked();
+                            nb.toc_popover_open.set(next);
                         })
                         .w(px(44.0))
                         .h(px(44.0))
                         .rounded(px(22.0))
                         .active(|s| s.bg(P::subtle()).scale(0.94)),
                     )
-                    .child(tide_icon(I::Share, 17.5, P::ink2()));
-                    left_cluster = left_cluster.child(share_btn);
-                }
+                    .child(tide_icon(I::ListBulleted, 18.0, P::ink2()));
 
-                // Single Primary Focus CTA on mobile read screen
-                let edit_cta = ui_pressable("nb-m-edit-toggle", toggle_edit)
-                    .flex_shrink_0()
-                    .min_h(px(44.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.86).scale(0.96))
-                    .child(
-                        ui_row(6.0)
-                            .h(px(42.0))
-                            .px(px(18.0))
-                            .rounded(px(21.0))
-                            .bg(P::brand_surface())
-                            .items_center()
-                            .justify_center()
-                            .child(tide_icon(I::Edit, 15.0, P::on_brand()))
-                            .child(
-                                ui_txt(
-                                    store.t("notebookEditBtn"),
-                                    14.0,
-                                    FontWeight::SEMIBOLD,
-                                    P::on_brand(),
-                                )
-                                .line_height(px(18.0)),
-                            ),
-                    );
-
-                let dock_inner = ui_row(4.0)
-                    .w_full()
-                    .h(px(54.0))
-                    .pl(px(8.0))
-                    .pr(px(6.0))
-                    .items_center()
-                    .justify_between()
-                    .child(left_cluster)
-                    .child(edit_cta);
-
-                let (lg_l, lg_d) = (
-                    LiquidGlassSpec::palette(false),
-                    LiquidGlassSpec::palette(true),
-                );
-                let glass_top = oarchat_ui::adaptive(lg_l.top_tint, lg_d.top_tint);
-                let glass_bot = oarchat_ui::adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
-                let glass_border =
-                    oarchat_ui::adaptive(lg_l.outer_hairline, lg_d.outer_hairline);
-                let glass_rim = oarchat_ui::adaptive(lg_l.rim_top_left, lg_d.rim_top_left);
-
-                let is_dark = match store.theme.get() {
-                    crate::state::ThemePreference::Dark => true,
-                    crate::state::ThemePreference::Light => false,
-                    crate::state::ThemePreference::System => dark(),
-                };
-                let spec: BoxShadowSpec = if is_dark {
-                    LiquidGlassSpec::DARK_OUTER_SHADOW
-                } else {
-                    LiquidGlassSpec::LIGHT_OUTER_SHADOW
-                };
-                let glass_shadow = [BoxShadow {
-                    offset_x: px(spec.offset_x),
-                    offset_y: px(spec.offset_y),
-                    blur: px(spec.blur_radius),
-                    spread: px(spec.spread_radius),
-                    color: nsh_core::Color::from(oarchat_ui::to_nsh_color(spec.color)),
-                    inset: false,
-                }];
-
-                let capsule = view()
-                    .test_id("nb-m-read-glass-dock")
-                    .relative()
-                    .w_full()
-                    .max_w(px(440.0))
-                    .rounded(px(LiquidGlassSpec::BORDER_RADIUS_PX))
-                    .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
-                    .backdrop_material(BackdropMaterial::Thin)
-                    .bg_linear_to_b()
-                    .gradient_from(glass_top)
-                    .gradient_to(glass_bot)
-                    .border_1()
-                    .border_color(glass_border)
-                    .shadow(glass_shadow)
-                    .overflow_hidden()
-                    .child(
-                        view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(18.0))
-                            .right(px(18.0))
-                            .h(px(1.0))
-                            .bg(glass_rim)
-                            .pointer_events(PointerEvents::None),
+                    let star_btn = center_v(
+                        ui_pressable("nb-m-dock-star", move || {
+                            store.trigger_haptic(nsh_core::Haptic::Selection);
+                            notebook_api::toggle_note_star(store, nid);
+                        })
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .rounded(px(22.0))
+                        .active(|s| s.bg(P::subtle()).scale(0.94)),
                     )
-                    .child(dock_inner);
+                    .child(tide_icon(
+                        I::Star,
+                        18.0,
+                        if note_starred { P::amber() } else { P::ink2() },
+                    ));
+
+                    let mut left_cluster = ui_row(2.0)
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(toc_btn)
+                        .child(star_btn);
+
+                    if is_owner {
+                        let s_scope = share_scope_outer.clone();
+                        let share_btn = center_v(
+                            ui_pressable("nb-m-dock-share", move || {
+                                store.trigger_haptic(nsh_core::Haptic::Selection);
+                                nb.toc_popover_open.set(false);
+                                nb.share_selected_scope.set(s_scope.clone());
+                                nb.share_selected_channel_id.set(
+                                    share_ch.or_else(|| {
+                                        Some(store.active_channel_id.get_untracked())
+                                    }),
+                                );
+                                nb.share_send_card.set(true);
+                                store.overlay.set(Some(Ov::NotebookShare(nid)));
+                            })
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .rounded(px(22.0))
+                            .active(|s| s.bg(P::subtle()).scale(0.94)),
+                        )
+                        .child(tide_icon(I::Share, 17.5, P::ink2()));
+                        left_cluster = left_cluster.child(share_btn);
+                    }
+
+                    // Single Primary Focus CTA on mobile read screen
+                    let edit_cta = ui_pressable("nb-m-edit-toggle", toggle_edit)
+                        .flex_shrink_0()
+                        .min_h(px(44.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.86).scale(0.96))
+                        .child(
+                            ui_row(6.0)
+                                .h(px(42.0))
+                                .px(px(18.0))
+                                .rounded(px(21.0))
+                                .bg(P::brand_surface())
+                                .items_center()
+                                .justify_center()
+                                .child(tide_icon(I::Edit, 15.0, P::on_brand()))
+                                .child(
+                                    ui_txt(
+                                        store.t("notebookEditBtn"),
+                                        14.0,
+                                        FontWeight::SEMIBOLD,
+                                        P::on_brand(),
+                                    )
+                                    .line_height(px(18.0)),
+                                ),
+                        );
+
+                    let dock_inner = ui_row(4.0)
+                        .w_full()
+                        .h(px(54.0))
+                        .pl(px(8.0))
+                        .pr(px(6.0))
+                        .items_center()
+                        .justify_between()
+                        .child(left_cluster)
+                        .child(edit_cta);
+
+                    let (lg_l, lg_d) = (
+                        LiquidGlassSpec::palette(false),
+                        LiquidGlassSpec::palette(true),
+                    );
+                    let glass_top = oarchat_ui::adaptive(lg_l.top_tint, lg_d.top_tint);
+                    let glass_bot = oarchat_ui::adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
+                    let glass_border =
+                        oarchat_ui::adaptive(lg_l.outer_hairline, lg_d.outer_hairline);
+                    let glass_rim = oarchat_ui::adaptive(lg_l.rim_top_left, lg_d.rim_top_left);
+
+                    let spec: BoxShadowSpec = if is_dark {
+                        LiquidGlassSpec::DARK_OUTER_SHADOW
+                    } else {
+                        LiquidGlassSpec::LIGHT_OUTER_SHADOW
+                    };
+                    let glass_shadow = [BoxShadow {
+                        offset_x: px(spec.offset_x),
+                        offset_y: px(spec.offset_y),
+                        blur: px(spec.blur_radius),
+                        spread: px(spec.spread_radius),
+                        color: nsh_core::Color::from(oarchat_ui::to_nsh_color(spec.color)),
+                        inset: false,
+                    }];
+
+                    view()
+                        .test_id("nb-m-read-glass-dock")
+                        .relative()
+                        .w_full()
+                        .max_w(px(440.0))
+                        .rounded(px(LiquidGlassSpec::BORDER_RADIUS_PX))
+                        .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
+                        .backdrop_material(BackdropMaterial::Thin)
+                        .bg_linear_to_b()
+                        .gradient_from(glass_top)
+                        .gradient_to(glass_bot)
+                        .border_1()
+                        .border_color(glass_border)
+                        .shadow(glass_shadow)
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(18.0))
+                                .right(px(18.0))
+                                .h(px(1.0))
+                                .bg(glass_rim)
+                                .pointer_events(PointerEvents::None),
+                        )
+                        .child(dock_inner)
+                });
 
                 view()
                     .absolute()

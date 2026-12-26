@@ -4179,14 +4179,14 @@ mod tests {
                 json_ok(json!({
                     "domain": "push",
                     "version": 2,
-                    "config_public": { "delivery_mode": "direct", "fcm_enabled": false, "fcm_project_id": "oarchat-518516" },
+                    "config_public": { "delivery_mode": "direct", "fcm_enabled": false, "fcm_project_id": "oarchat-example" },
                     "secrets_masked": { "relay_auth_secret": "****", "apns_p8_key": "****", "fcm_service_account_json": "****" }
                 })),
             ),
             (
                 "POST http://ops.local/ops/v1/config/push/test-fcm".to_string(),
                 json_ok(
-                    json!({ "ok": true, "mode": "credentials_only", "project_id": "oarchat-518516" }),
+                    json!({ "ok": true, "mode": "credentials_only", "project_id": "oarchat-example" }),
                 ),
             ),
             (
@@ -4279,11 +4279,11 @@ mod tests {
             .expect("fill first push secret");
         app.type_text("id:cfg-secret-apns", "-----BEGIN PRIVATE KEY-----abc")
             .expect("fill second push secret");
-        app.type_text("id:cfg-push-fcm-project", "oarchat-518516")
+        app.type_text("id:cfg-push-fcm-project", "oarchat-example")
             .expect("fill fcm project id");
         app.type_text(
             "id:cfg-secret-fcm",
-            "{\"type\":\"service_account\",\"project_id\":\"oarchat-518516\"}",
+            "{\"type\":\"service_account\",\"project_id\":\"oarchat-example\"}",
         )
         .expect("fill fcm service account secret");
         app.wait_for("id:ops-config-unsaved-bar")
@@ -4305,7 +4305,7 @@ mod tests {
         let push_body = body_json(&push_req.body);
         assert_eq!(
             push_body["config_public"]["fcm_project_id"],
-            "oarchat-518516"
+            "oarchat-example"
         );
         assert_eq!(push_body["secrets"]["relay_auth_secret"], "relay-sec-1");
         assert_eq!(
@@ -4314,7 +4314,7 @@ mod tests {
         );
         assert_eq!(
             push_body["secrets"]["fcm_service_account_json"],
-            "{\"type\":\"service_account\",\"project_id\":\"oarchat-518516\"}"
+            "{\"type\":\"service_account\",\"project_id\":\"oarchat-example\"}"
         );
 
         // Probe Google FCM OAuth2 credentials directly from Push Config header

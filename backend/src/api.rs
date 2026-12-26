@@ -1102,6 +1102,9 @@ raw_ep! { send_register_code(state, headers; Json(body): Json<RegisterCodeSendRe
     check_ip_blacklist(&state, &ip)?;
     let snap = state.runtime.load();
     enforce_rate(&state, "register-code-ip", &ip, snap.ratelimit.register_per_ip_min.max(5), 60).await?;
+    if trim_non_empty(body.invite_code.as_deref()).is_some() {
+        enforce_rate(&state, "invite_preview", &format!("ip:{ip}"), 60, 3600).await?;
+    }
     let (email, _) = validate_registration_email_and_invite(&state, &snap, &body.email, body.invite_code.as_deref(), true).await?;
     if db::find_user_by_email(&state.db, &email).await?.is_some() {
         return Err(ApiError::conflict("email_taken", "该邮箱已注册，请直接登录"));
@@ -1126,6 +1129,9 @@ raw_ep! { register(state, headers; Json(body): Json<RegisterRequest>) -> (Status
     check_ip_blacklist(&state, &ip)?;
     let snap = state.runtime.load();
     enforce_rate(&state, "register", &ip, snap.ratelimit.register_per_ip_min, 60).await?;
+    if trim_non_empty(body.invite_code.as_deref()).is_some() {
+        enforce_rate(&state, "invite_preview", &format!("ip:{ip}"), 60, 3600).await?;
+    }
     let (email, invite_code) = validate_registration_email_and_invite(&state, &snap, &body.email, body.invite_code.as_deref(), false).await?;
     if db::find_user_by_email(&state.db, &email).await?.is_some() {
         return Err(ApiError::conflict("email_taken", "该邮箱已注册，请直接登录"));
@@ -1273,6 +1279,11 @@ raw_ep! { login(state, headers; Json(body): Json<LoginRequest>) -> Json<AuthResp
             ),
         ));
     }
+    let login_invite_code = trim_non_empty(body.invite_code.as_deref());
+    if login_invite_code.is_some() {
+        enforce_rate(&state, "invite_accept", &format!("user:{}", found.user.id), 20, 3600).await?;
+        enforce_rate(&state, "invite_accept", &format!("ip:{login_ip}"), 20, 3600).await?;
+    }
     let upgraded_hash = if crate::auth::password_needs_rehash(&found.password_hash) {
         hash_password_for_state(&state, &body.password).await.ok()
     } else {
@@ -1281,7 +1292,7 @@ raw_ep! { login(state, headers; Json(body): Json<LoginRequest>) -> Json<AuthResp
     let snap = state.runtime.load();
     let mut tx = state.db.begin().await?;
     let (token_version, locked_user, mut workspaces, accepted_invite) = finalize_login_with_policy_and_plans_in_tx(
-        &mut tx, &found, trim_non_empty(body.invite_code.as_deref()),
+        &mut tx, &found, login_invite_code,
         snap.auth.require_verify_for_create_ws, &snap.auth.default_channel_name, &snap.plans,
     ).await?;
     if let Some(ref new_hash) = upgraded_hash {
@@ -2168,14 +2179,18 @@ user_ep! { mark_thread_read(st, uid; Path(root_id): Path<Uuid>, Json(body): Json
 } }
 
 user_ep! { mark_all_threads_read(st, uid; Json(body): Json<MarkAllThreadsReadRequest>) -> Json<MarkAllThreadsReadResponse> {
+    enforce_rate(&st, "threads_read_all", &uid.to_string(), 15, 60).await?;
     if body.root_message_ids.as_ref().is_some_and(|ids| ids.len() > 500) || body.cursors.as_ref().is_some_and(|cs| cs.len() > 500) {
         return Err(bad_req("too_many_thread_ids", "单次最多标记 500 个话题串为已读"));
     }
-    let res = messages::mark_all_threads_read(
+    let (res, newly_marked_cursors) = messages::mark_all_threads_read_detailed(
         &st.db, uid, body.workspace_id, body.root_message_ids.as_deref(),
         body.cursors.as_deref(), body.include_unlisted, body.unlisted_before,
     ).await?;
-    for c in &res.cursors {
+    // Only fan out WS events for cursors that actually advanced (`newly_marked == true`),
+    // and cap per-request fan-out so a bulk read-all can never saturate `broadcast::channel(2048)`.
+    const MAX_THREAD_READ_WS_FANOUT: usize = 64;
+    for c in newly_marked_cursors.iter().take(MAX_THREAD_READ_WS_FANOUT) {
         publish_event(&st, json!({
             "type": "thread.read",
             "root_message_id": c.root_message_id,
@@ -2914,6 +2929,26 @@ user_ep! { upload_file_thumbnail(state, user_id, _headers; Path(file_id): Path<U
 
     let storage = state.resolve_storage_for_location(&file.storage_location).await?;
     let thumb_key = files::thumbnail_object_key(&file.object_key);
+    // Security (H3): Refuse to overwrite a shared thumbnail object when the underlying object_key
+    // is referenced by another user or any non-video row, or when a thumbnail already exists,
+    // and never backfill untrusted client-uploaded cover metadata onto other users' rows.
+    let shared_or_non_video = files::is_object_key_shared_with_other_user_or_non_video(
+        &state.db,
+        &file.object_key,
+        &file.storage_location,
+        user_id,
+    )
+    .await?;
+    let thumb_exists = storage
+        .exists(&thumb_key)
+        .await
+        .map_err(ApiError::Internal)?;
+    if shared_or_non_video || thumb_exists {
+        return Err(ApiError::conflict(
+            "thumbnail_already_exists",
+            "该文件的缩略图已存在或底层对象由其他成员共享，禁止覆盖",
+        ));
+    }
     persist_raster_thumbnail_bytes_checked(
         &state,
         &storage,
@@ -2924,16 +2959,8 @@ user_ep! { upload_file_thumbnail(state, user_id, _headers; Path(file_id): Path<U
     )
     .await?;
     let meta = analysis.metadata();
-    files::backfill_image_metadata(&state.db, file_id, &meta).await;
-    files::backfill_image_metadata_for_object_key(
-        &state.db,
-        file.workspace_id,
-        &file.object_key,
-        &file.storage_location,
-        &file.mime,
-        &meta,
-    )
-    .await;
+    // Preserve original video dimensions (`COALESCE`) and scope metadata backfill strictly to `file_id`.
+    files::backfill_video_thumbnail_metadata(&state.db, file_id, &meta).await;
 
     let (width, height) = if analysis.width > 0 && analysis.height > 0 {
         (Some(analysis.width), Some(analysis.height))
@@ -5028,6 +5055,9 @@ struct OAuthAuthorizeHttpQuery {
 raw_ep! { oauth_authorize(state, headers; Path(provider): Path<String>, Query(raw_query): Query<OAuthAuthorizeHttpQuery>) -> ([(axum::http::header::HeaderName, &'static str); 1], Json<crate::models::OAuthAuthorizeResponse>) {
     let ip = request_ip(&headers);
     enforce_rate(&state, "oauth_authorize", &ip, 20, 60).await?;
+    if trim_non_empty(raw_query.invite_code.as_deref()).is_some() {
+        enforce_rate(&state, "invite_preview", &format!("ip:{ip}"), 60, 3600).await?;
+    }
     let return_origin = resolve_trusted_web_return_origin(&state, &headers, raw_query.return_origin.as_deref());
     let query = OAuthAuthorizeQuery {
         invite_code: raw_query.invite_code,

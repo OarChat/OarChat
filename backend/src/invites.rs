@@ -26,6 +26,9 @@ const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// 8 characters over a 32-symbol unambiguous alphabet (~1.1 trillion combinations, 40-bit OS CSPRNG),
 /// protected by strict per-IP/per-user rate limiting, short default TTL, and instant reset/revoke.
 pub const INVITE_CODE_LEN: usize = 8;
+/// 26 characters over the same 32-symbol alphabet (130-bit OS CSPRNG entropy) used for
+/// privileged `admin` invitations and direct email invitations.
+pub const HIGH_ENTROPY_INVITE_CODE_LEN: usize = 26;
 const CODE_MSGS: UsableMsgs = ("邀请码已撤销", "邀请码已过期", "邀请码已用尽");
 const EMAIL_MSGS: UsableMsgs = ("邀请已撤销", "邀请已过期", "邀请已被使用");
 const E_NOT_FOUND: ErrPair = ("invite_not_found", "邀请码不存在");
@@ -95,7 +98,9 @@ pub struct CreateInviteOptions<'a> {
 fwd! {
     fn bad(e: ErrPair) -> ApiError => ApiError::bad_request(e.0, e.1);
     fn not_found() -> ApiError => bad(E_NOT_FOUND);
-    pub fn generate_code() -> String => { let mut rng = rand::rngs::OsRng; (0..INVITE_CODE_LEN).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect() };
+    pub fn generate_code_with_len(len: usize) -> String => { let mut rng = rand::rngs::OsRng; (0..len).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect() };
+    pub fn generate_code() -> String => generate_code_with_len(INVITE_CODE_LEN);
+    pub fn code_len_for_invite(role: &str, has_target_email: bool) -> usize => if role == "admin" || has_target_email { HIGH_ENTROPY_INVITE_CODE_LEN } else { INVITE_CODE_LEN };
     pub fn normalize_code(c: &str) -> String => c.chars().filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}')).collect::<String>().to_ascii_uppercase();
     pub fn format_display_code(c: &str) -> String => { let n = normalize_code(c); if n.len() == 8 && n.is_ascii() { format!("{}-{}", &n[..4], &n[4..]) } else { n } };
     pub fn code_hash(c: &str) -> String => format!("{:x}", Sha256::digest(normalize_code(c).as_bytes()));
@@ -174,48 +179,56 @@ afwd! {
     pub async fn accept_with_plans(p: &Pool, c: &str, uid: Uuid, ip: OptStr, pl: &PlansDomainConfig) -> Res<(WorkspaceDto, bool)> => { let mut tx = p.begin().await?; let (ws, j) = accept_in_tx_with_plans(&mut tx, c, uid, pl).await?; tx.commit().await?; if j { audit_acceptance(p, ws.id, uid, ip).await; } Ok((ws, j)) };
 }
 
-async fn mint_inv<'e>(
-    ex: impl sqlx::Executor<'e, Database = Postgres>,
+async fn mint_inv_conn(
+    conn: &mut sqlx::PgConnection,
     ctx: (Uuid, Uuid, &str, i64, i32),
     em: OptStr,
     note: OptStr,
     cr: Option<&ConfigCrypto>,
 ) -> Res<(String, InvDto)> {
     let (ws, actor, role, ttl, max) = ctx;
-    let (id, code, now) = (Uuid::new_v4(), generate_code(), Utc::now());
-    let (exp, sent, ch) = (
-        now + Duration::days(ttl.clamp(1, 365)),
-        em.as_ref().map(|_| now),
-        code_hash(&code),
-    );
-    let ct = cr
-        .map(|c| {
-            c.encrypt_text(&invite_crypto_aad(ws, id), &code)
-                .map_err(ApiError::Internal)
-        })
-        .transpose()?;
-    let sql = "INSERT INTO workspace_invites (id, workspace_id, code_hash, code_ciphertext, role, created_by, created_at, expires_at, max_uses, target_email, note, last_sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)";
+    let code_len = code_len_for_invite(role, em.is_some());
+    let sql = "INSERT INTO workspace_invites (id, workspace_id, code_hash, code_ciphertext, role, created_by, created_at, expires_at, max_uses, target_email, note, last_sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (code_hash) DO NOTHING RETURNING id";
     let (em_s, n_s) = (em.as_deref(), note.as_deref());
-    qexec!(
-        ex, sql, id, ws, ch, &ct, role, actor, now, exp, max, em_s, n_s, sent
-    )?;
-    let dto = InvDto {
-        id,
-        role: role.into(),
-        created_by: actor,
-        creator_name: None,
-        created_at: now,
-        expires_at: exp,
-        max_uses: max,
-        used_count: 0,
-        revoked_at: None,
-        code: Some(code.clone()),
-        invite_url: None,
-        target_email: em,
-        note,
-        last_sent_at: sent,
-    };
-    Ok((code, dto))
+    for _ in 0..8 {
+        let (id, code, now) = (Uuid::new_v4(), generate_code_with_len(code_len), Utc::now());
+        let (exp, sent, ch) = (
+            now + Duration::days(ttl.clamp(1, 365)),
+            em.as_ref().map(|_| now),
+            code_hash(&code),
+        );
+        let ct = cr
+            .map(|c| {
+                c.encrypt_text(&invite_crypto_aad(ws, id), &code)
+                    .map_err(ApiError::Internal)
+            })
+            .transpose()?;
+        let inserted: Option<Uuid> = qsc_opt!(
+            &mut *conn, sql, id, ws, ch, &ct, role, actor, now, exp, max, em_s, n_s, sent
+        )?;
+        if inserted.is_some() {
+            let dto = InvDto {
+                id,
+                role: role.into(),
+                created_by: actor,
+                creator_name: None,
+                created_at: now,
+                expires_at: exp,
+                max_uses: max,
+                used_count: 0,
+                revoked_at: None,
+                code: Some(code.clone()),
+                invite_url: None,
+                target_email: em,
+                note,
+                last_sent_at: sent,
+            };
+            return Ok((code, dto));
+        }
+    }
+    Err(ApiError::Internal(anyhow::anyhow!(
+        "failed to mint unique invite code after 8 attempts"
+    )))
 }
 
 pub async fn create_with_options(
@@ -232,7 +245,17 @@ pub async fn create_with_options(
         .target_email
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty());
-    let (code, d) = mint_inv(p, (ws, actor, &role, o.ttl_days, max), em, note, o.crypto).await?;
+    let (code, d) = {
+        let mut conn = p.acquire().await?;
+        mint_inv_conn(
+            &mut conn,
+            (ws, actor, &role, o.ttl_days, max),
+            em,
+            note,
+            o.crypto,
+        )
+        .await?
+    };
     let meta = json!({ "role": d.role, "max_uses": max, "expires_at": d.expires_at, "target_email": d.target_email });
     audit_inv(p, ws, actor, "workspace.invite_created", d.id, meta, ip).await;
     let s = "SELECT display_name FROM users WHERE id = $1";
@@ -263,7 +286,7 @@ pub async fn reset_link(
     let ttl = ((secs + 43_200) / 86_400).clamp(1, 365);
     qexec!(&mut *tx, REVOKE_SQL, inv_id, ws)?;
     let ctx = (ws, actor, role.as_str(), ttl, r.get("max_uses"));
-    let (code, d) = mint_inv(&mut *tx, ctx, None, r.get("note"), Some(cr)).await?;
+    let (code, d) = mint_inv_conn(&mut tx, ctx, None, r.get("note"), Some(cr)).await?;
     let s = "SELECT display_name FROM users WHERE id = $1";
     let creator: String = qsc!(&mut *tx, s, actor)?;
     tx.commit().await?;
@@ -348,7 +371,7 @@ pub async fn send_email_invites(
             continue;
         }
         let ctx = (ws, actor, role.as_str(), ttl, 1);
-        let (_, d) = mint_inv(&mut *tx, ctx, Some(em.clone()), note.clone(), Some(cr)).await?;
+        let (_, d) = mint_inv_conn(&mut tx, ctx, Some(em.clone()), note.clone(), Some(cr)).await?;
         if let Err(err) = crate::email_tokens::enqueue_workspace_invite_email_in_tx(
             &mut tx,
             d.id,
@@ -1313,5 +1336,18 @@ mod tests {
         assert_eq!(normalize_code("K7M9 P4X2"), "K7M9P4X2");
         assert_eq!(format_display_code("k7m9p4x2"), "K7M9-P4X2");
         assert_eq!(format_display_code("K7M9-P4X2"), "K7M9-P4X2");
+        assert_eq!(code_len_for_invite("member", false), INVITE_CODE_LEN);
+        assert_eq!(
+            code_len_for_invite("admin", false),
+            HIGH_ENTROPY_INVITE_CODE_LEN
+        );
+        assert_eq!(
+            code_len_for_invite("member", true),
+            HIGH_ENTROPY_INVITE_CODE_LEN
+        );
+        let hi = generate_code_with_len(HIGH_ENTROPY_INVITE_CODE_LEN);
+        assert_eq!(hi.len(), 26);
+        assert!(hi.bytes().all(|ch| ALPHABET.contains(&ch)));
+        assert_eq!(format_display_code(&hi), hi);
     }
 }

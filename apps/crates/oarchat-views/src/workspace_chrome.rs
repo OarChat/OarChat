@@ -5081,7 +5081,8 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
                     (None, None) => None,
                 };
                 let muted = matches!(ch.notify_level.as_str(), "none" | "mute" | "muted");
-                let has_unread = !focus_active && !muted && ch.unread_count.max(ch.mention_count) > 0;
+                let has_unread =
+                    !focus_active && !muted && ch.unread_count.max(ch.mention_count) > 0;
                 (
                     orig_idx,
                     MobileDmRowData {

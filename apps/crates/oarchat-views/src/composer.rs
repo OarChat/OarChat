@@ -1769,37 +1769,21 @@ comp_fns! {
             return;
         }
         let filename = oarchat_markdown::suggest_code_filename(&pasted);
-        if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
-            if q.is_frozen {
-                store.present_upload_quota_blocked(
-                    crate::state::UploadQuotaSource::ChatAttachment,
-                    crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
-                    vec![crate::state::RejectedUploadFile {
-                        name: filename,
-                        size_bytes: Some(size_bytes),
-                        reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
-                    }],
-                    0,
-                    max_upload_bytes,
-                    Some(size_bytes),
-                );
-                return;
-            }
-            if q.quota_bytes > 0 && size_bytes > q.remaining_bytes {
-                store.present_upload_quota_blocked(
-                    crate::state::UploadQuotaSource::ChatAttachment,
-                    crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
-                    vec![crate::state::RejectedUploadFile {
-                        name: filename,
-                        size_bytes: Some(size_bytes),
-                        reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
-                    }],
-                    0,
-                    max_upload_bytes,
-                    Some(size_bytes),
-                );
-                return;
-            }
+        let quota_snap = store.workspace_storage_quota_snapshot_untracked();
+        if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
+            store.present_upload_quota_blocked(
+                crate::state::UploadQuotaSource::ChatAttachment,
+                crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                vec![crate::state::RejectedUploadFile {
+                    name: filename,
+                    size_bytes: Some(size_bytes),
+                    reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                }],
+                0,
+                max_upload_bytes,
+                Some(size_bytes),
+            );
+            return;
         }
         if size_bytes > max_upload_bytes {
             store.present_upload_quota_blocked(
@@ -1809,6 +1793,24 @@ comp_fns! {
                     name: filename,
                     size_bytes: Some(size_bytes),
                     reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                }],
+                0,
+                max_upload_bytes,
+                Some(size_bytes),
+            );
+            return;
+        }
+        if let Some(q) = quota_snap
+            && q.quota_bytes > 0
+            && size_bytes > q.remaining_bytes
+        {
+            store.present_upload_quota_blocked(
+                crate::state::UploadQuotaSource::ChatAttachment,
+                crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                vec![crate::state::RejectedUploadFile {
+                    name: filename,
+                    size_bytes: Some(size_bytes),
+                    reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
                 }],
                 0,
                 max_upload_bytes,

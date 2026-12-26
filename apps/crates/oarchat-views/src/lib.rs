@@ -32,6 +32,7 @@ pub mod settings;
 pub mod state;
 pub mod threads_view;
 pub mod workspace_chrome;
+pub mod workspace_enterprise;
 
 pub use attachments::WorkspaceFileCategory;
 pub use auth::auth_screen;
@@ -65,7 +66,8 @@ pub use state::{
     MembersFilter, MentionMeta, MessageDensity, MobileMessagesSegment, MobileTab,
     PendingPostAuthAction, PinnedMeta, RailView, ReactionItem, ReactionPickerAnchor, RightPanel,
     SavedMeta, SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
-    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, wire_system_locale_sync,
+    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView,
+    wire_system_locale_sync,
 };
 pub use workspace_chrome::{
     SidebarChromeLayout, channel_island_header, channel_notify_menu_overlay,
@@ -74,6 +76,7 @@ pub use workspace_chrome::{
     mobile_workspace_switcher_sheet, workspace_channel_sidebar, workspace_channel_sidebar_book,
     workspace_channel_sidebar_drawer, workspace_icon_rail, workspace_menu_overlay,
 };
+pub use workspace_enterprise::mobile_workspace_subview;
 
 /// Whisper-light pointer hover tint for list rows, cards, and menu items.
 /// Light: ink @ 2.5% over `#FFFFFF` (~`#F9F9F9`); Dark: white @ 4.5% over `#131417`.
@@ -10709,8 +10712,8 @@ mod tests {
             (mono_b.size.width.0 - 56.0).abs() <= 1.0 && (mono_b.size.height.0 - 56.0).abs() <= 1.0,
             "desktop workspace monogram must be 56x56, got {mono_b:?}"
         );
-        app.wait_for("所有者 · 3 位成员 · Cloud Team")
-            .expect("desktop hero summary includes role, localized plural members, and plan");
+        app.wait_for("团队协作工作区 · 更改实时同步所有成员")
+            .expect("desktop hero shows clean non-redundant workspace subtitle");
         app.wait_for("id:ws-rename-row")
             .expect("owner sees desktop Rename button");
         app.wait_for("id:workspace-overview-slug-strip")
@@ -10996,9 +10999,9 @@ mod tests {
             cp_b.size.height.0 >= 44.0 && cp_b.origin.x.0 + cp_b.size.width.0 <= 391.0,
             "mobile copy slug pill must be >=44pt tall and fit 390pt: {cp_b:?}"
         );
-        // Narrow hero summary omits plan tier while Details card still shows Current plan
-        mob.wait_for("所有者 · 3 位成员")
-            .expect("narrow mobile hero summary omits plan tier");
+        // Hero displays clean non-redundant subtitle while Details card holds Members, Plan, Role
+        mob.wait_for("团队协作工作区 · 更改实时同步所有成员")
+            .expect("mobile hero displays clean non-redundant subtitle");
         mob.wait_for("id:ws-detail-plan-row")
             .expect("Current plan row still visible in Details card on mobile");
 
@@ -11114,6 +11117,680 @@ mod tests {
         en_m.wait_for("Workspace details")
             .expect("EN mobile Workspace Overview rendered");
         assert_zero_cjk_on_screen(&en_m, "Settings::WorkspaceMobile(Locale::En)");
+    }
+
+    #[test]
+    fn workspace_overview_sso_scim_integrations_rbac_and_320px_regressions() {
+        use oarchat_protocol::models::{ScimTokenDto, WorkspaceSsoConfigDto};
+        use oarchat_ui::ViewportProfile;
+
+        // 1. Unit regressions: multi-delimiter email domain parsing & Unicode C1 control char check.
+        assert_eq!(
+            live_api_ext::parse_sso_email_domains_input(
+                "Acme.COM，@acme.eu; sub.acme.org；\nacme.com , "
+            ),
+            vec!["acme.com", "acme.eu", "sub.acme.org"]
+        );
+        assert!(state::has_invalid_workspace_name_control_chars(
+            "Acme\u{009F}Studio"
+        ));
+        assert!(state::has_invalid_workspace_name_control_chars(
+            "Acme\x00Studio"
+        ));
+        assert!(!state::has_invalid_workspace_name_control_chars(
+            "Acme  团队\tStudio"
+        ));
+
+        fn seed_sso_cfg(
+            ws_id: uuid::Uuid,
+            entitled_sso: bool,
+            entitled_white_label: bool,
+        ) -> WorkspaceSsoConfigDto {
+            WorkspaceSsoConfigDto {
+                workspace_id: ws_id,
+                protocol: "oidc".into(),
+                enabled: false,
+                enforce_sso: false,
+                email_domains: vec!["acme.com".into(), "acme.eu".into()],
+                verified_email_domains: vec!["acme.com".into()],
+                domain_verification_token: "oarchat-verify=0123456789abcdef0123456789abcdef".into(),
+                oidc_issuer: "https://idp.acme.example".into(),
+                oidc_client_id: "oarchat-client".into(),
+                oidc_has_client_secret: true,
+                oidc_authorize_url: "https://idp.acme.example/authorize".into(),
+                oidc_token_url: "https://idp.acme.example/token".into(),
+                oidc_userinfo_url: "https://idp.acme.example/userinfo".into(),
+                oidc_jwks_uri: "https://idp.acme.example/.well-known/jwks.json".into(),
+                oidc_jwks_json: String::new(),
+                saml_idp_entity_id: "https://idp.acme.example/saml".into(),
+                saml_idp_sso_url: "https://idp.acme.example/saml/sso".into(),
+                saml_idp_cert_pem: String::new(),
+                saml_sp_entity_id:
+                    "https://auth.acme.example/v1/auth/sso/acme-studio/saml/metadata.xml".into(),
+                saml_metadata_url:
+                    "https://auth.acme.example/v1/auth/sso/acme-studio/saml/metadata.xml".into(),
+                saml_acs_url: "https://auth.acme.example/v1/auth/sso/acme-studio/saml/acs".into(),
+                white_label_title: "Acme Login".into(),
+                white_label_subtitle: "Internal Chat".into(),
+                white_label_logo_url: "https://cdn.acme.example/logo.png".into(),
+                white_label_hide_oarchat_brand: false,
+                entitled_sso,
+                entitled_white_label,
+            }
+        }
+
+        // 2. Owner Desktop: Progressive-disclosure overview summary + centered SSO/SCIM/White-Label dialogs,
+        //    actionable Members/Plan shortcuts, DNS TXT prefix, authoritative SAML/SCIM URLs, multiline PEM,
+        //    live white-label sign-in preview, SCIM confirm-revoke return-to-dialog, and RBAC admin gating.
+        #[component]
+        fn WorkspaceOverviewOwnerEnterpriseFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let ws_id = store.active_workspace_id.get_untracked();
+            store.sso_config.set(Some(seed_sso_cfg(ws_id, true, true)));
+            store.sso_protocol.set("oidc".into());
+            store.sso_wl_title.set("Acme Login".into());
+            store.sso_wl_subtitle.set("Internal Chat".into());
+            store
+                .sso_wl_logo
+                .set("https://cdn.acme.example/logo.png".into());
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: false,
+                chrome: Default::default(),
+            });
+            store.settings_section.set(SettingsSection::Workspace);
+            store.settings_open.set(true);
+
+            view()
+                .relative()
+                .size_full()
+                .child(settings_view(store))
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            text(move || store.toast.get().map_or_else(String::new, |(m, _)| m))
+                                .test_id("ws-ent-toast"),
+                        )
+                        .child(
+                            view()
+                                .test_id("ws-ent-set-admin")
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .on_press(move |_: &()| {
+                                    let wid = store.active_workspace_id.get_untracked();
+                                    store.workspaces.update(|ws| {
+                                        for w in ws {
+                                            if w.id == wid {
+                                                w.role = "admin".into();
+                                            }
+                                        }
+                                    });
+                                    store.current_user_id.set(None);
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("ws-ent-disable-wl")
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .on_press(move |_: &()| {
+                                    store.sso_config.update(|c| {
+                                        if let Some(cfg) = c.as_mut() {
+                                            cfg.entitled_white_label = false;
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("ws-ent-clear-channels")
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .on_press(move |_: &()| {
+                                    store.channels.update(|chs| chs.retain(|c| c.kind == "dm"));
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("ws-ent-unentitle-integrations")
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .on_press(move |_: &()| {
+                                    store.integration_templates.set(vec![
+                                        oarchat_protocol::models::IntegrationTemplateDto {
+                                            provider: "github".into(),
+                                            name: "GitHub".into(),
+                                            description: "GitHub".into(),
+                                            supports_signing_secret: true,
+                                            signature_header: "X-Hub-Signature-256".into(),
+                                            events: vec!["push".into()],
+                                            entitled: false,
+                                        },
+                                    ]);
+                                }),
+                        ),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<WorkspaceOverviewOwnerEnterpriseFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(960.0));
+        let mut app = Headless::start(cfg).expect("start WorkspaceOverviewOwnerEnterpriseFixture");
+
+        // Overview is clean & compact: Enterprise section shows 3 summary rows (NO inline form wall)
+        app.wait_for("id:workspace-sso-scim-section")
+            .expect("Enterprise summary section rendered");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("SSO summary row rendered");
+        app.wait_for("id:ws-open-scim-row")
+            .expect("SCIM summary row rendered");
+        app.wait_for("id:ws-open-whitelabel-row")
+            .expect("White-Label summary row rendered");
+        assert!(
+            app.screen()
+                .layout("id:sso-saml-cert-pem")
+                .unwrap()
+                .is_none()
+                && app
+                    .screen()
+                    .layout("id:scim-token-name-input")
+                    .unwrap()
+                    .is_none(),
+            "Overview must use progressive disclosure instead of rendering raw SSO/SCIM forms inline"
+        );
+
+        // Desktop Integrations must form a true symmetrical 2x2 matrix (NOT 3+1 wrapping!)
+        let b_gh = app
+            .screen()
+            .layout("id:integration-card-github")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let b_gl = app
+            .screen()
+            .layout("id:integration-card-gitlab")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let b_ln = app
+            .screen()
+            .layout("id:integration-card-linear")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let b_sn = app
+            .screen()
+            .layout("id:integration-card-sentry")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            (b_gh.origin.y.0 - b_gl.origin.y.0).abs() <= 1.0
+                && (b_ln.origin.y.0 - b_sn.origin.y.0).abs() <= 1.0
+                && b_ln.origin.y.0 > b_gh.origin.y.0 + 20.0
+                && (b_gh.size.width.0 - b_gl.size.width.0).abs() <= 2.0
+                && (b_gh.size.width.0 - b_sn.size.width.0).abs() <= 2.0,
+            "Desktop integrations must render as exact 2x2 matrix, got gh={b_gh:?} gl={b_gl:?} ln={b_ln:?} sn={b_sn:?}"
+        );
+
+        // Actionable quick-jump rows: clicking Members row jumps to Members settings and back
+        app.press("id:ws-detail-members-row")
+            .expect("click Members quick-jump row");
+        app.wait_for("id:members-external-guests-section")
+            .expect("clicking Members row navigates to Members section");
+        app.press("id:settings-nav-Workspace")
+            .expect("return to Workspace Overview");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("returned to Workspace Overview");
+
+        // Open centered Enterprise SSO dialog -> DNS TXT prefix, pending/verified badges, unsaved discard & SAML save
+        app.press("id:ws-open-sso-row")
+            .expect("open Desktop Enterprise SSO dialog");
+        app.wait_for("id:dlg-workspace-sso")
+            .expect("Enterprise SSO dialog rendered");
+        app.wait_for("id:sso-dns-verify-box")
+            .expect("DNS verify box rendered inside SSO dialog");
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|t| t.contains("_oarchat-verification.")),
+            "DNS TXT hint must reference _oarchat-verification.<domain>, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("_oarchat-verify.")),
+            "DNS TXT hint must NOT contain broken _oarchat-verify. prefix"
+        );
+        app.wait_for("acme.com · 已验证")
+            .expect("verified domain badge shown");
+        app.wait_for("acme.eu · 待验证")
+            .expect("pending domain badge shown");
+
+        // Unsaved draft isolation: toggle SSO enabled + switch to SAML, then Close WITHOUT saving
+        app.press("id:sso-toggle-enabled")
+            .expect("toggle SSO enabled unsaved");
+        app.press("id:sso-proto-saml")
+            .expect("switch SSO protocol to SAML unsaved");
+        app.wait_for("text:https://auth.acme.example/v1/auth/sso/acme-studio/saml/metadata.xml")
+            .expect("authoritative SAML metadata URL rendered from sso_config");
+        app.wait_for("id:sso-saml-cert-pem")
+            .expect("multiline SAML cert input rendered");
+        app.press("id:sso-copy-metadata")
+            .expect("copy SAML metadata URL");
+        app.wait_for("已复制 SSO 端点地址")
+            .expect("copying SAML metadata URL must emit SSO URL toast (not Webhook toast)");
+        app.press("id:dlg-sso-close")
+            .expect("close SSO dialog without saving");
+        app.wait_for_gone("id:dlg-workspace-sso", std::time::Duration::from_secs(2))
+            .expect("SSO dialog closed");
+        // Overview must STILL show committed Draft status (NOT leaked unsaved Enabled!)
+        assert!(
+            !app.screen().texts().contains(&"已启用"),
+            "unsaved SSO enabled toggle must never leak into Overview summary pill"
+        );
+
+        // Reopen SSO -> unsaved SAML switch was discarded (back to committed OIDC), then save SAML cleanly
+        app.press("id:ws-open-sso-row")
+            .expect("reopen Desktop Enterprise SSO dialog");
+        app.wait_for("id:sso-oidc-issuer")
+            .expect("unsaved SAML draft discarded on close; dialog reopens to committed OIDC");
+        app.press("id:sso-proto-saml")
+            .expect("owner switches SSO protocol to SAML and saves");
+        app.wait_for("id:sso-saml-cert-pem")
+            .expect("SAML cert input shown");
+        app.press("id:sso-save-btn").expect("save SAML SSO config");
+        app.wait_for("已保存企业 SSO 配置")
+            .expect("saving SSO emits SSO saved toast");
+        app.press("id:dlg-sso-close")
+            .expect("close saved SSO dialog");
+        app.wait_for_gone("id:dlg-workspace-sso", std::time::Duration::from_secs(2))
+            .expect("SSO dialog closed");
+
+        // Open centered SCIM 2.0 dialog -> authoritative endpoint + copy, empty-name toast, create, last_used label, dismiss
+        app.press("id:ws-open-scim-row")
+            .expect("open Desktop SCIM dialog");
+        app.wait_for("id:dlg-workspace-scim")
+            .expect("SCIM dialog rendered");
+        app.wait_for("text:https://auth.acme.example/scim/v2")
+            .expect("authoritative SCIM endpoint URL rendered");
+        app.press("id:scim-copy-endpoint")
+            .expect("copy SCIM endpoint URL");
+        app.wait_for("已复制 SCIM 2.0 端点地址")
+            .expect("copying SCIM endpoint URL emits SCIM toast");
+        app.press("id:scim-create-token-btn")
+            .expect("click generate SCIM token with empty name");
+        app.wait_for("请输入 SCIM 令牌名称。")
+            .expect("empty SCIM token name emits warning toast");
+        app.type_text("id:scim-token-name-input", "Okta Prod Directory")
+            .expect("type SCIM token name");
+        app.press("id:scim-create-token-btn")
+            .expect("create SCIM token");
+        app.wait_for("id:scim-created-token-banner")
+            .expect("created SCIM token banner shown");
+        app.wait_for("吊销令牌")
+            .expect("SCIM token revoke button uses accurate token-revoke label");
+        assert!(
+            app.screen().texts().iter().any(|t| t.contains("尚未使用")),
+            "new SCIM token row must show last-used status (尚未使用)"
+        );
+        app.press("id:scim-dismiss-created-token")
+            .expect("dismiss one-time SCIM token banner");
+        app.wait_for_gone(
+            "id:scim-created-token-banner",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("SCIM token banner dismissed");
+        app.press("id:dlg-scim-close").expect("close SCIM dialog");
+        app.wait_for_gone("id:dlg-workspace-scim", std::time::Duration::from_secs(2))
+            .expect("SCIM dialog closed");
+
+        // Open centered White-Label dialog -> custom logo badge + live sign-in preview + white-label save toast + entitlement gating
+        app.press("id:ws-open-whitelabel-row")
+            .expect("open Desktop White-Label dialog");
+        app.wait_for("id:dlg-workspace-white-label")
+            .expect("White-Label dialog rendered");
+        app.wait_for("id:sso-wl-logo-input")
+            .expect("white-label custom logo URL input rendered");
+        app.wait_for("id:sso-wl-live-preview")
+            .expect("live miniature sign-in preview rendered");
+        app.wait_for("id:sso-wl-preview-logo-badge")
+            .expect("live preview reflects valid https:// custom logo host");
+        app.wait_for("Acme Login")
+            .expect("live preview reflects custom white-label title");
+        app.press("id:sso-wl-save-btn")
+            .expect("save White-Label settings");
+        app.wait_for("已保存白标登录页配置")
+            .expect("White-Label save emits dedicated white-label toast");
+        app.press("id:dlg-wl-close")
+            .expect("close White-Label dialog");
+        app.wait_for_gone(
+            "id:dlg-workspace-white-label",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("White-Label dialog closed");
+
+        // Entitlement gating when white-label is not entitled
+        app.press("id:ws-ent-disable-wl")
+            .expect("disable white-label entitlement");
+        app.press("id:ws-open-whitelabel-row")
+            .expect("reopen White-Label dialog without entitlement");
+        app.wait_for("id:sso-wl-plan-hint")
+            .expect("white-label plan hint shown when entitled_white_label is false");
+        app.press("id:dlg-wl-close")
+            .expect("close unentitled White-Label dialog");
+        app.wait_for_gone(
+            "id:dlg-workspace-white-label",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("White-Label dialog closed");
+
+        // Unentitled ConnectIntegration dialog: warning banner, provider signature header, disabled submit
+        app.press("id:ws-ent-unentitle-integrations")
+            .expect("mark integration templates unentitled");
+        app.press("id:integration-connect-github")
+            .expect("open ConnectIntegration when unentitled");
+        app.wait_for("id:dlg-integration-plan-banner")
+            .expect("unentitled ConnectIntegration shows plan warning banner");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("X-Hub-Signature-256")),
+            "ConnectIntegration secret label must display provider HMAC signature header"
+        );
+        let _ = app.press("id:dlg-integration-submit");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:dlg-integration-created-url")
+                .unwrap()
+                .is_none(),
+            "ConnectIntegration submit must be disabled when workspace is not entitled"
+        );
+        app.press("id:dlg-integration-close")
+            .expect("close unentitled ConnectIntegration dialog");
+        app.wait_for_gone(
+            "id:dlg-integration-setup",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("ConnectIntegration closed");
+
+        // Empty regular channel state inside ConnectIntegration dialog
+        app.press("id:ws-ent-clear-channels")
+            .expect("clear regular channels");
+        app.press("id:integration-connect-github")
+            .expect("open ConnectIntegration with no regular channels");
+        app.wait_for("id:dlg-integration-no-channels")
+            .expect("empty channel hint rendered in ConnectIntegration");
+        let _ = app.press("id:dlg-integration-submit");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:dlg-integration-created-url")
+                .unwrap()
+                .is_none(),
+            "ConnectIntegration submit must be disabled when workspace has no regular channels"
+        );
+        app.press("id:dlg-integration-close")
+            .expect("close ConnectIntegration dialog");
+        app.wait_for_gone(
+            "id:dlg-integration-setup",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("ConnectIntegration closed");
+
+        // Non-owner Admin: SSO dialog is read-only with owner-only banner, while SCIM dialog remains usable
+        app.press("id:ws-ent-set-admin")
+            .expect("switch role to non-owner admin");
+        app.wait_for("id:sso-owner-only-banner")
+            .expect("admin sees owner-only SSO notice on overview");
+        app.press("id:ws-open-sso-row")
+            .expect("admin opens SSO dialog in read-only mode");
+        app.wait_for("id:sso-dlg-readonly-banner")
+            .expect("admin sees read-only banner inside SSO dialog");
+        let _ = app.press("id:sso-proto-oidc");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:sso-saml-cert-pem")
+                .unwrap()
+                .is_some(),
+            "admin must not be able to switch SSO protocol tab"
+        );
+        app.press("id:dlg-sso-close")
+            .expect("admin closes SSO dialog");
+        app.wait_for_gone("id:dlg-workspace-sso", std::time::Duration::from_secs(2))
+            .expect("admin SSO dialog closed");
+
+        app.press("id:ws-open-scim-row")
+            .expect("admin opens SCIM dialog");
+        app.wait_for("id:dlg-workspace-scim")
+            .expect("admin SCIM dialog rendered");
+        app.type_text("id:scim-token-name-input", "Admin Entra Sync")
+            .expect("admin types SCIM token name");
+        app.press("id:scim-create-token-btn")
+            .expect("admin creates SCIM token");
+        app.wait_for("id:scim-created-token-banner")
+            .expect("admin can still generate SCIM tokens");
+
+        // 3. Mobile 320x640 @ 130% Dark Mode: Overview + Level-4 Drill-Down Subviews fit <= 321.5px.
+        #[component]
+        fn WorkspaceOverviewEnterprise320Fixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let ws_id = store.active_workspace_id.get_untracked();
+            let mut saml_cfg = seed_sso_cfg(ws_id, true, true);
+            saml_cfg.protocol = "saml".into();
+            store.sso_config.set(Some(saml_cfg));
+            store.sso_protocol.set("saml".into());
+            let tok_id = uuid::Uuid::from_u128(0xdead_beef_0000_1111_2222_3333_4444_5555);
+            store.scim_last_created_token.set(Some(
+                "scim_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".into(),
+            ));
+            store.scim_tokens.set(vec![ScimTokenDto {
+                id: tok_id,
+                workspace_id: ws_id,
+                name: "Enterprise Production Identity Provider Synchronization Token".into(),
+                token_prefix: "scim_0123456".into(),
+                created_at: chrono::Utc::now(),
+                last_used_at: None,
+                revoked_at: None,
+            }]);
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.apply_theme_preference_local(crate::state::ThemePreference::Dark);
+            store.settings_section.set(SettingsSection::Workspace);
+            store.mobile_settings_detail_open.set(true);
+            store.settings_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(settings_view(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut c320_cfg =
+            EngineConfig::new(windowed_root::<WorkspaceOverviewEnterprise320Fixture>());
+        c320_cfg.environment.os = nsh_core::platform::Os::Ios;
+        c320_cfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut c320 =
+            Headless::start(c320_cfg).expect("start WorkspaceOverviewEnterprise320Fixture");
+        c320.wait_for("id:ws-open-sso-row")
+            .expect("320px Overview summary rendered");
+        let assert_fits_320 = |app: &Headless, ids: &[&str]| {
+            for tid in ids {
+                let b = app
+                    .screen()
+                    .layout(&format!("id:{tid}"))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("320px control {tid} must have bounds"))
+                    .bounds;
+                assert!(
+                    b.origin.x.0 >= -0.5 && b.origin.x.0 + b.size.width.0 <= 321.5,
+                    "320px enterprise workspace control {tid} overflowed horizontally: {b:?}"
+                );
+            }
+        };
+        assert_fits_320(
+            &c320,
+            &[
+                "workspace-integrations-gallery",
+                "integration-card-github",
+                "workspace-sso-scim-section",
+                "ws-open-sso-row",
+                "ws-open-scim-row",
+                "ws-open-whitelabel-row",
+            ],
+        );
+
+        // Mobile Level-4 SSO subview @ 320px
+        c320.press("id:ws-open-sso-row")
+            .expect("drill into Mobile Level-4 SSO subview");
+        c320.wait_for("id:mobile-workspace-subview")
+            .expect("Mobile Level-4 SSO subview mounted");
+        c320.wait_for("id:sso-saml-cert-pem")
+            .expect("SAML PEM input mounted in Mobile Level-4 SSO");
+        assert_fits_320(
+            &c320,
+            &[
+                "ws-subview-back",
+                "sso-dns-verify-box",
+                "sso-copy-dns-txt",
+                "sso-verify-domains-btn",
+                "sso-copy-metadata",
+                "sso-copy-acs",
+                "sso-saml-cert-pem",
+                "sso-save-btn",
+            ],
+        );
+        c320.press("id:ws-subview-back")
+            .expect("pop Mobile Level-4 SSO subview");
+        c320.wait_for("id:ws-open-scim-row")
+            .expect("returned to 320px Workspace Overview");
+
+        // Mobile Level-4 SCIM subview @ 320px
+        c320.press("id:ws-open-scim-row")
+            .expect("drill into Mobile Level-4 SCIM subview");
+        c320.wait_for("id:scim-created-token-banner")
+            .expect("SCIM subview rendered");
+        let tok_revoke_id = format!(
+            "scim-revoke-{}",
+            uuid::Uuid::from_u128(0xdead_beef_0000_1111_2222_3333_4444_5555)
+        );
+        assert_fits_320(
+            &c320,
+            &[
+                "ws-subview-back",
+                "workspace-scim-section",
+                "scim-copy-endpoint",
+                "scim-create-token-btn",
+                "scim-created-token-banner",
+                "scim-copy-created-token",
+                "scim-dismiss-created-token",
+                tok_revoke_id.as_str(),
+            ],
+        );
+        c320.press("id:ws-subview-back")
+            .expect("pop Mobile Level-4 SCIM subview");
+        c320.wait_for("id:ws-open-whitelabel-row")
+            .expect("returned to 320px Workspace Overview");
+
+        // Mobile Level-4 White-Label subview @ 320px
+        c320.press("id:ws-open-whitelabel-row")
+            .expect("drill into Mobile Level-4 White-Label subview");
+        c320.wait_for("id:sso-wl-live-preview")
+            .expect("White-Label subview with live preview rendered");
+        assert_fits_320(
+            &c320,
+            &[
+                "ws-subview-back",
+                "sso-white-label-section",
+                "sso-wl-logo-input",
+                "sso-wl-hide-brand-toggle",
+                "sso-wl-live-preview",
+                "sso-wl-save-btn",
+            ],
+        );
+
+        // 4. English (Locale::En) zero-CJK check across Overview + all 3 Enterprise Dialogs.
+        #[component]
+        fn WorkspaceOverviewEnterpriseEnFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let ws_id = store.active_workspace_id.get_untracked();
+            store.apply_locale_local(Locale::En);
+            store.sso_config.set(Some(seed_sso_cfg(ws_id, true, false)));
+            store.sso_protocol.set("saml".into());
+            store
+                .scim_last_created_token
+                .set(Some("scim_en_demo_token_123456".into()));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: false,
+                chrome: Default::default(),
+            });
+            store.settings_section.set(SettingsSection::Workspace);
+            store.settings_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(settings_view(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut en_cfg = EngineConfig::new(windowed_root::<WorkspaceOverviewEnterpriseEnFixture>());
+        en_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        en_cfg.viewport = Size::new(Points(1280.0), Points(960.0));
+        let mut en_app =
+            Headless::start(en_cfg).expect("start WorkspaceOverviewEnterpriseEnFixture");
+        en_app
+            .wait_for("id:ws-open-sso-row")
+            .expect("EN enterprise Workspace Overview rendered");
+        assert_zero_cjk_on_screen(&en_app, "Settings::WorkspaceEnterpriseOverview(Locale::En)");
+        en_app
+            .press("id:ws-open-sso-row")
+            .expect("open EN SSO dialog");
+        en_app
+            .wait_for("id:dlg-workspace-sso")
+            .expect("EN SSO dialog rendered");
+        assert_zero_cjk_on_screen(&en_app, "Settings::WorkspaceSsoDialog(Locale::En)");
+        en_app
+            .press("id:dlg-sso-close")
+            .expect("close EN SSO dialog");
+        en_app
+            .wait_for_gone("id:dlg-workspace-sso", std::time::Duration::from_secs(2))
+            .expect("closed");
+        en_app
+            .press("id:ws-open-scim-row")
+            .expect("open EN SCIM dialog");
+        en_app
+            .wait_for("id:dlg-workspace-scim")
+            .expect("EN SCIM dialog rendered");
+        assert_zero_cjk_on_screen(&en_app, "Settings::WorkspaceScimDialog(Locale::En)");
+        en_app
+            .press("id:dlg-scim-close")
+            .expect("close EN SCIM dialog");
+        en_app
+            .wait_for_gone("id:dlg-workspace-scim", std::time::Duration::from_secs(2))
+            .expect("closed");
+        en_app
+            .press("id:ws-open-whitelabel-row")
+            .expect("open EN White-Label dialog");
+        en_app
+            .wait_for("id:sso-wl-plan-hint")
+            .expect("EN White-Label dialog rendered");
+        assert_zero_cjk_on_screen(&en_app, "Settings::WorkspaceWhiteLabelDialog(Locale::En)");
     }
 
     fn make_free_founding_billing(
@@ -34324,15 +35001,35 @@ mod tests {
         app.press("id:dlg-integration-close")
             .expect("close integration dialog");
 
-        // 3. Enterprise SSO (OIDC <-> SAML 2.0 + White-Label) & SCIM 2.0
+        // 3. Enterprise SSO (OIDC <-> SAML 2.0 + White-Label) & SCIM 2.0 via progressive-disclosure dialogs
         app.wait_for("id:workspace-sso-scim-section")
-            .expect("SSO & SCIM section rendered");
+            .expect("SSO & SCIM summary section rendered");
+        app.press("id:ws-open-sso-row")
+            .expect("open Enterprise SSO dialog");
+        app.wait_for("id:dlg-workspace-sso")
+            .expect("Enterprise SSO dialog rendered");
         app.press("id:sso-proto-saml")
             .expect("switch SSO protocol to SAML 2.0");
         app.wait_for("id:sso-saml-idp-entity")
             .expect("SAML IdP entity input rendered");
+        app.press("id:dlg-sso-close")
+            .expect("close Enterprise SSO dialog");
+        app.wait_for_gone("id:dlg-workspace-sso", std::time::Duration::from_secs(2))
+            .expect("Enterprise SSO dialog closed");
+        app.press("id:ws-open-whitelabel-row")
+            .expect("open White-Label dialog");
         app.wait_for("id:sso-white-label-section")
             .expect("white-label section rendered");
+        app.press("id:dlg-wl-close")
+            .expect("close White-Label dialog");
+        app.wait_for_gone(
+            "id:dlg-workspace-white-label",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("White-Label dialog closed");
+        app.press("id:ws-open-scim-row").expect("open SCIM dialog");
+        app.wait_for("id:dlg-workspace-scim")
+            .expect("SCIM dialog rendered");
         app.type_text("id:scim-token-name-input", "Okta Prod")
             .expect("type SCIM token name");
         app.press("id:scim-create-token-btn")
@@ -40887,12 +41584,9 @@ mod tests {
                 let dm = chs.iter().find(|c| c.kind == "dm").expect("dm channel").id;
                 (active, second, dm)
             });
-            let other_sender = store.members.with_untracked(|ms| {
-                ms.iter()
-                    .find(|m| m.id != me_id)
-                    .expect("other member")
-                    .id
-            });
+            let other_sender = store
+                .members
+                .with_untracked(|ms| ms.iter().find(|m| m.id != me_id).expect("other member").id);
 
             // 1. Mobile DM @mention deduplication: 1 unread DM message with @me
             //    must contribute 1 (not 2) to `mobile_messages_unread`, while a
@@ -41033,7 +41727,10 @@ mod tests {
                     .map_or((0, 0), |c| (c.unread_count, c.mention_count))
             });
             assert_eq!(sec_u, 0, "thread reply must keep root unread_count at 0");
-            assert_eq!(sec_m, 1, "unread thread reply @mention must increment ch.mention_count");
+            assert_eq!(
+                sec_m, 1,
+                "unread thread reply @mention must increment ch.mention_count"
+            );
             assert!(
                 store
                     .mentions_meta
@@ -41041,7 +41738,9 @@ mod tests {
                 "thread reply @mention must start unread in mentions_meta"
             );
             assert_eq!(
-                store.thread_unread_counts.with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
                 1
             );
             // Critical deduplication check: 1 single thread-reply @mention must yield
@@ -41072,7 +41771,9 @@ mod tests {
                 last_read_seq: 5001,
             });
             assert_eq!(
-                store.thread_unread_counts.with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
                 0,
                 "WS ThreadRead must clear thread_unread_counts across devices"
             );
@@ -41081,7 +41782,10 @@ mod tests {
                     .find(|c| c.id == second_ch)
                     .map_or(99, |c| c.mention_count)
             });
-            assert_eq!(sec_m_after, 0, "WS ThreadRead must clear thread reply ch.mention_count");
+            assert_eq!(
+                sec_m_after, 0,
+                "WS ThreadRead must clear thread reply ch.mention_count"
+            );
             assert!(
                 store
                     .mentions_meta
@@ -41142,12 +41846,14 @@ mod tests {
                 direct_mentions: vec![me_id],
             });
             let prev_read_seq_sec = store.channels.with_untracked(|chs| {
-                chs.iter().find(|c| c.id == second_ch).map_or(0, |c| c.last_read_seq)
+                chs.iter()
+                    .find(|c| c.id == second_ch)
+                    .map_or(0, |c| c.last_read_seq)
             });
             crate::live_api_ext::mark_single_mention_read(store, second_ch, thread_ping2_id);
-            let sec_after_tm = store.channels.with_untracked(|chs| {
-                chs.iter().find(|c| c.id == second_ch).cloned().unwrap()
-            });
+            let sec_after_tm = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == second_ch).cloned().unwrap());
             assert_eq!(
                 sec_after_tm.last_read_seq, prev_read_seq_sec,
                 "marking thread-reply mention read must NOT advance channel last_read_seq"
@@ -46674,16 +47380,14 @@ mod tests {
             use crate::live_api::{
                 apply_thread_summary_dtos, reconcile_workspace_channels_with_categories,
             };
-            use crate::live_api_ext::{
-                ChannelReadPutDecision, reconcile_channel_read_put_result,
-            };
+            use crate::live_api_ext::{ChannelReadPutDecision, reconcile_channel_read_put_result};
             use crate::state::{
                 ChannelItem, ChatMessageItem, RightPanel, WorkspaceItem,
                 load_workspace_sidebar_snapshot, save_workspace_sidebar_snapshot,
             };
             use chrono::Utc;
-            use oarchat_protocol::models::{ChannelDto, MessageDto, ThreadSummaryDto};
             use oarchat_protocol::WsServerEvent;
+            use oarchat_protocol::models::{ChannelDto, MessageDto, ThreadSummaryDto};
             use uuid::Uuid;
 
             let store = ClientStore::build_base(None, true);
@@ -46713,7 +47417,12 @@ mod tests {
             )]);
             store.active_workspace_id.set(ws_id);
 
-            let mk_ch = |id: Uuid, name: &str, last_seq: i64, last_read: i64, unread: u32, mentions: u32| {
+            let mk_ch = |id: Uuid,
+                         name: &str,
+                         last_seq: i64,
+                         last_read: i64,
+                         unread: u32,
+                         mentions: u32| {
                 let mut c = ChannelItem::new_basic(id, name, "", "public");
                 c.last_seq = last_seq;
                 c.last_read_seq = last_read;
@@ -46721,7 +47430,12 @@ mod tests {
                 c.mention_count = mentions;
                 c
             };
-            let mk_dto = |id: Uuid, name: &str, last_seq: i64, last_read: i64, unread: i64, mentions: i64| {
+            let mk_dto = |id: Uuid,
+                          name: &str,
+                          last_seq: i64,
+                          last_read: i64,
+                          unread: i64,
+                          mentions: i64| {
                 ChannelDto {
                     id,
                     workspace_id: ws_id,
@@ -46743,27 +47457,28 @@ mod tests {
                     is_group_dm: false,
                 }
             };
-            let mk_ws_msg = |cid: Uuid, id: Uuid, parent_id: Option<Uuid>, seq: i64, body_text: &str| {
-                MessageDto {
-                    id,
-                    channel_id: cid,
-                    parent_id,
-                    sender_id: other_id,
-                    sender_name: "Bob".into(),
-                    webhook: false,
-                    seq,
-                    body: serde_json::json!({ "text": body_text }),
-                    client_msg_id: Uuid::new_v4(),
-                    created_at: now,
-                    edited_at: None,
-                    reactions: Vec::new(),
-                    mentions: Vec::new(),
-                    reply_count: 0,
-                    rank: None,
-                    pinned: false,
-                    saved: false,
-                }
-            };
+            let mk_ws_msg =
+                |cid: Uuid, id: Uuid, parent_id: Option<Uuid>, seq: i64, body_text: &str| {
+                    MessageDto {
+                        id,
+                        channel_id: cid,
+                        parent_id,
+                        sender_id: other_id,
+                        sender_name: "Bob".into(),
+                        webhook: false,
+                        seq,
+                        body: serde_json::json!({ "text": body_text }),
+                        client_msg_id: Uuid::new_v4(),
+                        created_at: now,
+                        edited_at: None,
+                        reactions: Vec::new(),
+                        mentions: Vec::new(),
+                        reply_count: 0,
+                        rank: None,
+                        pinned: false,
+                        saved: false,
+                    }
+                };
 
             store.channels.set(vec![
                 mk_ch(ch_other, "general", 10, 10, 0, 0),
@@ -46990,16 +47705,21 @@ mod tests {
             assert_eq!(bugs_scrolled.unread_count, 1);
             assert_eq!(bugs_scrolled.last_read_seq, 130);
             assert_eq!(store.unread_below_count.get_untracked(), 1);
-            assert_eq!(store.channel_read_sync.with(|m| m[&ch_bugs].inflight_seq), 0);
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_bugs].inflight_seq),
+                0
+            );
 
             // Return to bottom -> mark_active_channel_read_if_visible clears & dispatches PUT(131).
             store.show_scroll_to_bottom.set(false);
             store.unread_below_count.set(0);
             store.mark_active_channel_read_if_visible();
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_bugs)
+                    .unwrap()
+                    .unread_count),
                 0
             );
             assert_eq!(
@@ -47032,9 +47752,11 @@ mod tests {
                 parent_reply_count: None,
             });
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_bugs)
+                    .unwrap()
+                    .unread_count),
                 1,
                 "after viewing ch_bugs and leaving, 1 new message must show unread=1 (never stacked 30+)"
             );
@@ -47057,9 +47779,11 @@ mod tests {
             store.jump_to_message(ch_jump, m_jump_id);
             assert_eq!(store.active_channel_id.get_untracked(), ch_jump);
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_jump).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_jump)
+                    .unwrap()
+                    .unread_count),
                 0
             );
             assert_eq!(
@@ -47136,9 +47860,11 @@ mod tests {
                 ChannelReadPutDecision::CoalescedChannelCountsRefresh
             );
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_race).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_race)
+                    .unwrap()
+                    .unread_count),
                 1
             );
 
@@ -47158,9 +47884,11 @@ mod tests {
             store.composer_draft.set("replying at tail".into());
             assert!(store.try_send_composer(false));
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_other).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_other)
+                    .unwrap()
+                    .unread_count),
                 0
             );
             assert_eq!(
@@ -47216,7 +47944,9 @@ mod tests {
                 0
             );
             assert_eq!(
-                store.thread_read_sync.with(|m| m[&thread_root_id].inflight_seq),
+                store
+                    .thread_read_sync
+                    .with(|m| m[&thread_root_id].inflight_seq),
                 200
             );
             // Stale /v1/threads summary arriving while PUT(200) is in flight must NOT resurrect badge.
@@ -47253,9 +47983,11 @@ mod tests {
             store.session_identity_verified.set(false);
             store.select_channel(ch_cold);
             assert_eq!(
-                store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_cold).unwrap().unread_count),
+                store.channels.with_untracked(|chs| chs
+                    .iter()
+                    .find(|c| c.id == ch_cold)
+                    .unwrap()
+                    .unread_count),
                 0
             );
             let cold_sync = store
@@ -47284,6 +48016,9 @@ mod tests {
 
     #[test]
     fn live_http_select_channel_and_ws_message_persist_put_read_on_wire() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use nsh_engine::{
             FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest, Network,
         };
@@ -47350,6 +48085,13 @@ mod tests {
         let api_url = "https://api.oarchat.test".to_string();
         let confirmed_sig: Arc<Mutex<i64>> = Arc::new(Mutex::new(0));
         static WIRE_TEST_CTX: Mutex<Option<(String, Arc<Mutex<i64>>)>> = Mutex::new(None);
+        struct WireCtxGuard;
+        impl Drop for WireCtxGuard {
+            fn drop(&mut self) {
+                let _ = WIRE_TEST_CTX.lock().map(|mut g| g.take());
+            }
+        }
+        let _ctx_guard = WireCtxGuard;
         *WIRE_TEST_CTX.lock().unwrap() = Some((api_url.clone(), Arc::clone(&confirmed_sig)));
 
         #[component]
@@ -47519,6 +48261,9 @@ mod tests {
 
     #[test]
     fn live_http_mobile_push_devices_register_dedupe_and_unregister_on_wire() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use nsh_engine::{
             FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest, Network,
         };
@@ -47579,6 +48324,26 @@ mod tests {
             }
         }
 
+        static PUSH_WIRE_CTX: Mutex<
+            Option<(
+                String,
+                oarchat_nshm::ApnsDeviceRegistration,
+                oarchat_nshm::FcmDeviceRegistration,
+            )>,
+        > = Mutex::new(None);
+        struct PushGlobalResetGuard;
+        impl Drop for PushGlobalResetGuard {
+            fn drop(&mut self) {
+                oarchat_nshm::clear_cached_apns_registration();
+                oarchat_nshm::clear_cached_fcm_registration();
+                crate::live_api_ext::clear_synced_apns_registration_cache();
+                crate::live_api_ext::clear_synced_fcm_registration_cache();
+                let _ = PUSH_WIRE_CTX.lock().map(|mut g| g.take());
+            }
+        }
+        let _reset_guard = PushGlobalResetGuard;
+        oarchat_nshm::clear_cached_apns_registration();
+        oarchat_nshm::clear_cached_fcm_registration();
         crate::live_api_ext::clear_synced_apns_registration_cache();
         crate::live_api_ext::clear_synced_fcm_registration_cache();
 
@@ -47598,13 +48363,6 @@ mod tests {
         let calls: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let api_url = "https://api.oarchat.test".to_string();
-        static PUSH_WIRE_CTX: Mutex<
-            Option<(
-                String,
-                oarchat_nshm::ApnsDeviceRegistration,
-                oarchat_nshm::FcmDeviceRegistration,
-            )>,
-        > = Mutex::new(None);
         *PUSH_WIRE_CTX.lock().unwrap() = Some((api_url.clone(), apns_reg, fcm_reg));
 
         #[component]
@@ -47719,18 +48477,28 @@ mod tests {
         // 1. iOS APNs register + dedupe + unregister
         app.press("id:wire-apns-sync").expect("press apns sync");
         wait_for_len(1);
-        // Allow async completion to record `LAST_SYNCED_APNS_REGISTRATION`
-        std::thread::sleep(Duration::from_millis(60));
+        // Wait deterministically for the async completion to record `LAST_SYNCED_APNS_REGISTRATION`
+        let cache_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < cache_deadline
+            && !crate::live_api_ext::has_synced_apns_registration_cache()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crate::live_api_ext::has_synced_apns_registration_cache(),
+            "APNs sync must record LAST_SYNCED_APNS_REGISTRATION on completion"
+        );
+        // Duplicate sync dedupes synchronously before spawning HTTP; subsequent unregister
+        // must become call #2 (verified below as POST /unregister).
         app.press("id:wire-apns-dup")
             .expect("press duplicate apns sync");
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(
-            calls.lock().unwrap().len(),
-            1,
-            "duplicate APNs sync with identical state must be deduplicated"
-        );
         app.press("id:wire-apns-unreg").expect("press apns unreg");
         wait_for_len(2);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "duplicate APNs sync with identical state must be deduplicated before unregister"
+        );
 
         // 2. Android FCM register + unregister
         app.press("id:wire-fcm-sync").expect("press fcm sync");
@@ -48371,6 +49139,763 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start Group5SecurityStoreFixture");
         app.wait_for("text:group5-security-suite-ok")
             .expect("Group 5 security regression suite passed");
+    }
+
+    #[test]
+    fn ocr_round1_67_fixes_regression_suite() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::state::{
+            ActiveOverlay as AO, ChannelAttachmentDraft, ChannelItem, ChannelReadSyncState,
+            ComposerScope, ComposerUploadItem, ComposerUploadPhase,
+            UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource, WorkspaceBillingState,
+            WorkspaceItem, WorkspaceOverviewSubView,
+        };
+        use nsh_core::prelude::*;
+        use uuid::Uuid;
+
+        // 1. L8: validate_white_label_logo_url hardening
+        assert_eq!(
+            crate::workspace_enterprise::validate_white_label_logo_url(""),
+            Ok(None)
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "https://cdn.example.com/logo.png"
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "HTTPS://CDN.EXAMPLE.COM:8443/brand/logo.svg"
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "http://cdn.example.com/logo.png"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "https://user:pass@cdn.example.com/logo.png"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "https://cdn.example.com/logo with space.png"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "https://cdn..example.com/logo.png"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::workspace_enterprise::validate_white_label_logo_url(
+                "https://cdn.example.com:notaport/logo.png"
+            )
+            .is_err()
+        );
+        let long_url = format!("https://cdn.example.com/{}", "a".repeat(1020));
+        assert!(crate::workspace_enterprise::validate_white_label_logo_url(&long_url).is_err());
+
+        // 2. L10: format_invite_code_display & format_invite_code_spaced strip Unicode dashes
+        assert_eq!(
+            crate::panels::format_invite_code_display("abcd\u{2014}1234"),
+            "ABCD-1234"
+        );
+        assert_eq!(
+            crate::panels::format_invite_code_display("ab12\u{2013}cd34"),
+            "AB12-CD34"
+        );
+        assert_eq!(
+            crate::members_view::format_invite_code_spaced("  ef56\u{2014}gh78 "),
+            "EF56-GH78"
+        );
+
+        #[component]
+        fn OcrRound1StoreFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let ws_id = store.active_workspace_id.get_untracked();
+
+            // 3. H9 & M9: In live mode, `sso_config == None` must NOT allow editing SSO/WL/SCIM
+            store.live_mode.set(true);
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.access_token.set(Some("live-tok".into()));
+            store.sso_config.set(None);
+            store.workspaces.update(|ws| {
+                if let Some(w) = ws.iter_mut().find(|w| w.id == ws_id) {
+                    w.role = "owner".into();
+                }
+            });
+            assert!(
+                !crate::workspace_enterprise::workspace_can_edit_sso(store),
+                "H9: live mode with sso_config==None must disallow SSO edit"
+            );
+            assert!(
+                !crate::workspace_enterprise::workspace_can_edit_white_label(store),
+                "H9: live mode with sso_config==None must disallow WL edit"
+            );
+            assert!(
+                !crate::workspace_enterprise::workspace_can_manage_scim(store),
+                "H9/M9: live mode with sso_config==None must disallow SCIM management"
+            );
+            // Switch to offline demo mode: owner can edit, regular member cannot manage SCIM
+            store.live_mode.set(false);
+            assert!(crate::workspace_enterprise::workspace_can_manage_scim(
+                store
+            ));
+            store.workspaces.update(|ws| {
+                if let Some(w) = ws.iter_mut().find(|w| w.id == ws_id) {
+                    w.role = "member".into();
+                }
+            });
+            assert!(
+                !crate::workspace_enterprise::workspace_can_manage_scim(store),
+                "M9: regular member must not manage SCIM"
+            );
+
+            // 4. H10: Ephemeral SCIM token & OIDC secret cleared even when `sso_config == None`
+            store
+                .scim_last_created_token
+                .set(Some("scim_secret_once".into()));
+            store.scim_token_name_input.set("Okta Prod".into());
+            store
+                .sso_oidc_client_secret
+                .set("oidc_secret_unsaved".into());
+            store
+                .workspace_subview
+                .set(Some(WorkspaceOverviewSubView::Scim));
+            store.close_settings();
+            assert!(
+                store.scim_last_created_token.get_untracked().is_none(),
+                "H10: close_settings must wipe one-time SCIM token"
+            );
+            assert!(store.scim_token_name_input.get_untracked().is_empty());
+            assert!(
+                store.sso_oidc_client_secret.get_untracked().is_empty(),
+                "H10: close_settings must wipe OIDC secret even when sso_config == None"
+            );
+
+            store
+                .scim_last_created_token
+                .set(Some("scim_secret_overlay".into()));
+            store.scim_token_name_input.set("Entra".into());
+            store.overlay.set(Some(AO::WorkspaceScimTokens));
+            store.close_overlay();
+            assert!(
+                store.scim_last_created_token.get_untracked().is_none(),
+                "H10: closing WorkspaceScimTokens overlay must wipe one-time SCIM token"
+            );
+
+            // 5. M14 & M18: in_flight_reserved_upload_bytes_untracked includes stashed drafts
+            //    and remove_upload_item_for_target cleans stashed items after switching channels.
+            let ch_a = store.active_channel_id.get_untracked();
+            let ch_b = Uuid::from_u128(0xABCD_0002);
+            let th_root = Uuid::from_u128(0xABCD_0003);
+            let up_main = Uuid::from_u128(0xABCD_0011);
+            let up_thread = Uuid::from_u128(0xABCD_0012);
+            let up_failed = Uuid::from_u128(0xABCD_0013);
+            let mk_item = |id: Uuid, sz: u64, phase: ComposerUploadPhase| ComposerUploadItem {
+                id,
+                name: "clip.mp4".into(),
+                mime: "video/mp4".into(),
+                size_bytes: sz,
+                uploaded_bytes: 0,
+                phase,
+                progress_pct: None,
+                preview_uri: None,
+                error_text: None,
+                retry_bytes: None,
+            };
+            store.channel_attachment_drafts.update(|m| {
+                m.insert(
+                    ch_b,
+                    ChannelAttachmentDraft {
+                        channel_id: ch_b,
+                        pending_attachments: Vec::new(),
+                        upload_items: vec![
+                            mk_item(up_main, 2_000_000, ComposerUploadPhase::Uploading),
+                            mk_item(up_failed, 5_000_000, ComposerUploadPhase::Failed),
+                        ],
+                        uploading_files: vec![(up_main, "clip.mp4".into())],
+                    },
+                );
+            });
+            store.thread_attachment_drafts.update(|m| {
+                m.insert(
+                    th_root,
+                    ChannelAttachmentDraft {
+                        channel_id: ch_a,
+                        pending_attachments: Vec::new(),
+                        upload_items: vec![mk_item(
+                            up_thread,
+                            1_500_000,
+                            ComposerUploadPhase::Preparing,
+                        )],
+                        uploading_files: Vec::new(),
+                    },
+                );
+            });
+            assert_eq!(
+                store.in_flight_reserved_upload_bytes_untracked(),
+                3_500_000,
+                "M18: reserved bytes must include active stashed channel & thread draft uploads only"
+            );
+            store.remove_upload_item_for_target(ComposerScope::Main, ch_b, None, up_main);
+            store.remove_upload_item_for_target(
+                ComposerScope::Thread,
+                ch_a,
+                Some(th_root),
+                up_thread,
+            );
+            assert_eq!(
+                store.in_flight_reserved_upload_bytes_untracked(),
+                0,
+                "M14: remove_upload_item_for_target must remove stashed upload items"
+            );
+
+            // 6. M17: remove_deleted_message_local respects thread_floor and filters self messages
+            let me_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            store.current_user_id.set(Some(me_id));
+            let other_id = Uuid::from_u128(0xABCD_0099);
+            let root_id = Uuid::from_u128(0xABCD_0100);
+            let read_reply_id = Uuid::from_u128(0xABCD_0101);
+            let unread_reply_id = Uuid::from_u128(0xABCD_0102);
+            let mk_dto = |id: Uuid, parent: Option<Uuid>, sender: Uuid, seq: i64| {
+                oarchat_protocol::models::MessageDto {
+                    id,
+                    channel_id: ch_a,
+                    parent_id: parent,
+                    sender_id: sender,
+                    sender_name: "Bob".into(),
+                    webhook: false,
+                    seq,
+                    body: serde_json::json!({ "text": format!("msg-{seq}") }),
+                    client_msg_id: Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }
+            };
+            store.active_thread_root_id.set(Some(root_id));
+            store.desktop_window_focused.set(false);
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: ch_a,
+                message: Box::new(mk_dto(read_reply_id, Some(root_id), other_id, 8)),
+                direct_mentions: Vec::new(),
+                parent_reply_count: Some(1),
+            });
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: ch_a,
+                message: Box::new(mk_dto(unread_reply_id, Some(root_id), other_id, 12)),
+                direct_mentions: Vec::new(),
+                parent_reply_count: Some(2),
+            });
+            store.thread_read_sync.with(|m| {
+                m.insert(
+                    root_id,
+                    ChannelReadSyncState {
+                        confirmed_seq: 10,
+                        inflight_seq: 0,
+                        failed_seq: 0,
+                    },
+                );
+            });
+            store.thread_unread_below_count.set(1);
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: ch_a,
+                message_id: read_reply_id,
+                parent_id: Some(root_id),
+                parent_reply_count: Some(1),
+            });
+            assert_eq!(
+                store.thread_unread_below_count.get_untracked(),
+                1,
+                "M17: deleting an already-read reply (seq 8 <= floor 10) must not decrement thread_unread_below_count"
+            );
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: ch_a,
+                message_id: unread_reply_id,
+                parent_id: Some(root_id),
+                parent_reply_count: Some(0),
+            });
+            assert_eq!(
+                store.thread_unread_below_count.get_untracked(),
+                0,
+                "M17: deleting an unread reply (seq 12 > floor 10) must decrement thread_unread_below_count"
+            );
+
+            // Recompute first_unread_message_id skips self non-webhook messages
+            let m_unread_other = Uuid::from_u128(0xABCD_0201);
+            let m_unread_self = Uuid::from_u128(0xABCD_0202);
+            let m_unread_other2 = Uuid::from_u128(0xABCD_0203);
+            store.messages.set(Vec::new());
+            store.channels.update(|cs| {
+                if let Some(c) = cs.iter_mut().find(|c| c.id == ch_a) {
+                    c.last_read_seq = 5;
+                }
+            });
+            for (mid, sid, sq) in [
+                (m_unread_other, other_id, 6),
+                (m_unread_self, me_id, 7),
+                (m_unread_other2, other_id, 8),
+            ] {
+                store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                    channel_id: ch_a,
+                    message: Box::new(mk_dto(mid, None, sid, sq)),
+                    direct_mentions: Vec::new(),
+                    parent_reply_count: None,
+                });
+            }
+            store.first_unread_message_id.set(Some(m_unread_other));
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: ch_a,
+                message_id: m_unread_other,
+                parent_id: None,
+                parent_reply_count: None,
+            });
+            assert_eq!(
+                store.first_unread_message_id.get_untracked(),
+                Some(m_unread_other2),
+                "M17: recomputed first_unread_message_id must skip own non-webhook message"
+            );
+
+            // 7. L11: unread_summary_memo counts `direct` (including group DM) via `is_direct()`
+            let dm_direct = Uuid::from_u128(0xABCD_0301);
+            let mut ch_dir = ChannelItem::new_basic(dm_direct, "Design Trio", "", "direct");
+            ch_dir.is_group_dm = true;
+            ch_dir.unread_count = 3;
+            store.channels.set(vec![ch_dir]);
+            assert_eq!(
+                store.unread_summary_memo.get().dm_unread,
+                3,
+                "L11: unread_summary_memo must count `direct` channels via is_direct()"
+            );
+
+            // 8. M26: handle_notebook_dropped_entries checks batch cap before quota & merges rejects
+            let note_id = Uuid::from_u128(0xABCD_0401);
+            store
+                .notebook
+                .vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::Unlocked);
+            let mut bdto = crate::state::demo_workspace_billing(ws_id);
+            bdto.usage.max_upload_bytes = 1_000;
+            bdto.usage.storage_quota_bytes = 5_000;
+            bdto.usage.storage_used_bytes = 4_500; // 500 bytes remaining
+            bdto.frozen_at = None;
+            bdto.lifecycle_status = "active".into();
+            store
+                .workspace_billing
+                .set(Some(WorkspaceBillingState::new(bdto)));
+            let mut dropped = Vec::new();
+            // 10 valid small PNGs (40 bytes each = 400 bytes -> fills batch cap of 10, leaving 100 bytes)
+            for i in 0..10 {
+                dropped.push((format!("ok-{i}.png"), "image/png".into(), vec![1u8; 40]));
+            }
+            // 11th PNG exceeds batch cap -> must NOT burn remaining 100 bytes of quota
+            dropped.push(("extra-11.png".into(), "image/png".into(), vec![1u8; 90]));
+            // 80B Markdown fits in the remaining 100 bytes ONLY if `extra-11.png` did not burn quota
+            dropped.push(("fit.md".into(), "text/markdown".into(), vec![b'x'; 80]));
+            // 1 oversized PNG (> 1000 bytes) + 1 storage-exceeded MD (> 20 bytes remaining)
+            dropped.push(("huge.png".into(), "image/png".into(), vec![1u8; 2_000]));
+            dropped.push(("big.md".into(), "text/markdown".into(), vec![b'a'; 200]));
+            crate::notebook_api::handle_notebook_dropped_entries(store, note_id, dropped);
+            let blocked = match store.overlay.get_untracked() {
+                Some(AO::UploadQuotaBlocked(b)) => b,
+                other => panic!("M26: expected UploadQuotaBlocked overlay, got {other:?}"),
+            };
+            assert_eq!(
+                blocked.accepted_count, 11,
+                "M26/R2-L6: 10 valid PNGs + 80B fit.md must all be accepted when extra-11.png does not burn quota"
+            );
+            assert!(
+                !blocked.rejected_files.iter().any(|f| f.name == "fit.md"),
+                "M26/R2-L6: fit.md must not be rejected"
+            );
+            assert_eq!(
+                blocked.rejected_files.len(),
+                2,
+                "M26: both huge.png and big.md must be merged without dropping rejected_mds"
+            );
+            assert!(
+                blocked
+                    .rejected_files
+                    .iter()
+                    .any(|f| f.name == "huge.png" && f.reason == QReason::SingleFileLimitExceeded)
+                    && blocked.rejected_files.iter().any(
+                        |f| f.name == "big.md" && f.reason == QReason::WorkspaceStorageExceeded
+                    ),
+                "M26: merged rejected_files must preserve both image and markdown rejections: {:?}",
+                blocked.rejected_files
+            );
+            assert_eq!(blocked.source, QSource::NotebookImage);
+
+            // R2-L4: mixed storage-exceeded image + oversized markdown must use NotebookMarkdown source
+            store.overlay.set(None);
+            crate::notebook_api::handle_notebook_dropped_entries(
+                store,
+                note_id,
+                vec![
+                    ("tight.png".into(), "image/png".into(), vec![1u8; 600]),
+                    (
+                        "huge.md".into(),
+                        "text/markdown".into(),
+                        vec![b'm'; (crate::state::MAX_NOTEBOOK_MD_IMPORT_BYTES as usize) + 1],
+                    ),
+                ],
+            );
+            let blocked_md = match store.overlay.get_untracked() {
+                Some(AO::UploadQuotaBlocked(b)) => b,
+                other => panic!("R2-L4: expected UploadQuotaBlocked overlay, got {other:?}"),
+            };
+            assert_eq!(blocked_md.primary_reason, QReason::SingleFileLimitExceeded);
+            assert_eq!(
+                blocked_md.source,
+                QSource::NotebookMarkdown,
+                "R2-L4: single-file limit caused only by Markdown must select NotebookMarkdown source"
+            );
+            assert_eq!(
+                blocked_md.limit_bytes,
+                crate::state::MAX_NOTEBOOK_MD_IMPORT_BYTES
+            );
+
+            // 9. M19: consume_pending_notification_jump_if_ready handles sync cache workspace switch
+            let ws_target = Uuid::from_u128(0xABCD_0501);
+            let ch_target = Uuid::from_u128(0xABCD_0502);
+            let msg_target = Uuid::from_u128(0xABCD_0503);
+            let api_base = "https://api.oarchat.test";
+            store.api_base_url.set(api_base.into());
+            store.live_mode.set(true);
+            store.current_user_id.set(Some(me_id));
+            let mut target_ws =
+                WorkspaceItem::new_member(ws_target, "Target WS".into(), "target".into());
+            target_ws.role = "member".into();
+            store.workspaces.update(|ws| ws.push(target_ws));
+            crate::state::save_workspace_sidebar_snapshot(
+                me_id,
+                ws_target,
+                api_base,
+                Some(vec![oarchat_protocol::models::ChannelDto {
+                    id: ch_target,
+                    workspace_id: ws_target,
+                    name: "alerts".into(),
+                    topic: String::new(),
+                    kind: "public".into(),
+                    created_by: Some(me_id),
+                    can_manage: true,
+                    is_default: false,
+                    last_seq: 1,
+                    last_read_seq: 1,
+                    unread_count: 0,
+                    unread_mention_count: 0,
+                    pinned_count: 0,
+                    last_message_at: None,
+                    last_message_preview: None,
+                    participants: Vec::new(),
+                    cleared_before_seq: 0,
+                    is_group_dm: false,
+                }]),
+                None,
+                None,
+            );
+            store
+                .pending_notification_jump
+                .replace(Some((ws_target, ch_target, None, msg_target)));
+            assert!(
+                store.consume_pending_notification_jump_if_ready(),
+                "M19: sync cache workspace switch must fall through and complete jump immediately"
+            );
+            assert_eq!(store.active_workspace_id.get_untracked(), ws_target);
+            assert_eq!(store.active_channel_id.get_untracked(), ch_target);
+            assert!(store.pending_notification_jump.with(|s| s.is_none()));
+
+            crate::state::clear_all_boot_snapshots();
+            view().child(text("ocr-round1-suite-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<OcrRound1StoreFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start OcrRound1StoreFixture");
+        app.wait_for("text:ocr-round1-suite-ok")
+            .expect("OCR Round 1 regression suite passed");
+    }
+
+    #[test]
+    fn ocr_round1_headless_invite_quota_and_notebook_toc_regressions() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::state::{
+            ActiveOverlay as AO, RejectedUploadFile, UploadQuotaBlockReason as QReason,
+            UploadQuotaBlockState, UploadQuotaSource as QSource, WorkspaceInviteItem,
+        };
+        use nsh_core::prelude::*;
+        use oarchat_ui::ViewportProfile;
+        use uuid::Uuid;
+
+        // A. Invite dialog: H16 (copyShortLabel), M28 (desktop QR fallback), M29 (empty rules toggle), M30 (touch tablet >= 44pt)
+        #[component]
+        fn InviteTouchTabletFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::En);
+            store.viewport.set(ViewportProfile {
+                width: 820.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.workspace_invites.set(vec![WorkspaceInviteItem {
+                id: "inv-1".into(),
+                code: "ABCD1234".into(),
+                invite_url: "https://oarchat.example/invite/ABCD1234".into(),
+                target_email: None,
+                role: "member".into(),
+                used_count: 1,
+                max_uses: Some(20),
+                expires_at: "2099-01-01".into(),
+                expires_at_dt: Some(chrono::Utc::now() + chrono::Duration::days(30)),
+                active: true,
+                note: None,
+                creator_name: Some("Alice".into()),
+            }]);
+            store.invite_show_link_options.set(true);
+            store.overlay.set(Some(AO::InviteWorkspace));
+            let clear_btn = view()
+                .test_id("test-clear-invites")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w(px(20.0))
+                .h(px(20.0))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &()| {
+                    store.workspace_invites.set(Vec::new());
+                });
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::active_overlay_layer(store))
+                .child(clear_btn)
+        }
+
+        let mut icfg = EngineConfig::new(windowed_root::<InviteTouchTabletFixture>());
+        icfg.viewport = Size::new(Points(820.0), Points(900.0));
+        let mut iapp = Headless::start(icfg).expect("start InviteTouchTabletFixture");
+        iapp.wait_for("id:invite-copy-code")
+            .expect("invite dialog mounted");
+        // H16: must render localized "Copy", never raw missing i18n key "copy"
+        let screen_txts = iapp.screen().texts();
+        assert!(
+            screen_txts.contains(&"Copy") && !screen_txts.contains(&"copy"),
+            "H16: invite-copy-code must show localized copyShortLabel ('Copy'), got: {screen_txts:?}"
+        );
+        assert!(
+            !screen_txts.contains(&"ESC"),
+            "R2-L5: touch tablet invite footer must hide ESC keyboard hint, got: {screen_txts:?}"
+        );
+        // M30 / R2-L5: touch tablet (width=820, is_touch=true) must keep >= 44pt height on touch buttons
+        for tid in [
+            "invite-tab-link",
+            "invite-link-options-toggle",
+            "invite-link-role-member",
+            "invite-reset-link-btn",
+            "invite-create-custom-link",
+            "invite-manage-history",
+        ] {
+            let b = iapp
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("M30: missing {tid}"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "M30: touch tablet button {tid} height must be >= 44pt, got {}",
+                b.size.height.0
+            );
+        }
+        // M28: open desktop enlarged QR view, then clear invites -> must auto-fallback to empty link card + M29 rules toggle
+        iapp.press("id:invite-show-qr").expect("open desktop QR");
+        iapp.wait_for("id:invite-qr-enlarge-view")
+            .expect("desktop enlarged QR mounted");
+        iapp.press("id:test-clear-invites")
+            .expect("clear active invites");
+        iapp.wait_for("id:invite-empty-link-card")
+            .expect("M28: clearing active invite must auto-fallback from enlarged QR");
+        iapp.wait_for("id:invite-link-options-toggle")
+            .expect("M29: empty link branch must expose invite-link-options-toggle");
+
+        // B. M32: highest-tier admin on SingleFileLimitExceeded hides upgrade CTA & uses mobileStoreHint
+        #[component]
+        fn TopTierQuotaFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::En);
+            store.overlay.set(Some(AO::UploadQuotaBlocked(Box::new(
+                UploadQuotaBlockState {
+                    source: QSource::ChatAttachment,
+                    primary_reason: QReason::SingleFileLimitExceeded,
+                    rejected_files: vec![RejectedUploadFile {
+                        name: "raw.mov".into(),
+                        size_bytes: Some(2_000_000_000),
+                        reason: QReason::SingleFileLimitExceeded,
+                    }],
+                    accepted_count: 0,
+                    limit_bytes: 1_000_000_000,
+                    required_bytes: None,
+                    storage_used_bytes: None,
+                    storage_quota_bytes: None,
+                    remaining_storage_bytes: None,
+                    plan_tier: Some("enterprise".into()),
+                    next_upgrade_max_file_bytes: None,
+                    can_manage_billing: true,
+                    self_hosted_unrestricted: false,
+                    billing_enabled: true,
+                },
+            ))));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut qcfg = EngineConfig::new(windowed_root::<TopTierQuotaFixture>());
+        qcfg.viewport = Size::new(Points(900.0), Points(700.0));
+        let mut qapp = Headless::start(qcfg).expect("start TopTierQuotaFixture");
+        qapp.wait_for("id:dialog-upload-quota-blocked")
+            .expect("upload quota dialog mounted");
+        assert!(
+            qapp.screen()
+                .layout("id:upload-quota-primary-action")
+                .unwrap()
+                .is_none(),
+            "M32: highest-tier admin must NOT see a dead Upgrade Plan CTA"
+        );
+        let q_txts = qapp.screen().texts().join("\n");
+        assert!(
+            !q_txts.to_ascii_lowercase().contains("admin"),
+            "M32/R2-L6: highest-tier admin must NOT be told to ask an admin, got: {q_txts:?}"
+        );
+        assert!(
+            q_txts.contains("Your current plan supports files up to"),
+            "M32/R2-L6: highest-tier admin must see uploadQuotaMobileStoreHint, got: {q_txts:?}"
+        );
+
+        // C. H15 & L12: Mobile Notebook read mode E2EE touch target >= 44pt & read-only TOC heading reveal
+        #[component]
+        fn MobileNotebookReadTocFixture() -> impl IntoElement {
+            use oarchat_core::notebook_model::{NoteBlock, NotePlaintextPayload};
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let nid = Uuid::from_u128(0xABCD_0901);
+            let ws_id = store.active_workspace_id.get_untracked();
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            let mut blocks = vec![NoteBlock::Heading {
+                id: "h-top".into(),
+                level: 1,
+                text: "Overview".into(),
+            }];
+            for i in 0..18 {
+                blocks.push(NoteBlock::Paragraph {
+                    id: format!("p-{i}"),
+                    text: "Detailed architecture paragraph content to create scrollable vertical height in the mobile note reading canvas.".into(),
+                });
+            }
+            blocks.push(NoteBlock::Heading {
+                id: "h-bottom".into(),
+                level: 2,
+                text: "Deployment Checklist".into(),
+            });
+            store
+                .notebook
+                .notes
+                .set(vec![crate::notebook_state::DecryptedNotebookNote {
+                    id: nid,
+                    workspace_id: ws_id,
+                    owner_id,
+                    scope: "private".into(),
+                    channel_id: None,
+                    archived_channel_id: None,
+                    folder_id: None,
+                    is_pinned: false,
+                    is_starred: false,
+                    is_locked: false,
+                    unlocked_in_session: true,
+                    key_epoch: 1,
+                    version: 1,
+                    trashed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    member_count: 1,
+                    payload: NotePlaintextPayload {
+                        title: "Long Spec".into(),
+                        tags: vec![],
+                        blocks,
+                    },
+                    dek: None,
+                }]);
+            store
+                .notebook
+                .vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::Unlocked);
+            store.notebook.active_note_id.set(Some(nid));
+            store.notebook.mobile_detail_open.set(true);
+            store.notebook.mobile_editing.set(false);
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let mut ncfg = EngineConfig::new(windowed_root::<MobileNotebookReadTocFixture>());
+        ncfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut napp = Headless::start(ncfg).expect("start MobileNotebookReadTocFixture");
+        napp.wait_for("id:nb-ed-e2ee-pill")
+            .expect("mobile detail E2EE pill mounted");
+        let e2ee_b = napp
+            .screen()
+            .layout("id:nb-ed-e2ee-pill")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            e2ee_b.size.height.0 >= 44.0 - 0.5,
+            "L12: mobile E2EE pill hit target must be >= 44pt, got {}",
+            e2ee_b.size.height.0
+        );
+        napp.wait_for("id:nb-h-ro-h-bottom")
+            .expect("H15: read-only heading row with ElementRef must be mounted");
+        napp.press("id:nb-m-dock-toc")
+            .expect("open mobile TOC sheet");
+        napp.wait_for("id:nb-m-toc-item-1")
+            .expect("second TOC heading item mounted");
+        napp.press("id:nb-m-toc-item-1")
+            .expect("H15: tapping TOC heading in read mode must trigger reveal cleanly");
     }
 }
 

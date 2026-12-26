@@ -3109,7 +3109,7 @@ pub(super) fn render_desktop_editor_for_note(
     };
 
     let toc_popover = when(
-        move || nb.toc_popover_open.get(),
+        move || nb.toc_popover_open.get() && show_secondary_icons.get() && !trashed,
         move || {
             let toc_hover_gate = new_scroll_hover_gate();
             let headings: Vec<(String, String)> = nb.notes.with(|all| {
@@ -3367,7 +3367,7 @@ pub(super) fn render_desktop_editor_for_note(
     );
 
     let mode_popover = when(
-        move || nb.mode_popover_open.get() && !trashed && !locked_hidden,
+        move || nb.mode_popover_open.get() && show_mode_trigger.get() && !trashed && !locked_hidden,
         move || {
             let vp = store.viewport.get_untracked();
             let close = move || nb.mode_popover_open.set(false);

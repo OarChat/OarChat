@@ -2159,24 +2159,6 @@ ce_fns! {
                                     &ev.uris,
                                     &too_large,
                                 );
-                            } else if !too_large.is_empty() {
-                                let max_bytes = store.effective_max_upload_bytes_untracked();
-                                let rejected: Vec<crate::state::RejectedUploadFile> = too_large
-                                    .into_iter()
-                                    .map(|(name, size_bytes)| crate::state::RejectedUploadFile {
-                                        name,
-                                        size_bytes,
-                                        reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
-                                    })
-                                    .collect();
-                                store.present_upload_quota_blocked(
-                                    crate::state::UploadQuotaSource::ChatAttachment,
-                                    crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
-                                    rejected,
-                                    0,
-                                    max_bytes,
-                                    None,
-                                );
                             }
                             let cur = draft.get_untracked();
                             let sel = if has_native_sel.get() {
@@ -2395,24 +2377,6 @@ ce_fns! {
                                 &pasted,
                                 &ev.uris,
                                 &too_large,
-                            );
-                        } else if !too_large.is_empty() {
-                            let max_bytes = store.effective_max_upload_bytes_untracked();
-                            let rejected: Vec<crate::state::RejectedUploadFile> = too_large
-                                .into_iter()
-                                .map(|(name, size_bytes)| crate::state::RejectedUploadFile {
-                                    name,
-                                    size_bytes,
-                                    reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
-                                })
-                                .collect();
-                            store.present_upload_quota_blocked(
-                                crate::state::UploadQuotaSource::ChatAttachment,
-                                crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
-                                rejected,
-                                0,
-                                max_bytes,
-                                None,
                             );
                         }
                     });

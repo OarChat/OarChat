@@ -17352,7 +17352,10 @@ async fn mark_thread_read_clears_push_badge_channel_mentions_and_list_mentions()
             .unread
     };
     assert!(find_unread(top_mention.id));
-    assert!(!find_unread(r1_mention.id), "thread1 @mention must now be read");
+    assert!(
+        !find_unread(r1_mention.id),
+        "thread1 @mention must now be read"
+    );
     assert!(find_unread(r2_mention.id));
 
     let unread_only_t1 =

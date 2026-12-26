@@ -3349,7 +3349,7 @@ pub async fn mark_thread_read(
 /// flight remain unread. When `include_unlisted` is also true, older unread
 /// threads beyond the 100-item listing cap are marked up to replies created at
 /// or before `unlisted_before`.
-pub async fn mark_all_threads_read(
+pub async fn mark_all_threads_read_detailed(
     pool: &PgPool,
     user_id: Uuid,
     workspace_id: Option<Uuid>,
@@ -3357,14 +3357,17 @@ pub async fn mark_all_threads_read(
     cursors: Option<&[ThreadReadCursorDto]>,
     include_unlisted: bool,
     unlisted_before: Option<DateTime<Utc>>,
-) -> ApiResult<MarkAllThreadsReadResponse> {
+) -> ApiResult<(MarkAllThreadsReadResponse, Vec<ThreadReadCursorDto>)> {
     if let Some(ids) = root_message_ids
         && ids.is_empty()
     {
-        return Ok(MarkAllThreadsReadResponse {
-            marked_count: 0,
-            cursors: Vec::new(),
-        });
+        return Ok((
+            MarkAllThreadsReadResponse {
+                marked_count: 0,
+                cursors: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     let mut cursor_map: HashMap<Uuid, i64> = HashMap::new();
     if let Some(list) = cursors {
@@ -3383,10 +3386,13 @@ pub async fn mark_all_threads_read(
         None => true,
     };
     if cursor_map.is_empty() && !effective_include_unlisted {
-        return Ok(MarkAllThreadsReadResponse {
-            marked_count: 0,
-            cursors: Vec::new(),
-        });
+        return Ok((
+            MarkAllThreadsReadResponse {
+                marked_count: 0,
+                cursors: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     let (cursor_ids, cursor_seqs): (Vec<Uuid>, Vec<i64>) = cursor_map.into_iter().unzip();
     let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
@@ -3478,19 +3484,47 @@ pub async fn mark_all_threads_read(
     .await?;
     let mut marked_count = 0_i64;
     let mut persisted_cursors = Vec::with_capacity(rows.len());
+    let mut newly_marked_cursors = Vec::new();
     for (root_message_id, last_read_seq, newly_marked) in rows {
-        if newly_marked {
-            marked_count += 1;
-        }
-        persisted_cursors.push(ThreadReadCursorDto {
+        let cursor = ThreadReadCursorDto {
             root_message_id,
             last_read_seq,
-        });
+        };
+        if newly_marked {
+            marked_count += 1;
+            newly_marked_cursors.push(cursor.clone());
+        }
+        persisted_cursors.push(cursor);
     }
-    Ok(MarkAllThreadsReadResponse {
-        marked_count,
-        cursors: persisted_cursors,
-    })
+    Ok((
+        MarkAllThreadsReadResponse {
+            marked_count,
+            cursors: persisted_cursors,
+        },
+        newly_marked_cursors,
+    ))
+}
+
+pub async fn mark_all_threads_read(
+    pool: &PgPool,
+    user_id: Uuid,
+    workspace_id: Option<Uuid>,
+    root_message_ids: Option<&[Uuid]>,
+    cursors: Option<&[ThreadReadCursorDto]>,
+    include_unlisted: bool,
+    unlisted_before: Option<DateTime<Utc>>,
+) -> ApiResult<MarkAllThreadsReadResponse> {
+    mark_all_threads_read_detailed(
+        pool,
+        user_id,
+        workspace_id,
+        root_message_ids,
+        cursors,
+        include_unlisted,
+        unlisted_before,
+    )
+    .await
+    .map(|(resp, _)| resp)
 }
 
 pub async fn fetch_message(

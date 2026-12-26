@@ -2399,6 +2399,9 @@ afns! {
     #[allow(dead_code)]
     pub async fn avatar_file_for_user(p: &PgPool, fid: Uuid, uid: Uuid) -> ApiResult<StoredFile> => { let mut tx = p.begin().await?; let f = validate_avatar_file_in_tx(&mut tx, fid, uid).await?; tx.commit().await?; Ok(f) };
     pub async fn backfill_image_metadata(p: &PgPool, fid: Uuid, meta: &ImageMetadata) => if meta.width > 0 && meta.height > 0 { let _ = qx!(p, "UPDATE files SET image_width = $2, image_height = $3, thumbhash = COALESCE($4, thumbhash) WHERE id = $1 AND (image_width IS NULL OR image_height IS NULL OR thumbhash IS NULL)", fid, meta.width, meta.height, meta.thumbhash.as_deref().filter(|v| !v.is_empty())); };
+    pub async fn backfill_video_thumbnail_metadata(p: &PgPool, fid: Uuid, meta: &ImageMetadata) => if meta.width > 0 && meta.height > 0 { let _ = qx!(p, "UPDATE files SET image_width = COALESCE(image_width, $2), image_height = COALESCE(image_height, $3), thumbhash = COALESCE(thumbhash, $4) WHERE id = $1 AND (image_width IS NULL OR image_height IS NULL OR thumbhash IS NULL)", fid, meta.width, meta.height, meta.thumbhash.as_deref().filter(|v| !v.is_empty())); };
+    pub async fn is_object_key_shared_with_other_user_or_non_video(p: &PgPool, object_key: &str, loc: &FileStorageLocation, uploader_id: Uuid) -> Result<bool, sqlx::Error> => qs1!(p, "SELECT EXISTS(SELECT 1 FROM files WHERE object_key = $1 AND storage_backend IS NOT DISTINCT FROM $2 AND storage_endpoint IS NOT DISTINCT FROM $3 AND storage_bucket IS NOT DISTINCT FROM $4 AND (uploader_id <> $5 OR lower(split_part(mime, ';', 1)) NOT LIKE 'video/%'))", object_key, &loc.backend, &loc.endpoint, &loc.bucket, uploader_id);
+    pub(crate) async fn is_object_key_referenced_excluding_reclaimed_file(p: &PgPool, object_key: &str, loc: &FileStorageLocation, reclaimed_file_id: Uuid) -> Result<bool, sqlx::Error> => qs1!(p, "SELECT EXISTS(SELECT 1 FROM files WHERE object_key = $1 AND storage_backend IS NOT DISTINCT FROM $2 AND storage_endpoint IS NOT DISTINCT FROM $3 AND storage_bucket IS NOT DISTINCT FROM $4 AND (uploaded_at IS NOT NULL OR id <> $5 OR upload_lease IS NOT NULL OR upload_started_at IS NOT NULL))", object_key, &loc.backend, &loc.endpoint, &loc.bucket, reclaimed_file_id);
     pub async fn backfill_image_metadata_for_object_key(p: &PgPool, ws: Uuid, object_key: &str, loc: &FileStorageLocation, mime: &str, meta: &ImageMetadata) => {
         if meta.width <= 0 || meta.height <= 0 { return; }
         let th = meta.thumbhash.as_deref().filter(|v| !v.is_empty());
@@ -2572,29 +2575,21 @@ afns! {
         if purp == FILE_PURPOSE_AVATAR {
             validate_avatar_metadata_with_max(&nm, sz, true, max_av)?;
         }
-        let role: String = qso!(
+        let _role: String = qso!(
             pool,
             "SELECT m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = $1 AND m.user_id = $2 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL",
             ws,
             uid
         )?
         .ok_or(ApiError::Forbidden)?;
-        let is_guest = role == "guest";
-        let candidates = if is_guest {
-            qb!(
-                sqlx::query("SELECT f.id, f.object_key, f.mime FROM files f WHERE f.workspace_id = $1 AND f.checksum = $2 AND f.size = $3 AND f.purpose = $4 AND f.uploaded_at IS NOT NULL AND f.storage_backend IS NOT DISTINCT FROM $5 AND f.storage_endpoint IS NOT DISTINCT FROM $6 AND f.storage_bucket IS NOT DISTINCT FROM $7 AND (f.uploader_id = $8 OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $8 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq)) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)))) ORDER BY (f.thumbhash IS NOT NULL) DESC, (f.image_width IS NOT NULL) DESC, f.uploaded_at DESC LIMIT 5"),
-                ws, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket, uid
-            )
-            .fetch_all(pool)
-            .await?
-        } else {
-            qb!(
-                sqlx::query("SELECT f.id, f.object_key, f.mime FROM files f WHERE f.workspace_id = $1 AND f.checksum = $2 AND f.size = $3 AND f.purpose = $4 AND f.uploaded_at IS NOT NULL AND f.storage_backend IS NOT DISTINCT FROM $5 AND f.storage_endpoint IS NOT DISTINCT FROM $6 AND f.storage_bucket IS NOT DISTINCT FROM $7 ORDER BY (f.thumbhash IS NOT NULL) DESC, (f.image_width IS NOT NULL) DESC, f.uploaded_at DESC LIMIT 5"),
-                ws, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket
-            )
-            .fetch_all(pool)
-            .await?
-        };
+        // Enforce uploader/channel-member visibility for ALL workspace roles so members/admins
+        // cannot probe or reuse files from private channels or DMs they cannot access.
+        let candidates = qb!(
+            sqlx::query("SELECT f.id, f.object_key, f.mime FROM files f WHERE f.workspace_id = $1 AND f.checksum = $2 AND f.size = $3 AND f.purpose = $4 AND f.uploaded_at IS NOT NULL AND f.storage_backend IS NOT DISTINCT FROM $5 AND f.storage_endpoint IS NOT DISTINCT FROM $6 AND f.storage_bucket IS NOT DISTINCT FROM $7 AND (f.uploader_id = $8 OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $8 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq)) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)))) ORDER BY (f.thumbhash IS NOT NULL) DESC, (f.image_width IS NOT NULL) DESC, f.uploaded_at DESC LIMIT 5"),
+            ws, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket, uid
+        )
+        .fetch_all(pool)
+        .await?;
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -2605,12 +2600,15 @@ afns! {
                 cand.get("object_key"),
                 cand.get("mime"),
             );
+            // Enforce MIME/media-family compatibility so `video/*` can never reuse `image/*`
+            // (or vice versa) and share `{object_key}-thumb` across incompatible media types.
+            if media_thumbnail_family(&cand_mime) != target_family {
+                continue;
+            }
             if !storage.exists(&cand_key).await.unwrap_or(false) {
                 continue;
             }
-            let family_matches = target_family.is_some()
-                && media_thumbnail_family(&cand_mime) == target_family;
-            let has_thumbnail = if family_matches {
+            let has_thumbnail = if target_family.is_some() {
                 storage
                     .exists(&thumbnail_object_key(&cand_key))
                     .await
@@ -2626,8 +2624,11 @@ afns! {
             err_if! { sz > max_f => ApiError::PayloadTooLarge; }
             lock_workspace_memberships(&mut tx, ws, &[uid]).await?;
             lock_storage_object_ref_tx(&mut tx, &cand_key, loc).await?;
+            // Ordinary SELECT (no `FOR SHARE`) after `lock_storage_object_ref_tx` avoids AB-BA
+            // PostgreSQL deadlocks (`40P01`) against delete paths that lock `files FOR UPDATE`
+            // before acquiring `lock_storage_object_ref_tx`.
             let Some(live_cand) = qb!(
-                sqlx::query("SELECT mime, image_width, image_height, thumbhash FROM files WHERE id = $1 AND workspace_id = $2 AND object_key = $3 AND checksum = $4 AND size = $5 AND purpose = $6 AND uploaded_at IS NOT NULL AND storage_backend IS NOT DISTINCT FROM $7 AND storage_endpoint IS NOT DISTINCT FROM $8 AND storage_bucket IS NOT DISTINCT FROM $9 FOR SHARE"),
+                sqlx::query("SELECT mime, image_width, image_height, thumbhash FROM files WHERE id = $1 AND workspace_id = $2 AND object_key = $3 AND checksum = $4 AND size = $5 AND purpose = $6 AND uploaded_at IS NOT NULL AND storage_backend IS NOT DISTINCT FROM $7 AND storage_endpoint IS NOT DISTINCT FROM $8 AND storage_bucket IS NOT DISTINCT FROM $9"),
                 cand_id, ws, &cand_key, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket
             )
             .fetch_optional(&mut *tx)
@@ -2636,8 +2637,11 @@ afns! {
                 continue;
             };
             let live_mime: String = live_cand.get("mime");
-            let live_family_ok = target_family.is_some()
-                && media_thumbnail_family(&live_mime) == target_family;
+            if media_thumbnail_family(&live_mime) != target_family {
+                let _ = tx.rollback().await;
+                continue;
+            }
+            let live_family_ok = target_family.is_some();
             let (width, height) = if live_family_ok {
                 live_cand
                     .get::<Option<i32>, _>("image_width")
@@ -3012,6 +3016,20 @@ mod tests {
     fn rejects_files_over_100mb() {
         let result = validate_file_metadata("huge.png", "image/png", MAX_FILE_SIZE + 1);
         assert!(matches!(result, Err(ApiError::PayloadTooLarge)));
+    }
+
+    #[test]
+    fn media_thumbnail_family_isolates_raster_video_and_other_mimes() {
+        assert_eq!(media_thumbnail_family("image/png"), Some("raster"));
+        assert_eq!(media_thumbnail_family("image/jpeg"), Some("raster"));
+        assert_eq!(media_thumbnail_family("video/mp4"), Some("video"));
+        assert_eq!(media_thumbnail_family("video/quicktime"), Some("video"));
+        assert_ne!(
+            media_thumbnail_family("image/png"),
+            media_thumbnail_family("video/mp4")
+        );
+        assert_eq!(media_thumbnail_family("application/pdf"), None);
+        assert_eq!(media_thumbnail_family("image/svg+xml"), None);
     }
 
     #[test]

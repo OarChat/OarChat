@@ -8506,7 +8506,8 @@ mod cases {
         let card_sel = format!("id:nb-card-{nid}");
         let title_sel = format!("id:nb-card-title-{nid}");
         let time_sel = format!("id:nb-card-time-{nid}");
-        dapp.wait_for(&title_sel).expect("desktop card title mounted");
+        dapp.wait_for(&title_sel)
+            .expect("desktop card title mounted");
         let card_b = dapp.screen().layout(&card_sel).unwrap().unwrap().bounds;
         let title_b = dapp.screen().layout(&title_sel).unwrap().unwrap().bounds;
         let time_b = dapp.screen().layout(&time_sel).unwrap().unwrap().bounds;
@@ -8586,7 +8587,8 @@ mod cases {
         let mut mcfg = EngineConfig::new(windowed_root::<MobileLongTitleCardFixture>());
         mcfg.viewport = Size::new(Points(320.0), Points(640.0));
         let mut mapp = Headless::start(mcfg).expect("start MobileLongTitleCardFixture");
-        mapp.wait_for(&title_sel).expect("mobile card title mounted");
+        mapp.wait_for(&title_sel)
+            .expect("mobile card title mounted");
         let m_card_b = mapp.screen().layout(&card_sel).unwrap().unwrap().bounds;
         let m_title_b = mapp.screen().layout(&title_sel).unwrap().unwrap().bounds;
         let m_time_b = mapp.screen().layout(&time_sel).unwrap().unwrap().bounds;
@@ -8788,22 +8790,21 @@ mod cases {
                 .get_untracked()
                 .unwrap_or_else(Uuid::new_v4);
             let now = chrono::Utc::now();
-            let mk_f = |id: Uuid,
-                        parent: Option<Uuid>,
-                        name: &str,
-                        color: NotebookFolderColor| DecryptedNotebookFolder {
-                id,
-                workspace_id: ws_id,
-                owner_id,
-                parent_folder_id: parent,
-                sort_order: 0,
-                version: 1,
-                created_at: now,
-                updated_at: now,
-                payload: FolderPlaintextPayload {
-                    name: name.into(),
-                    color,
-                },
+            let mk_f = |id: Uuid, parent: Option<Uuid>, name: &str, color: NotebookFolderColor| {
+                DecryptedNotebookFolder {
+                    id,
+                    workspace_id: ws_id,
+                    owner_id,
+                    parent_folder_id: parent,
+                    sort_order: 0,
+                    version: 1,
+                    created_at: now,
+                    updated_at: now,
+                    payload: FolderPlaintextPayload {
+                        name: name.into(),
+                        color,
+                    },
+                }
             };
             store.notebook.folders.set(vec![
                 mk_f(f_root, None, "ProductSpecs", NotebookFolderColor::Tide),

@@ -63,7 +63,7 @@ fn pill_tag(lbl: impl IntoReactive<SharedString>, px_v: f32, py_v: f32) -> View 
     let v = view().px(px(px_v)).py(px(py_v)).rounded(px(R::FULL));
     v.bg(P::subtle()).child(tc(lbl, T::MICRO, P::ink3()))
 }
-fn surf_btn(id: &str, h: f32, px_v: f32, rad: f32, cb: impl Fn() + 'static) -> View {
+pub(crate) fn surf_btn(id: &str, h: f32, px_v: f32, rad: f32, cb: impl Fn() + 'static) -> View {
     let b = ui_pressable(id, cb).h(px(h)).px(px(px_v));
     let b = b.rounded(px(rad)).bg(P::surface()).border_1();
     let b = b
@@ -102,11 +102,12 @@ fn role_label(st: ClientStore, role: &str) -> &'static str {
         "owner" => st.t("settingsRoleOwner"),
         "admin" => st.t("settingsRoleAdmin"),
         "member" => st.t("settingsRoleMember"),
+        "guest" => st.t("settingsRoleGuest"),
         _ => "—",
     }
 }
 
-fn my_ws_role_opt(st: ClientStore) -> Option<String> {
+pub(crate) fn my_ws_role_opt(st: ClientStore) -> Option<String> {
     let by_me = st.current_user_id.get().and_then(|id| {
         st.member_index_memo
             .with(|idx| idx.by_id(id).map(|m| m.role.clone()))
@@ -126,7 +127,7 @@ fn can_see_workspace_settings(st: ClientStore) -> bool {
     matches!(my_ws_role(st).as_str(), "owner" | "admin")
 }
 
-fn copy_clip(st: ClientStore, val: String, ok_key: &'static str) {
+pub(crate) fn copy_clip(st: ClientStore, val: String, ok_key: &'static str) {
     st.copy_text_with_toast(val, st.tr(ok_key));
 }
 
@@ -316,7 +317,7 @@ fn render_section_body(store: ClientStore, sec: S) -> View {
     }
 }
 
-fn settings_uses_single_column(store: ClientStore) -> bool {
+pub(crate) fn settings_uses_single_column(store: ClientStore) -> bool {
     let vf = store.viewport_flags_memo.get();
     vf.is_compact_shell
         || (vf.is_touch
@@ -394,6 +395,9 @@ fn render_desktop_settings(store: ClientStore) -> View {
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
                 store.settings_section.set(sec);
+                if store.workspace_subview.with_untracked(Option::is_some) {
+                    store.force_dismiss_workspace_subview();
+                }
                 store.mobile_settings_direct_detail.set(false);
                 store.mobile_settings_detail_open.set(true);
             });
@@ -846,7 +850,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .child(main)
 }
 
-fn mobile_top_bar(
+pub(crate) fn mobile_top_bar(
     store: ClientStore,
     back_id: &str,
     on_back: impl Fn() + 'static,
@@ -883,6 +887,9 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
                 store.settings_section.set(sec);
+                if store.workspace_subview.with_untracked(Option::is_some) {
+                    store.force_dismiss_workspace_subview();
+                }
                 store.mobile_settings_direct_detail.set(false);
                 store.mobile_settings_detail_open.set(true);
             });
@@ -1060,6 +1067,10 @@ fn render_mobile_settings(store: ClientStore, _vp: ViewportProfile) -> View {
         let vp = store.viewport.get();
         if !store.mobile_settings_detail_open.get() {
             return render_mobile_index(store, vp).key("settings-mobile-index");
+        }
+        if store.settings_section.get() == S::Workspace && store.workspace_subview.get().is_some() {
+            return crate::workspace_enterprise::mobile_workspace_subview(store)
+                .key("settings-mobile-workspace-subview");
         }
         render_mobile_detail(store)
     });
@@ -2152,7 +2163,7 @@ fn quiet_hour_slots(current: u16) -> Vec<u16> {
     slots
 }
 
-fn notif_group_card(title: Option<&str>, rows: Vec<View>, narrow_row: bool) -> View {
+pub(crate) fn notif_group_card(title: Option<&str>, rows: Vec<View>, narrow_row: bool) -> View {
     let card_rad = if narrow_row { R::LG } else { R::MD };
     let card = rows.into_iter().enumerate().fold(
         view()
@@ -2199,7 +2210,7 @@ fn notif_settings_row(
     notif_settings_row_with_leading(id, None, title, desc, trailing, narrow_row, on_press)
 }
 
-fn notif_settings_row_with_leading(
+pub(crate) fn notif_settings_row_with_leading(
     id: &str,
     leading: Option<View>,
     title: String,
@@ -5912,7 +5923,7 @@ fn about_section(store: ClientStore) -> View {
     root
 }
 
-fn workspace_monogram_badge(name: &str, size: f32, elevated: bool) -> View {
+pub(crate) fn workspace_monogram_badge(name: &str, size: f32, elevated: bool) -> View {
     let rad = if size >= 48.0 { R::LG } else { R::MD };
     let glyph_sz = (size * 0.42).clamp(14.0, 22.0);
     let mut b = center_v(
@@ -5949,216 +5960,254 @@ fn workspace_section(store: ClientStore) -> View {
         280.0
     };
 
-    let ws = store.active_workspace();
-    let ws_name = ws
-        .as_ref()
-        .map(|w| w.name.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "—".to_string());
-    let ws_slug = ws.as_ref().map(|w| w.slug.clone()).unwrap_or_default();
-    let slug_cp = ws_slug.clone();
-    let raw_role = my_ws_role_opt(store);
-    let can_ren = ws.is_some() && matches!(raw_role.as_deref(), Some("owner") | Some("admin"));
-    let r_lbl = raw_role.as_deref().map_or("—", |r| role_label(store, r));
-    let m_cnt = store.members.with(Vec::len);
-    let members_label = store.tr_plural("settingsWorkspaceOverviewMembers", m_cnt as i64, &[]);
-    let plan_label = store.billing_summary.with(|b| {
-        if b.self_hosted_unrestricted {
-            Some(store.tr("settingsBillingPlanSelfHosted"))
-        } else {
-            crate::billing_view::billing_plan_label(store, &b.plan_tier)
-        }
-    });
+    let hero_and_details = dynamic(move || {
+        let ws = store.active_workspace();
+        let ws_name = ws
+            .as_ref()
+            .map(|w| w.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "—".to_string());
+        let ws_slug = ws.as_ref().map(|w| w.slug.clone()).unwrap_or_default();
+        let slug_cp = ws_slug.clone();
+        let raw_role = my_ws_role_opt(store);
+        let can_ren = ws.is_some() && matches!(raw_role.as_deref(), Some("owner") | Some("admin"));
+        let r_lbl = raw_role.as_deref().map_or("—", |r| role_label(store, r));
+        let m_cnt = store.members.with(|ms| {
+            if ms.is_empty() && store.is_live_connected_untracked() {
+                ws.as_ref().map_or(0, |w| w.member_count as usize)
+            } else {
+                ms.len()
+            }
+        });
+        let members_label = store.tr_plural("settingsWorkspaceOverviewMembers", m_cnt as i64, &[]);
+        let plan_label = store.billing_summary.with(|b| {
+            if b.self_hosted_unrestricted {
+                Some(store.tr("settingsBillingPlanSelfHosted"))
+            } else {
+                crate::billing_view::billing_plan_label(store, &b.plan_tier)
+            }
+        });
 
-    let mut summary_parts = Vec::with_capacity(3);
-    if raw_role.is_some() {
-        summary_parts.push(r_lbl.to_string());
-    }
-    summary_parts.push(members_label.clone());
-    if !narrow
-        && !store.is_mobile_store_billing_hidden()
-        && let Some(ref pl) = plan_label
-    {
-        summary_parts.push(pl.clone());
-    }
-    let hero_summary = summary_parts.join(" · ");
+        let hero_summary = store.tr("settingsWorkspaceOverviewHeroSub");
 
-    let monogram = workspace_monogram_badge(
-        ws.as_ref().map_or("", |w| w.name.as_str()),
-        if narrow { 54.0 } else { 56.0 },
-        true,
-    )
-    .test_id("workspace-overview-monogram");
+        let monogram = workspace_monogram_badge(
+            ws.as_ref().map_or("", |w| w.name.as_str()),
+            if narrow { 54.0 } else { 56.0 },
+            true,
+        )
+        .test_id("workspace-overview-monogram");
 
-    let mut ttl_col = ui_col(4.0).flex_1().min_w(px(0.0)).child(
-        tb(ws_name, if narrow { 17.0 } else { 17.5 }, P::ink())
-            .test_id("workspace-overview-name")
-            .line_height(px(23.0))
-            .truncate(),
-    );
-    if !hero_summary.is_empty() {
-        ttl_col = ttl_col.child(
-            tc(hero_summary, 12.5, P::ink3())
-                .line_height(px(18.0))
-                .tabular_nums()
-                .truncate(),
-        );
-    }
-
-    let mut hero_top = ui_row(14.0).w_full().child(monogram).child(ttl_col);
-    if can_ren {
-        let ren_btn = if narrow || vp.is_touch {
-            let vis = center_v(
-                view()
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(R::MD))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line()),
+        let ttl_col = ui_col(4.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                tb(ws_name, if narrow { 17.0 } else { 17.5 }, P::ink())
+                    .test_id("workspace-overview-name")
+                    .line_height(px(23.0))
+                    .truncate(),
             )
-            .child(tide_icon(I::Edit, 16.0, P::ink2()));
-            center_v(
-                ui_pressable("ws-rename-row", move || {
+            .child(
+                tc(hero_summary, 12.5, P::ink3())
+                    .line_height(px(18.0))
+                    .truncate(),
+            );
+
+        let mut hero_top = ui_row(14.0).w_full().child(monogram).child(ttl_col);
+        if can_ren {
+            let ren_btn = if narrow || vp.is_touch {
+                let vis = center_v(
+                    view()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(R::MD))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line()),
+                )
+                .child(tide_icon(I::Edit, 16.0, P::ink2()));
+                center_v(
+                    ui_pressable("ws-rename-row", move || {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        store.open_rename_workspace_dialog();
+                    })
+                    .flex_shrink_0()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(R::MD)),
+                )
+                .tooltip(oarchat_tooltip(store.t("settingsWorkspaceRenameAction")))
+                .child(vis)
+            } else {
+                oarchat_action_button(
+                    "ws-rename-row",
+                    Some(I::Edit),
+                    store.t("settingsWorkspaceRenameAction"),
+                    BVar::Secondary,
+                    ViewportProfile {
+                        is_touch: false,
+                        ..vp
+                    },
+                    true,
+                    false,
+                    false,
+                    move || store.open_rename_workspace_dialog(),
+                )
+            };
+            hero_top = hero_top.child(view().flex_shrink_0().child(ren_btn));
+        }
+
+        // Integrated permanent slug strip
+        let slug_text = if ws_slug.is_empty() {
+            "—".to_string()
+        } else {
+            ws_slug.clone()
+        };
+        let slug_col = ui_col(2.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                tm(
+                    store.tr("settingsWorkspaceOverviewIdLabel"),
+                    11.0,
+                    P::ink3(),
+                )
+                .line_height(px(15.0))
+                .truncate(),
+            )
+            .child(
+                tm(slug_text, 13.0, P::ink())
+                    .font_family(F::MONO)
+                    .line_height(px(18.0))
+                    .tabular_nums()
+                    .truncate(),
+            );
+        let mut slug_strip = ui_row(10.0)
+            .test_id("workspace-overview-slug-strip")
+            .w_full()
+            .pl(px(12.0))
+            .pr(px(if touch { 6.0 } else { 8.0 }))
+            .py(px(if touch { 6.0 } else { 8.0 }))
+            .rounded(px(R::MD))
+            .bg(P::subtle())
+            .border_1()
+            .border_color(P::line())
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .child(tide_icon(I::Hash, 15.0, P::ink3())),
+            )
+            .child(slug_col);
+        if !ws_slug.is_empty() {
+            let cp_btn = with_row_press_feedback_touch(
+                ui_pressable("ws-copy-slug", move || {
                     store.trigger_haptic(nsh_core::Haptic::Selection);
-                    store.open_rename_workspace_dialog();
+                    copy_clip(store, slug_cp.clone(), "settingsWorkspaceSlugCopied");
                 })
                 .flex_shrink_0()
-                .w(px(44.0))
-                .h(px(44.0))
-                .rounded(px(R::MD)),
+                .min_h(px(if touch { 44.0 } else { 30.0 }))
+                .px(px(if touch { 12.0 } else { 10.0 }))
+                .py(px(if touch { 8.0 } else { 5.0 }))
+                .rounded(px(if touch { R::FULL } else { R::SM }))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line_strong()),
+                touch,
             )
-            .tooltip(oarchat_tooltip(store.t("settingsWorkspaceRenameAction")))
-            .child(vis)
+            .tooltip(oarchat_tooltip(store.t("settingsWorkspaceCopySlugTooltip")))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .child(tide_icon(I::Copy, 13.5, P::ink2()))
+            .child(tm(store.tr("copyShortLabel"), 12.5, P::ink()));
+            slug_strip = slug_strip.child(cp_btn);
+        }
+
+        let hero_body = ui_col(14.0)
+            .w_full()
+            .p(px(16.0))
+            .child(hero_top)
+            .child(slug_strip);
+        let hero_card = notif_group_card(None, vec![hero_body], narrow_row);
+        let hint_key = if can_ren {
+            "settingsWorkspaceOverviewRenameHint"
         } else {
-            oarchat_action_button(
-                "ws-rename-row",
-                Some(I::Edit),
-                store.t("settingsWorkspaceRenameAction"),
-                BVar::Secondary,
-                ViewportProfile {
-                    is_touch: false,
-                    ..vp
-                },
-                true,
-                false,
-                false,
-                move || store.open_rename_workspace_dialog(),
-            )
+            "settingsWorkspaceOverviewReadOnlyHint"
         };
-        hero_top = hero_top.child(view().flex_shrink_0().child(ren_btn));
-    }
+        let hint_wrap = view()
+            .w_full()
+            .px(px(4.0))
+            .child(tc(store.tr(hint_key), 12.0, P::ink3()).line_height(px(18.0)));
+        let hero_block = ui_col(8.0).w_full().child(hero_card).child(hint_wrap);
 
-    // Integrated permanent slug strip
-    let slug_text = if ws_slug.is_empty() {
-        "—".to_string()
-    } else {
-        ws_slug.clone()
-    };
-    let slug_col = ui_col(2.0)
-        .flex_1()
-        .min_w(px(0.0))
-        .child(
-            tm(
-                store.tr("settingsWorkspaceOverviewIdLabel"),
-                11.0,
-                P::ink3(),
-            )
-            .line_height(px(15.0))
-            .truncate(),
-        )
-        .child(
-            tm(slug_text, 13.0, P::ink())
-                .font_family(F::MONO)
-                .line_height(px(18.0))
-                .tabular_nums()
-                .truncate(),
-        );
-    let mut slug_strip = ui_row(10.0)
-        .test_id("workspace-overview-slug-strip")
-        .w_full()
-        .pl(px(12.0))
-        .pr(px(if touch { 6.0 } else { 8.0 }))
-        .py(px(if touch { 6.0 } else { 8.0 }))
-        .rounded(px(R::MD))
-        .bg(P::subtle())
-        .border_1()
-        .border_color(P::line())
-        .child(
-            view()
-                .flex_shrink_0()
-                .child(tide_icon(I::Hash, 15.0, P::ink3())),
-        )
-        .child(slug_col);
-    if !ws_slug.is_empty() {
-        let cp_btn = with_row_press_feedback_touch(
-            ui_pressable("ws-copy-slug", move || {
+        // Actionable Workspace Details Card (Members & Plan jump directly to their sections for admins)
+        let value_el = |val: String, chevron: bool| {
+            let mut r = ui_row(6.0).items_center().child(
+                view()
+                    .max_w(px(max_value_w))
+                    .overflow_hidden()
+                    .child(tm(val, 13.5, P::ink2()).tabular_nums().truncate()),
+            );
+            if chevron {
+                r = r.child(tide_icon(I::ChevronRight, 15.0, P::ink3()));
+            }
+            r
+        };
+        let role_pill = view()
+            .test_id("ws-overview-role-badge")
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(R::FULL))
+            .bg(P::accent_soft())
+            .child(tsb(r_lbl, 12.0, P::accent()).line_height(px(16.0)));
+
+        let members_cb: Option<Box<dyn Fn()>> = can_ren.then(|| {
+            Box::new(move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
-                copy_clip(store, slug_cp.clone(), "settingsWorkspaceSlugCopied");
-            })
-            .flex_shrink_0()
-            .min_h(px(if touch { 44.0 } else { 30.0 }))
-            .px(px(if touch { 12.0 } else { 10.0 }))
-            .py(px(if touch { 8.0 } else { 5.0 }))
-            .rounded(px(if touch { R::FULL } else { R::SM }))
-            .bg(P::surface())
-            .border_1()
-            .border_color(P::line_strong()),
-            touch,
-        )
-        .tooltip(oarchat_tooltip(store.t("settingsWorkspaceCopySlugTooltip")))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .child(tide_icon(I::Copy, 13.5, P::ink2()))
-        .child(tm(store.tr("copyShortLabel"), 12.5, P::ink()));
-        slug_strip = slug_strip.child(cp_btn);
-    }
-
-    let hero_body = ui_col(14.0)
-        .w_full()
-        .p(px(16.0))
-        .child(hero_top)
-        .child(slug_strip);
-    let hero_card = notif_group_card(None, vec![hero_body], narrow_row);
-    let hint_key = if can_ren {
-        "settingsWorkspaceOverviewRenameHint"
-    } else {
-        "settingsWorkspaceOverviewReadOnlyHint"
-    };
-    let hint_wrap = view()
-        .w_full()
-        .px(px(4.0))
-        .child(tc(store.tr(hint_key), 12.0, P::ink3()).line_height(px(18.0)));
-    let hero_block = ui_col(8.0).w_full().child(hero_card).child(hint_wrap);
-
-    // Workspace Details Card
-    let value_el = |val: String| {
-        view()
-            .max_w(px(max_value_w))
-            .overflow_hidden()
-            .child(tm(val, 13.5, P::ink2()).tabular_nums().truncate())
-    };
-    let role_pill = view()
-        .test_id("ws-overview-role-badge")
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(R::FULL))
-        .bg(P::accent_soft())
-        .child(tsb(r_lbl, 12.0, P::accent()).line_height(px(16.0)));
-
-    let mut detail_rows = vec![
-        notif_settings_row_with_leading(
+                batch(|| {
+                    if store.workspace_subview.with_untracked(Option::is_some) {
+                        store.force_dismiss_workspace_subview();
+                    }
+                    store.settings_section.set(S::Members);
+                    store.mobile_settings_detail_open.set(true);
+                });
+            }) as Box<dyn Fn()>
+        });
+        let mut detail_rows = vec![notif_settings_row_with_leading(
             "ws-detail-members-row",
             Some(oarchat_icon_badge(I::Users, 32.0)),
             store.tr("settingsWorkspaceOverviewMembersLabel"),
-            None,
-            value_el(members_label),
+            can_ren.then(|| store.tr("settingsWorkspaceOverviewMembersSub")),
+            value_el(members_label, can_ren),
             narrow_row,
-            None,
-        ),
-        notif_settings_row_with_leading(
+            members_cb,
+        )];
+        if !store.is_mobile_store_billing_hidden()
+            && let Some(pl) = plan_label
+        {
+            let plan_cb: Option<Box<dyn Fn()>> = can_ren.then(|| {
+                Box::new(move || {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    batch(|| {
+                        if store.workspace_subview.with_untracked(Option::is_some) {
+                            store.force_dismiss_workspace_subview();
+                        }
+                        store.settings_section.set(S::Billing);
+                        store.mobile_settings_detail_open.set(true);
+                    });
+                }) as Box<dyn Fn()>
+            });
+            detail_rows.push(notif_settings_row_with_leading(
+                "ws-detail-plan-row",
+                Some(oarchat_icon_badge(I::Sparkles, 32.0)),
+                store.tr("settingsWorkspaceOverviewPlan"),
+                can_ren.then(|| store.tr("settingsWorkspaceOverviewPlanSub")),
+                value_el(pl, can_ren),
+                narrow_row,
+                plan_cb,
+            ));
+        }
+        detail_rows.push(notif_settings_row_with_leading(
             "ws-detail-role-row",
             Some(oarchat_icon_badge(I::Shield, 32.0)),
             store.tr("settingsWorkspaceOverviewYourRole"),
@@ -6166,61 +6215,162 @@ fn workspace_section(store: ClientStore) -> View {
             role_pill,
             narrow_row,
             None,
-        ),
-    ];
-    if !store.is_mobile_store_billing_hidden()
-        && let Some(pl) = plan_label
-    {
-        detail_rows.push(notif_settings_row_with_leading(
-            "ws-detail-plan-row",
-            Some(oarchat_icon_badge(I::Sparkles, 32.0)),
-            store.tr("settingsWorkspaceOverviewPlan"),
-            None,
-            value_el(pl),
-            narrow_row,
-            None,
         ));
-    }
-    let details_card = notif_group_card(
-        Some(store.t("settingsWorkspaceOverviewDetailsTitle")),
-        detail_rows,
-        narrow_row,
-    );
+        let details_card = notif_group_card(
+            Some(store.t("settingsWorkspaceOverviewDetailsTitle")),
+            detail_rows,
+            narrow_row,
+        );
 
-    let integrations_card = if can_ren {
-        workspace_integrations_gallery_card(store, vp, touch)
-    } else {
-        view()
-    };
-    let sso_scim_card = if can_ren {
-        workspace_sso_scim_card(store, vp, touch)
-    } else {
-        view()
-    };
+        ui_col(if narrow_row { 18.0 } else { 20.0 })
+            .w_full()
+            .child(hero_block)
+            .child(details_card)
+    });
+
+    let admin_cards = dynamic(move || {
+        let has_ws = store.active_workspace().is_some();
+        let raw_role = my_ws_role_opt(store);
+        let is_owner = has_ws && raw_role.as_deref() == Some("owner");
+        let can_admin = has_ws && matches!(raw_role.as_deref(), Some("owner") | Some("admin"));
+        if !can_admin {
+            return view();
+        }
+        ui_col(if narrow_row { 18.0 } else { 20.0 })
+            .w_full()
+            .child(workspace_integrations_gallery_card(
+                store, vp, touch, narrow_row,
+            ))
+            .child(
+                crate::workspace_enterprise::workspace_enterprise_summary_card(
+                    store, vp, narrow_row, is_owner,
+                ),
+            )
+    });
 
     ui_col(if narrow_row { 18.0 } else { 20.0 })
         .w_full()
-        .child(hero_block)
-        .child(details_card)
-        .child(integrations_card)
-        .child(sso_scim_card)
+        .child(hero_and_details)
+        .child(admin_cards)
 }
 
 fn workspace_integrations_gallery_card(
     store: ClientStore,
     vp: ViewportProfile,
     touch: bool,
+    narrow_row: bool,
 ) -> View {
-    let specs: &[(&str, &str, &str)] = &[
-        ("github", "GitHub", "X-Hub-Signature-256"),
-        ("gitlab", "GitLab", "X-Gitlab-Token"),
-        ("linear", "Linear", "Linear-Signature"),
-        ("sentry", "Sentry", "Sentry-Hook-Signature"),
+    let use_list = vp.width < 680.0;
+    let specs: &[(&str, &str, I, &'static str, &str)] = &[
+        (
+            "github",
+            "GitHub",
+            I::BrandGithub,
+            "settingsIntegrationsDescGithub",
+            "X-Hub-Signature-256",
+        ),
+        (
+            "gitlab",
+            "GitLab",
+            I::BrandGitlab,
+            "settingsIntegrationsDescGitlab",
+            "X-Gitlab-Token",
+        ),
+        (
+            "linear",
+            "Linear",
+            I::BrandLinear,
+            "settingsIntegrationsDescLinear",
+            "Linear-Signature",
+        ),
+        (
+            "sentry",
+            "Sentry",
+            I::BrandSentry,
+            "settingsIntegrationsDescSentry",
+            "Sentry-Hook-Signature",
+        ),
     ];
-    let mut grid = ui_row(12.0).w_full().flex_wrap();
-    for &(prov, label, sig_hdr) in specs {
+    let entitlement_notice = dynamic(move || {
+        let not_entitled = store
+            .integration_templates
+            .with(|ts| !ts.is_empty() && ts.iter().all(|t| !t.entitled));
+        if not_entitled && !store.is_mobile_store_billing_hidden() {
+            oarchat_dialog_banner(
+                "workspace-integrations-plan-hint",
+                store.t("settingsIntegrationsPlanHint"),
+                BTone::Info,
+            )
+        } else {
+            view()
+        }
+    });
+
+    let open_integration = move |prov: String| {
+        let def_ch = store
+            .ordered_regular_channels()
+            .into_iter()
+            .next()
+            .map(|c| c.id);
+        batch(|| {
+            store.integration_target_channel_id.set(def_ch);
+            store.integration_secret_input.set(String::new());
+            store.integration_created_url.set(None);
+            store
+                .overlay
+                .set(Some(Ov::ConnectIntegration { provider: prov }));
+        });
+    };
+
+    if use_list {
+        // Mobile / Compact: Clean touch-native full-width inset rows (>= 56pt, ChevronRight)
+        let rows: Vec<View> = specs
+            .iter()
+            .map(|&(prov, label, ic, desc_key, _)| {
+                let p_open = prov.to_string();
+                let row = notif_settings_row_with_leading(
+                    &format!("integration-connect-{prov}"),
+                    Some(oarchat_icon_badge(ic, 32.0)),
+                    label.to_string(),
+                    Some(store.tr(desc_key)),
+                    tide_icon(I::ChevronRight, 15.0, P::ink3()),
+                    narrow_row,
+                    Some(Box::new(move || {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        open_integration(p_open.clone());
+                    })),
+                );
+                view()
+                    .test_id(&format!("integration-card-{prov}"))
+                    .w_full()
+                    .child(row)
+            })
+            .collect();
+        return ui_col(8.0)
+            .test_id("workspace-integrations-gallery")
+            .w_full()
+            .child(entitlement_notice)
+            .child(notif_group_card(
+                Some(store.t("settingsIntegrationsSectionTitle")),
+                rows,
+                narrow_row,
+            ));
+    }
+
+    // Desktop: Guaranteed symmetrical 2x2 ceramic tile matrix with monoline brand icons
+    let make_tile = |(prov, label, ic, desc_key, sig_hdr): (
+        &'static str,
+        &'static str,
+        I,
+        &'static str,
+        &'static str,
+    )| {
         let p_open = prov.to_string();
-        let sig_hint = store.tr_args("settingsIntegrationsSignatureHint", &[("header", sig_hdr)]);
+        let desc_line = format!(
+            "{} · {}",
+            store.tr(desc_key),
+            store.tr_args("settingsIntegrationsSignatureHint", &[("header", sig_hdr)])
+        );
         let connect_btn = oarchat_action_button(
             &format!("integration-connect-{prov}"),
             Some(I::Link),
@@ -6233,675 +6383,94 @@ fn workspace_integrations_gallery_card(
             true,
             false,
             false,
-            move || {
-                let def_ch = store
-                    .channels
-                    .with_untracked(|chs| chs.iter().find(|c| c.kind != "dm").map(|c| c.id));
-                store.integration_target_channel_id.set(def_ch);
-                store.integration_secret_input.set(String::new());
-                store.integration_created_url.set(None);
-                store.overlay.set(Some(Ov::ConnectIntegration {
-                    provider: p_open.clone(),
-                }));
-            },
+            move || open_integration(p_open.clone()),
         );
-        let tile = ui_col(10.0)
+        let icon_tile = center_v(
+            view()
+                .flex_shrink_0()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(R::SM))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line()),
+        )
+        .child(tide_icon(ic, 15.0, P::ink()));
+        ui_col(9.0)
             .test_id(&format!("integration-card-{prov}"))
             .flex_1()
-            .min_w(px(210.0))
+            .min_w(px(0.0))
             .p(px(14.0))
             .rounded(px(R::MD))
             .bg(P::subtle())
             .border_1()
             .border_color(P::line())
+            .overflow_hidden()
             .child(
                 ui_row(8.0)
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(tsb(label, 14.5, P::ink()).line_height(px(20.0)))
-                    .child(connect_btn),
-            )
-            .child(tc(sig_hint, 12.0, P::ink3()).line_height(px(17.0)));
-        grid = grid.child(tile);
-    }
-
-    card_box()
-        .test_id("workspace-integrations-gallery")
-        .p(px(16.0))
-        .gap(px(12.0))
-        .child(
-            ui_col(4.0)
-                .w_full()
-                .child(
-                    tsb(store.t("settingsIntegrationsSectionTitle"), 15.0, P::ink())
-                        .line_height(px(21.0)),
-                )
-                .child(
-                    tc(store.t("settingsIntegrationsSectionSub"), 12.5, P::ink3())
-                        .line_height(px(18.0)),
-                ),
-        )
-        .child(grid)
-}
-
-fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool) -> View {
-    let proto = store.sso_protocol.get();
-    let is_saml = proto == "saml";
-    let seg_h = if touch { 44.0 } else { 34.0 };
-    let make_tab = |id: &str, key: &'static str, active: bool, target: &'static str| {
-        ui_pressable(id, move || store.sso_protocol.set(target.into()))
-            .flex_1()
-            .h(px(seg_h))
-            .px(px(12.0))
-            .rounded(px(R::SM))
-            .bg(if active { P::surface() } else { P::subtle() })
-            .border_1()
-            .border_color(if active {
-                P::selection_border()
-            } else {
-                P::line()
-            })
-            .items_center()
-            .justify_center()
-            .child(
-                tsb(
-                    store.t(key),
-                    13.0,
-                    if active { P::accent() } else { P::ink2() },
-                )
-                .line_height(px(18.0)),
-            )
-    };
-    let proto_tabs = ui_row(8.0)
-        .w_full()
-        .child(make_tab(
-            "sso-proto-oidc",
-            "settingsSsoProtocolOidc",
-            !is_saml,
-            "oidc",
-        ))
-        .child(make_tab(
-            "sso-proto-saml",
-            "settingsSsoProtocolSaml",
-            is_saml,
-            "saml",
-        ));
-
-    let enabled_row = ui_pressable("sso-toggle-enabled", move || {
-        store.sso_enabled.set(!store.sso_enabled.get_untracked());
-    })
-    .w_full()
-    .min_h(px(if touch { 44.0 } else { 36.0 }))
-    .flex_row()
-    .items_center()
-    .justify_between()
-    .child(tm(store.t("settingsSsoEnabledLabel"), 13.5, P::ink()).line_height(px(20.0)))
-    .child(oarchat_switch_visual(
-        "sso-enabled-switch",
-        store.sso_enabled,
-    ));
-
-    let enforce_row = ui_pressable("sso-toggle-enforce", move || {
-        store.sso_enforce.set(!store.sso_enforce.get_untracked());
-    })
-    .w_full()
-    .min_h(px(if touch { 44.0 } else { 36.0 }))
-    .flex_row()
-    .items_center()
-    .justify_between()
-    .child(tm(store.t("settingsSsoEnforceLabel"), 13.0, P::ink2()).line_height(px(19.0)))
-    .child(oarchat_switch_visual(
-        "sso-enforce-switch",
-        store.sso_enforce,
-    ));
-
-    let domains_field = ui_col(4.0)
-        .w_full()
-        .child(tm(store.t("settingsSsoDomainsLabel"), 12.5, P::ink2()).line_height(px(18.0)))
-        .child(oarchat_ui::oarchat_input(
-            "sso-domains-input",
-            store.sso_domains_input,
-            store.t("settingsSsoDomainsPlaceholder"),
-            vp,
-            false,
-        ));
-
-    let dns_verify_box = if let Some(cfg) = store.sso_config.get()
-        && !cfg.domain_verification_token.trim().is_empty()
-    {
-        let txt_val = cfg.domain_verification_token.clone();
-        let txt_cp = txt_val.clone();
-        let mut verified_row = ui_row(6.0).w_full().flex_wrap();
-        for vd in &cfg.verified_email_domains {
-            verified_row = verified_row.child(
-                view()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(R::FULL))
-                    .bg(P::green_soft())
                     .child(
-                        tm(
-                            format!("{} · {}", vd, store.t("settingsSsoDomainVerifiedBadge")),
-                            11.5,
-                            P::green(),
-                        )
-                        .line_height(px(16.0)),
-                    ),
-            );
-        }
-        let verify_btn = oarchat_action_button(
-            "sso-verify-domains-btn",
-            Some(I::Shield),
-            store.t("settingsSsoVerifyDomainsBtn"),
-            BVar::Secondary,
-            ViewportProfile {
-                is_touch: touch,
-                ..vp
-            },
-            !store.sso_busy.get(),
-            false,
-            false,
-            move || live_api_ext::verify_workspace_sso_domains(store),
-        );
-        let mut box_v = ui_col(8.0)
-            .test_id("sso-dns-verify-box")
-            .w_full()
-            .p(px(10.0))
-            .rounded(px(R::SM))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
-            .child(
-                tc(store.t("settingsSsoDomainVerifyHint"), 12.0, P::ink2()).line_height(px(17.0)),
-            )
-            .child(
-                ui_row(8.0)
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .child(tmono(txt_val, 12.0, P::ink()).line_height(px(17.0)))
-                    .child(
-                        ui_row(6.0)
+                        ui_row(9.0)
+                            .flex_1()
+                            .min_w(px(0.0))
                             .items_center()
+                            .child(icon_tile)
                             .child(
-                                surf_btn(
-                                    "sso-copy-dns-txt",
-                                    if touch { 44.0 } else { 30.0 },
-                                    10.0,
-                                    R::SM,
-                                    move || {
-                                        copy_clip(
-                                            store,
-                                            txt_cp.clone(),
-                                            "settingsSsoTxtCopiedToast",
-                                        );
-                                    },
-                                )
-                                .child(tm(
-                                    store.t("settingsSsoCopyTxtBtn"),
-                                    12.0,
-                                    P::ink(),
-                                )),
-                            )
-                            .child(verify_btn),
-                    ),
-            );
-        if !cfg.verified_email_domains.is_empty() {
-            box_v = box_v.child(verified_row);
-        }
-        box_v
-    } else {
-        view()
-    };
-
-    let proto_fields = if is_saml {
-        let ws_slug = store
-            .active_workspace()
-            .map(|w| w.slug)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "workspace".into());
-        let base = store.api_base_url.get().trim_end_matches('/').to_string();
-        let meta_url = format!("{base}/v1/auth/sso/{ws_slug}/saml/metadata.xml");
-        let acs_url = format!("{base}/v1/auth/sso/{ws_slug}/saml/acs");
-        let meta_cp = meta_url.clone();
-        let acs_cp = acs_url.clone();
-        ui_col(10.0)
-            .w_full()
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(
-                        store.t("settingsSsoSamlMetadataUrlLabel"),
-                        12.0,
-                        P::ink3(),
-                    ))
-                    .child(
-                        ui_row(8.0)
-                            .w_full()
-                            .p(px(10.0))
-                            .rounded(px(R::SM))
-                            .bg(P::subtle())
-                            .border_1()
-                            .border_color(P::line())
-                            .items_center()
-                            .justify_between()
-                            .overflow_hidden()
-                            .child(
-                                tmono(meta_url, 12.0, P::ink2())
+                                tsb(label, 14.0, P::ink())
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .line_height(px(20.0))
                                     .truncate(),
-                            )
-                            .child(
-                                surf_btn(
-                                    "sso-copy-metadata",
-                                    if touch { 44.0 } else { 30.0 },
-                                    10.0,
-                                    R::SM,
-                                    move || {
-                                        copy_clip(
-                                            store,
-                                            meta_cp.clone(),
-                                            "settingsIntegrationsCopiedToast",
-                                        );
-                                    },
-                                )
-                                .child(tm(
-                                    store.t("settingsIntegrationsCopyUrlBtn"),
-                                    12.0,
-                                    P::ink(),
-                                )),
                             ),
-                    ),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoSamlAcsUrlLabel"), 12.0, P::ink3()))
-                    .child(
-                        ui_row(8.0)
-                            .w_full()
-                            .p(px(10.0))
-                            .rounded(px(R::SM))
-                            .bg(P::subtle())
-                            .border_1()
-                            .border_color(P::line())
-                            .items_center()
-                            .justify_between()
-                            .overflow_hidden()
-                            .child(
-                                tmono(acs_url, 12.0, P::ink2())
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate(),
-                            )
-                            .child(
-                                surf_btn(
-                                    "sso-copy-acs",
-                                    if touch { 44.0 } else { 30.0 },
-                                    10.0,
-                                    R::SM,
-                                    move || {
-                                        copy_clip(
-                                            store,
-                                            acs_cp.clone(),
-                                            "settingsIntegrationsCopiedToast",
-                                        );
-                                    },
-                                )
-                                .child(tm(
-                                    store.t("settingsIntegrationsCopyUrlBtn"),
-                                    12.0,
-                                    P::ink(),
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(
-                        store.t("settingsSsoSamlIdpEntityLabel"),
-                        12.5,
-                        P::ink2(),
-                    ))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-saml-idp-entity",
-                        store.sso_saml_idp_entity,
-                        "https://idp.example.com/metadata",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoSamlSsoUrlLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-saml-sso-url",
-                        store.sso_saml_sso_url,
-                        "https://idp.example.com/sso/saml",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoSamlCertLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-saml-cert-pem",
-                        store.sso_saml_cert,
-                        "-----BEGIN CERTIFICATE----- ...",
-                        vp,
-                        false,
-                    )),
-            )
-    } else {
-        ui_col(10.0)
-            .w_full()
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcIssuerLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-issuer",
-                        store.sso_oidc_issuer,
-                        "https://accounts.example.com",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcClientIdLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-client-id",
-                        store.sso_oidc_client_id,
-                        "oarchat-enterprise-client",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcSecretLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-client-secret",
-                        store.sso_oidc_client_secret,
-                        store.t("settingsSsoOidcSecretPlaceholder"),
-                        vp,
-                        true,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcAuthUrlLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-auth-url",
-                        store.sso_oidc_auth_url,
-                        "https://accounts.example.com/oauth2/authorize",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcTokenUrlLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-token-url",
-                        store.sso_oidc_token_url,
-                        "https://accounts.example.com/oauth2/token",
-                        vp,
-                        false,
-                    )),
-            )
-            .child(
-                ui_col(4.0)
-                    .w_full()
-                    .child(tm(store.t("settingsSsoOidcJwksUriLabel"), 12.5, P::ink2()))
-                    .child(oarchat_ui::oarchat_input(
-                        "sso-oidc-jwks-uri",
-                        store.sso_oidc_jwks_uri,
-                        "https://accounts.example.com/.well-known/jwks.json",
-                        vp,
-                        false,
-                    )),
-            )
-    };
-
-    let wl_hide_row = ui_pressable("sso-wl-hide-brand-toggle", move || {
-        store
-            .sso_wl_hide_brand
-            .set(!store.sso_wl_hide_brand.get_untracked());
-    })
-    .w_full()
-    .min_h(px(if touch { 44.0 } else { 36.0 }))
-    .flex_row()
-    .items_center()
-    .justify_between()
-    .child(
-        tm(
-            store.t("settingsSsoWhiteLabelHideBrandLabel"),
-            13.0,
-            P::ink2(),
-        )
-        .line_height(px(19.0)),
-    )
-    .child(oarchat_switch_visual(
-        "sso-wl-hide-brand-switch",
-        store.sso_wl_hide_brand,
-    ));
-
-    let white_label_box = ui_col(8.0)
-        .test_id("sso-white-label-section")
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(R::MD))
-        .bg(P::subtle())
-        .border_1()
-        .border_color(P::line())
-        .child(tsb(store.t("settingsSsoWhiteLabelTitle"), 13.0, P::ink()).line_height(px(18.0)))
-        .child(oarchat_ui::oarchat_input(
-            "sso-wl-title-input",
-            store.sso_wl_title,
-            store.t("settingsSsoWhiteLabelNameLabel"),
-            vp,
-            false,
-        ))
-        .child(oarchat_ui::oarchat_input(
-            "sso-wl-sub-input",
-            store.sso_wl_subtitle,
-            store.t("settingsSsoWhiteLabelSubLabel"),
-            vp,
-            false,
-        ))
-        .child(wl_hide_row);
-
-    let overlay_open = store.overlay.get().is_some();
-    let save_sso_btn = oarchat_button(
-        "sso-save-btn",
-        store.t("settingsSsoSaveBtn"),
-        if overlay_open {
-            BVar::Secondary
-        } else {
-            BVar::Primary
-        },
-        ViewportProfile {
-            is_touch: touch,
-            ..vp
-        },
-        move || live_api_ext::save_workspace_sso(store),
-    );
-
-    // SCIM 2.0 Provisioning sub-section
-    let scim_base = format!("{}/scim/v2", store.api_base_url.get().trim_end_matches('/'));
-    let scim_tokens = store.scim_tokens.get();
-    let scim_create_btn = oarchat_action_button(
-        "scim-create-token-btn",
-        Some(I::KeyRound),
-        store.t("settingsScimCreateTokenBtn"),
-        BVar::Secondary,
-        ViewportProfile {
-            is_touch: touch,
-            ..vp
-        },
-        true,
-        false,
-        false,
-        move || {
-            let nm = store.scim_token_name_input.get_untracked();
-            live_api_ext::create_scim_token(store, nm);
-        },
-    );
-    let mut scim_box = ui_col(10.0)
-        .test_id("workspace-scim-section")
-        .w_full()
-        .pt(px(12.0))
-        .child(ui_divider())
-        .child(
-            ui_col(3.0)
-                .w_full()
-                .child(
-                    tsb(store.t("settingsScimSectionTitle"), 14.0, P::ink()).line_height(px(20.0)),
-                )
-                .child(
-                    tc(store.t("settingsScimSectionSub"), 12.5, P::ink3()).line_height(px(18.0)),
-                ),
-        )
-        .child(
-            ui_col(4.0)
-                .w_full()
-                .child(tm(store.t("settingsScimEndpointLabel"), 12.0, P::ink3()))
-                .child(
-                    view()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(R::SM))
-                        .bg(P::subtle())
-                        .border_1()
-                        .border_color(P::line())
-                        .child(tmono(scim_base, 12.0, P::ink2()).truncate()),
-                ),
-        )
-        .child(
-            ui_row(8.0)
-                .w_full()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(180.0))
-                        .child(oarchat_ui::oarchat_input(
-                            "scim-token-name-input",
-                            store.scim_token_name_input,
-                            store.t("settingsScimTokenNamePlaceholder"),
-                            vp,
-                            false,
-                        )),
-                )
-                .child(scim_create_btn),
-        );
-    if let Some(created_tok) = store.scim_last_created_token.get() {
-        let tok_cp = created_tok.clone();
-        scim_box = scim_box.child(
-            ui_col(8.0)
-                .test_id("scim-created-token-banner")
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(R::SM))
-                .bg(P::subtle())
-                .border_1()
-                .border_color(P::selection_border())
-                .child(tmono(created_tok, 12.0, P::accent()).line_height(px(17.0)))
-                .child(
-                    ui_row(8.0).w_full().justify_end().child(
-                        surf_btn(
-                            "scim-copy-created-token",
-                            if touch { 44.0 } else { 30.0 },
-                            10.0,
-                            R::SM,
-                            move || {
-                                copy_clip(store, tok_cp.clone(), "settingsScimTokenCopiedToast");
-                            },
-                        )
-                        .child(tm(
-                            store.t("copyShortLabel"),
-                            12.0,
-                            P::ink(),
-                        )),
-                    ),
-                ),
-        );
-    }
-    for tok in scim_tokens {
-        let tid = tok.id;
-        let tok_name = tok.name.clone();
-        scim_box = scim_box.child(
-            ui_row(8.0)
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(R::SM))
-                .bg(P::subtle())
-                .border_1()
-                .border_color(P::line())
-                .items_center()
-                .justify_between()
-                .child(
-                    ui_col(2.0)
-                        .child(tm(tok.name, 13.0, P::ink()).line_height(px(18.0)))
-                        .child(tmono(format!("{}...", tok.token_prefix), 11.5, P::ink3())),
-                )
-                .child(
-                    surf_btn(
-                        &format!("scim-revoke-{tid}"),
-                        if touch { 44.0 } else { 30.0 },
-                        10.0,
-                        R::SM,
-                        move || {
-                            store.overlay.set(Some(Ov::ConfirmRevokeScimToken {
-                                token_id: tid,
-                                name: tok_name.clone(),
-                            }));
-                        },
                     )
-                    .child(tm(
-                        store.t("settingsGuestRevokeBtn"),
-                        12.0,
-                        P::red(),
-                    )),
-                ),
-        );
+                    .child(view().flex_shrink_0().child(connect_btn)),
+            )
+            .child(
+                tc(desc_line, 12.0, P::ink3())
+                    .w_full()
+                    .min_w(px(0.0))
+                    .line_height(px(17.0)),
+            )
+    };
+    let mut matrix = ui_col(10.0).w_full();
+    for pair in specs.chunks(2) {
+        let mut row = ui_row(10.0).w_full().items_stretch();
+        for &spec in pair {
+            row = row.child(make_tile(spec));
+        }
+        matrix = matrix.child(row);
     }
 
-    card_box()
-        .test_id("workspace-sso-scim-section")
-        .p(px(16.0))
-        .gap(px(12.0))
+    let kicker = ui_row(8.0)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(tsb(
+            store.t("settingsIntegrationsSectionTitle"),
+            T::CAPTION,
+            P::ink3(),
+        ))
         .child(
-            ui_col(4.0)
-                .w_full()
-                .child(
-                    tsb(store.t("settingsSsoSectionTitle"), 15.0, P::ink()).line_height(px(21.0)),
-                )
-                .child(tc(store.t("settingsSsoSectionSub"), 12.5, P::ink3()).line_height(px(18.0))),
+            tc(store.t("settingsIntegrationsSectionSub"), 11.5, P::ink3())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_right()
+                .truncate(),
+        );
+
+    ui_col(8.0)
+        .test_id("workspace-integrations-gallery")
+        .w_full()
+        .child(kicker)
+        .child(
+            card_box()
+                .p(px(16.0))
+                .gap(px(12.0))
+                .child(entitlement_notice)
+                .child(matrix),
         )
-        .child(proto_tabs)
-        .child(enabled_row)
-        .child(enforce_row)
-        .child(domains_field)
-        .child(dns_verify_box)
-        .child(proto_fields)
-        .child(white_label_box)
-        .child(ui_row(8.0).w_full().justify_end().child(save_sso_btn))
-        .child(scim_box)
 }
 
 pub(crate) fn overlay_rename_workspace(store: ClientStore, vp: ViewportProfile) -> View {

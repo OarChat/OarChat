@@ -150,11 +150,25 @@ pub fn record_apns_registration(
     *latest_apns_registration_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(reg.clone());
+    let wakers = {
+        let mut q = apns_token_queue().lock().unwrap_or_else(|e| e.into_inner());
+        q.push_take_wakers(reg.clone())
+    };
+    for w in wakers {
+        w.wake();
+    }
+    Some(reg)
+}
+
+/// Clears cached in-memory APNs registration & queued token events (used for clean test isolation).
+pub fn clear_cached_apns_registration() {
+    *latest_apns_registration_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     apns_token_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(reg.clone());
-    Some(reg)
+        .clear_items();
 }
 
 /// Returns the most recently acquired iOS APNs registration, if any.

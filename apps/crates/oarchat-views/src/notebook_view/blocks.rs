@@ -463,7 +463,11 @@ pub(super) fn render_document_canvas(
                         P::transparent()
                     })
                     .border_1()
-                    .border_color(if is_filed { P::line_strong() } else { P::line() })
+                    .border_color(if is_filed {
+                        P::line_strong()
+                    } else {
+                        P::line()
+                    })
                     .overflow_hidden()
                     .items_center()
                     .child(tide_icon(I::Folder, 12.0, fcol))
@@ -1675,9 +1679,51 @@ pub(super) fn render_note_block_inner(
                 }
                 attach_block_row_context(row, store, note_id, &bid, is_mobile)
             } else {
+                let h_ref = element_ref();
+                let bid_req = id.clone();
+                let want_reveal = nb.take_pending_focus_block(id);
+                let mount_seq = nb
+                    .focus_block_req
+                    .with_untracked(|req| req.as_ref().map_or(0, |(_, s)| *s));
+                let last_seen = std::rc::Rc::new(std::cell::Cell::new(mount_seq));
+                let r_watch = h_ref;
+                let last_seen_c = std::rc::Rc::clone(&last_seen);
+                effect(move || {
+                    let hit = nb.focus_block_req.with(|req| {
+                        req.as_ref().is_some_and(|(req_id, seq)| {
+                            if *seq != last_seen_c.get() && req_id == &bid_req {
+                                last_seen_c.set(*seq);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    if hit {
+                        let mut opts = nsh_core::RevealOptions::default();
+                        opts.vertical = nsh_core::ScrollAlignment::Start;
+                        opts.horizontal = nsh_core::ScrollAlignment::Nearest;
+                        opts.animated = !store.viewport.get_untracked().reduce_motion;
+                        r_watch.reveal(opts);
+                    }
+                });
+                if want_reveal {
+                    let r_post = h_ref;
+                    nsh_core::element::after_answer(move || {
+                        let mut opts = nsh_core::RevealOptions::default();
+                        opts.vertical = nsh_core::ScrollAlignment::Start;
+                        opts.horizontal = nsh_core::ScrollAlignment::Nearest;
+                        opts.animated = !store.viewport.get_untracked().reduce_motion;
+                        r_post.reveal(opts);
+                    });
+                }
                 attach_block_row_context(
-                    view().w_full().pt(px(10.0)).child(
-                        crate::message_stream::render_notebook_markdown_view(
+                    view()
+                        .test_id(&format!("nb-h-ro-{id}"))
+                        .element_ref(&h_ref)
+                        .w_full()
+                        .pt(px(10.0))
+                        .child(crate::message_stream::render_notebook_markdown_view(
                             store,
                             note_id,
                             id,
@@ -1687,8 +1733,7 @@ pub(super) fn render_note_block_inner(
                             false,
                             true,
                             hover_gate,
-                        ),
-                    ),
+                        )),
                     store,
                     note_id,
                     id,
@@ -2661,7 +2706,6 @@ pub(super) fn render_note_block_inner(
         } => {
             let jump_ch = *channel_id;
             let jump_msg = *message_id;
-            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
             let quote_body = if editable {
                 let bid = id.clone();
                 let bid_bs = id.clone();
@@ -2810,6 +2854,7 @@ pub(super) fn render_note_block_inner(
                 }
                 return attach_block_row_context(qrow, store, note_id, id, is_mobile);
             }
+            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
             let bid_qc = id.clone();
             let qcard = ui_col(6.0)
                 .flex_1()

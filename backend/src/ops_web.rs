@@ -1736,6 +1736,24 @@ ops_ep! { test_push_fcm(st, auth, POST, Some("cfg"); body: Option<Json<TestPushA
     let snap = st.runtime.load();
     let req = body.map(|Json(v)| v).unwrap_or_default();
     check_apns_probe_trust_permission(&auth.operator.role, req.config_public.as_ref(), req.secrets.as_ref())?;
+    // Security: align with `test_push_apns` — gate raw `device_token` targeting behind
+    // `cfg_trust` and user `email` lookup/push behind `user_read` or `user` BEFORE any
+    // OAuth probe, DB lookup, or FCM send.
+    let perms = role_permissions(&auth.operator.role);
+    let raw_token = req.device_token.trim().to_string();
+    if !raw_token.is_empty() && !perms.contains(&"cfg_trust") {
+        return Err(ApiError::forbidden(
+            "cfg_trust_required",
+            "向指定设备 Token 发送 FCM 测试推送仅限 owner 超级管理员执行",
+        ));
+    }
+    let email_raw = req.email.trim();
+    if !email_raw.is_empty() && !perms.contains(&"user_read") && !perms.contains(&"user") {
+        return Err(ApiError::forbidden(
+            "user_permission_required",
+            "按用户邮箱查询设备并发送 FCM 测试推送需要用户管理权限（user_read / user）",
+        ));
+    }
     let candidate_cfg = match req.config_public {
         Some(pub_val) => serde_json::from_value::<crate::dynamic_config::PushDomainConfig>(pub_val).map_err(|e| bad_req("invalid_push_config", e.to_string()))?,
         None => snap.push.clone(),
@@ -1779,7 +1797,6 @@ ops_ep! { test_push_fcm(st, auth, POST, Some("cfg"); body: Option<Json<TestPushA
         json!({ "aps": { "alert": { "title": title, "body": text } } })
     };
 
-    let raw_token = req.device_token.trim().to_string();
     if !raw_token.is_empty() {
         let probe_id = Uuid::new_v4();
         let res = client.send_alert(&raw_token, &fcm_test_payload(false), probe_id, probe_id, probe_id).await;
@@ -1793,7 +1810,6 @@ ops_ep! { test_push_fcm(st, auth, POST, Some("cfg"); body: Option<Json<TestPushA
         };
     }
 
-    let email_raw = req.email.trim();
     if !email_raw.is_empty() {
         let target_email = normalize_email(email_raw).ok_or_else(|| bad_req("invalid_email", "请输入有效的用户邮箱"))?;
         let user_id: Uuid = sql_s!("SELECT id FROM users WHERE lower(email) = $1", &target_email).fetch_optional(&st.db).await?
@@ -3266,7 +3282,14 @@ ops_ep! { run_storage_gc(st, auth, POST, Some("security")) -> Json<Value> {
             }
         }));
 
-        let del_res = match files::is_object_key_referenced_in_files(&st.db, &item.object_key, &item.location).await {
+        let del_res = match files::is_object_key_referenced_excluding_reclaimed_file(
+            &st.db,
+            &item.object_key,
+            &item.location,
+            item.file_id,
+        )
+        .await
+        {
             Ok(true) => Ok(()),
             Ok(false) => match st.resolve_storage_for_location(&item.location).await {
                 Ok(storage) => match storage.delete(&item.object_key).await {

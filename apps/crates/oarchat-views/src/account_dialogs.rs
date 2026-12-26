@@ -1472,12 +1472,16 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         let Some(img) = picked.into_iter().next() else {
             return;
         };
+        let err_sig = if s.avatar_crop_preview_uri.with_untracked(Option::is_some) {
+            s.avatar_crop_error
+        } else {
+            s.avatar_picker_error
+        };
         if img.status == nsh_core::picker::PickedStatus::TooLarge {
             let lim = crate::billing_view::format_upload_limit_label(
                 crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
             );
-            s.avatar_picker_error
-                .set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
+            err_sig.set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
             return;
         }
         if img.status != nsh_core::picker::PickedStatus::Read {
@@ -1488,8 +1492,7 @@ fn pick_custom_avatar_photo(s: ClientStore) {
             let lim = crate::billing_view::format_upload_limit_label(
                 crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
             );
-            s.avatar_picker_error
-                .set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
+            err_sig.set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]

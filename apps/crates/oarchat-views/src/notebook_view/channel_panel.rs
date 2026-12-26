@@ -914,27 +914,23 @@ pub(super) fn render_notebook_card_view(
             .child(tide_icon(I::ChevronRight, 12.0, P::ink3()))
     };
 
-    let mut content_col = ui_col(3.0)
-        .flex_1()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .child(
-            ui_row(6.0)
-                .w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .items_center()
-                .child(
-                    tb(
-                        title_text,
-                        if touch { 15.0 } else { T::SUBHEAD },
-                        if disabled { P::ink3() } else { P::ink() },
-                    )
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .line_height(px(if touch { 21.0 } else { 20.0 }))
-                    .truncate(),
+    let mut content_col = ui_col(3.0).flex_1().min_w(px(0.0)).overflow_hidden().child(
+        ui_row(6.0)
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .items_center()
+            .child(
+                tb(
+                    title_text,
+                    if touch { 15.0 } else { T::SUBHEAD },
+                    if disabled { P::ink3() } else { P::ink() },
                 )
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .line_height(px(if touch { 21.0 } else { 20.0 }))
+                .truncate(),
+            )
             .child(when(
                 move || unlocked && !disabled && !is_single_locked,
                 move || {

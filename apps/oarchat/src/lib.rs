@@ -241,7 +241,7 @@ fn toast_top_insets(store: ClientStore) -> (f32, f32, f32, f32) {
         return (
             c.safe_left.clamp(0.0, mh),
             c.safe_right.clamp(0.0, mh),
-            c.safe_top.max(0.0) + 12.0,
+            c.titlebar_height.max(c.safe_top).max(0.0) + 12.0,
             c.safe_bottom.max(keyboard_height().0).max(0.0),
         );
     }
@@ -1043,6 +1043,10 @@ fn wire_live_runtime(
         });
         let apns_init_attempted: Stored<bool> = stored(false);
         let prev_perm_denied: Stored<bool> = stored(false);
+        let pending_reregister: Stored<bool> = stored(false);
+        let prev_ws_online: Stored<bool> = stored(false);
+        let prev_enabled: Stored<Option<bool>> = stored(None);
+        let disabled_unregistered: Stored<bool> = stored(false);
         effect(move || {
             let authed = store.auth_stage.get() == AuthStage::Authenticated;
             let enabled = store.desktop_notifications_enabled.get();
@@ -1050,37 +1054,64 @@ fn wire_live_runtime(
             let verified = store.session_identity_verified.get();
             let has_access = store.access_token.get().is_some();
             let _has_refresh = store.refresh_token.get().is_some();
-            let _ws_online = store.ws_connected.get();
+            let ws_online = store.ws_connected.get();
             let _locale = store.locale.get();
             let _user = store.current_user_id.get();
             let perm_denied = store.notification_permission_denied.get();
-            let perm_recovered = prev_perm_denied.with(|prev| {
+            let perm_edge = prev_perm_denied.with(|prev| {
                 let recovered = *prev && !perm_denied;
                 *prev = perm_denied;
                 recovered
             });
             if !authed || !live {
                 apns_init_attempted.replace(false);
+                pending_reregister.replace(false);
+                prev_ws_online.replace(false);
+                prev_enabled.replace(None);
+                disabled_unregistered.replace(false);
                 oarchat_views::live_api_ext::clear_synced_apns_registration_cache();
                 return;
             }
-            if !enabled {
-                oarchat_views::live_api_ext::unregister_ios_apns_device(store);
-                return;
+            if perm_edge {
+                pending_reregister.replace(true);
             }
             if !has_access || !verified {
                 return;
             }
-            let should_register = perm_recovered
-                || !apns_init_attempted.with(|flag| {
-                    let prev = *flag;
-                    *flag = true;
-                    prev
-                });
-            if should_register {
+            let (enabled_just_on, enabled_just_off) = prev_enabled.with(|prev| {
+                let on = *prev == Some(false) && enabled;
+                let off = *prev == Some(true) && !enabled;
+                *prev = Some(enabled);
+                (on, off)
+            });
+            let ws_reconnected = prev_ws_online.with(|prev| {
+                let rec = !*prev && ws_online;
+                *prev = ws_online;
+                rec
+            });
+            if !enabled {
+                let need_unreg = enabled_just_off
+                    || disabled_unregistered.with(|done| {
+                        let prev = *done;
+                        *done = true;
+                        !prev
+                    });
+                if need_unreg {
+                    oarchat_views::live_api_ext::unregister_ios_apns_device(store);
+                }
+                return;
+            }
+            disabled_unregistered.replace(false);
+            let cur_reg = oarchat_nshm::current_ios_apns_registration();
+            let perm_recovered = pending_reregister.with(|p| *p);
+            let first_init = !apns_init_attempted.with(|flag| *flag);
+            let retry_missing = cur_reg.is_none() && (ws_reconnected || enabled_just_on);
+            if perm_recovered || first_init || retry_missing {
+                pending_reregister.replace(false);
+                apns_init_attempted.replace(true);
                 let _ = oarchat_nshm::start_ios_apns_registration();
             }
-            if let Some(reg) = oarchat_nshm::current_ios_apns_registration() {
+            if let Some(reg) = cur_reg {
                 oarchat_views::live_api_ext::sync_ios_apns_device(store, reg);
             }
         });
@@ -1095,6 +1126,12 @@ fn wire_live_runtime(
     {
         let fcm_init_attempted: Stored<bool> = stored(false);
         let prev_perm_denied: Stored<bool> = stored(false);
+        let pending_reregister: Stored<bool> = stored(false);
+        let prev_ws_online: Stored<bool> = stored(false);
+        let prev_enabled: Stored<Option<bool>> = stored(None);
+        let disabled_unregistered: Stored<bool> = stored(false);
+        let fcm_has_cached_token: Stored<bool> = stored(false);
+        let fcm_probe_gen: Stored<u64> = stored(0);
         effect(move || {
             let authed = store.auth_stage.get() == AuthStage::Authenticated;
             let enabled = store.desktop_notifications_enabled.get();
@@ -1102,43 +1139,134 @@ fn wire_live_runtime(
             let verified = store.session_identity_verified.get();
             let has_access = store.access_token.get().is_some();
             let _has_refresh = store.refresh_token.get().is_some();
-            let _ws_online = store.ws_connected.get();
+            let ws_online = store.ws_connected.get();
             let _locale = store.locale.get();
             let _user = store.current_user_id.get();
             let perm_denied = store.notification_permission_denied.get();
-            let perm_recovered = prev_perm_denied.with(|prev| {
+            let perm_edge = prev_perm_denied.with(|prev| {
                 let recovered = *prev && !perm_denied;
                 *prev = perm_denied;
                 recovered
             });
             if !authed || !live {
                 fcm_init_attempted.replace(false);
+                pending_reregister.replace(false);
+                prev_ws_online.replace(false);
+                prev_enabled.replace(None);
+                disabled_unregistered.replace(false);
+                fcm_has_cached_token.replace(false);
+                fcm_probe_gen.with(|g| *g = g.wrapping_add(1));
                 oarchat_views::live_api_ext::clear_synced_fcm_registration_cache();
                 return;
             }
-            if !enabled {
-                oarchat_views::live_api_ext::unregister_android_fcm_device(store);
-                return;
+            if perm_edge {
+                pending_reregister.replace(true);
             }
             if !has_access || !verified {
                 return;
             }
-            let should_register = perm_recovered
-                || !fcm_init_attempted.with(|flag| {
-                    let prev = *flag;
-                    *flag = true;
-                    prev
-                });
-            if should_register {
-                let _ = oarchat_nshm::start_android_fcm_registration();
+            let (enabled_just_on, enabled_just_off) = prev_enabled.with(|prev| {
+                let on = *prev == Some(false) && enabled;
+                let off = *prev == Some(true) && !enabled;
+                *prev = Some(enabled);
+                (on, off)
+            });
+            let ws_reconnected = prev_ws_online.with(|prev| {
+                let rec = !*prev && ws_online;
+                *prev = ws_online;
+                rec
+            });
+            if !enabled {
+                let need_unreg = enabled_just_off
+                    || disabled_unregistered.with(|done| {
+                        let prev = *done;
+                        *done = true;
+                        !prev
+                    });
+                if need_unreg {
+                    oarchat_views::live_api_ext::clear_synced_fcm_registration_cache();
+                    let probe_gen = fcm_probe_gen.with(|g| {
+                        *g = g.wrapping_add(1);
+                        *g
+                    });
+                    if !oarchat_nshm::is_android_fcm_unavailable() {
+                        // Offload JNI SharedPreferences cold-cache lookup off the Engine/UI thread.
+                        spawn(async move {
+                            let reg = nsh_core::prelude::blocking(|| {
+                                if oarchat_nshm::is_android_fcm_unavailable() {
+                                    None
+                                } else {
+                                    oarchat_nshm::current_android_fcm_registration()
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if fcm_probe_gen.try_with(|g| *g != probe_gen) != Some(false) {
+                                return;
+                            }
+                            if store.auth_stage.get_untracked() != AuthStage::Authenticated
+                                || !store.live_mode.get_untracked()
+                                || store.desktop_notifications_enabled.get_untracked()
+                            {
+                                return;
+                            }
+                            if let Some(reg) = reg {
+                                oarchat_views::live_api_ext::unregister_android_fcm_device_with_token(
+                                    store,
+                                    reg.token,
+                                );
+                            }
+                        });
+                    }
+                }
+                return;
             }
-            if let Some(reg) = oarchat_nshm::current_android_fcm_registration() {
-                oarchat_views::live_api_ext::sync_android_fcm_device(store, reg);
+            disabled_unregistered.replace(false);
+            let perm_recovered = pending_reregister.with(|p| *p);
+            let first_init = !fcm_init_attempted.with(|flag| *flag);
+            let retry_missing = !fcm_has_cached_token.with(|has| *has)
+                && !oarchat_nshm::is_android_fcm_unavailable()
+                && (ws_reconnected || enabled_just_on);
+            let should_start = perm_recovered || first_init || retry_missing;
+            if should_start {
+                pending_reregister.replace(false);
+                fcm_init_attempted.replace(true);
             }
+            let probe_gen = fcm_probe_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            // Offload JNI Firebase init & SharedPreferences lookup off the Engine/UI thread.
+            spawn(async move {
+                let reg = nsh_core::prelude::blocking(move || {
+                    if should_start && !oarchat_nshm::is_android_fcm_unavailable() {
+                        let _ = oarchat_nshm::start_android_fcm_registration();
+                    }
+                    oarchat_nshm::current_android_fcm_registration()
+                })
+                .await
+                .ok()
+                .flatten();
+                if fcm_probe_gen.try_with(|g| *g != probe_gen) != Some(false) {
+                    return;
+                }
+                if store.auth_stage.get_untracked() != AuthStage::Authenticated
+                    || !store.live_mode.get_untracked()
+                    || !store.desktop_notifications_enabled.get_untracked()
+                {
+                    return;
+                }
+                if let Some(reg) = reg {
+                    fcm_has_cached_token.replace(true);
+                    oarchat_views::live_api_ext::sync_android_fcm_device(store, reg);
+                }
+            });
         });
         spawn(async move {
             loop {
                 let reg = oarchat_nshm::next_fcm_registration().await;
+                fcm_has_cached_token.replace(true);
                 oarchat_views::live_api_ext::sync_android_fcm_device(store, reg);
             }
         });
@@ -2566,8 +2694,10 @@ mod tests {
             .expect("open members right dock");
         app.press("id:sidebar-invite-btn")
             .expect("open invite dialog");
-        app.wait_for("text:https://oarchat.com/invite/#code=F5D2PUGT")
+        app.wait_for("text:oarchat.com/invite/#code=F5D2PUGT")
             .expect("invite link displayed");
+        app.wait_for("text:F5D2-PUGT")
+            .expect("formatted invite short code displayed");
         app.press("id:invite-copy-link").expect("copy invite link");
         app.wait_for("已复制邀请链接")
             .expect("copy confirmation toast emitted");
@@ -6585,6 +6715,23 @@ mod tests {
             .expect("Settings Detail pushed");
         app.back()
             .expect("native swipe-back from Settings Detail to Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("returned to Settings Index");
+        // 7b. Settings Index -> Workspace Overview -> Level-4 Enterprise SubView -> swipe-back -> Overview -> swipe-back -> Index
+        app.press("id:settings-nav-Workspace")
+            .expect("push Workspace Overview Detail");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("Workspace Overview Detail pushed");
+        app.press("id:ws-open-sso-row")
+            .expect("push Level-4 WorkspaceSubView (SSO) onto native NavStack");
+        app.wait_for("id:mobile-workspace-subview")
+            .expect("Level-4 WorkspaceSubView pushed");
+        app.back()
+            .expect("native swipe-back from Level-4 WorkspaceSubView to Workspace Overview");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("returned to Workspace Overview after Level-4 swipe-back");
+        app.back()
+            .expect("native swipe-back from Workspace Overview to Settings Index");
         app.wait_for("id:settings-back-workspace")
             .expect("returned to Settings Index");
         app.back()
