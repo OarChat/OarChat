@@ -65,4 +65,6 @@ stopwords = [
     "XChaCha20-Poly1305",
     "ROLLING_EVICT_SECRET_357159486",
     "operator-enrollment-secret-strong-32chars",
+    "scim_0123456",
+    "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90",
 ]
