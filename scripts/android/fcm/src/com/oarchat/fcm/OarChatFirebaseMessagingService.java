@@ -115,16 +115,29 @@ public final class OarChatFirebaseMessagingService extends FirebaseMessagingServ
         }
         launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         if (data != null) {
-            for (String key : new String[]{"workspace_id", "channel_id", "message_id"}) {
+            for (String key : new String[]{
+                    "workspace_id",
+                    "channel_id",
+                    "message_id",
+                    "target_kind",
+                    "support_session_id"
+            }) {
                 String v = data.get(key);
                 if (v != null && !v.trim().isEmpty()) {
                     launch.putExtra(key, v.trim());
                 }
             }
         }
-        String tag = (data != null && data.get("channel_id") != null && !data.get("channel_id").isEmpty())
-                ? data.get("channel_id")
-                : "oarchat_fcm";
+        String tag = "oarchat_fcm";
+        if (data != null) {
+            String cid = data.get("channel_id");
+            String sid = data.get("support_session_id");
+            if (cid != null && !cid.trim().isEmpty()) {
+                tag = cid.trim();
+            } else if (sid != null && !sid.trim().isEmpty()) {
+                tag = "support:" + sid.trim();
+            }
+        }
         int requestCode = (tag + ":" + (data != null ? data.get("message_id") : "")).hashCode();
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

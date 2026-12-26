@@ -1550,6 +1550,9 @@ pub async fn ensure_demo_sandbox_seeded(pool: &PgPool) -> anyhow::Result<Uuid> {
             .await?;
     let _ = crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &stale_ws_ids)
         .await?;
+    let _ =
+        crate::support::enqueue_workspace_support_attachments_deletion_tx(&mut tx, &stale_ws_ids)
+            .await?;
     q_exec! { &mut *tx, "DELETE FROM workspaces WHERE slug = 'acme-studio'" }?;
     let ws_id = populate_demo_sandbox_workspace_in_tx(&mut tx).await?;
     tx.commit().await?;
@@ -1583,6 +1586,8 @@ pub async fn reset_demo_sandbox_now(pool: &PgPool) -> anyhow::Result<Uuid> {
         .await?;
         let _ =
             crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &ws_ids).await?;
+        let _ = crate::support::enqueue_workspace_support_attachments_deletion_tx(&mut tx, &ws_ids)
+            .await?;
         sqlx::query("DELETE FROM push_devices WHERE user_id = ANY($1)")
             .bind(&demo_uids)
             .execute(&mut *tx)
@@ -1602,6 +1607,8 @@ pub async fn reset_demo_sandbox_now(pool: &PgPool) -> anyhow::Result<Uuid> {
                 .await?;
         let _ =
             crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &ws_ids).await?;
+        let _ = crate::support::enqueue_workspace_support_attachments_deletion_tx(&mut tx, &ws_ids)
+            .await?;
         q_exec! { &mut *tx, "DELETE FROM workspaces WHERE slug = 'acme-studio'" }?;
     }
     let ws_id = populate_demo_sandbox_workspace_in_tx(&mut tx).await?;

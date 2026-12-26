@@ -957,11 +957,17 @@ fn rail_nav_button(
     let b = ui_pressable(id, move || {
         store.close_pad_sidebar_drawer();
         if dst == RV::Files {
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
             store.open_workspace_files(None);
             return;
         }
         store.workspace_menu_open.set(false);
         store.user_menu_source.set(0);
+        if dst != RV::Support {
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
+        }
         store.rail_view.set(dst);
         store.context_menu_message_id.set(None);
         store.image_context_menu_key.set(None);
@@ -978,6 +984,8 @@ fn rail_nav_button(
                 store.set_right_panel_adaptive(RP::None);
             }
             crate::notebook_api::hydrate_notebook(store);
+        } else if dst == RV::Support {
+            crate::support_api::fetch_support_sessions(store);
         }
     });
     let btn_sz = if touch { 44.0 } else { 34.0 };
@@ -1106,10 +1114,38 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         "railNotebook",
         zero_u,
     );
+    let support_slot = when(
+        move || store.support.is_entry_visible(),
+        move || {
+            let f_sup = |s: ClientStore| s.support.total_unread();
+            let n8 = rail_nav_button(
+                (
+                    "rail-nav-support",
+                    I::Headset,
+                    RV::Support,
+                    "railLiveSupport",
+                ),
+                store,
+                f_sup,
+                touch,
+            );
+            ui_col(4.0)
+                .items_center()
+                .child(
+                    view()
+                        .w(px(22.0))
+                        .h(px(1.0))
+                        .bg(P::line_strong())
+                        .my(px(2.0)),
+                )
+                .child(n8)
+        },
+    );
     let nav_gap = if touch { 2.0 } else { 4.0 };
     let navs = ui_col(nav_gap)
         .items_center()
-        .child([n1, n2, n3, n4, n5, n6, n7]);
+        .child([n1, n2, n3, n4, n5, n6, n7])
+        .child(support_slot);
     let top_col = view().flex_col().items_center().child(ws_logo);
     let top_col = top_col
         .child(view().h(px(if touch { 6.0 } else { 8.0 })))
@@ -3411,6 +3447,10 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
                 store.open_workspace_files(None);
                 return;
             }
+            if dst != RV::Support {
+                store.support.dismiss_all_popovers();
+                store.support.mobile_chat_open.set(false);
+            }
             store.rail_view.set(dst);
             if dst == RV::Later {
                 crate::live_api::fetch_later_items(store);
@@ -3590,6 +3630,7 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         .pt(px(2.0))
         .pb(move || px(mobile_floating_dock_clearance(store)))
         .child(quick)
+        .child(crate::support_view::mobile_hub_support_card(store))
         .child(channel_cards);
     let home_scroll_ref = element_ref();
     bind_mobile_tab_scroll_top(store, 0, home_scroll_ref);

@@ -614,6 +614,41 @@
     "team_filter": "engineering",
     "zulip_topic_mode": "thread"
   },
+  "public_support_messages": {
+    "messages": [
+      {
+        "attachments": [],
+        "author_name": "Bob Visitor",
+        "body": "Hello support",
+        "created_at": "2026-12-06T12:00:00Z",
+        "id": "66666666-6666-4666-8666-666666666666",
+        "sender_kind": "visitor",
+        "session_id": "55555555-5555-4555-8555-555555555555"
+      }
+    ],
+    "session_id": "55555555-5555-4555-8555-555555555555",
+    "status": "open",
+    "visitor_email": "bob@acme.io",
+    "visitor_name": "Bob Visitor"
+  },
+  "public_support_widget_config": {
+    "agents": [
+      {
+        "display_name": "Alice",
+        "online": true
+      }
+    ],
+    "any_agent_online": true,
+    "brand_name": "OarChat Live Support",
+    "custom_css": "",
+    "custom_launcher": false,
+    "enabled": true,
+    "greeting": "Hello, leave your name and email to start.",
+    "position": "right",
+    "require_prechat": true,
+    "response_hint": "Replies in ~2 min",
+    "style_preset": "oarchat"
+  },
   "push_device": {
     "environment": "sandbox",
     "id": "66666666-6666-4666-8666-666666666666",
@@ -749,6 +784,77 @@
     "slack_token": null,
     "team_filter": "engineering",
     "zulip_topic_mode": "thread"
+  },
+  "support_config": {
+    "agents": [
+      {
+        "display_name": "Alice",
+        "duty_online": true,
+        "is_primary": true,
+        "role": "owner",
+        "title": "Product",
+        "user_id": "11111111-1111-4111-8111-111111111111"
+      }
+    ],
+    "allowed_domains": [
+      "acme.io"
+    ],
+    "brand_name": "OarChat Live Support",
+    "can_manage": true,
+    "custom_css": "",
+    "custom_launcher": false,
+    "enabled": true,
+    "greeting": "Hello, leave your name and email to start.",
+    "has_hmac_secret": true,
+    "has_mentioned_sessions": false,
+    "hmac_secret": "oc_sec_demo_0123456789abcdef",
+    "is_agent": true,
+    "my_duty_online": true,
+    "open_unread_count": 1,
+    "position": "right",
+    "primary_agent_id": "11111111-1111-4111-8111-111111111111",
+    "require_prechat": true,
+    "response_hint": "Replies in ~2 min",
+    "routing_mode": "single",
+    "site_key": "oc_live_8f9a2c4e",
+    "style_preset": "oarchat",
+    "unassigned_count": 0,
+    "workspace_id": "33333333-3333-4333-8333-333333333333"
+  },
+  "support_sessions": {
+    "open_unread_count": 1,
+    "sessions": [
+      {
+        "assignee_id": "11111111-1111-4111-8111-111111111111",
+        "created_at": "2026-12-06T12:00:00Z",
+        "current_page": "/pricing",
+        "device": "Chrome 134",
+        "id": "55555555-5555-4555-8555-555555555555",
+        "last_message_at": "2026-12-06T12:00:00Z",
+        "last_message_preview": "Hello support",
+        "location": "zh-CN",
+        "page_full": "https://acme.io/pricing",
+        "page_trail": [
+          {
+            "current": true,
+            "path": "/pricing",
+            "time": "14:06"
+          }
+        ],
+        "referrer": "google.com",
+        "status": "open",
+        "tags": [
+          "pricing"
+        ],
+        "unread_count": 1,
+        "verified": false,
+        "visitor_email": "bob@acme.io",
+        "visitor_name": "Bob Visitor",
+        "visitor_online": true,
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      }
+    ],
+    "unassigned_count": 0
   },
   "thread_read_receipt": {
     "last_read_seq": 8,

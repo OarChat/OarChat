@@ -28,7 +28,8 @@ use oarchat_views::{
     mobile_threads_list_view, mobile_workspace_subview, mobile_workspace_switcher_sheet,
     notebook_context_menu_host_view, notebook_mobile_detail_screen, notebook_mobile_folder_screen,
     notebook_mobile_folders_screen, notebook_mobile_reorder_screen, notebook_mobile_root_screen,
-    rail_workspace_view, right_inspector_panel, wire_settings_hydration,
+    rail_workspace_view, right_inspector_panel, support_mobile_chat_screen,
+    support_mobile_queue_screen, wire_settings_hydration,
 };
 
 macro_rules! st {
@@ -141,6 +142,7 @@ fn tab_index(tab: MobileTab) -> usize {
 enum MobileRoute {
     Hub,
     Rail,
+    SupportChat,
     NotebookFolders,
     NotebookFolder(NotebookFolderId),
     NotebookDetail,
@@ -154,6 +156,8 @@ enum MobileRoute {
 }
 
 fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
+    let vp_w = store.viewport.get().width;
+    let is_compact = store.viewport_flags_memo.get().is_compact_shell;
     store.overlay.with(Option::is_some)
         || store.workspace_menu_open.get()
         || store.pad_sidebar_drawer_open.get()
@@ -167,6 +171,15 @@ fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
         || store.thread_emoji_open.get()
         || store.reaction_picker_anchor.get() != oarchat_views::ReactionPickerAnchor::None
         || store.notebook.has_open_popover_or_menu()
+        || (store.settings_open.get()
+            && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
+            && (!is_compact || store.mobile_settings_detail_open.get())
+            && store.support.rotate_hmac_confirm_open.get())
+        || (!store.settings_open.get()
+            && store.rail_view.get() == RailView::Support
+            && store
+                .support
+                .has_mounted_workbench_popover(vp_w, is_compact))
 }
 
 pub(crate) fn narrow_desktop_titlebar_height(
@@ -212,6 +225,8 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.right_panel.set(RightPanel::None);
             store.rail_view.set(RailView::Home);
             store.notebook.reset_mobile_nav();
+            store.support.mobile_chat_open.set(false);
+            store.support.dismiss_all_popovers();
             store.close_settings();
             store.mobile_tab.set(tab);
         });
@@ -518,8 +533,15 @@ fn render_duo_outer_vertical_bar(
             && store.notebook.step_back_mobile()
         {
             // Stepped back one Notebook sub-level (Reorder -> Detail -> Folder -> All Folders -> List).
+        } else if store.rail_view.get_untracked() == RailView::Support
+            && store.support.mobile_chat_open.get_untracked()
+        {
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
         } else if store.rail_view.get_untracked() != RailView::Home {
             store.notebook.reset_mobile_nav();
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
             store.rail_view.set(RailView::Home);
         } else if store.right_panel.get_untracked() != RightPanel::None {
             store.notebook.panel_editing.set(false);
@@ -674,6 +696,8 @@ fn render_duo_outer_vertical_bar(
                         store.right_panel.set(RightPanel::None);
                         store.rail_view.set(RailView::Home);
                         store.notebook.reset_mobile_nav();
+                        store.support.mobile_chat_open.set(false);
+                        store.support.dismiss_all_popovers();
                         store.close_settings();
                         store.mobile_tab.set(tab);
                     });
@@ -761,6 +785,9 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
         let rv = store.rail_view.get();
         if rv != RailView::Home {
             r.push(MobileRoute::Rail);
+            if rv == RailView::Support && store.support.mobile_chat_open.get() {
+                r.push(MobileRoute::SupportChat);
+            }
             if rv == RailView::Notebook
                 && store.notebook.vault_stage.get() == NotebookVaultStage::Unlocked
             {
@@ -856,15 +883,33 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                     .pop_on_back(can_pop)
                     .on_dismiss(move |_: &()| {
                         store.notebook.reset_mobile_nav();
+                        store.support.mobile_chat_open.set(false);
+                        store.support.dismiss_all_popovers();
                         store.rail_view.set(RailView::Home);
                     })
                     .child(view().size_full().bg(P::canvas()).child(dynamic(move || {
-                        if store.rail_view.get() == RailView::Notebook {
+                        let rv = store.rail_view.get();
+                        if rv == RailView::Notebook {
                             notebook_mobile_root_screen(store).key("mobile-screen-nb-root")
+                        } else if rv == RailView::Support {
+                            support_mobile_queue_screen(store).key("mobile-screen-support-queue")
                         } else {
                             rail_workspace_view(store).key("mobile-screen-rail")
                         }
                     }))),
+                MobileRoute::SupportChat => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.support.dismiss_all_popovers();
+                        store.support.mobile_chat_open.set(false);
+                    })
+                    .child(view().size_full().bg(P::surface()).child(
+                        support_mobile_chat_screen(store).key("mobile-screen-support-chat"),
+                    )),
                 MobileRoute::NotebookFolders => screen()
                     .header_visible(false)
                     .status_bar(media_status_bar)

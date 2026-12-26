@@ -376,6 +376,10 @@ fn sync_desktop_application_menu(
                     {
                         store.set_right_panel_adaptive(RightPanel::None);
                     }
+                    if target != RailView::Support {
+                        store.support.dismiss_all_popovers();
+                        store.support.mobile_chat_open.set(false);
+                    }
                     store.rail_view.set(target);
                 }
             })
@@ -1026,11 +1030,15 @@ fn wire_live_runtime(
     spawn(async move {
         loop {
             let target = oarchat_nshm::next_push_deep_link().await;
-            let _ = store.handle_push_deep_link(
-                target.workspace_id,
-                target.channel_id,
-                target.message_id,
-            );
+            if let Some(session_id) = target.support_session_id {
+                let _ = store.handle_support_push_deep_link(target.workspace_id, session_id);
+            } else {
+                let _ = store.handle_push_deep_link(
+                    target.workspace_id,
+                    target.channel_id,
+                    target.message_id,
+                );
+            }
         }
     });
     #[cfg(target_os = "ios")]
@@ -1730,6 +1738,28 @@ fn handle_global_escape(store: ClientStore) {
             store.context_menu_in_thread.set(false);
         },
         store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
+        store.settings_open.get()
+            && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
+            && (!store.viewport_flags_memo.get_untracked().is_compact_shell
+                || store.mobile_settings_detail_open.get_untracked())
+            && store.support.rotate_hmac_confirm_open.get_untracked() =>
+        {
+            store.mark_escape_consumed();
+            store.support.rotate_hmac_confirm_open.set(false);
+        },
+        !store.settings_open.get()
+            && store.rail_view.get() == RailView::Support
+            && store.support.has_mounted_workbench_popover_untracked(
+                store.viewport.get_untracked().width,
+                store.viewport_flags_memo.get_untracked().is_compact_shell,
+            ) =>
+        {
+            store.mark_escape_consumed();
+            let _ = store.support.dismiss_top_mounted_workbench_popover(
+                store.viewport.get_untracked().width,
+                store.viewport_flags_memo.get_untracked().is_compact_shell,
+            );
+        },
         store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
         store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
         store.settings_open.get() => {
@@ -1753,6 +1783,13 @@ fn handle_global_escape(store: ClientStore) {
         is_notebook_compact_layout(store)
             && store.rail_view.get() == RailView::Notebook
             && store.notebook.step_back_mobile() => {},
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.rail_view.get() == RailView::Support
+            && store.support.mobile_chat_open.get_untracked() =>
+        {
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
+        },
         store.right_panel.get() != RightPanel::None => {
             store.notebook.panel_editing.set(false);
             store.right_panel.set(RightPanel::None);
@@ -1834,6 +1871,24 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
     }
     if store.notebook.has_open_popover_or_menu_untracked() {
         store.notebook.close_popovers();
+        return true;
+    }
+    let is_compact = store.viewport_flags_memo.get_untracked().is_compact_shell;
+    let vp_w = store.viewport.get_untracked().width;
+    if store.settings_open.get_untracked()
+        && store.settings_section.get_untracked() == oarchat_views::SettingsSection::LiveSupport
+        && (!is_compact || store.mobile_settings_detail_open.get_untracked())
+        && store.support.rotate_hmac_confirm_open.get_untracked()
+    {
+        store.support.rotate_hmac_confirm_open.set(false);
+        return true;
+    }
+    if !store.settings_open.get_untracked()
+        && store.rail_view.get_untracked() == RailView::Support
+        && store
+            .support
+            .dismiss_top_mounted_workbench_popover(vp_w, is_compact)
+    {
         return true;
     }
     false
@@ -2397,6 +2452,26 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             first_if!(
                 store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
                 store.command_palette_open.get() => store.close_command_palette(),
+                store.settings_open.get()
+                    && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
+                    && (!store.viewport_flags_memo.get_untracked().is_compact_shell
+                        || store.mobile_settings_detail_open.get_untracked())
+                    && store.support.rotate_hmac_confirm_open.get_untracked() =>
+                {
+                    store.support.rotate_hmac_confirm_open.set(false);
+                },
+                !store.settings_open.get()
+                    && store.rail_view.get() == RailView::Support
+                    && store.support.has_mounted_workbench_popover_untracked(
+                        store.viewport.get_untracked().width,
+                        store.viewport_flags_memo.get_untracked().is_compact_shell,
+                    ) =>
+                {
+                    let _ = store.support.dismiss_top_mounted_workbench_popover(
+                        store.viewport.get_untracked().width,
+                        store.viewport_flags_memo.get_untracked().is_compact_shell,
+                    );
+                },
                 store.settings_open.get() => {
                     let vf = store.viewport_flags_memo.get_untracked();
                     let single_col = vf.is_compact_shell
@@ -2415,8 +2490,17 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 is_notebook_compact_layout(store)
                     && store.rail_view.get() == RailView::Notebook
                     && store.notebook.step_back_mobile() => {},
+                store.viewport_flags_memo.get_untracked().is_compact_shell
+                    && store.rail_view.get() == RailView::Support
+                    && store.support.mobile_chat_open.get_untracked() =>
+                {
+                    store.support.dismiss_all_popovers();
+                    store.support.mobile_chat_open.set(false);
+                },
                 store.rail_view.get() != RailView::Home => {
                     store.notebook.reset_mobile_nav();
+                    store.support.mobile_chat_open.set(false);
+                    store.support.dismiss_all_popovers();
                     store.rail_view.set(RailView::Home);
                 },
                 store.right_panel.get() != RightPanel::None => {
@@ -2428,6 +2512,8 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         }
     };
     let has_modal_back_trap = computed(move || {
+        let vp_w = store.viewport.get().width;
+        let is_compact = compact_shell.get();
         store.overlay.with(Option::is_some)
             || store.workspace_menu_open.get()
             || store.pad_sidebar_drawer_open.get()
@@ -2441,7 +2527,16 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             || store.thread_emoji_open.get()
             || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
             || store.notebook.has_open_popover_or_menu()
-            || (!compact_shell.get() && store.command_palette_open.get())
+            || (store.settings_open.get()
+                && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
+                && (!is_compact || store.mobile_settings_detail_open.get())
+                && store.support.rotate_hmac_confirm_open.get())
+            || (!store.settings_open.get()
+                && store.rail_view.get() == RailView::Support
+                && store
+                    .support
+                    .has_mounted_workbench_popover(vp_w, is_compact))
+            || (!is_compact && store.command_palette_open.get())
     });
     let modal_back_handler = when(
         move || has_modal_back_trap.get(),

@@ -466,6 +466,23 @@ compact_items! {
         .await
         .ok()
     }
+    /// Exposes single-flight 401 refresh for binary uploads outside `live_api_ext`.
+    pub(crate) async fn refresh_auth_token_on_401(
+        store: ClientStore,
+        sgen: u64,
+        base_url: &str,
+        sent_token: &Option<String>,
+    ) -> Option<String> {
+        let expected_origin = crate::state::normalize_api_origin(base_url);
+        let fresh = resolve_401_token(store, sgen, &expected_origin, sent_token).await?;
+        if current_session_generation() != sgen
+            || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                != expected_origin
+        {
+            return None;
+        }
+        Some(fresh)
+    }
     /// Bounded authenticated binary fetch with single-flight 401 token refresh & retry
     /// so rotating access tokens never fail or poison image/avatar loads.
     pub(crate) async fn fetch_authed_bytes_bounded_with_refresh(

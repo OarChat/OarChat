@@ -912,6 +912,98 @@ impl FcmClient {
         }
         perr(status, text.trim().chars().take(180).collect::<String>())
     }
+
+    pub async fn send_support_alert_with_token(
+        &self,
+        access_token: &str,
+        device_token: &str,
+        apns_payload: &Value,
+        ws_id: Uuid,
+        session_id: Uuid,
+        msg_id: Uuid,
+    ) -> ApnsDeliveryResult {
+        let title = apns_payload
+            .pointer("/aps/alert/title")
+            .and_then(Value::as_str)
+            .unwrap_or("OarChat");
+        let body = apns_payload
+            .pointer("/aps/alert/body")
+            .and_then(Value::as_str)
+            .unwrap_or("New Live Support message");
+        let url = self.endpoint_override.clone().unwrap_or_else(|| {
+            format!(
+                "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+                self.project_id
+            )
+        });
+        let fcm_body = json!({
+            "message": {
+                "token": device_token,
+                "notification": {
+                    "title": title,
+                    "body": body,
+                },
+                "data": {
+                    "target_kind": "support",
+                    "workspace_id": ws_id.to_string(),
+                    "support_session_id": session_id.to_string(),
+                    "message_id": msg_id.to_string(),
+                },
+                "android": {
+                    "priority": "HIGH",
+                    "collapse_key": format!("support-{session_id}"),
+                    "notification": {
+                        "channel_id": "oarchat_messages",
+                        "sound": "default",
+                    },
+                }
+            }
+        });
+        let resp = match self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(&fcm_body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return rerr(None, format!("FCM network error: {}", e.without_url())),
+        };
+        let status = resp.status().as_u16();
+        let text = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
+            .await
+            .unwrap_or_default();
+        if status == 200 {
+            let msg_name = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
+            return ApnsDeliveryResult::Delivered { apns_id: msg_name };
+        }
+        if status == 401 {
+            if let Ok(mut guard) = self.cached_token.lock() {
+                *guard = None;
+            }
+            return rerr(Some(401), "FCM OAuth token expired; retrying");
+        }
+        let upper = text.to_ascii_uppercase();
+        if status == 404
+            || upper.contains("UNREGISTERED")
+            || (status == 400 && upper.contains("NOT A VALID FCM REGISTRATION TOKEN"))
+        {
+            return ApnsDeliveryResult::InvalidToken {
+                status,
+                reason: text.trim().chars().take(180).collect(),
+            };
+        }
+        if matches!(status, 429 | 500 | 502 | 503 | 504) {
+            return rerr(
+                Some(status),
+                text.trim().chars().take(180).collect::<String>(),
+            );
+        }
+        perr(status, text.trim().chars().take(180).collect::<String>())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1217,6 +1309,23 @@ fns! {
         let mut aps = Map::from_iter([("alert".into(), json!({ "title": t, "body": b })), ("sound".into(), json!("default")), ("thread-id".into(), json!(ch.to_string()))]);
         if let Some(c) = badge.filter(|&c| c > 0) { aps.insert("badge".into(), json!(c.clamp(1, 9999))); }
         json!({ "aps": Value::Object(aps), "workspace_id": ws.to_string(), "channel_id": ch.to_string(), "message_id": msg.to_string() })
+    };
+    pub fn build_support_apns_payload(t: &str, b: &str, badge: Option<i64>, ws: Uuid, session_id: Uuid, msg: Uuid) -> Value => {
+        let mut aps = Map::from_iter([
+            ("alert".into(), json!({ "title": t, "body": b })),
+            ("sound".into(), json!("default")),
+            ("thread-id".into(), json!(format!("support-{session_id}"))),
+        ]);
+        if let Some(c) = badge.filter(|&c| c > 0) {
+            aps.insert("badge".into(), json!(c.clamp(1, 9999)));
+        }
+        json!({
+            "aps": Value::Object(aps),
+            "target_kind": "support",
+            "workspace_id": ws.to_string(),
+            "support_session_id": session_id.to_string(),
+            "message_id": msg.to_string(),
+        })
     };
     pub fn spawn_push_worker(pool: PgPool, rt: Arc<RtSwap>, wakeup: Arc<Notify>, sd: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> => tokio::spawn(async move {
         let (mut sd, mut poll) = (sd, tokio::time::interval(StdDuration::from_secs(2)));
@@ -1714,6 +1823,402 @@ afns! {
         tx.commit().await?;
         if enq > 0 { state.push_wakeup.notify_one(); }
         Ok(enq)
+    };
+    /// Sends immediate wake/alert pushes for a Live Support visitor message or internal
+    /// `@mention` to active devices owned by designated on-duty agents (or `@mentioned`
+    /// workspace teammates when `include_mentioned_non_agents` is true), honoring APNs,
+    /// FCM, Official Push Relay (`delivery_mode == "relay"`), WebPush, and UnifiedPush.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_support_visitor_push(
+        state: &AppState,
+        workspace_id: Uuid,
+        session_id: Uuid,
+        message_id: Uuid,
+        visitor_name: &str,
+        body_preview: &str,
+        target_user_ids: &[Uuid],
+        include_mentioned_non_agents: bool,
+    ) -> Res<usize> => {
+        if target_user_ids.is_empty() {
+            return Ok(0);
+        }
+        let snap = state.runtime.load();
+        let use_official_relay =
+            snap.push.delivery_mode == "relay" && !snap.push.relay_url.trim().is_empty();
+        if !(snap.push.apns_enabled
+            || snap.fcm_client.is_some()
+            || snap.push.vapid_enabled
+            || snap.push.unifiedpush_enabled
+            || use_official_relay)
+        {
+            return Ok(0);
+        }
+        let native_mobile_push_entitled = if snap.billing.enabled {
+            crate::billing::workspace_entitlements(&state.db, workspace_id)
+                .await
+                .map(|ent| ent.native_mobile_push)
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        let kids = valid_jwt_kids(&snap);
+        let q_devices = format!(
+            "SELECT pd.id, pd.user_id, pd.token, pd.environment, pd.bundle_id, pd.provider, pd.endpoint,
+                    COALESCE(pd.locale, 'zh') AS locale,
+                    pd.timezone_offset_minutes,
+                    COALESCE(up.data, '{{}}'::jsonb) AS preferences_data
+             FROM push_devices pd
+             JOIN workspaces w ON w.id = $1 AND w.suspended_at IS NULL
+             JOIN users u ON u.id = pd.user_id AND u.deactivated_at IS NULL
+             JOIN memberships wm ON wm.workspace_id = $1
+                                AND wm.user_id = pd.user_id
+                                AND wm.deactivated_at IS NULL
+                                AND wm.role <> 'guest'
+             LEFT JOIN workspace_support_agents a ON a.workspace_id = $1 AND a.user_id = pd.user_id
+             LEFT JOIN user_sessions us ON us.id = pd.session_id
+             LEFT JOIN user_preferences up ON up.user_id = pd.user_id
+             WHERE pd.user_id = ANY($2::uuid[])
+               AND ($3 OR COALESCE(a.duty_online, FALSE) = TRUE)
+               AND {}
+             ORDER BY pd.last_seen_at DESC
+             LIMIT 40",
+            live_pd_sql("$4")
+        );
+        let devices = sqlx::query(sqlx::AssertSqlSafe(q_devices))
+            .bind(workspace_id)
+            .bind(target_user_ids)
+            .bind(include_mentioned_non_agents)
+            .bind(&kids)
+            .fetch_all(&state.db)
+            .await?;
+        if devices.is_empty() {
+            return Ok(0);
+        }
+
+        let has_mobile_device = devices.iter().any(|r| {
+            let p: String = r.get("provider");
+            matches!(p.as_str(), "apns" | "fcm")
+        });
+        let persist_ctx = RelayAutoRegCtx {
+            crypto: state.config_crypto.clone(),
+            app_env: state.app_env.clone(),
+            fallback_jwt_secret: (*state.jwt_secret).clone(),
+            reload_lock: state.config_reload_lock.clone(),
+        };
+        let prepared_relay = if use_official_relay && has_mobile_device {
+            match prepare_official_relay_delivery(&state.db, &state.runtime, Some(&persist_ctx))
+                .await
+            {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    tracing::warn!(%workspace_id, %session_id, ?err, "support push relay preparation failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let send_snap = state.runtime.load();
+        let allow_loopback = allow_loopback_push_endpoints(&send_snap);
+        let needs_direct_fcm = !use_official_relay
+            && devices
+                .iter()
+                .any(|r| r.get::<String, _>("provider") == "fcm");
+        let mut fcm_bearer: Option<String> = if needs_direct_fcm {
+            if let Some(ref c) = send_snap.fcm_client {
+                c.prepare_bearer_token().await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let now_utc = Utc::now();
+        let respect_quiet_hours = send_snap.push.respect_quiet_hours;
+        let mut sent = 0usize;
+        for row in devices {
+            let dev_id: Uuid = row.get("id");
+            let uid: Uuid = row.get("user_id");
+            let provider: String = row.get("provider");
+            let token: String = row.get("token");
+            let env: String = row.get("environment");
+            let bundle_id: String = row.get("bundle_id");
+            let endpoint_opt: Option<String> = row.get("endpoint");
+            let locale: String = row.get("locale");
+            let tz_min: i32 = row.get("timezone_offset_minutes");
+            let prefs: Value = row.get("preferences_data");
+
+            if should_gate_cloud_mobile_push(
+                send_snap.billing.enabled,
+                &provider,
+                native_mobile_push_entitled,
+            ) {
+                continue;
+            }
+            if !should_push_for_recipient(
+                now_utc,
+                &prefs,
+                "all",
+                true,
+                include_mentioned_non_agents,
+                false,
+                respect_quiet_hours,
+                tz_min,
+            ) {
+                continue;
+            }
+            if matches!(provider.as_str(), "webpush" | "unifiedpush")
+                && push_endpoint_circuit_open(uid, dev_id, endpoint_opt.as_deref())
+            {
+                continue;
+            }
+
+            let is_zh = locale.to_ascii_lowercase().starts_with("zh");
+            let vlabel = if visitor_name.trim().is_empty() {
+                if is_zh { "官网访客" } else { "Website Visitor" }
+            } else {
+                visitor_name.trim()
+            };
+            let title = if send_snap.push.privacy_redact_lockscreen {
+                "OarChat".to_string()
+            } else if include_mentioned_non_agents {
+                if is_zh {
+                    trunc_trim(&format!("客服内部协作 @提及 · {vlabel}"), 80)
+                } else {
+                    trunc_trim(&format!("Support Note @Mention · {vlabel}"), 80)
+                }
+            } else if is_zh {
+                trunc_trim(&format!("在线客服 · {vlabel}"), 80)
+            } else {
+                trunc_trim(&format!("Live Support · {vlabel}"), 80)
+            };
+            let alert = if send_snap.push.privacy_redact_lockscreen {
+                if is_zh {
+                    "收到一条新消息".to_string()
+                } else {
+                    "You have a new message".to_string()
+                }
+            } else {
+                trunc_trim(body_preview, 180)
+            };
+            let payload =
+                build_support_apns_payload(&title, &alert, None, workspace_id, session_id, message_id);
+
+            let outcome: ApnsDeliveryResult = match provider.as_str() {
+                "webpush" => {
+                    if let (true, Some(ep), Some(priv_b64)) = (
+                        send_snap.push.vapid_enabled,
+                        endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        send_snap.vapid_private_key_pkcs8.as_deref(),
+                    ) {
+                        let started = Instant::now();
+                        let res = deliver_webpush_vapid(
+                            &send_snap.push_http,
+                            ep,
+                            &send_snap.push.vapid_subject,
+                            priv_b64,
+                            allow_loopback,
+                        )
+                        .await;
+                        let slow = started.elapsed() >= PUSH_SLOW_ENDPOINT_THRESHOLD;
+                        match res {
+                            Ok(_) => {
+                                if slow {
+                                    let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                } else {
+                                    clear_push_endpoint_timeout(dev_id);
+                                }
+                                ApnsDeliveryResult::Delivered { apns_id: None }
+                            }
+                            Err((Some(404 | 410), msg)) => {
+                                ApnsDeliveryResult::InvalidToken { status: 410, reason: msg }
+                            }
+                            Err((s, msg)) => {
+                                let _ = record_push_endpoint_timeout(
+                                    uid,
+                                    dev_id,
+                                    Some(ep),
+                                    slow || s.is_none() || msg.contains("timeout"),
+                                );
+                                rerr(s, msg)
+                            }
+                        }
+                    } else {
+                        rerr(None, "webpush_unconfigured")
+                    }
+                }
+                "unifiedpush" => {
+                    if let (true, Some(ep)) = (
+                        send_snap.push.unifiedpush_enabled,
+                        endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        let started = Instant::now();
+                        let res = deliver_unifiedpush_wake(
+                            &send_snap.push_http,
+                            ep,
+                            workspace_id,
+                            session_id,
+                            message_id,
+                            allow_loopback,
+                        )
+                        .await;
+                        let slow = started.elapsed() >= PUSH_SLOW_ENDPOINT_THRESHOLD;
+                        match res {
+                            Ok(_) => {
+                                if slow {
+                                    let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                } else {
+                                    clear_push_endpoint_timeout(dev_id);
+                                }
+                                ApnsDeliveryResult::Delivered { apns_id: None }
+                            }
+                            Err((Some(404 | 410), msg)) => {
+                                ApnsDeliveryResult::InvalidToken { status: 410, reason: msg }
+                            }
+                            Err((s, msg)) => {
+                                let _ = record_push_endpoint_timeout(
+                                    uid,
+                                    dev_id,
+                                    Some(ep),
+                                    slow || s.is_none() || msg.contains("timeout"),
+                                );
+                                rerr(s, msg)
+                            }
+                        }
+                    } else {
+                        rerr(None, "unifiedpush_unconfigured")
+                    }
+                }
+                "apns" | "fcm" if use_official_relay => {
+                    if let Some(ref prep) = prepared_relay {
+                        let (res, notice) = send_via_official_relay_http(
+                            &send_snap,
+                            prep,
+                            &provider,
+                            &token,
+                            &env,
+                            workspace_id,
+                            session_id,
+                            message_id,
+                            None,
+                        )
+                        .await;
+                        if let Some(n) = notice
+                            && let Err(e) =
+                                crate::email_tokens::enqueue_push_relay_quota_notice_once_per_month(
+                                    &state.db,
+                                    &n.ym,
+                                    &n.instance_id,
+                                    n.used,
+                                    n.limit,
+                                    n.reset_at,
+                                    &send_snap.release.app_base_url,
+                                    send_snap.mail.max_pending_jobs,
+                                )
+                                .await
+                        {
+                            tracing::warn!(error = %e, "failed to enqueue push relay quota notice");
+                        }
+                        res
+                    } else {
+                        rerr(None, "push_relay_unconfigured")
+                    }
+                }
+                "apns" => {
+                    if send_snap.push.apns_enabled
+                        && let Some(ref c) = send_snap.apns_client
+                    {
+                        let res = c
+                            .send_alert(&ApnsSendRequest {
+                                device_token: token.clone(),
+                                device_environment: env.clone(),
+                                device_bundle_id: bundle_id.clone(),
+                                payload,
+                                collapse_id: Some(format!("support-{session_id}")),
+                            })
+                            .await;
+                        if let ApnsDeliveryResult::InvalidToken { .. } = &res
+                            && !c.should_prune_invalid_token_device(&env, &bundle_id)
+                        {
+                            perr(400, "apns_env_topic_mismatch")
+                        } else {
+                            res
+                        }
+                    } else {
+                        rerr(None, "apns_unconfigured")
+                    }
+                }
+                "fcm" => {
+                    if let Some(ref c) = send_snap.fcm_client {
+                        if let Some(ref access_token) = fcm_bearer {
+                            let first = c
+                                .send_support_alert_with_token(
+                                    access_token,
+                                    &token,
+                                    &payload,
+                                    workspace_id,
+                                    session_id,
+                                    message_id,
+                                )
+                                .await;
+                            if matches!(
+                                first,
+                                ApnsDeliveryResult::RetryableError { status: Some(401), .. }
+                            ) {
+                                if let Ok(refreshed) = c.prepare_bearer_token().await {
+                                    fcm_bearer = Some(refreshed.clone());
+                                    c.send_support_alert_with_token(
+                                        &refreshed,
+                                        &token,
+                                        &payload,
+                                        workspace_id,
+                                        session_id,
+                                        message_id,
+                                    )
+                                    .await
+                                } else {
+                                    first
+                                }
+                            } else {
+                                first
+                            }
+                        } else {
+                            rerr(None, "fcm_token_unavailable")
+                        }
+                    } else {
+                        rerr(None, "fcm_unconfigured")
+                    }
+                }
+                _ => perr(400, "unsupported_provider"),
+            };
+
+            match outcome {
+                ApnsDeliveryResult::Delivered { .. } => {
+                    sent += 1;
+                }
+                ApnsDeliveryResult::InvalidToken { .. } => {
+                    if let Err(e) = sqlx::query(
+                        "DELETE FROM push_devices WHERE id = $1 AND user_id = $2 AND token = $3",
+                    )
+                    .bind(dev_id)
+                    .bind(uid)
+                    .bind(&token)
+                    .execute(&state.db)
+                    .await
+                    {
+                        tracing::warn!(%dev_id, error = %e, "failed to prune invalid support push device");
+                    }
+                }
+                ApnsDeliveryResult::RetryableError { status, reason } => {
+                    tracing::warn!(%dev_id, %provider, ?status, %reason, "support push retryable failure");
+                }
+                ApnsDeliveryResult::PermanentError { status, reason } => {
+                    tracing::warn!(%dev_id, %provider, status, %reason, "support push permanent failure");
+                }
+            }
+        }
+        Ok(sent)
     };
     async fn deliver_webpush_vapid(
         http: &reqwest::Client,
@@ -3311,6 +3816,11 @@ mod tests {
 
         let positive_badge = build_apns_payload("T", "B", Some(4), ws, ch, msg);
         assert_eq!(positive_badge["aps"]["badge"], 4);
+
+        let sup = build_support_apns_payload("Live Support · Bob", "Hi", None, ws, ch, msg);
+        assert_eq!(sup["target_kind"], "support");
+        assert_eq!(sup["support_session_id"], ch.to_string());
+        assert!(sup.get("channel_id").is_none());
     }
 
     #[test]

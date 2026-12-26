@@ -453,6 +453,9 @@ ws_server_events! {
     "notebook.folders_updated" => NotebookFoldersUpdated { workspace_id: Uuid, target_user_id: Uuid },
     "notebook.note_upserted" => NotebookNoteUpserted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid>, note_id: Uuid, version: i64, updated_at: DateTime<Utc> },
     "notebook.note_deleted" => NotebookNoteDeleted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid>, note_id: Uuid },
+    "support.config_updated" => SupportConfigUpdated { workspace_id: Uuid, enabled: bool, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
+    "support.session_upserted" => SupportSessionUpserted { workspace_id: Uuid, session_id: Uuid, status: String, #[serde(default, skip_serializing_if = "Option::is_none")] assignee_id: Option<Uuid>, #[serde(default)] unread_count: i32, #[serde(default, skip_serializing_if = "Option::is_none")] visitor_online: Option<bool>, #[serde(default, skip_serializing_if = "Option::is_none")] current_page: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
+    "support.message_created" => SupportMessageCreated { workspace_id: Uuid, session_id: Uuid, message: Box<crate::support::SupportMessageDto>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
     "pong" => Pong,
     "error" => Error { code: String, message: String, #[serde(default, skip_serializing_if = "Option::is_none")] client_msg_id: Option<Uuid> },
 }

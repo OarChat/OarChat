@@ -7,6 +7,7 @@ const MONO: &str =
     "ui-monospace,SFMono-Regular,'SF Mono',Menlo,Monaco,Consolas,'Liberation Mono',monospace";
 const FT_SEC: &str = "OarChat 安全团队自动发送 · 请勿直接回复";
 const FT_SYS: &str = "OarChat 系统自动发送 · 请勿直接回复";
+const FT_SYS_EN: &str = "Sent automatically by OarChat · Please do not reply directly";
 const OTP_SPECS: [&str; 4] = [
     "&#128274;|确认修改登录密码|目标账号|如非本人操作，请立即忽略此邮件，并在设置中检查登录设备。|安全验证|1",
     "&#9993;|验证你的注册邮箱|注册邮箱|如非本人注册，请安全忽略此邮件，无需任何操作。|账号注册|0",
@@ -45,6 +46,7 @@ fwd! {
     fn head(title: &str, intro: &str, mb: u8) -> String => format!("<h1 style=\"margin:0 0 10px 0;font-family:{SANS};font-size:21px;font-weight:700;line-height:28px;color:#141413;letter-spacing:-0.02em;\">{title}</h1><p style=\"margin:0 0 {mb}px 0;font-family:{SANS};font-size:14.5px;line-height:22px;color:#4A4A46;\">{intro}</p>");
     fn callout(msg: &str) -> String => format!("<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:0 0 14px 0;background-color:#F8F7F4;border-left:3px solid #C8C4BA;border-radius:0 8px 8px 0;\"><tr><td style=\"padding:10px 14px;font-family:{SANS};font-size:12.5px;line-height:19px;color:#4A4A46;\">{}</td></tr></table>", escape_html(msg));
     fn fallback(url: &str) -> String => format!("<p style=\"margin:8px 0 0 0;font-family:{SANS};font-size:12px;line-height:18px;color:#8A8882;word-break:break-all;\">如果按钮无法点击，请复制以下链接到浏览器打开：<br><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:{COLOR_TIDE_SLATE};text-decoration:underline;\">{}</a></p>", safe_href(url), escape_html(url.trim()));
+    fn fallback_en(url: &str) -> String => format!("<p style=\"margin:8px 0 0 0;font-family:{SANS};font-size:12px;line-height:18px;color:#8A8882;word-break:break-all;\">If the button does not work, copy and open this link in your browser:<br><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:{COLOR_TIDE_SLATE};text-decoration:underline;\">{}</a></p>", safe_href(url), escape_html(url.trim()));
     pub fn render_password_change_otp(n: &str, em: &str, c: &str, ttl: i64, txt: String) -> RenderedMail => otp_mail(0, &intro_or(&txt, c, &format!("{}，你正在修改 OarChat 登录密码。请在应用内输入以下 6 位验证码完成身份核验：", escape_html(n))), c, ttl, em, &format!("你的 OarChat 修改密码验证码为 {c}，{ttl} 分钟内单次有效。"), txt);
     pub fn render_register_otp(em: &str, c: &str, ttl: i64) -> RenderedMail => otp_mail(1, "你正在使用此邮箱创建 OarChat 账户。请在应用内输入以下 6 位验证码完成验证：", c, ttl, em, &format!("你的 OarChat 注册邮箱验证码为 {c}，{ttl} 分钟内单次有效。"), format!("欢迎注册 OarChat！你的 6 位注册邮箱验证码为：{c}（{ttl} 分钟内单次有效，请勿转发给他人）。"));
     pub fn render_password_reset_otp(em: &str, c: &str, ttl: i64, txt: String) -> RenderedMail => otp_mail(2, &intro_or(&txt, c, "我们收到了你的密码重置请求。请在 OarChat 应用内输入以下 6 位邮箱验证码完成身份核验："), c, ttl, em, &format!("你的 OarChat 密码重置验证码为 {c}，{ttl} 分钟内单次有效。"), txt);
@@ -107,9 +109,26 @@ fn monogram(name: &str) -> String {
 }
 
 fn shell(text: String, acc: &str, cat: &str, pre: &str, ft: &str, inner: &str) -> RenderedMail {
-    let (pre, cat, ft) = (escape_html(pre), escape_html(cat), escape_html(ft));
+    shell_lang(text, acc, cat, pre, ft, inner, "zh-CN")
+}
+
+fn shell_lang(
+    text: String,
+    acc: &str,
+    cat: &str,
+    pre: &str,
+    ft: &str,
+    inner: &str,
+    lang: &str,
+) -> RenderedMail {
+    let (pre, cat, ft, lang) = (
+        escape_html(pre),
+        escape_html(cat),
+        escape_html(ft),
+        escape_html(lang),
+    );
     let html = format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><meta name=\"color-scheme\" content=\"light\"><meta name=\"supported-color-schemes\" content=\"light\"><title>OarChat</title></head><body style=\"margin:0;padding:0;background-color:#EBE8E1;font-family:{SANS};-webkit-font-smoothing:antialiased;\"><div style=\"display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#EBE8E1;\">{pre}</div><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background-color:#EBE8E1;padding:32px 16px;\"><tr><td align=\"center\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:540px;background-color:#FFFFFF;border:1px solid #E4E1D9;border-radius:16px;overflow:hidden;box-shadow:0 10px 28px rgba(20,20,19,0.06);\"><tr><td style=\"height:3px;line-height:3px;font-size:0;background-color:{acc};\">&nbsp;</td></tr><tr><td style=\"padding:20px 28px 18px 28px;border-bottom:1px solid #EEEDE8;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"left\" valign=\"middle\"><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td width=\"28\" height=\"28\" align=\"center\" valign=\"middle\" style=\"width:28px;height:28px;border-radius:8px;background-color:{COLOR_TIDE_SLATE};color:#FFFFFF;font-family:{SANS};font-size:14px;font-weight:700;letter-spacing:-0.02em;line-height:28px;\">O</td><td style=\"padding-left:10px;font-family:{SANS};font-size:16px;font-weight:700;color:#141413;letter-spacing:-0.02em;\">OarChat</td></tr></table></td><td align=\"right\" valign=\"middle\" style=\"font-family:{SANS};font-size:12px;font-weight:500;color:#8A8882;\">{cat}</td></tr></table></td></tr><tr><td style=\"padding:28px 28px 24px 28px;\">{inner}</td></tr><tr><td style=\"background-color:#F9F8F5;border-top:1px solid #EEEDE8;padding:14px 28px;text-align:center;font-family:{SANS};font-size:12px;line-height:18px;color:#8A8882;\">{ft}</td></tr></table></td></tr></table></body></html>"
+        "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><meta name=\"color-scheme\" content=\"light\"><meta name=\"supported-color-schemes\" content=\"light\"><title>OarChat</title></head><body style=\"margin:0;padding:0;background-color:#EBE8E1;font-family:{SANS};-webkit-font-smoothing:antialiased;\"><div style=\"display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#EBE8E1;\">{pre}</div><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background-color:#EBE8E1;padding:32px 16px;\"><tr><td align=\"center\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:540px;background-color:#FFFFFF;border:1px solid #E4E1D9;border-radius:16px;overflow:hidden;box-shadow:0 10px 28px rgba(20,20,19,0.06);\"><tr><td style=\"height:3px;line-height:3px;font-size:0;background-color:{acc};\">&nbsp;</td></tr><tr><td style=\"padding:20px 28px 18px 28px;border-bottom:1px solid #EEEDE8;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"left\" valign=\"middle\"><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td width=\"28\" height=\"28\" align=\"center\" valign=\"middle\" style=\"width:28px;height:28px;border-radius:8px;background-color:{COLOR_TIDE_SLATE};color:#FFFFFF;font-family:{SANS};font-size:14px;font-weight:700;letter-spacing:-0.02em;line-height:28px;\">O</td><td style=\"padding-left:10px;font-family:{SANS};font-size:16px;font-weight:700;color:#141413;letter-spacing:-0.02em;\">OarChat</td></tr></table></td><td align=\"right\" valign=\"middle\" style=\"font-family:{SANS};font-size:12px;font-weight:500;color:#8A8882;\">{cat}</td></tr></table></td></tr><tr><td style=\"padding:28px 28px 24px 28px;\">{inner}</td></tr><tr><td style=\"background-color:#F9F8F5;border-top:1px solid #EEEDE8;padding:14px 28px;text-align:center;font-family:{SANS};font-size:12px;line-height:18px;color:#8A8882;\">{ft}</td></tr></table></td></tr></table></body></html>"
     );
     RenderedMail { text, html }
 }
@@ -625,6 +644,126 @@ pub fn render_license_issued(
         FT_SYS,
         &inner,
     )
+}
+
+/// Strictly validates an email CTA URL (HTTP/HTTPS only, no whitespace/control chars,
+/// no embedded userinfo credentials, and valid host).
+pub fn validate_mail_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+pub fn render_support_offline_reply(
+    brand_name: &str,
+    visitor_name: &str,
+    agent_name: &str,
+    reply_body: &str,
+    page_url: &str,
+    locale: &str,
+) -> RenderedMail {
+    let is_zh = locale.trim().is_empty() || locale.trim().to_ascii_lowercase().starts_with("zh");
+    let brand = if brand_name.trim().is_empty() {
+        if is_zh {
+            "OarChat 在线客服"
+        } else {
+            "OarChat Live Support"
+        }
+    } else {
+        brand_name.trim()
+    };
+    let vname = if visitor_name.trim().is_empty() {
+        if is_zh { "您好" } else { "there" }
+    } else {
+        visitor_name.trim()
+    };
+    let aname = if agent_name.trim().is_empty() {
+        if is_zh { "在线客服" } else { "Support" }
+    } else {
+        agent_name.trim()
+    };
+    let safe_url = validate_mail_http_url(page_url);
+    let txt = match (is_zh, safe_url.as_deref()) {
+        (true, Some(u)) => format!(
+            "{vname}，{brand} 的客服 {aname} 回复了您的咨询：\n\n{reply_body}\n\n返回页面继续对话：{u}"
+        ),
+        (true, None) => format!(
+            "{vname}，{brand} 的客服 {aname} 回复了您的咨询：\n\n{reply_body}\n\n如需继续沟通，请返回官网打开在线客服窗口。"
+        ),
+        (false, Some(u)) => format!(
+            "Hi {vname}, {aname} from {brand} replied to your conversation:\n\n{reply_body}\n\nContinue the conversation: {u}"
+        ),
+        (false, None) => format!(
+            "Hi {vname}, {aname} from {brand} replied to your conversation:\n\n{reply_body}\n\nReturn to our website and open the Live Support widget to continue chatting."
+        ),
+    };
+    let h = if is_zh {
+        head(
+            &format!("{} 有新回复", escape_html(brand)),
+            &format!(
+                "{}，客服 {} 回复了您刚才的在线咨询：",
+                escape_html(vname),
+                escape_html(aname)
+            ),
+            14,
+        )
+    } else {
+        head(
+            &format!("New reply from {}", escape_html(brand)),
+            &format!(
+                "Hi {}, {} replied to your live support inquiry:",
+                escape_html(vname),
+                escape_html(aname)
+            ),
+            14,
+        )
+    };
+    let reply_box = format!(
+        "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:0 0 16px 0;background-color:#FAF9F6;border:1px solid #E4E1D9;border-radius:10px;\"><tr><td style=\"padding:14px 16px;font-family:{SANS};font-size:14px;line-height:22px;color:#141413;\">{}</td></tr></table>",
+        br_html(reply_body)
+    );
+    let action_block = match safe_url.as_deref() {
+        Some(u) if is_zh => format!("{}{}", btn("返回页面继续对话", u, false), fallback(u)),
+        Some(u) => format!(
+            "{}{}",
+            btn("Continue conversation", u, false),
+            fallback_en(u)
+        ),
+        None => String::new(),
+    };
+    let badge_lbl = if is_zh {
+        "在线客服回复"
+    } else {
+        "Live Support Reply"
+    };
+    let preview = if is_zh {
+        format!("{brand} 客服 {aname} 回复了您的咨询。")
+    } else {
+        format!("{aname} from {brand} replied to your inquiry.")
+    };
+    let inner = format!(
+        "{}{h}{reply_box}{action_block}",
+        badge("&#128172;", false, Some(badge_lbl)),
+    );
+    let footer = if is_zh { FT_SYS } else { FT_SYS_EN };
+    let lang = if is_zh { "zh-CN" } else { "en" };
+    shell_lang(txt, COLOR_TIDE_SLATE, brand, &preview, footer, &inner, lang)
 }
 
 #[cfg(test)]

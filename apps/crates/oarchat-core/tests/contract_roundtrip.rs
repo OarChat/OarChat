@@ -9,8 +9,9 @@ use oarchat_core::{
 use oarchat_protocol::{
     ChannelDto, CreatedSiemTokenDto, ExportConsentRemindResponse, ExportDownloadUrlResponse,
     ImportPreviewResponse, ImportReportResponse, NotebookBlobDto, NotebookCardDto,
-    NotebookListResponse, NotebookVaultDto, PersonalExportsResponse, WorkspaceExportsResponse,
-    WorkspaceImportsResponse, WsClientMessage, WsServerEvent,
+    NotebookListResponse, NotebookVaultDto, PersonalExportsResponse, PublicSupportMessagesResponse,
+    PublicSupportWidgetConfigDto, SupportConfigDto, SupportSessionsResponse,
+    WorkspaceExportsResponse, WorkspaceImportsResponse, WsClientMessage, WsServerEvent,
 };
 use serde_json::Value;
 
@@ -151,4 +152,37 @@ fn deserializes_http_export_and_siem_contracts() {
     let nb_card: NotebookCardDto =
         serde_json::from_value(root["notebook_card"].clone()).expect("NotebookCardDto");
     assert_eq!(nb_card.scope, "channel");
+
+    let sup_cfg: SupportConfigDto =
+        serde_json::from_value(root["support_config"].clone()).expect("SupportConfigDto");
+    assert!(sup_cfg.enabled);
+    assert_eq!(sup_cfg.agents.len(), 1);
+
+    let sup_sessions: SupportSessionsResponse =
+        serde_json::from_value(root["support_sessions"].clone()).expect("SupportSessionsResponse");
+    assert_eq!(sup_sessions.sessions.len(), 1);
+
+    let pub_cfg: PublicSupportWidgetConfigDto =
+        serde_json::from_value(root["public_support_widget_config"].clone())
+            .expect("PublicSupportWidgetConfigDto");
+    assert!(pub_cfg.enabled);
+
+    let pub_msgs_raw = &root["public_support_messages"];
+    let pub_msgs: PublicSupportMessagesResponse =
+        serde_json::from_value(pub_msgs_raw.clone()).expect("PublicSupportMessagesResponse");
+    assert_eq!(pub_msgs.messages.len(), 1);
+    let first_msg_obj = pub_msgs_raw["messages"][0]
+        .as_object()
+        .expect("public message JSON object");
+    for forbidden_key in [
+        "workspace_id",
+        "agent_user_id",
+        "mentioned_user_ids",
+        "is_internal",
+    ] {
+        assert!(
+            !first_msg_obj.contains_key(forbidden_key),
+            "PublicSupportMessageDto must omit internal field `{forbidden_key}`"
+        );
+    }
 }

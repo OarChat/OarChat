@@ -439,19 +439,22 @@ async fn main() -> Result<()> {
                 exports::active_export_object_keys(&db).await,
                 imports::active_import_staged_keys(&db).await,
                 oarchat_server::notebook::active_notebook_object_keys(&db).await,
+                oarchat_server::support::active_support_attachment_keys(&db).await,
             ) {
-                (Ok(mut k), Ok(exp_keys), Ok(imp_keys), Ok(nb_keys)) => {
+                (Ok(mut k), Ok(exp_keys), Ok(imp_keys), Ok(nb_keys), Ok(sup_keys)) => {
                     k.extend(exp_keys);
                     k.extend(imp_keys);
                     k.extend(nb_keys);
+                    k.extend(sup_keys);
                     log_sweep! { local.cleanup_unreferenced_objects(&k.into_iter().collect(), Duration::from_secs(3600)).await => removed; "removed unreferenced file objects", "failed to clean unreferenced file objects" }
                 }
-                (f_res, e_res, i_res, n_res) => {
+                (f_res, e_res, i_res, n_res, s_res) => {
                     tracing::warn!(
                         files_ok = f_res.is_ok(),
                         exports_ok = e_res.is_ok(),
                         imports_ok = i_res.is_ok(),
                         notebook_ok = n_res.is_ok(),
+                        support_ok = s_res.is_ok(),
                         "skipping startup unreferenced object cleanup because one or more key inventories failed"
                     );
                 }

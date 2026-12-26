@@ -41,7 +41,7 @@ use crate::state::AppState;
 use crate::{
     billing, categories, db, drafts, ee, email_tokens, exports, files, guests, imports, invites,
     messages, notebook, oauth, preferences, presence, push, ratelimit, realtime, scim, sso,
-    webhooks,
+    support, support_widget, webhooks,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -75,6 +75,12 @@ use oarchat_protocol::notebook::{
     RotateNotebookPasswordRequest, SetNotebookNoteFolderRequest, SetupNotebookVaultRequest,
     ShareNotebookNoteRequest, UpdateNotebookFolderRequest, UpdateNotebookNoteRequest,
     UpdateNotebookRecoveryRequest,
+};
+use oarchat_protocol::support::{
+    CreateSupportSessionRequest, PublicSupportMessageRequest, PublicSupportPageUpdateRequest,
+    SendSupportMessageRequest, SetSupportAgentRequest, SupportAttachmentDto, SupportConfigDto,
+    SupportMessageDto, SupportMessagesResponse, SupportSessionDto, SupportSessionsResponse,
+    UpdateSupportConfigRequest, UpdateSupportDutyRequest, UpdateSupportSessionRequest,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -298,29 +304,81 @@ pub fn router(state: AppState) -> Router {
         "/scim/v2/Users/{user_id}" => get(scim_get_user).put(scim_replace_user).patch(scim_patch_user).delete(scim_delete_user),
         "/scim/v2/Groups" => get(scim_list_groups).post(scim_create_group),
         "/scim/v2/Groups/{group_id}" => get(scim_get_group).patch(scim_patch_group).delete(scim_delete_group),
+        // Live Support (workspace agent & admin APIs)
+        "/v1/workspaces/{workspace_id}/support/config" => get(get_workspace_support_config_ep).put(update_workspace_support_config_ep),
+        "/v1/workspaces/{workspace_id}/support/agents/{user_id}" => put(set_workspace_support_agent_ep),
+        "/v1/workspaces/{workspace_id}/support/duty" => patch(update_workspace_support_duty_ep),
+        "/v1/workspaces/{workspace_id}/support/sessions" => get(list_workspace_support_sessions_ep),
+        "/v1/workspaces/{workspace_id}/support/sessions/{session_id}" => patch(update_workspace_support_session_ep),
+        "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/messages" => get(get_workspace_support_messages_ep).post(send_workspace_support_message_ep),
     }
+    app = app.route(
+        "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/attachments",
+        post(upload_workspace_support_attachment_ep).layer(DefaultBodyLimit::disable()),
+    );
     if allow_local_waffo_webhook {
         app = app.route(
             "/v1/billing/webhooks/waffo-local",
             post(receive_waffo_local_webhook),
         );
     }
-    app.layer(axum::middleware::from_fn_with_state(
-        metrics_state.clone(),
-        enforce_global_ip_blacklist,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
-        metrics_state.clone(),
-        strip_untrusted_forwarded_headers,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
-        metrics_state,
-        http_metrics,
-    ))
-    .layer(DefaultBodyLimit::max(256 * 1024))
-    .layer(tower_http::trace::TraceLayer::new_for_http())
-    .layer(build_cors_layer(cors_state))
-    .with_state(state)
+    let authed_router = app.layer(build_cors_layer(cors_state));
+
+    // Public Live Support widget endpoints sit outside the static `CORS_ALLOWED_ORIGINS` layer
+    // and enforce dynamic per-workspace `allowed_domains` origin validation + rate limiting.
+    let public_support_router = Router::new()
+        .route("/widget.js", get(support_widget_loader_js_ep))
+        .route("/support-widget/frame", get(support_widget_frame_html_ep))
+        .route("/support-widget/frame.js", get(support_widget_frame_js_ep))
+        .route(
+            "/v1/support/widget/config",
+            get(public_support_widget_config_ep).options(public_support_config_preflight_ep),
+        )
+        .route(
+            "/v1/support/sessions",
+            post(public_create_support_session_ep).options(public_support_sessions_preflight_ep),
+        )
+        .route(
+            "/v1/support/sessions/{session_id}/messages",
+            get(public_list_support_messages_ep)
+                .post(public_send_support_message_ep)
+                .options(public_support_session_preflight_ep),
+        )
+        .route(
+            "/v1/support/sessions/{session_id}/page",
+            post(public_update_support_page_ep).options(public_support_session_preflight_ep),
+        )
+        .route(
+            "/v1/support/sessions/{session_id}/attachments",
+            post(public_upload_support_attachment_ep)
+                .options(public_support_session_preflight_ep)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/support/sessions/{session_id}/attachments/{att_id}",
+            get(download_support_attachment_ep).options(public_support_session_att_preflight_ep),
+        )
+        .route("/v1/support/ws", get(public_support_ws_ep));
+
+    // Merge `authed_router` onto `public_support_router` so unmatched routes retain
+    // `authed_router`'s CORS-wrapped 404 fallback.
+    public_support_router
+        .merge(authed_router)
+        .layer(axum::middleware::from_fn_with_state(
+            metrics_state.clone(),
+            enforce_global_ip_blacklist,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics_state.clone(),
+            strip_untrusted_forwarded_headers,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics_state,
+            http_metrics,
+        ))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 fn parse_strict_origin_key(raw: &str) -> Option<(String, String, u16)> {
@@ -6830,6 +6888,1343 @@ user_ep! { delete_notebook_blob(st, uid; Path(blob_id): Path<Uuid>) -> Json<Valu
     files::spawn_deleted_storage_object_flush(st.clone());
     ok_json()
 } }
+
+// ============================================================================
+// Live Support Endpoints (Workspace Admin / Agent + Public Website Widget)
+// ============================================================================
+
+#[derive(serde::Deserialize)]
+struct SupportSessionsQuery {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SupportWidgetKeyQuery {
+    #[serde(default)]
+    site_key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SupportVisitorWsQuery {
+    session_id: Uuid,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn extract_visitor_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(tok) = headers
+        .get("x-support-visitor-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
+    bearer_token(headers)
+}
+
+fn extract_origin_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+}
+
+fn extract_origin_or_referer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(ORIGIN)
+        .or_else(|| headers.get(REFERER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+        .map(str::to_string)
+}
+
+fn is_sec_fetch_same_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("same-origin"))
+}
+
+fn cors_origin_for_domains(
+    st: &AppState,
+    allowed_domains: &[String],
+    origin_header: Option<&str>,
+) -> Option<String> {
+    let srv_origins = support::server_origins_for_state(st);
+    let srv_refs: Vec<&str> = srv_origins.iter().map(String::as_str).collect();
+    support::authorized_cors_origin(
+        allowed_domains,
+        origin_header,
+        &srv_refs,
+        st.is_deployed_env(),
+    )
+}
+
+fn allowed_app_cors_origin(st: &AppState, origin_header: Option<&str>) -> Option<String> {
+    let raw = origin_header?;
+    let (scheme, host, port) = parse_strict_origin_key(raw)?;
+    let (extra_origins, extra_hosts) = env_cors_allowlists();
+    if is_allowed_cors_origin(st, &extra_origins, &extra_hosts, raw) {
+        Some(format_canonical_origin(&scheme, &host, port))
+    } else {
+        None
+    }
+}
+
+fn with_public_cors(mut resp: Response, authorized_origin: Option<&str>) -> Response {
+    support_widget::apply_widget_cors_headers(resp.headers_mut(), authorized_origin);
+    resp
+}
+
+async fn read_bounded_support_upload_body(body: Body) -> ApiResult<Bytes> {
+    match tokio::time::timeout(
+        Duration::from_secs(60),
+        axum::body::to_bytes(body, support::MAX_SUPPORT_ATTACHMENT_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(ApiError::bad_request(
+            "file_too_large",
+            "附件大小超出 10 MB 限制",
+        )),
+        Err(_) => Err(ApiError::bad_request(
+            "upload_timeout",
+            "附件上传超时，请重试",
+        )),
+    }
+}
+
+user_ep! { get_workspace_support_config_ep(st, uid; Path(workspace_id): Path<Uuid>) -> Json<SupportConfigDto> {
+    enforce_rate(&st, "support_read", &uid.to_string(), 120, 60).await?;
+    Ok(Json(support::get_workspace_support_config(&st, workspace_id, uid).await?))
+} }
+
+user_ep! { update_workspace_support_config_ep(st, uid; Path(workspace_id): Path<Uuid>, Json(req): Json<UpdateSupportConfigRequest>) -> Json<SupportConfigDto> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 60, 60).await?;
+    Ok(Json(support::update_workspace_support_config(&st, workspace_id, uid, req).await?))
+} }
+
+user_ep! { set_workspace_support_agent_ep(st, uid; Path((workspace_id, target_user_id)): Path<(Uuid, Uuid)>, Json(req): Json<SetSupportAgentRequest>) -> Json<SupportConfigDto> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 60, 60).await?;
+    Ok(Json(support::set_workspace_support_agent(&st, workspace_id, uid, target_user_id, req).await?))
+} }
+
+user_ep! { update_workspace_support_duty_ep(st, uid; Path(workspace_id): Path<Uuid>, Json(req): Json<UpdateSupportDutyRequest>) -> Json<SupportConfigDto> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 60, 60).await?;
+    Ok(Json(support::update_agent_duty(&st, workspace_id, uid, req.duty_online).await?))
+} }
+
+user_ep! { list_workspace_support_sessions_ep(st, uid; Path(workspace_id): Path<Uuid>, Query(q): Query<SupportSessionsQuery>) -> Json<SupportSessionsResponse> {
+    enforce_rate(&st, "support_read", &uid.to_string(), 120, 60).await?;
+    Ok(Json(support::list_workspace_sessions(&st.db, workspace_id, uid, q.status.as_deref()).await?))
+} }
+
+user_ep! { get_workspace_support_messages_ep(st, uid; Path((workspace_id, session_id)): Path<(Uuid, Uuid)>) -> Json<SupportMessagesResponse> {
+    enforce_rate(&st, "support_read", &uid.to_string(), 180, 60).await?;
+    Ok(Json(support::get_session_messages_for_agent(&st.db, workspace_id, session_id, uid).await?))
+} }
+
+user_ep! { send_workspace_support_message_ep(st, uid; Path((workspace_id, session_id)): Path<(Uuid, Uuid)>, Json(req): Json<SendSupportMessageRequest>) -> Json<SupportMessageDto> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 120, 60).await?;
+    Ok(Json(support::send_agent_message(&st, workspace_id, session_id, uid, req).await?))
+} }
+
+user_ep! { update_workspace_support_session_ep(st, uid; Path((workspace_id, session_id)): Path<(Uuid, Uuid)>, Json(req): Json<UpdateSupportSessionRequest>) -> Json<SupportSessionDto> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 120, 60).await?;
+    Ok(Json(support::update_session(&st, workspace_id, session_id, uid, req).await?))
+} }
+
+async fn support_widget_loader_js_ep() -> Response {
+    support_widget::serve_widget_loader_js()
+}
+
+async fn support_widget_frame_js_ep() -> Response {
+    support_widget::serve_widget_frame_js()
+}
+
+async fn support_widget_frame_html_ep(
+    State(st): St,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Query(q): Query<SupportWidgetKeyQuery>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_widget_frame", &ip, 120, 60).await {
+        return err.into_response();
+    }
+    support_widget::serve_widget_frame_html(&st, &q.site_key).await
+}
+
+async fn public_support_config_preflight_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Query(q): Query<SupportWidgetKeyQuery>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_preflight", &ip, 240, 60).await {
+        return err.into_response();
+    }
+    let origin = extract_origin_header(&headers);
+    let authorized = if origin.is_some()
+        && let Ok(Some(cfg)) = support::load_public_site_config(&st, &q.site_key).await
+        && cfg.enabled
+    {
+        cors_origin_for_domains(&st, &cfg.allowed_domains, origin)
+    } else {
+        None
+    };
+    with_public_cors(
+        StatusCode::NO_CONTENT.into_response(),
+        authorized.as_deref(),
+    )
+}
+
+async fn public_support_sessions_preflight_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_preflight", &ip, 240, 60).await {
+        return err.into_response();
+    }
+    let origin = extract_origin_header(&headers);
+    let mut authorized = None;
+    if let Some((canonical, host)) = origin.and_then(support::parse_strict_origin) {
+        let srv_origins = support::server_origins_for_state(&st);
+        let is_srv = srv_origins
+            .iter()
+            .filter_map(|s| support::extract_host_from_origin(s))
+            .any(|sh| sh == host);
+        if is_srv
+            || !st.is_deployed_env()
+            || support::any_enabled_workspace_allows_host(&st.db, &host)
+                .await
+                .unwrap_or(false)
+        {
+            authorized = Some(canonical);
+        }
+    }
+    with_public_cors(
+        StatusCode::NO_CONTENT.into_response(),
+        authorized.as_deref(),
+    )
+}
+
+async fn public_support_session_preflight_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_preflight", &ip, 240, 60).await {
+        return err.into_response();
+    }
+    let origin = extract_origin_header(&headers);
+    let authorized = if origin.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin)
+    } else {
+        None
+    };
+    with_public_cors(
+        StatusCode::NO_CONTENT.into_response(),
+        authorized.as_deref(),
+    )
+}
+
+async fn public_support_session_att_preflight_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path((session_id, _att_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_preflight", &ip, 240, 60).await {
+        return err.into_response();
+    }
+    let origin = extract_origin_header(&headers);
+    // Allow split-domain Web Clients (configured via `is_allowed_cors_origin`) as well as
+    // authorized visitor website origins so agent image preview & download preflights succeed.
+    let authorized = allowed_app_cors_origin(&st, origin);
+    let authorized = if authorized.is_some() {
+        authorized
+    } else if origin.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin)
+    } else {
+        None
+    };
+    with_public_cors(
+        StatusCode::NO_CONTENT.into_response(),
+        authorized.as_deref(),
+    )
+}
+
+async fn public_support_widget_config_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Query(q): Query<SupportWidgetKeyQuery>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_widget_cfg", &ip, 120, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    let srv_refs: Vec<&str> = srv_origins.iter().map(String::as_str).collect();
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+
+    let loaded = support::load_public_site_config(&st, &q.site_key).await;
+    let authorized_cors = match &loaded {
+        Ok(Some(cfg)) if cfg.enabled && origin_header.is_some() => support::authorized_cors_origin(
+            &cfg.allowed_domains,
+            origin_header,
+            &srv_refs,
+            st.is_deployed_env(),
+        ),
+        _ => None,
+    };
+
+    let body = match loaded {
+        Ok(Some(cfg))
+            if cfg.enabled
+                && support::origin_matches_allowed_domains(
+                    &cfg.allowed_domains,
+                    origin_or_ref.as_deref(),
+                    &srv_refs,
+                    st.is_deployed_env(),
+                ) =>
+        {
+            cfg.public_dto
+        }
+        Ok(_) => oarchat_protocol::support::PublicSupportWidgetConfigDto {
+            enabled: false,
+            brand_name: String::new(),
+            greeting: String::new(),
+            response_hint: String::new(),
+            position: oarchat_protocol::support::SupportWidgetPosition::Right,
+            require_prechat: true,
+            custom_launcher: false,
+            style_preset: "oarchat".to_string(),
+            custom_css: String::new(),
+            any_agent_online: false,
+            agents: Vec::new(),
+        },
+        Err(err) => return with_public_cors(err.into_response(), authorized_cors.as_deref()),
+    };
+    let mut resp = Json(body).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    with_public_cors(resp, authorized_cors.as_deref())
+}
+
+async fn public_create_support_session_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Json(req): Json<CreateSupportSessionRequest>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_session_create", &ip, 20, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let cfg = match support::load_public_site_config(&st, &req.site_key).await {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return with_public_cors(ApiError::NotFound.into_response(), None),
+        Err(err) => return with_public_cors(err.into_response(), None),
+    };
+    let pre_cors = if cfg.enabled && origin_header.is_some() {
+        cors_origin_for_domains(&st, &cfg.allowed_domains, origin_header)
+    } else {
+        None
+    };
+    match support::create_public_session_with_cfg(&st, cfg, origin_or_ref.as_deref(), req).await {
+        Ok((created, domains)) => {
+            let auth_origin = if origin_header.is_some() {
+                cors_origin_for_domains(&st, &domains, origin_header)
+            } else {
+                None
+            };
+            with_public_cors(
+                (StatusCode::CREATED, Json(created)).into_response(),
+                auth_origin.as_deref(),
+            )
+        }
+        Err(err) => with_public_cors(err.into_response(), pre_cors.as_deref()),
+    }
+}
+
+async fn public_list_support_messages_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_visitor_read", &ip, 120, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let pre_cors = if origin_header.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+    let Some(token) = extract_visitor_token(&headers) else {
+        return with_public_cors(ApiError::Unauthorized.into_response(), pre_cors.as_deref());
+    };
+    match support::list_public_messages(&st, session_id, &token, origin_or_ref.as_deref()).await {
+        Ok((out, domains)) => {
+            let auth_origin = if origin_header.is_some() {
+                cors_origin_for_domains(&st, &domains, origin_header)
+            } else {
+                None
+            };
+            with_public_cors(Json(out).into_response(), auth_origin.as_deref())
+        }
+        Err(err) => with_public_cors(err.into_response(), pre_cors.as_deref()),
+    }
+}
+
+async fn public_send_support_message_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path(session_id): Path<Uuid>,
+    Json(req): Json<PublicSupportMessageRequest>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_visitor_msg", &ip, 40, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let pre_cors = if origin_header.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+    let Some(token) = extract_visitor_token(&headers) else {
+        return with_public_cors(ApiError::Unauthorized.into_response(), pre_cors.as_deref());
+    };
+    match support::send_public_visitor_message(
+        &st,
+        session_id,
+        &token,
+        origin_or_ref.as_deref(),
+        req,
+    )
+    .await
+    {
+        Ok((msg, domains)) => {
+            let auth_origin = if origin_header.is_some() {
+                cors_origin_for_domains(&st, &domains, origin_header)
+            } else {
+                None
+            };
+            with_public_cors(
+                (StatusCode::CREATED, Json(msg)).into_response(),
+                auth_origin.as_deref(),
+            )
+        }
+        Err(err) => with_public_cors(err.into_response(), pre_cors.as_deref()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SupportAttachmentUploadQuery {
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    content_type: String,
+}
+
+async fn upload_workspace_support_attachment_ep(
+    State(st): St,
+    headers: HeaderMap,
+    Path((workspace_id, session_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<SupportAttachmentUploadQuery>,
+    body: Body,
+) -> ApiResult<Json<SupportAttachmentDto>> {
+    // Authenticate, demo-sandbox gate, rate-limit, and authorize BEFORE reading streaming body.
+    let uid = require_user(&headers, &st).await?;
+    if st.demo_sandbox_mode {
+        return Err(ApiError::forbidden(
+            "demo_sandbox_upload_disabled",
+            "在线演示沙盒已禁用客服附件上传",
+        ));
+    }
+    enforce_rate(&st, "support_upload", &uid.to_string(), 30, 60).await?;
+    support::authorize_agent_support_attachment_upload(&st, workspace_id, session_id, uid).await?;
+
+    let file_name = if !q.file_name.trim().is_empty() {
+        q.file_name
+    } else {
+        headers
+            .get("x-filename")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ct = if !q.content_type.trim().is_empty() {
+        q.content_type
+    } else {
+        headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string()
+    };
+    let bytes = read_bounded_support_upload_body(body).await?;
+    let dto = support::store_support_attachment(
+        &st,
+        workspace_id,
+        session_id,
+        "agent",
+        Some(uid),
+        &file_name,
+        &ct,
+        &bytes,
+    )
+    .await?;
+    Ok(Json(dto))
+}
+
+async fn public_update_support_page_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path(session_id): Path<Uuid>,
+    Json(req): Json<PublicSupportPageUpdateRequest>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_visitor_page", &ip, 60, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let pre_cors = if origin_header.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+    let Some(token) = extract_visitor_token(&headers) else {
+        return with_public_cors(ApiError::Unauthorized.into_response(), pre_cors.as_deref());
+    };
+    match support::update_public_visitor_page(
+        &st,
+        session_id,
+        &token,
+        origin_or_ref.as_deref(),
+        req,
+    )
+    .await
+    {
+        Ok(domains) => {
+            let auth_origin = if origin_header.is_some() {
+                cors_origin_for_domains(&st, &domains, origin_header)
+            } else {
+                None
+            };
+            with_public_cors(
+                StatusCode::NO_CONTENT.into_response(),
+                auth_origin.as_deref(),
+            )
+        }
+        Err(err) => with_public_cors(err.into_response(), pre_cors.as_deref()),
+    }
+}
+
+async fn public_upload_support_attachment_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path(session_id): Path<Uuid>,
+    Query(q): Query<SupportAttachmentUploadQuery>,
+    body: Body,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_visitor_upload", &ip, 20, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let pre_cors = if origin_header.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+    if st.demo_sandbox_mode {
+        return with_public_cors(
+            ApiError::forbidden(
+                "demo_sandbox_upload_disabled",
+                "在线演示沙盒已禁用客服附件上传",
+            )
+            .into_response(),
+            pre_cors.as_deref(),
+        );
+    }
+    let Some(token) = extract_visitor_token(&headers) else {
+        return with_public_cors(ApiError::Unauthorized.into_response(), pre_cors.as_deref());
+    };
+    let (workspace_id, domains) = match support::authorize_visitor_support_attachment_upload(
+        &st,
+        session_id,
+        &token,
+        origin_or_ref.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return with_public_cors(err.into_response(), pre_cors.as_deref()),
+    };
+    let auth_origin = if origin_header.is_some() {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+    let file_name = if !q.file_name.trim().is_empty() {
+        q.file_name
+    } else {
+        headers
+            .get("x-filename")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let ct = if !q.content_type.trim().is_empty() {
+        q.content_type
+    } else {
+        headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string()
+    };
+    let bytes = match read_bounded_support_upload_body(body).await {
+        Ok(b) => b,
+        Err(err) => return with_public_cors(err.into_response(), auth_origin.as_deref()),
+    };
+    match support::store_support_attachment(
+        &st,
+        workspace_id,
+        session_id,
+        "visitor",
+        None,
+        &file_name,
+        &ct,
+        &bytes,
+    )
+    .await
+    {
+        Ok(dto) => with_public_cors(
+            (StatusCode::CREATED, Json(dto)).into_response(),
+            auth_origin.as_deref(),
+        ),
+        Err(err) => with_public_cors(err.into_response(), auth_origin.as_deref()),
+    }
+}
+
+async fn download_support_attachment_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Path((session_id, att_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Err(err) = enforce_rate(&st, "support_download", &ip, 120, 60).await {
+        return err.into_response();
+    }
+    let origin_header = extract_origin_header(&headers);
+    let mut origin_or_ref = extract_origin_or_referer(&headers);
+    let srv_origins = support::server_origins_for_state(&st);
+    if origin_or_ref.is_none() && is_sec_fetch_same_origin(&headers) {
+        origin_or_ref = srv_origins.first().cloned();
+    }
+    let app_cors = allowed_app_cors_origin(&st, origin_header);
+    let pre_cors = if app_cors.is_some() {
+        app_cors.clone()
+    } else if origin_header.is_some()
+        && let Ok(Some(domains)) = support::allowed_domains_for_session(&st.db, session_id).await
+    {
+        cors_origin_for_domains(&st, &domains, origin_header)
+    } else {
+        None
+    };
+
+    // Strict header-only authentication (NEVER accept JWT or visitor_token in URL query strings).
+    let visitor_tok = extract_visitor_token(&headers).filter(|s| s.starts_with("oc_vis_"));
+    let authed_uid = if visitor_tok.is_none() {
+        require_user(&headers, &st).await.ok()
+    } else {
+        None
+    };
+
+    let (dto, bytes, cors_domains) = match support::load_support_attachment(
+        &st,
+        session_id,
+        att_id,
+        visitor_tok.as_deref(),
+        authed_uid,
+        origin_or_ref.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return with_public_cors(err.into_response(), pre_cors.as_deref()),
+    };
+    let auth_origin = app_cors
+        .or_else(|| {
+            cors_domains
+                .as_deref()
+                .and_then(|d| cors_origin_for_domains(&st, d, origin_header))
+        })
+        .or(pre_cors);
+
+    let disp_kind = if dto.is_image { "inline" } else { "attachment" };
+    let disp_hdr = encode_content_disposition(disp_kind, &dto.file_name)
+        .unwrap_or_else(|| HeaderValue::from_static(disp_kind));
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    if let Ok(v) = HeaderValue::from_str(&dto.content_type) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, v);
+    }
+    resp.headers_mut()
+        .insert(axum::http::header::CONTENT_DISPOSITION, disp_hdr);
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    with_public_cors(resp, auth_origin.as_deref())
+}
+
+static SUPPORT_VISITOR_WS_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, usize>>,
+> = std::sync::OnceLock::new();
+
+fn support_visitor_ws_count(session_id: Uuid) -> usize {
+    let map = SUPPORT_VISITOR_WS_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&session_id).copied().unwrap_or(0)
+}
+
+fn support_visitor_ws_enter(session_id: Uuid) -> usize {
+    let map = SUPPORT_VISITOR_WS_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(session_id).or_insert(0);
+    *entry += 1;
+    *entry
+}
+
+fn support_visitor_ws_leave(session_id: Uuid) -> usize {
+    let map = SUPPORT_VISITOR_WS_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get_mut(&session_id) {
+        Some(c) if *c > 1 => {
+            *c -= 1;
+            *c
+        }
+        _ => {
+            guard.remove(&session_id);
+            0
+        }
+    }
+}
+
+static SUPPORT_VISITOR_PRESENCE_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn support_visitor_presence_lock(session_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    let map = SUPPORT_VISITOR_PRESENCE_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&session_id).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() > 256 {
+        guard.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(session_id, Arc::downgrade(&lock));
+    lock
+}
+
+/// Serializes online/offline DB writes & broadcasts per `session_id` and re-checks the
+/// authoritative connection count after awaiting so rapid reconnects never leave `visitor_online = false`.
+async fn sync_support_visitor_presence(state: &AppState, session_id: Uuid) {
+    let lock = support_visitor_presence_lock(session_id);
+    let _guard = lock.lock().await;
+    let first_online = support_visitor_ws_count(session_id) > 0;
+    if let Err(err) =
+        support::set_visitor_online_and_broadcast(state, session_id, first_online).await
+    {
+        tracing::warn!(%session_id, online = first_online, ?err, "failed to sync support visitor presence");
+        return;
+    }
+    let after_online = support_visitor_ws_count(session_id) > 0;
+    if after_online != first_online
+        && let Err(err) =
+            support::set_visitor_online_and_broadcast(state, session_id, after_online).await
+    {
+        tracing::warn!(%session_id, online = after_online, ?err, "failed to reconcile support visitor presence");
+    }
+}
+
+/// RAII guard guaranteeing `SUPPORT_VISITOR_WS_COUNTS` is decremented exactly once on exit,
+/// cancellation, or panic, and that offline DB sync is never lost if cancelled mid-`finish()`.
+struct SupportVisitorWsGuard {
+    state: AppState,
+    session_id: Uuid,
+    left_count: bool,
+    synced: bool,
+}
+
+impl SupportVisitorWsGuard {
+    fn enter(state: AppState, session_id: Uuid) -> (Self, usize) {
+        let count = support_visitor_ws_enter(session_id);
+        (
+            Self {
+                state,
+                session_id,
+                left_count: false,
+                synced: false,
+            },
+            count,
+        )
+    }
+
+    async fn finish(mut self) {
+        if !self.left_count {
+            self.left_count = true;
+            if support_visitor_ws_leave(self.session_id) > 0 {
+                self.synced = true;
+                return;
+            }
+        }
+        // Keep `self.synced == false` across `.await` so cancellation mid-write still schedules
+        // offline reconciliation in `Drop` without double-decrementing `SUPPORT_VISITOR_WS_COUNTS`.
+        sync_support_visitor_presence(&self.state, self.session_id).await;
+        self.synced = true;
+    }
+}
+
+impl Drop for SupportVisitorWsGuard {
+    fn drop(&mut self) {
+        if !self.left_count {
+            self.left_count = true;
+            if support_visitor_ws_leave(self.session_id) > 0 {
+                self.synced = true;
+                return;
+            }
+        }
+        if !self.synced {
+            self.synced = true;
+            let st = self.state.clone();
+            let sid = self.session_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    sync_support_visitor_presence(&st, sid).await;
+                });
+            }
+        }
+    }
+}
+
+enum VisitorWsCheck {
+    Valid,
+    TokenRotated,
+    Disabled,
+    IpBlocked,
+}
+
+async fn check_support_visitor_ws_valid(
+    state: &AppState,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    token_hash: &str,
+    socket_ip: Option<&str>,
+) -> VisitorWsCheck {
+    if socket_ip.is_some_and(|ip| check_ip_blacklist(state, ip).is_err()) {
+        return VisitorWsCheck::IpBlocked;
+    }
+    let (enabled, ws_active, token_match): (bool, bool, bool) = match sqlx::query_as(
+        "SELECT c.enabled, (w.suspended_at IS NULL) AS ws_active,
+                (s.visitor_token_hash = $3) AS token_match
+         FROM support_sessions s
+         JOIN workspace_support_configs c ON c.workspace_id = s.workspace_id
+         JOIN workspaces w ON w.id = s.workspace_id
+         WHERE s.id = $1 AND s.workspace_id = $2",
+    )
+    .bind(session_id)
+    .bind(workspace_id)
+    .bind(token_hash)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return VisitorWsCheck::Disabled,
+        Err(err) => {
+            tracing::warn!(%session_id, ?err, "visitor ws periodic DB check failed");
+            return VisitorWsCheck::Valid;
+        }
+    };
+    if !ws_active || !enabled {
+        VisitorWsCheck::Disabled
+    } else if !token_match {
+        VisitorWsCheck::TokenRotated
+    } else {
+        VisitorWsCheck::Valid
+    }
+}
+
+async fn public_support_ws_ep(
+    State(st): St,
+    headers: HeaderMap,
+    resolved_ip: Option<Extension<ResolvedClientIp>>,
+    Query(q): Query<SupportVisitorWsQuery>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    if q.token.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        return Err(ApiError::unauthorized(
+            "ws_query_token_forbidden",
+            "不再支持通过 URL 查询参数传递客服 WebSocket 凭证，请改用 Sec-WebSocket-Protocol 子协议或 Authorization 请求头",
+        ));
+    }
+    let ip = resolved_ip
+        .map(|Extension(r)| r.0)
+        .or_else(|| audit::client_ip(&headers))
+        .unwrap_or_else(|| "unknown".to_string());
+    enforce_rate(&st, "support_visitor_ws", &ip, 30, 60).await?;
+
+    let mut used_subprotocol = false;
+    let sub_tok = headers
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .find_map(|item| item.strip_prefix("oarchat-vis."))
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        });
+    let token = extract_visitor_token(&headers)
+        .or_else(|| {
+            used_subprotocol = sub_tok.is_some();
+            sub_tok
+        })
+        .filter(|v| !v.is_empty())
+        .ok_or(ApiError::Unauthorized)?;
+
+    let vis = support::authenticate_visitor_session(&st.db, q.session_id, &token).await?;
+    let origin_or_ref = extract_origin_or_referer(&headers);
+    support::assert_public_origin_allowed(&st, &vis.allowed_domains, origin_or_ref.as_deref())?;
+
+    let workspace_id = vis.workspace_id;
+    let token_hash = vis.token_hash;
+    let session_id = q.session_id;
+    let state_clone = st.clone();
+    let socket_ip = (ip != "unknown").then_some(ip);
+    let mut upgraded = ws.max_message_size(32 * 1024).max_frame_size(16 * 1024);
+    if used_subprotocol {
+        upgraded = upgraded.protocols(["oarchat-support.v1"]);
+    }
+    Ok(upgraded.on_upgrade(move |socket| async move {
+        handle_support_visitor_ws(
+            socket,
+            state_clone,
+            workspace_id,
+            session_id,
+            token_hash,
+            socket_ip,
+        )
+        .await;
+    }))
+}
+
+async fn handle_support_visitor_ws(
+    socket: WebSocket,
+    state: AppState,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    token_hash: String,
+    socket_ip: Option<String>,
+) {
+    let _ws_guard = state.metrics.ws_connection();
+
+    // Subscribe BEFORE running the post-subscribe DB validation so no rotation/disable/ban
+    // event occurring during handshake can slip past undetected, and DO NOT increment
+    // `SUPPORT_VISITOR_WS_COUNTS` until the session validates cleanly.
+    let mut rx = state.hub.subscribe();
+    let mut shutdown_rx = state.shutdown.clone();
+    let (mut sender, mut receiver) = socket.split();
+
+    match check_support_visitor_ws_valid(
+        &state,
+        workspace_id,
+        session_id,
+        &token_hash,
+        socket_ip.as_deref(),
+    )
+    .await
+    {
+        VisitorWsCheck::Valid => {}
+        VisitorWsCheck::TokenRotated => {
+            let _ = sender
+                .send(Message::Text(
+                    json!({ "event": "session_rotated" }).to_string().into(),
+                ))
+                .await;
+            let _ = sender
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4401,
+                    reason: "session_rotated".into(),
+                })))
+                .await;
+            return;
+        }
+        VisitorWsCheck::Disabled => {
+            let _ = sender
+                .send(Message::Text(
+                    json!({ "event": "support_disabled" }).to_string().into(),
+                ))
+                .await;
+            let _ = sender
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4403,
+                    reason: "support_disabled".into(),
+                })))
+                .await;
+            return;
+        }
+        VisitorWsCheck::IpBlocked => {
+            let _ = sender
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4403,
+                    reason: "ip_blocked".into(),
+                })))
+                .await;
+            return;
+        }
+    }
+
+    let (presence_guard, active_tabs) = SupportVisitorWsGuard::enter(state.clone(), session_id);
+    if active_tabs == 1 {
+        sync_support_visitor_presence(&state, session_id).await;
+    }
+
+    let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+    ping_iv.tick().await;
+    let mut last_activity = tokio::time::Instant::now();
+    let sid_str = session_id.to_string();
+    let ws_str = workspace_id.to_string();
+
+    loop {
+        tokio::select! {
+            () = crate::state::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = sender
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1001,
+                        reason: "server_shutdown".into(),
+                    })))
+                    .await;
+                break;
+            }
+            ev = rx.recv() => match ev {
+                Ok(val) => {
+                    let ev_type = val.get("type").and_then(Value::as_str);
+                    if ev_type == Some("server.resync") {
+                        match check_support_visitor_ws_valid(
+                            &state,
+                            workspace_id,
+                            session_id,
+                            &token_hash,
+                            socket_ip.as_deref(),
+                        )
+                        .await
+                        {
+                            VisitorWsCheck::Valid => {
+                                let _ = sender
+                                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                        code: 1013,
+                                        reason: "resync_required".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                            VisitorWsCheck::TokenRotated => {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        json!({ "event": "session_rotated" }).to_string().into(),
+                                    ))
+                                    .await;
+                                let _ = sender
+                                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                        code: 4401,
+                                        reason: "session_rotated".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                            VisitorWsCheck::Disabled => {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        json!({ "event": "support_disabled" }).to_string().into(),
+                                    ))
+                                    .await;
+                                let _ = sender
+                                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                        code: 4403,
+                                        reason: "support_disabled".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                            VisitorWsCheck::IpBlocked => {
+                                let _ = sender
+                                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                        code: 4403,
+                                        reason: "ip_blocked".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                    if ev_type == Some("ip.blacklist_updated")
+                        && socket_ip.as_deref().is_some_and(|ip| check_ip_blacklist(&state, ip).is_err())
+                    {
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4403,
+                                reason: "ip_blocked".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    if ev_type == Some("support.visitor_token_rotated")
+                        && val.get("session_id").and_then(Value::as_str) == Some(sid_str.as_str())
+                        && val.get("new_token_hash").and_then(Value::as_str) != Some(token_hash.as_str())
+                    {
+                        let _ = sender
+                            .send(Message::Text(
+                                json!({ "event": "session_rotated" }).to_string().into(),
+                            ))
+                            .await;
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4401,
+                                reason: "session_rotated".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    if ev_type == Some("support.config_updated")
+                        && val.get("workspace_id").and_then(Value::as_str) == Some(ws_str.as_str())
+                        && val.get("enabled").and_then(Value::as_bool) == Some(false)
+                    {
+                        let _ = sender
+                            .send(Message::Text(
+                                json!({ "event": "support_disabled" }).to_string().into(),
+                            ))
+                            .await;
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4403,
+                                reason: "support_disabled".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    let is_vis_msg = ev_type == Some("support.visitor_message");
+                    let same_session = val.get("session_id").and_then(Value::as_str) == Some(sid_str.as_str());
+                    let is_internal = val
+                        .get("message")
+                        .and_then(|m| m.get("is_internal"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if is_vis_msg
+                        && same_session
+                        && !is_internal
+                        && sender
+                            .send(Message::Text(val.to_string().into()))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                // On broadcast lag, disconnect cleanly so the visitor widget reconnects & fetches missed history.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = sender
+                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1013,
+                            reason: "resync_required".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                Err(_) => break,
+            },
+            incoming = receiver.next() => match incoming {
+                Some(Ok(Message::Ping(p))) => {
+                    last_activity = tokio::time::Instant::now();
+                    if sender.send(Message::Pong(p)).await.is_err() { break; }
+                }
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                    last_activity = tokio::time::Instant::now();
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            },
+            _ = ping_iv.tick() => {
+                if last_activity.elapsed() > Duration::from_secs(75) {
+                    let _ = sender
+                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1001,
+                            reason: "idle_timeout".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                match check_support_visitor_ws_valid(
+                    &state,
+                    workspace_id,
+                    session_id,
+                    &token_hash,
+                    socket_ip.as_deref(),
+                )
+                .await
+                {
+                    VisitorWsCheck::Valid => {}
+                    VisitorWsCheck::TokenRotated => {
+                        let _ = sender
+                            .send(Message::Text(
+                                json!({ "event": "session_rotated" }).to_string().into(),
+                            ))
+                            .await;
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4401,
+                                reason: "session_rotated".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    VisitorWsCheck::Disabled => {
+                        let _ = sender
+                            .send(Message::Text(
+                                json!({ "event": "support_disabled" }).to_string().into(),
+                            ))
+                            .await;
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4403,
+                                reason: "support_disabled".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    VisitorWsCheck::IpBlocked => {
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 4403,
+                                reason: "ip_blocked".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
+                if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    presence_guard.finish().await;
+}
 
 #[cfg(test)]
 mod tests {
