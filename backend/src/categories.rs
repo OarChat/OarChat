@@ -36,11 +36,11 @@ fns! {
     fn cat_dto(id: Uuid, name: String, kind: String, name_is_default: bool, sort_order: i32, channel_ids: Vec<Uuid>) -> ChannelCategoryDto => ChannelCategoryDto { id, name, kind, name_is_default, sort_order, channel_ids };
     fn validate_name(name: &str) -> ApiResult<String> => {
         let n = name.trim();
-        err_if! { n.is_empty() || n.chars().count() > 80 => bad_err("category_name_length", "分类名需在 1–80 个字符之间"); }
+        err_if! { n.is_empty() || n.chars().count() > 80 => bad_err("category_name_length", "分组名称需在 1–80 个字符之间"); }
         Ok(n.into())
     };
     fn map_name_taken(e: sqlx::Error) -> ApiError => match &e {
-        sqlx::Error::Database(db) if db.constraint() == Some("channel_categories_user_id_workspace_id_name_key") => ApiError::conflict("category_name_taken", "这个分类名已经存在"),
+        sqlx::Error::Database(db) if db.constraint() == Some("channel_categories_user_id_workspace_id_name_key") => ApiError::conflict("category_name_taken", "这个分组名称已经存在"),
         _ => ApiError::Internal(e.into()),
     };
 }
@@ -186,7 +186,7 @@ pub async fn create_category(
 
 pub async fn delete_category(p: &PgPool, u: Uuid, id: Uuid) -> ApiResult<()> {
     let (ws, kind) = owned_cat(p, u, id).await?;
-    err_if! { kind != "custom" => bad_err("default_category", "默认分类不能删除"); }
+    err_if! { kind != "custom" => bad_err("default_category", "默认频道分组不能删除"); }
     let mut tx = p.begin().await?;
     lock_cats(&mut tx, ws, u).await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, ws).await?;

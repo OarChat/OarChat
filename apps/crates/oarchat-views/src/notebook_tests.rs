@@ -968,11 +968,10 @@ mod cases {
             .layout("id:nb-ed-more-btn")
             .expect("query more btn")
             .expect("more btn layout");
-        let close_box = app
-            .screen()
-            .layout("id:rail-pane-close")
-            .expect("query close btn")
-            .expect("close btn layout");
+        assert!(
+            app.screen().layout("id:rail-pane-close").unwrap().is_none(),
+            "desktop Notebook topbar must NOT render top-right close button"
+        );
         let share_box = app
             .screen()
             .layout("id:nb-ed-share-btn")
@@ -990,9 +989,9 @@ mod cases {
             .expect("search box layout");
         assert!(
             mode_box.bounds.origin.x.0 >= bar_box.bounds.origin.x.0
-                && close_box.bounds.origin.x.0 + close_box.bounds.size.width.0
+                && more_box.bounds.origin.x.0 + more_box.bounds.size.width.0
                     <= bar_box.bounds.origin.x.0 + bar_box.bounds.size.width.0 + 0.5,
-            "mode switcher and actions must stay inside topbar bounds (bar={bar_box:?}, mode={mode_box:?}, more={more_box:?}, close={close_box:?})"
+            "mode switcher and actions must stay inside topbar bounds (bar={bar_box:?}, mode={mode_box:?}, more={more_box:?})"
         );
         for (lbl, h) in [
             ("search-box", search_box.bounds.size.height.0),
@@ -1000,7 +999,6 @@ mod cases {
             ("mode-switcher", mode_box.bounds.size.height.0),
             ("share-btn", share_box.bounds.size.height.0),
             ("more-btn", more_box.bounds.size.height.0),
-            ("close-btn", close_box.bounds.size.height.0),
         ] {
             assert!(
                 (h - 30.0).abs() <= 1.0,
@@ -1545,15 +1543,20 @@ mod cases {
 
         // 10. Redesigned Security Dialog (Quiet Precision v5.0):
         //     - Calm header without raw hex dump
-        //     - Unified Access & Lock grouped rows (expandable password with eye toggles, segmented auto-lock, recovery code)
+        //     - Unified Access & Lock grouped rows (expandable password with eye toggles, recovery code; no idle auto-lock timer)
         //     - Collapsed-by-default Encryption & Privacy disclosure with copyable key fingerprint
         //     - Left-anchored Lock button & right-anchored Done button in footer
         app.press("id:nb-dir-security-btn")
             .expect("open Notebook Security dialog");
         app.wait_for("id:nb-security-dialog")
             .expect("security dialog mounted");
-        app.wait_for("id:nb-sec-autolock-segmented")
-            .expect("segmented auto-lock control mounted");
+        assert!(
+            app.screen()
+                .layout("id:nb-sec-autolock-segmented")
+                .unwrap()
+                .is_none(),
+            "idle auto-lock timer control must not be rendered"
+        );
         assert!(
             app.screen()
                 .layout("id:nb-sec-privacy-panel")
@@ -1594,8 +1597,6 @@ mod cases {
                 .is_none(),
             "Cancel must collapse Change Password section cleanly"
         );
-        // Switch auto-lock segmented control
-        app.press("id:nb-al-15").expect("select 15 min auto-lock");
         // Generate recovery code inline card
         app.press("id:nb-sec-regen-rec")
             .expect("generate recovery code");

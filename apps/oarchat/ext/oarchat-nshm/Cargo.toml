@@ -13,12 +13,11 @@ schemes = ["oarchat"]
 [package.metadata.nsh.macos]
 bundle_id = "com.omachat.omachatApp"
 min_version = "14.0"
-app_sandbox = true
-
-[package.metadata.nsh.macos.entitlements]
-"com.apple.security.app-sandbox" = true
-"com.apple.security.network.client" = true
-"com.apple.security.files.user-selected.read-write" = true
+# Developer ID + Apple Notarized builds use `nsh-updater` in-place delta replacement in
+# `/Applications/OarChat.app`. Enabling `com.apple.security.app-sandbox` causes macOS
+# Seatbelt to reject staging directories next to the app bundle with EPERM, breaking all
+# in-app updates. Mac App Store (`--format pkg`) builds should opt into sandbox via a
+# dedicated MAS entitlements override instead.
 
 [package.metadata.nsh.ios]
 bundle_id = "com.oarchat.app"

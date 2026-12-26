@@ -764,32 +764,87 @@ compact_items! {
                         == my_origin
             };
             #[cfg(target_arch = "wasm32")]
-            let outcome: Result<String, (u16, String)> = match api_request_typed_with_headers::<WebRefreshResponse>(
-                &my_base, "POST", "/v1/auth/web-refresh", None, &[("X-OarChat-Web", "1")], None,
-            ).await {
-                Ok(resp) if matches_current() => {
-                    store.access_token.set(Some(resp.token.clone()));
-                    store
-                        .session_token_origin
-                        .replace((!my_origin.is_empty()).then_some(my_origin.clone()));
-                    Ok(resp.token)
+            let outcome: Result<String, (u16, String)> = {
+                let mut res = api_request_typed_with_headers::<WebRefreshResponse>(
+                    &my_base, "POST", "/v1/auth/web-refresh", None, &[("X-OarChat-Web", "1")], None,
+                ).await;
+                // If another browser tab just rotated the shared HttpOnly refresh cookie within
+                // the grace window (409 refresh_recently_rotated), wait briefly for the browser
+                // cookie jar to reflect Set-Cookie and retry once.
+                if matches!(&res, Err(e) if e.status == 409 && e.code == "refresh_recently_rotated")
+                    && matches_current()
+                {
+                    nsh_core::prelude::timer(std::time::Duration::from_millis(450)).await;
+                    if matches_current() {
+                        res = api_request_typed_with_headers::<WebRefreshResponse>(
+                            &my_base, "POST", "/v1/auth/web-refresh", None, &[("X-OarChat-Web", "1")], None,
+                        ).await;
+                    }
                 }
-                Ok(_) => Err((0, "session_origin_or_generation_changed".into())),
-                Err(e) => Err((e.status, e.code)),
+                match res {
+                    Ok(resp) if matches_current() => {
+                        store.access_token.set(Some(resp.token.clone()));
+                        store
+                            .session_token_origin
+                            .replace((!my_origin.is_empty()).then_some(my_origin.clone()));
+                        Ok(resp.token)
+                    }
+                    Ok(_) => Err((0, "session_origin_or_generation_changed".into())),
+                    Err(e) => Err((e.status, e.code)),
+                }
             };
             #[cfg(not(target_arch = "wasm32"))]
             let outcome: Result<String, (u16, String)> = if let Some(refresh) = store.refresh_token.get_untracked().filter(|s| !s.is_empty()) {
-                let req = RefreshTokenRequest { refresh_token: refresh, attempt_id: Some(Uuid::new_v4().to_string()), device_name: None, platform: None };
-                match api_request_typed::<RefreshTokenResponse>(&my_base, "POST", "/v1/auth/refresh", None, to_val(&req)).await {
+                // Persist `(sha256(refresh), attempt_id)` BEFORE sending `/v1/auth/refresh` so
+                // any dropped response, network timeout, or OS kill/update mid-refresh replays
+                // the exact same `attempt_id` against the backend's 24h idempotency cache.
+                let attempt_id = crate::local_cache::get_or_create_refresh_attempt_id(&refresh);
+                let req = RefreshTokenRequest {
+                    refresh_token: refresh.clone(),
+                    attempt_id: Some(attempt_id.clone()),
+                    device_name: None,
+                    platform: None,
+                };
+                let mut res = api_request_typed::<RefreshTokenResponse>(&my_base, "POST", "/v1/auth/refresh", None, to_val(&req)).await;
+                if matches!(&res, Err(e) if e.status == 409 && e.code == "refresh_recently_rotated")
+                    && matches_current()
+                {
+                    nsh_core::prelude::timer(std::time::Duration::from_millis(500)).await;
+                    if matches_current() {
+                        let retry_rt = store
+                            .refresh_token
+                            .get_untracked()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| refresh.clone());
+                        let retry_att = crate::local_cache::get_or_create_refresh_attempt_id(&retry_rt);
+                        let retry_req = RefreshTokenRequest {
+                            refresh_token: retry_rt,
+                            attempt_id: Some(retry_att),
+                            device_name: None,
+                            platform: None,
+                        };
+                        res = api_request_typed::<RefreshTokenResponse>(&my_base, "POST", "/v1/auth/refresh", None, to_val(&retry_req)).await;
+                    }
+                }
+                match res {
                     Ok(resp) if matches_current() => {
                         store.access_token.set(Some(resp.token.clone()));
                         store.refresh_token.set(Some(resp.refresh_token.clone()));
                         store
                             .session_token_origin
                             .replace((!my_origin.is_empty()).then_some(my_origin.clone()));
-                        crate::local_cache::save_credentials_async(StoredCredentials {
-                            refresh_token: resp.refresh_token, api_base_url: my_base.clone(), user_id: store.current_user_id.get_untracked(),
-                        });
+                        // Await durable OS Keychain/KeyStore persistence BEFORE releasing the
+                        // single-flight lock or clearing `pending_refresh_attempt`, so an
+                        // immediate OS background kill or app update cannot lose `resp.refresh_token`.
+                        let _ = crate::local_cache::save_credentials_and_wait(
+                            my_sgen,
+                            StoredCredentials {
+                                refresh_token: resp.refresh_token,
+                                api_base_url: my_base.clone(),
+                                user_id: store.current_user_id.get_untracked(),
+                            },
+                        )
+                        .await;
                         Ok(resp.token)
                     }
                     Ok(_) => Err((0, "session_origin_or_generation_changed".into())),
@@ -4245,25 +4300,32 @@ compact_items! {
         let now_collapsed = cats.iter().find(|c| c.id == category_id).map_or_else(|| !set.contains(&category_id), |c| !c.collapsed);
         if now_collapsed { set.insert(category_id); } else { set.remove(&category_id); }
         crate::state::persist_collapsed_categories(&set);
-        store.collapsed_category_ids.set(set);
         if let Some(c) = cats.iter_mut().find(|c| c.id == category_id) { c.collapsed = now_collapsed; }
-        if target_kind.as_deref() == Some("channels") || category_id == crate::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID {
-            store.channels_expanded.set(!now_collapsed);
-        } else if target_kind.as_deref() == Some("direct") || category_id == crate::state::LOCAL_DEFAULT_DIRECT_CATEGORY_ID {
-            store.dms_expanded.set(!now_collapsed);
-        }
-        store.channel_categories.set(cats);
+        nsh_core::prelude::batch(|| {
+            store.collapsed_category_ids.set(set);
+            if target_kind.as_deref() == Some("channels") || category_id == crate::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID {
+                store.channels_expanded.set(!now_collapsed);
+            } else if target_kind.as_deref() == Some("direct") || category_id == crate::state::LOCAL_DEFAULT_DIRECT_CATEGORY_ID {
+                store.dms_expanded.set(!now_collapsed);
+            }
+            store.channel_categories.set(cats);
+        });
     }
     fn expand_category_if_collapsed(store: ClientStore, cats: &mut [ChannelCategoryItem], category_id: Uuid) {
         let mut set = store.collapsed_category_ids.get();
-        if set.remove(&category_id) {
+        let removed = set.remove(&category_id);
+        if removed {
             crate::state::persist_collapsed_categories(&set);
-            store.collapsed_category_ids.set(set);
         }
-        if let Some(c) = cats.iter_mut().find(|c| c.id == category_id) {
-            c.collapsed = false;
-            if c.kind == "channels" { store.channels_expanded.set(true); } else if c.kind == "direct" { store.dms_expanded.set(true); }
-        }
+        nsh_core::prelude::batch(|| {
+            if removed {
+                store.collapsed_category_ids.set(set);
+            }
+            if let Some(c) = cats.iter_mut().find(|c| c.id == category_id) {
+                c.collapsed = false;
+                if c.kind == "channels" { store.channels_expanded.set(true); } else if c.kind == "direct" { store.dms_expanded.set(true); }
+            }
+        });
     }
 
     #[derive(Clone, Copy)]
@@ -8157,12 +8219,19 @@ compact_items! {
                     {
                         resolve_file_media_url(store, fid, "thumbnail", &mime);
                     }
+                    crate::media_staging::maybe_auto_send_after_upload_settled(
+                        store,
+                        scope,
+                        target.channel_id,
+                        target.thread_root_id,
+                    );
                 }
                 UploadStepOutcome::AbortedStale => {
                     store.active_upload_remote_files.with(|m| { m.remove(&upload_id); });
                     if let Some(ref info) = preview_info { crate::state::revoke_blob_url_if_needed(info.uri.as_str()); }
                 }
                 UploadStepOutcome::Failed(e) => {
+                    crate::media_staging::cancel_pending_media_auto_send(store, scope);
                     let is_quota_rejection = matches!(
                         e.code.as_str(),
                         "file_too_large"
@@ -8244,15 +8313,31 @@ compact_items! {
         });
     }
 
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct IngestUploadSummary {
+        pub accepted_count: usize,
+        pub rejected_or_truncated: bool,
+    }
+
     pub fn ingest_composer_upload_candidates(
         store: ClientStore,
         target: AttachmentUploadTarget,
         candidates: Vec<PendingUploadCandidate>,
     ) {
+        let _ = ingest_composer_upload_candidates_detailed(store, target, candidates);
+    }
+
+    pub fn ingest_composer_upload_candidates_detailed(
+        store: ClientStore,
+        target: AttachmentUploadTarget,
+        candidates: Vec<PendingUploadCandidate>,
+    ) -> IngestUploadSummary {
         use crate::state::{
             RejectedUploadFile, UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource,
         };
-        if !target.matches_store(store) || candidates.is_empty() { return; }
+        if !target.matches_store(store) || candidates.is_empty() {
+            return IngestUploadSummary::default();
+        }
         let effective_max = store.effective_max_upload_bytes_untracked();
         let quota_snap = store.workspace_storage_quota_snapshot_untracked();
         if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
@@ -8283,7 +8368,10 @@ compact_items! {
                 effective_max,
                 None,
             );
-            return;
+            return IngestUploadSummary {
+                accepted_count: 0,
+                rejected_or_truncated: true,
+            };
         }
         let max_str = crate::state::MAX_ATTACHMENTS_PER_MSG.to_string();
         let mut remaining = store.remaining_attachment_slots_untracked(target.scope);
@@ -8296,9 +8384,11 @@ compact_items! {
         let mut quota_rejected: Vec<RejectedUploadFile> = Vec::new();
         let mut reported_limit_bytes = effective_max;
         let mut storage_required_bytes = 0u64;
+        let mut had_non_quota_error = false;
         for cand in candidates {
             match cand {
                 PendingUploadCandidate::Empty { name } => {
+                    had_non_quota_error = true;
                     let nm = name.trim();
                     let msg = if nm.is_empty() {
                         store.tr("uploadIssueEmpty")
@@ -8331,6 +8421,7 @@ compact_items! {
                     });
                 }
                 PendingUploadCandidate::DirectoryUnsupported { name } => {
+                    had_non_quota_error = true;
                     let nm = name.trim();
                     let msg = if nm.is_empty() {
                         store.tr("uploadIssueDirectoryUnsupported")
@@ -8341,6 +8432,7 @@ compact_items! {
                 }
                 PendingUploadCandidate::Valid { name, mime, bytes } => {
                     if bytes.is_empty() {
+                        had_non_quota_error = true;
                         let nm = name.trim();
                         let msg = if nm.is_empty() {
                             store.tr("uploadIssueEmpty")
@@ -8399,7 +8491,8 @@ compact_items! {
                 }
             }
         }
-        if !quota_rejected.is_empty() {
+        let had_quota_rejected = !quota_rejected.is_empty();
+        if had_quota_rejected {
             let has_storage_err = quota_rejected
                 .iter()
                 .any(|f| f.reason == QReason::WorkspaceStorageExceeded);
@@ -8425,6 +8518,10 @@ compact_items! {
                 store.tr_args("composerMaxAttachmentsError", &[("count", &max_str)]),
                 oarchat_theme::OpsToastTone::Error,
             );
+        }
+        IngestUploadSummary {
+            accepted_count,
+            rejected_or_truncated: had_quota_rejected || truncated || had_non_quota_error,
         }
     }
 
@@ -8471,6 +8568,7 @@ compact_items! {
     }
 
     pub fn cancel_composer_upload_item(store: ClientStore, scope: crate::state::ComposerScope, upload_id: Uuid) {
+        crate::media_staging::cancel_pending_media_auto_send(store, scope);
         store.trigger_upload_cancel(upload_id);
         let items_sig = store.upload_items_signal(scope);
         let preview = items_sig.with_untracked(|list| {
@@ -13090,6 +13188,8 @@ compact_items! {
                     client_msg_id: Some(client_id),
                     meeting: None,
                     notebook_card: None,
+                    card: None,
+                    internal_only: false,
                 };
                 let body_val = serde_json::to_value(&req).ok();
                 match authed_request_typed::<MessageDto>(

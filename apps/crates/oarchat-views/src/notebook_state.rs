@@ -280,7 +280,6 @@ pub struct NotebookClientState {
     pub mobile_reorder_rects: Stored<HashMap<String, (f32, f32)>>,
     pub touch_id_enabled: Signal<bool>,
     pub biometric_available: Signal<bool>,
-    pub auto_lock_minutes: Signal<u32>,
     pub busy: Signal<bool>,
     pub error_text: Signal<Option<String>>,
     pub failed_attempts: Signal<u32>,
@@ -329,10 +328,6 @@ pub struct NotebookClientState {
     pub search_index: Stored<Arc<NotebookSearchIndex>>,
     pub raw_encrypted_notes: Stored<Vec<NotebookNoteDto>>,
     pub raw_encrypted_folders: Stored<Vec<NotebookFolderDto>>,
-    pub auto_lock_gen: Stored<u64>,
-    pub auto_lock_deadline_ms: Stored<u64>,
-    pub auto_lock_worker_id: Stored<u64>,
-    pub auto_lock_worker_session: Stored<Option<u64>>,
     pub save_debounce_gen: Stored<HashMap<Uuid, u64>>,
     pub in_flight_creates: Stored<HashSet<Uuid>>,
     pub in_flight_saves: Stored<HashMap<Uuid, (u64, Uuid)>>,
@@ -414,7 +409,6 @@ pub struct NotebookClientState {
 }
 
 const PREF_NB_TOUCH_ID: &str = "oarchat.pref.notebook_touch_id";
-const PREF_NB_AUTO_LOCK_MINS: &str = "oarchat.pref.notebook_auto_lock_mins";
 const NB_OFFLINE_QUEUE_PREFIX: &str = "oarchat.nb_queue.v1.";
 const NB_OFFLINE_QUEUE_IDX_PREFIX: &str = "oarchat.nb_queue_idx.v1.";
 
@@ -573,13 +567,6 @@ pub(crate) fn load_persisted_touch_id_pref_flag() -> bool {
         Some("1" | "true") => true,
         _ => true,
     }
-}
-
-fn load_persisted_auto_lock_mins() -> u32 {
-    nsh_core::storage::Storage::get_item(PREF_NB_AUTO_LOCK_MINS)
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|m| matches!(m, 0 | 1 | 5 | 15 | 30))
-        .unwrap_or(5)
 }
 
 impl NotebookClientState {
@@ -751,7 +738,6 @@ impl NotebookClientState {
             mobile_reorder_rects: stored(HashMap::new()),
             touch_id_enabled: signal(false),
             biometric_available: signal(false),
-            auto_lock_minutes: signal(load_persisted_auto_lock_mins()),
             busy: signal(false),
             error_text: signal(None),
             failed_attempts: signal(0),
@@ -806,10 +792,6 @@ impl NotebookClientState {
             search_index: stored(Arc::new(NotebookSearchIndex::new())),
             raw_encrypted_notes: stored(Vec::new()),
             raw_encrypted_folders: stored(Vec::new()),
-            auto_lock_gen: stored(0),
-            auto_lock_deadline_ms: stored(0),
-            auto_lock_worker_id: stored(0),
-            auto_lock_worker_session: stored(None),
             save_debounce_gen: stored(HashMap::new()),
             in_flight_creates: stored(HashSet::new()),
             in_flight_saves: stored(HashMap::new()),
@@ -1001,11 +983,6 @@ impl NotebookClientState {
                 idx.clear_storage_for_epoch(ep);
             }
         });
-    }
-
-    pub fn persist_auto_lock_pref(self, mins: u32) {
-        self.auto_lock_minutes.set(mins);
-        let _ = nsh_core::storage::Storage::set_item(PREF_NB_AUTO_LOCK_MINS, mins.to_string());
     }
 
     /// Updates `search_query` and runs full-text SQLite FTS5 matching off the
@@ -1974,14 +1951,10 @@ impl NotebookClientState {
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
         // Preserve `pending_offline_*` / `pending_folder_*` / `pending_note_folder_moves`
-        // across lock/auto-lock so offline work still flushes on unlock/reconnect;
+        // across manual lock so offline work still flushes on unlock/reconnect;
         // `reset_for_logout` and `reset_for_workspace_switch` clear in-memory sets explicitly.
         self.in_flight_image_fetches.with(|s| s.clear());
         self.in_flight_conflict_reencrypts.with(|s| s.clear());
-        self.auto_lock_gen.with(|g| *g = g.wrapping_add(1));
-        self.auto_lock_deadline_ms.replace(0);
-        self.auto_lock_worker_id.replace(0);
-        self.auto_lock_worker_session.replace(None);
         self.pending_recovery_req.replace(None);
         self.md_source_debounce_gen.with(|g| *g = g.wrapping_add(1));
         self.md_source_dirty_note.replace(None);

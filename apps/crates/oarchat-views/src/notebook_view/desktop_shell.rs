@@ -1,29 +1,13 @@
 use super::*;
 
-pub(super) fn desktop_rail_close_btn(store: ClientStore) -> View {
-    let btn = with_icon_btn_feedback_store(
-        ui_pressable("rail-pane-close", move || {
-            store.rail_view.set(RV::Home);
-        })
-        .flex_shrink_0()
-        .w(px(30.0))
-        .h(px(30.0))
-        .rounded(px(R::SM))
-        .tooltip(oarchat_tooltip(store.tr("close"))),
-        store,
-    );
-    let win_spacer = when(
+pub(super) fn desktop_win_caption_spacer(store: ClientStore) -> impl IntoElement {
+    when(
         move || {
             store.viewport_flags_memo.get().win_trailing_controls
                 && store.right_panel.get() == RP::None
         },
-        move || view().w(px(138.0)).h(px(32.0)),
-    );
-    ui_row(4.0)
-        .flex_shrink_0()
-        .items_center()
-        .child(center_v(btn).child(tide_icon(I::Close, 15.5, P::ink3())))
-        .child(win_spacer)
+        move || view().flex_shrink_0().w(px(138.0)).h(px(32.0)),
+    )
 }
 
 pub(super) fn render_desktop_notebook_surface(store: ClientStore) -> View {
@@ -386,17 +370,19 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let channels_section = dynamic(move || {
         let linked = linked_channels_memo.get();
         if linked.is_empty() {
-            return view();
+            return view().key("nb-dir-channels-empty");
         }
-        let mut col =
-            ui_col(2.0)
-                .w_full()
-                .pt(px(10.0))
-                .child(view().px(px(10.0)).pb(px(4.0)).child(tm(
-                    store.t("notebookLinkedChannels"),
-                    T::MICRO,
-                    P::ink3(),
-                )));
+        let mut col = ui_col(2.0)
+            .key("nb-dir-channels-col")
+            .w_full()
+            .pt(px(10.0))
+            .child(
+                view()
+                    .key("nb-dir-channels-hdr")
+                    .px(px(10.0))
+                    .pb(px(4.0))
+                    .child(tm(store.t("notebookLinkedChannels"), T::MICRO, P::ink3())),
+            );
         let touch = store.viewport.get_untracked().is_touch;
         let row_h = if touch { 44.0 } else { 32.0 };
         for (cid, cname, cnt) in linked {
@@ -485,7 +471,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let tags_section = dynamic(move || {
         let tags = all_tags_memo.get();
         if tags.is_empty() {
-            return view();
+            return view().key("nb-dir-tags-empty");
         }
         let touch = store.viewport.get_untracked().is_touch;
         let chips = tags.into_iter().fold(
@@ -567,6 +553,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             },
         );
         ui_col(6.0)
+            .key("nb-dir-tags-col")
             .w_full()
             .pt(px(10.0))
             .child(view().px(px(10.0)).child(tm(
@@ -734,6 +721,7 @@ pub(super) fn render_desktop_folders_section(
                 nb.desktop_dir_drawer_open.set(false);
                 nb_ctx::open_folder_editor_overlay(store, None, None, None);
             })
+            .key("nb-folders-empty")
             .w_full()
             .h(px(if touch { 44.0 } else { 32.0 }))
             .px(px(10.0))
@@ -758,7 +746,7 @@ pub(super) fn render_desktop_folders_section(
         let flat = NotebookClientState::visible_folders_with_depth(&all_folders, &expanded);
 
         let row_h = if touch { 44.0 } else { 32.0 };
-        let mut col = ui_col(2.0).w_full();
+        let mut col = ui_col(2.0).key("nb-folders-col").w_full();
         for (folder, depth, has_children) in flat {
             let fid = folder.id;
             let is_expanded = expanded.contains(&fid);
@@ -2181,7 +2169,7 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
                             .items_center()
                             .justify_between()
                             .child(focus_btn)
-                            .child(desktop_rail_close_btn(store)),
+                            .child(desktop_win_caption_spacer(store)),
                     )
                     .child(
                         view()
@@ -2612,7 +2600,7 @@ pub(super) fn render_desktop_editor_for_note(
     }));
     right_actions = right_actions
         .child(more_btn)
-        .child(desktop_rail_close_btn(store));
+        .child(desktop_win_caption_spacer(store));
 
     let folder_btn_ref = element_ref();
     let folder_crumb_view = if !trashed {

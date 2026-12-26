@@ -17,7 +17,7 @@ use crate::state::{
     ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, ThreadsFilter as TF,
     reactive_user_avatar,
 };
-use crate::{row_hover_wash, row_press_wash, with_icon_btn_feedback, with_icon_btn_feedback_store};
+use crate::{row_hover_wash, row_press_wash, with_icon_btn_feedback_store};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use nsh_core::element::{Composition, ElementRef, input};
 use nsh_core::prelude::*;
@@ -1608,19 +1608,6 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
                     store.overlay.set(Some(Ov::ConfirmMarkAllThreadsRead));
                 },
             ));
-        }
-        if !compact {
-            let close_btn = center_v(with_icon_btn_feedback(
-                ui_pressable("rail-pane-close", move || store.rail_view.set(RV::Home))
-                    .flex_shrink_0()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(R::SM)),
-                false,
-            ))
-            .tooltip(oarchat_tooltip(store.t("close")))
-            .child(tide_icon(I::Close, 16.0, P::ink3()));
-            right = right.child(close_btn);
         }
 
         let bar = ui_row(if compact { 4.0 } else { 8.0 })

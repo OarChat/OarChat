@@ -106,6 +106,59 @@ pub fn normalize_body_full_with_limits(
     normalize_body_full_with_limits_and_card(t, att, blk, false, mc, ma)
 }
 
+/// Attaches a validated 4-template structured card onto `messages.body` and updates `search_text`.
+pub fn attach_structured_card(
+    body: &mut Value,
+    card: &oarchat_protocol::StructuredCardDto,
+) -> ApiResult<()> {
+    attach_structured_card_with_opts(body, card, false)
+}
+
+pub const MAX_STRUCTURED_CARD_JSON_BYTES: usize = 16 * 1024;
+
+/// Same as `attach_structured_card`, optionally allowing localhost `http://` callback URLs
+/// strictly in non-deployed dev/test environments (always paired with `slash_commands::validate_callback_url`).
+pub fn attach_structured_card_with_opts(
+    body: &mut Value,
+    card: &oarchat_protocol::StructuredCardDto,
+    allow_http_local: bool,
+) -> ApiResult<()> {
+    card.validate_with_local_http(allow_http_local)
+        .map_err(|(code, msg)| ApiError::bad_request(code, msg))?;
+    let serialized = serde_json::to_vec(card)
+        .map_err(|_| ApiError::bad_request("invalid_structured_card", "卡片序列化失败"))?;
+    if serialized.len() > MAX_STRUCTURED_CARD_JSON_BYTES {
+        return Err(ApiError::bad_request(
+            "invalid_structured_card",
+            "结构化卡片体积超出 16 KB 上限",
+        ));
+    }
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::from_slice::<Value>(&serialized)
+    {
+        m.insert("card".into(), v);
+        refresh_message_search_text(body);
+    }
+    Ok(())
+}
+
+/// Attaches cleaned Email-to-Channel metadata onto `messages.body` and updates `search_text`.
+pub fn attach_email_meta(body: &mut Value, meta: &oarchat_protocol::EmailMessageMetaDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(meta)
+    {
+        m.insert("email_meta".into(), v);
+        refresh_message_search_text(body);
+    }
+}
+
+/// Marks a message as internal-only (`/note`), invisible to external guest accounts.
+pub fn attach_internal_only(body: &mut Value, internal_only: bool) {
+    if internal_only && let Some(m) = body.as_object_mut() {
+        m.insert("internal_only".into(), Value::Bool(true));
+    }
+}
+
 /// Attaches an ID-only E2EE notebook reference card onto `messages.body`.
 /// Deliberately NEVER adds any title or plaintext into `search_text`.
 pub fn attach_notebook_card(body: &mut Value, card: &oarchat_protocol::NotebookCardDto) {
@@ -302,6 +355,22 @@ pub(crate) fn refresh_message_search_text(body: &mut Value) {
     }
     if let Some(mt) = body.get("meeting").and_then(Value::as_object) {
         push_fields(mt, &["title", "provider", "host_name"], &mut terms);
+    }
+    if let Some(card_val) = body.get("card")
+        && let Ok(card) =
+            serde_json::from_value::<oarchat_protocol::StructuredCardDto>(card_val.clone())
+    {
+        let summary = card.search_summary();
+        if !summary.is_empty() {
+            terms.push(summary);
+        }
+    }
+    if let Some(em) = body.get("email_meta").and_then(Value::as_object) {
+        push_fields(
+            em,
+            &["subject", "from_email", "from_name", "to_address"],
+            &mut terms,
+        );
     }
     let Some(m) = body.as_object_mut() else {
         return;

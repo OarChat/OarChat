@@ -322,7 +322,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             && nb.search_query.with(|q| q.trim().is_empty())
             && nb.tag_filter.with(Option::is_none);
         if !show {
-            return view();
+            return view().key("nb-m-folders-hidden");
         }
         // Subscribe only to structural changes via equality-filtered `notes_len_memo`
         // and shared `folder_counts_memo` so typing in Detail NEVER rebuilds
@@ -392,6 +392,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                     store.trigger_haptic(nsh_core::Haptic::Selection);
                     nb_ctx::open_folder_editor_overlay(store, None, None, None);
                 })
+                .key("nb-m-folder-empty-create")
                 .w_full()
                 .min_h(px(52.0))
                 .px(px(14.0))
@@ -437,10 +438,16 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
         } else {
             let total_roots = roots.len();
             for (idx, f) in roots.into_iter().take(3).enumerate() {
-                if idx > 0 {
-                    inset = inset.child(view().w_full().pl(px(56.0)).child(ui_divider()));
-                }
                 let fid = f.id;
+                if idx > 0 {
+                    inset = inset.child(
+                        view()
+                            .key(format!("nb-m-root-div-{fid}"))
+                            .w_full()
+                            .pl(px(56.0))
+                            .child(ui_divider()),
+                    );
+                }
                 let sub_cnt = all_folders
                     .iter()
                     .filter(|c| c.parent_folder_id == Some(fid))
@@ -468,6 +475,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
                         nb.mobile_active_folder_id.set(Some(fid));
                     })
+                    .key(format!("nb-m-root-{fid}"))
                     .w_full()
                     .min_h(px(54.0))
                     .px(px(14.0))
@@ -518,12 +526,19 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             }
             if total_roots > 3 {
                 inset = inset
-                    .child(view().w_full().pl(px(14.0)).child(ui_divider()))
+                    .child(
+                        view()
+                            .key("nb-m-folders-see-all-div")
+                            .w_full()
+                            .pl(px(14.0))
+                            .child(ui_divider()),
+                    )
                     .child(
                         ui_pressable("nb-m-folders-see-all", move || {
                             store.trigger_haptic(nsh_core::Haptic::Selection);
                             nb.mobile_folders_open.set(true);
                         })
+                        .key("nb-m-folders-see-all")
                         .w_full()
                         .min_h(px(46.0))
                         .px(px(14.0))

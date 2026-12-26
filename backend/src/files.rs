@@ -2400,7 +2400,7 @@ afns! {
     pub async fn avatar_file_for_user(p: &PgPool, fid: Uuid, uid: Uuid) -> ApiResult<StoredFile> => { let mut tx = p.begin().await?; let f = validate_avatar_file_in_tx(&mut tx, fid, uid).await?; tx.commit().await?; Ok(f) };
     pub async fn backfill_image_metadata(p: &PgPool, fid: Uuid, meta: &ImageMetadata) => if meta.width > 0 && meta.height > 0 { let _ = qx!(p, "UPDATE files SET image_width = $2, image_height = $3, thumbhash = COALESCE($4, thumbhash) WHERE id = $1 AND (image_width IS NULL OR image_height IS NULL OR thumbhash IS NULL)", fid, meta.width, meta.height, meta.thumbhash.as_deref().filter(|v| !v.is_empty())); };
     pub async fn backfill_video_thumbnail_metadata(p: &PgPool, fid: Uuid, meta: &ImageMetadata) => if meta.width > 0 && meta.height > 0 { let _ = qx!(p, "UPDATE files SET image_width = COALESCE(image_width, $2), image_height = COALESCE(image_height, $3), thumbhash = COALESCE(thumbhash, $4) WHERE id = $1 AND (image_width IS NULL OR image_height IS NULL OR thumbhash IS NULL)", fid, meta.width, meta.height, meta.thumbhash.as_deref().filter(|v| !v.is_empty())); };
-    pub async fn is_object_key_shared_with_other_user_or_non_video(p: &PgPool, object_key: &str, loc: &FileStorageLocation, uploader_id: Uuid) -> Result<bool, sqlx::Error> => qs1!(p, "SELECT EXISTS(SELECT 1 FROM files WHERE object_key = $1 AND storage_backend IS NOT DISTINCT FROM $2 AND storage_endpoint IS NOT DISTINCT FROM $3 AND storage_bucket IS NOT DISTINCT FROM $4 AND (uploader_id <> $5 OR lower(split_part(mime, ';', 1)) NOT LIKE 'video/%'))", object_key, &loc.backend, &loc.endpoint, &loc.bucket, uploader_id);
+    pub async fn is_object_key_shared_with_other_user_or_non_video(p: &PgPool, object_key: &str, loc: &FileStorageLocation, uploader_id: Uuid) -> Result<bool, sqlx::Error> => qs1!(p, "SELECT EXISTS(SELECT 1 FROM files WHERE object_key = $1 AND storage_backend IS NOT DISTINCT FROM $2 AND storage_endpoint IS NOT DISTINCT FROM $3 AND storage_bucket IS NOT DISTINCT FROM $4 AND (uploader_id <> $5 OR is_integration_upload OR lower(split_part(mime, ';', 1)) NOT LIKE 'video/%'))", object_key, &loc.backend, &loc.endpoint, &loc.bucket, uploader_id);
     pub(crate) async fn is_object_key_referenced_excluding_reclaimed_file(p: &PgPool, object_key: &str, loc: &FileStorageLocation, reclaimed_file_id: Uuid) -> Result<bool, sqlx::Error> => qs1!(p, "SELECT EXISTS(SELECT 1 FROM files WHERE object_key = $1 AND storage_backend IS NOT DISTINCT FROM $2 AND storage_endpoint IS NOT DISTINCT FROM $3 AND storage_bucket IS NOT DISTINCT FROM $4 AND (uploaded_at IS NOT NULL OR id <> $5 OR upload_lease IS NOT NULL OR upload_started_at IS NOT NULL))", object_key, &loc.backend, &loc.endpoint, &loc.bucket, reclaimed_file_id);
     pub async fn backfill_image_metadata_for_object_key(p: &PgPool, ws: Uuid, object_key: &str, loc: &FileStorageLocation, mime: &str, meta: &ImageMetadata) => {
         if meta.width <= 0 || meta.height <= 0 { return; }
@@ -2604,7 +2604,7 @@ afns! {
         if purp == FILE_PURPOSE_AVATAR {
             validate_avatar_metadata_with_max(&nm, sz, true, max_av)?;
         }
-        let _role: String = qso!(
+        let role: String = qso!(
             pool,
             "SELECT m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = $1 AND m.user_id = $2 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL",
             ws,
@@ -2612,10 +2612,11 @@ afns! {
         )?
         .ok_or(ApiError::Forbidden)?;
         // Enforce uploader/channel-member visibility for ALL workspace roles so members/admins
-        // cannot probe or reuse files from private channels or DMs they cannot access.
+        // cannot probe or reuse files from private channels or DMs they cannot access, and guests
+        // / non-owners cannot reuse files referenced only by `internal_only` notes or private reminders.
         let candidates = qb!(
-            sqlx::query("SELECT f.id, f.object_key, f.mime FROM files f WHERE f.workspace_id = $1 AND f.checksum = $2 AND f.size = $3 AND f.purpose = $4 AND f.uploaded_at IS NOT NULL AND f.storage_backend IS NOT DISTINCT FROM $5 AND f.storage_endpoint IS NOT DISTINCT FROM $6 AND f.storage_bucket IS NOT DISTINCT FROM $7 AND (f.uploader_id = $8 OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $8 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq)) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)))) ORDER BY (f.thumbhash IS NOT NULL) DESC, (f.image_width IS NOT NULL) DESC, f.uploaded_at DESC LIMIT 5"),
-            ws, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket, uid
+            sqlx::query("SELECT f.id, f.object_key, f.mime FROM files f WHERE f.workspace_id = $1 AND f.checksum = $2 AND f.size = $3 AND f.purpose = $4 AND f.uploaded_at IS NOT NULL AND f.storage_backend IS NOT DISTINCT FROM $5 AND f.storage_endpoint IS NOT DISTINCT FROM $6 AND f.storage_bucket IS NOT DISTINCT FROM $7 AND ((f.uploader_id = $8 AND NOT f.is_integration_upload) OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $8 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND ($9 <> 'guest' OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false) AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $8::text) AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND ($9 <> 'guest' OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false) AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = $8::text))) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)))) ORDER BY (f.thumbhash IS NOT NULL) DESC, (f.image_width IS NOT NULL) DESC, f.uploaded_at DESC LIMIT 5"),
+            ws, cs, sz, purp, &loc.backend, &loc.endpoint, &loc.bucket, uid, &role
         )
         .fetch_all(pool)
         .await?;
@@ -2714,13 +2715,14 @@ afns! {
         err_if! { sz > max_f => ApiError::PayloadTooLarge; }
         Ok(())
     };
-    async fn insert_file_tx(tx: &mut PgTx<'_>, ids: (Uuid, Uuid, i64), txt: (&str, &str, &str), exp: UtcDt, loc: &FileStorageLocation, purp: &str) -> ApiResult<StoredFile> => {
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_file_tx(tx: &mut PgTx<'_>, ids: (Uuid, Uuid, i64), txt: (&str, &str, &str), exp: UtcDt, loc: &FileStorageLocation, purp: &str, is_integration_upload: bool, uploaded_by_bot_id: Option<Uuid>) -> ApiResult<StoredFile> => {
         let (id, (ws, uid, sz), (n, m, cs)) = (Uuid::new_v4(), ids, txt);
-        let sql = format!("INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, presign_expires_at, storage_backend, storage_endpoint, storage_bucket, purpose) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING {FILE_COLS}");
-        Ok(file_from_row(&qb!(sqlx::query(sqlx::AssertSqlSafe(sql)), id, ws, uid, id.to_string(), n.trim(), m, sz, cs, exp, &loc.backend, &loc.endpoint, &loc.bucket, purp).fetch_one(&mut **tx).await?))
+        let sql = format!("INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, presign_expires_at, storage_backend, storage_endpoint, storage_bucket, purpose, is_integration_upload, uploaded_by_bot_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING {FILE_COLS}");
+        Ok(file_from_row(&qb!(sqlx::query(sqlx::AssertSqlSafe(sql)), id, ws, uid, id.to_string(), n.trim(), m, sz, cs, exp, &loc.backend, &loc.endpoint, &loc.bucket, purp, is_integration_upload, uploaded_by_bot_id).fetch_one(&mut **tx).await?))
     };
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_file_with_quota(pool: &PgPool, ws: Uuid, uid: Uuid, name: &str, mime: &str, sz: i64, cs: &str, plans: &PlansDomainConfig, gmax: i64, max_av: i64, pack_gb: i64, blocked: &[String], ttl_min: i64, loc: &FileStorageLocation, purpose: &str) -> ApiResult<StoredFile> => {
+    async fn create_file_with_quota_origin(pool: &PgPool, ws: Uuid, uid: Uuid, name: &str, mime: &str, sz: i64, cs: &str, plans: &PlansDomainConfig, gmax: i64, max_av: i64, pack_gb: i64, blocked: &[String], ttl_min: i64, loc: &FileStorageLocation, purpose: &str, is_integration_upload: bool, uploaded_by_bot_id: Option<Uuid>) -> ApiResult<StoredFile> => {
         let purp = normalize_file_purpose(Some(purpose))?;
         validate_file_with_policy(name, mime, sz, gmax, blocked)?;
         let nm = normalize_mime(mime, name)?;
@@ -2751,16 +2753,24 @@ afns! {
             pending_user >= 50 => bad_err("too_many_pending_uploads", "待上传文件数量过多，请先完成或等待过期后再试");
             pending_ws >= ws_pending_cap => bad_err("too_many_pending_uploads", "当前工作区待上传任务过多，请稍后再试");
         }
-        let f = insert_file_tx(&mut tx, (ws, uid, sz), (name, &nm, cs), Utc::now() + Duration::minutes(ttl_min.clamp(1, 180)), loc, purp).await?;
+        let f = insert_file_tx(&mut tx, (ws, uid, sz), (name, &nm, cs), Utc::now() + Duration::minutes(ttl_min.clamp(1, 180)), loc, purp, is_integration_upload, uploaded_by_bot_id).await?;
         tx.commit().await?;
         Ok(f)
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_file_with_quota(pool: &PgPool, ws: Uuid, uid: Uuid, name: &str, mime: &str, sz: i64, cs: &str, plans: &PlansDomainConfig, gmax: i64, max_av: i64, pack_gb: i64, blocked: &[String], ttl_min: i64, loc: &FileStorageLocation, purpose: &str) -> ApiResult<StoredFile> => {
+        create_file_with_quota_origin(pool, ws, uid, name, mime, sz, cs, plans, gmax, max_av, pack_gb, blocked, ttl_min, loc, purpose, false, None).await
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_integration_file_with_quota(pool: &PgPool, ws: Uuid, uid: Uuid, name: &str, mime: &str, sz: i64, cs: &str, plans: &PlansDomainConfig, gmax: i64, max_av: i64, pack_gb: i64, blocked: &[String], ttl_min: i64, loc: &FileStorageLocation, purpose: &str, uploaded_by_bot_id: Option<Uuid>) -> ApiResult<StoredFile> => {
+        create_file_with_quota_origin(pool, ws, uid, name, mime, sz, cs, plans, gmax, max_av, pack_gb, blocked, ttl_min, loc, purpose, true, uploaded_by_bot_id).await
     };
     pub async fn create_file(p: &PgPool, ws: Uuid, uid: Uuid, n: &str, m: &str, sz: i64, cs: &str) -> ApiResult<StoredFile> => {
         let mut tx = p.begin().await?;
         lock_workspace_memberships(&mut tx, ws, &[uid]).await?;
         crate::billing::ensure_workspace_writable_in_tx(&mut tx, ws).await?;
         validate_file_metadata(n, m, sz)?;
-        let f = insert_file_tx(&mut tx, (ws, uid, sz), (n, &normalize_mime(m, n)?, cs), presign_expiry(), &FileStorageLocation::default(), FILE_PURPOSE_ATTACHMENT).await?;
+        let f = insert_file_tx(&mut tx, (ws, uid, sz), (n, &normalize_mime(m, n)?, cs), presign_expiry(), &FileStorageLocation::default(), FILE_PURPOSE_ATTACHMENT, false, None).await?;
         tx.commit().await?;
         Ok(f)
     };
@@ -2834,15 +2844,16 @@ afns! {
         if f.uploaded_at.is_some() { bad_err("file_already_uploaded", "文件已经上传") } else if f.presign_expires_at <= Utc::now() { bad_err("upload_expired", "上传链接已过期，请重新选择文件") } else { bad_err("upload_in_progress", "文件正在上传") }
     };
     pub async fn file_for_download(p: &PgPool, fid: Uuid, uid: Uuid) -> ApiResult<StoredFile> => {
-        let row = qo!(p, "SELECT f.id, f.workspace_id, f.uploader_id, f.object_key, f.name, f.mime, f.size, f.checksum, f.uploaded_at, f.presign_expires_at, f.upload_started_at, f.upload_lease, f.storage_backend, f.storage_endpoint, f.storage_bucket, (fw.suspended_at IS NULL AND ((EXISTS (SELECT 1 FROM memberships wm WHERE wm.workspace_id = f.workspace_id AND wm.user_id = $2 AND wm.deactivated_at IS NULL) AND ((f.uploader_id = $2 AND NOT EXISTS (SELECT 1 FROM messages m_clr JOIN channel_members cm_clr ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $2 WHERE m_clr.deleted_at IS NULL AND (m_clr.seq <= cm_clr.cleared_before_seq OR (m_clr.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages pm_clr WHERE pm_clr.id = m_clr.parent_id AND pm_clr.deleted_at IS NULL AND pm_clr.seq <= cm_clr.cleared_before_seq))) AND (m_clr.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', $1::text)))) OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $2 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq)) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', $1::text))))) OR EXISTS (SELECT 1 FROM users u JOIN memberships wm ON wm.user_id = u.id AND wm.workspace_id = f.workspace_id WHERE u.avatar_file_id = f.id AND u.deactivated_at IS NULL AND wm.deactivated_at IS NULL AND (u.id = $2 OR EXISTS (SELECT 1 FROM memberships m_owner JOIN memberships m_viewer ON m_viewer.workspace_id = m_owner.workspace_id JOIN workspaces sw ON sw.id = m_owner.workspace_id WHERE m_owner.user_id = u.id AND m_owner.deactivated_at IS NULL AND m_viewer.user_id = $2 AND m_viewer.deactivated_at IS NULL AND sw.suspended_at IS NULL AND (m_viewer.role <> 'guest' OR EXISTS (SELECT 1 FROM channel_members cm_g JOIN channel_members cm_o ON cm_o.channel_id = cm_g.channel_id JOIN channels c_g ON c_g.id = cm_g.channel_id WHERE c_g.workspace_id = m_viewer.workspace_id AND cm_g.user_id = $2 AND cm_o.user_id = u.id))))))) AS allowed FROM files f JOIN workspaces fw ON fw.id = f.workspace_id WHERE f.id = $1", fid, uid)?.ok_or(ApiError::NotFound)?;
+        let row = qo!(p, "SELECT f.id, f.workspace_id, f.uploader_id, f.object_key, f.name, f.mime, f.size, f.checksum, f.uploaded_at, f.presign_expires_at, f.upload_started_at, f.upload_lease, f.storage_backend, f.storage_endpoint, f.storage_bucket, (fw.suspended_at IS NULL AND ((EXISTS (SELECT 1 FROM memberships wm WHERE wm.workspace_id = f.workspace_id AND wm.user_id = $2 AND wm.deactivated_at IS NULL AND ((f.uploader_id = $2 AND NOT f.is_integration_upload AND NOT EXISTS (SELECT 1 FROM messages m_clr JOIN channel_members cm_clr ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $2 WHERE m_clr.deleted_at IS NULL AND (m_clr.seq <= cm_clr.cleared_before_seq OR (m_clr.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages pm_clr WHERE pm_clr.id = m_clr.parent_id AND pm_clr.deleted_at IS NULL AND pm_clr.seq <= cm_clr.cleared_before_seq))) AND (m_clr.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', $1::text)))) OR EXISTS (SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $2 WHERE c.workspace_id = f.workspace_id AND m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false) AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $2::text) AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false) AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = $2::text))) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', $1::text)))))) OR EXISTS (SELECT 1 FROM users u JOIN memberships wm ON wm.user_id = u.id AND wm.workspace_id = f.workspace_id WHERE u.avatar_file_id = f.id AND u.deactivated_at IS NULL AND wm.deactivated_at IS NULL AND (u.id = $2 OR EXISTS (SELECT 1 FROM memberships m_owner JOIN memberships m_viewer ON m_viewer.workspace_id = m_owner.workspace_id JOIN workspaces sw ON sw.id = m_owner.workspace_id WHERE m_owner.user_id = u.id AND m_owner.deactivated_at IS NULL AND m_viewer.user_id = $2 AND m_viewer.deactivated_at IS NULL AND sw.suspended_at IS NULL AND (m_viewer.role <> 'guest' OR EXISTS (SELECT 1 FROM channel_members cm_g JOIN channel_members cm_o ON cm_o.channel_id = cm_g.channel_id JOIN channels c_g ON c_g.id = cm_g.channel_id WHERE c_g.workspace_id = m_viewer.workspace_id AND cm_g.user_id = $2 AND cm_o.user_id = u.id))))))) AS allowed FROM files f JOIN workspaces fw ON fw.id = f.workspace_id WHERE f.id = $1", fid, uid)?.ok_or(ApiError::NotFound)?;
         err_if! { !row.get::<bool, _>("allowed") => ApiError::Forbidden; }
         let f = file_from_row(&row);
         f.uploaded_at.map(|_| f).ok_or(ApiError::NotFound)
     };
     pub async fn file_for_thumbnail_upload(p: &PgPool, fid: Uuid, uid: Uuid) -> ApiResult<StoredFile> => {
-        let row = qo!(p, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS} FROM files WHERE id = $1")), fid)?.ok_or(ApiError::NotFound)?;
+        let row = qo!(p, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS}, is_integration_upload FROM files WHERE id = $1")), fid)?.ok_or(ApiError::NotFound)?;
         let f = file_from_row(&row);
-        err_if! { f.uploader_id != uid => ApiError::Forbidden; }
+        let is_integration_upload: bool = row.get("is_integration_upload");
+        err_if! { f.uploader_id != uid || is_integration_upload => ApiError::Forbidden; }
         ensure_workspace_member(p, f.workspace_id, uid).await?;
         let mut tx = p.begin().await?;
         crate::billing::ensure_workspace_writable_in_tx(&mut tx, f.workspace_id).await?;
@@ -2854,11 +2865,13 @@ afns! {
         Ok(f)
     };
     pub(crate) async fn validate_avatar_file_with_max_in_tx(tx: &mut PgTx<'_>, fid: Uuid, uid: Uuid, max_b: i64) -> ApiResult<StoredFile> => {
-        let (ws, uploader): (Uuid, Uuid) = sqlx::query_as("SELECT workspace_id, uploader_id FROM files WHERE id = $1").bind(fid).fetch_optional(&mut **tx).await?.ok_or(ApiError::NotFound)?;
-        err_if! { uploader != uid => ApiError::Forbidden; }
+        let (ws, uploader, is_integration_upload): (Uuid, Uuid, bool) = sqlx::query_as("SELECT workspace_id, uploader_id, is_integration_upload FROM files WHERE id = $1").bind(fid).fetch_optional(&mut **tx).await?.ok_or(ApiError::NotFound)?;
+        err_if! { uploader != uid || is_integration_upload => ApiError::Forbidden; }
         lock_workspace_memberships(tx, ws, &[uid]).await?;
-        let f = file_from_row(&qo!(&mut **tx, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS} FROM files WHERE id = $1 AND workspace_id = $2 FOR SHARE")), fid, ws)?.ok_or(ApiError::NotFound)?);
-        err_if! { f.uploader_id != uid => ApiError::Forbidden; }
+        let row = qo!(&mut **tx, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS}, is_integration_upload FROM files WHERE id = $1 AND workspace_id = $2 FOR SHARE")), fid, ws)?.ok_or(ApiError::NotFound)?;
+        let f = file_from_row(&row);
+        let row_is_integration: bool = row.get("is_integration_upload");
+        err_if! { f.uploader_id != uid || row_is_integration => ApiError::Forbidden; }
         validate_avatar_metadata_with_max(&f.mime, f.size, f.uploaded_at.is_some(), max_b)?;
         Ok(f)
     };
@@ -2880,10 +2893,12 @@ afns! {
         let mut tx = p.begin().await?;
         lock_workspace_memberships(&mut tx, pre.workspace_id, &[uid]).await?;
         crate::billing::ensure_workspace_writable_in_tx(&mut tx, pre.workspace_id).await?;
-        let f = file_from_row(&qo!(&mut *tx, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS} FROM files WHERE id = $1 AND workspace_id = $2 FOR UPDATE")), fid, pre.workspace_id)?.ok_or(ApiError::NotFound)?);
+        let row = qo!(&mut *tx, sqlx::AssertSqlSafe(format!("SELECT {FILE_COLS}, is_integration_upload FROM files WHERE id = $1 AND workspace_id = $2 FOR UPDATE")), fid, pre.workspace_id)?.ok_or(ApiError::NotFound)?;
+        let f = file_from_row(&row);
+        let is_integration_upload: bool = row.get("is_integration_upload");
         let role: String = qso!(&mut *tx, "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL", f.workspace_id, uid)?.ok_or(ApiError::Forbidden)?;
         err_if! {
-            f.uploader_id != uid && !matches!(role.as_str(), "owner" | "admin") => ApiError::Forbidden;
+            (f.uploader_id != uid || is_integration_upload) && !matches!(role.as_str(), "owner" | "admin") => ApiError::Forbidden;
             is_file_referenced(&mut tx, fid, f.workspace_id).await? => ApiError::conflict("file_referenced", "文件仍被消息或头像引用，无法删除");
         }
         del_and_enqueue_tx(&mut tx, &f).await?;
@@ -3028,7 +3043,7 @@ afns! {
     pub async fn list_workspace_files_filtered(p: &PgPool, ws: Uuid, uid: Uuid, f: &WorkspaceFileFilter) -> ApiResult<Vec<FileDto>> => {
         ensure_workspace_member(p, ws, uid).await?;
         let pat = f.query.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{}%", escape_like(q)));
-        let sql = format!("SELECT f.id, f.name, f.mime, f.size, f.created_at, f.uploader_id, u.display_name AS uploader_name, u.avatar_file_id AS uploader_avatar_file_id, src.channel_id, src.channel_kind, src.channel_name, src.message_id, src.parent_id, f.image_width, f.image_height, f.thumbhash FROM files f JOIN users u ON u.id = f.uploader_id JOIN memberships wm ON wm.workspace_id = f.workspace_id AND wm.user_id = $2 LEFT JOIN LATERAL (SELECT c.id AS channel_id, c.kind AS channel_kind, {} AS channel_name, m.id AS message_id, m.parent_id AS parent_id FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $2 WHERE m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq)) AND c.workspace_id = f.workspace_id AND ($3::uuid IS NULL OR m.channel_id = $3) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)) ORDER BY m.created_at DESC LIMIT 1) src ON true WHERE f.workspace_id = $1 AND wm.deactivated_at IS NULL AND f.uploaded_at IS NOT NULL AND (src.channel_id IS NOT NULL OR (f.uploader_id = $2 AND f.purpose <> 'avatar' AND NOT EXISTS (SELECT 1 FROM users av WHERE av.avatar_file_id = f.id) AND NOT EXISTS (SELECT 1 FROM messages m_clr JOIN channel_members cm_clr ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $2 WHERE m_clr.deleted_at IS NULL AND (m_clr.seq <= cm_clr.cleared_before_seq OR (m_clr.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages pm_clr WHERE pm_clr.id = m_clr.parent_id AND pm_clr.deleted_at IS NULL AND pm_clr.seq <= cm_clr.cleared_before_seq))) AND (m_clr.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))))) AND ($3::uuid IS NULL OR src.channel_id = $3) AND ($4::uuid IS NULL OR f.uploader_id = $4) AND ($5::text IS NULL OR f.name ILIKE $5 ESCAPE '\\') AND ($8::timestamptz IS NULL OR $9::uuid IS NULL OR (f.created_at, f.id) < ($8::timestamptz, $9::uuid)) ORDER BY f.created_at DESC, f.id DESC LIMIT $6 OFFSET $7", channel_display_name_sql("c", "$2"));
+        let sql = format!("SELECT f.id, f.name, f.mime, f.size, f.created_at, f.uploader_id, u.display_name AS uploader_name, u.avatar_file_id AS uploader_avatar_file_id, src.channel_id, src.channel_kind, src.channel_name, src.message_id, src.parent_id, f.image_width, f.image_height, f.thumbhash FROM files f JOIN users u ON u.id = f.uploader_id JOIN memberships wm ON wm.workspace_id = f.workspace_id AND wm.user_id = $2 LEFT JOIN LATERAL (SELECT c.id AS channel_id, c.kind AS channel_kind, {} AS channel_name, m.id AS message_id, m.parent_id AS parent_id FROM messages m JOIN channels c ON c.id = m.channel_id JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $2 WHERE m.deleted_at IS NULL AND m.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false) AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $2::text) AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false) AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = $2::text))) AND c.workspace_id = f.workspace_id AND ($3::uuid IS NULL OR m.channel_id = $3) AND (m.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text)) ORDER BY m.created_at DESC LIMIT 1) src ON true WHERE f.workspace_id = $1 AND wm.deactivated_at IS NULL AND f.uploaded_at IS NOT NULL AND (src.channel_id IS NOT NULL OR (f.uploader_id = $2 AND NOT f.is_integration_upload AND f.purpose <> 'avatar' AND NOT EXISTS (SELECT 1 FROM users av WHERE av.avatar_file_id = f.id) AND NOT EXISTS (SELECT 1 FROM messages m_clr JOIN channel_members cm_clr ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $2 WHERE m_clr.deleted_at IS NULL AND (m_clr.seq <= cm_clr.cleared_before_seq OR (m_clr.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages pm_clr WHERE pm_clr.id = m_clr.parent_id AND pm_clr.deleted_at IS NULL AND pm_clr.seq <= cm_clr.cleared_before_seq))) AND (m_clr.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))))) AND ($3::uuid IS NULL OR src.channel_id = $3) AND ($4::uuid IS NULL OR f.uploader_id = $4) AND ($5::text IS NULL OR f.name ILIKE $5 ESCAPE '\\') AND ($8::timestamptz IS NULL OR $9::uuid IS NULL OR (f.created_at, f.id) < ($8::timestamptz, $9::uuid)) ORDER BY f.created_at DESC, f.id DESC LIMIT $6 OFFSET $7", channel_display_name_sql("c", "$2"));
         Ok(qb!(sqlx::query(sqlx::AssertSqlSafe(sql)), ws, uid, f.channel_id, f.uploader_id, pat, f.limit.unwrap_or(200).clamp(1, 500), f.offset.unwrap_or(0).max(0), f.cursor_created_at, f.cursor_id).fetch_all(p).await?.into_iter().map(|r| {
             let (width, height) = r.get::<Option<i32>, _>(13).zip(r.get::<Option<i32>, _>(14)).filter(|&(w, h)| w > 0 && h > 0).map_or((None, None), |(w, h)| (Some(w), Some(h)));
             let thumbhash = r.get::<Option<String>, _>(15).filter(|v| !v.is_empty());

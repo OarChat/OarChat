@@ -752,7 +752,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             // If we exited early ONLY because the user switched workspaces while
             // `nb.secrets` is already installed and vault was not yet marked
             // Unlocked (and NOT in RecoveryOptional, W4a-F03), converge to
-            // Unlocked + start auto-lock + hydrate the new workspace (W3-F4).
+            // Unlocked and hydrate the new workspace (W3-F4).
             if ws_switched
                 && !nb.is_unlocked_untracked()
                 && nb.vault_stage.get_untracked() != NotebookVaultStage::RecoveryOptional
@@ -762,7 +762,6 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     nb.error_text.set(None);
                     nb.failed_attempts.set(0);
                 });
-                touch_auto_lock_timer(store);
                 if store.live_mode.get_untracked() && has_live_session(store) {
                     hydrate_notebook(store);
                 }
@@ -1139,7 +1138,6 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             // newly committed notes/folders (W6-10).
             nb.reindex_all();
         }
-        touch_auto_lock_timer(store);
         flush_pending_offline_saves(store);
         resume_pending_conflict_image_reencryptions(store);
         // Serialize page 51+ continuation AFTER pages 1..=50 have committed so

@@ -39,9 +39,9 @@ use crate::models::{
 };
 use crate::state::AppState;
 use crate::{
-    billing, categories, db, drafts, ee, email_tokens, exports, files, guests, imports, invites,
-    messages, notebook, oauth, preferences, presence, push, ratelimit, realtime, scim, sso,
-    support, support_widget, webhooks,
+    billing, bots, categories, db, drafts, ee, email_inboxes, email_tokens, exports, files, guests,
+    imports, invites, messages, notebook, oauth, preferences, presence, push, ratelimit, realtime,
+    schedules, scim, slash_commands, sso, support, support_widget, webhooks,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -66,6 +66,17 @@ use oarchat_protocol::exports::{
 use oarchat_protocol::imports::{
     ImportJobDto, ImportPreviewResponse, ImportReportResponse, PreviewImportRequest,
     StartImportRequest, WorkspaceImportsResponse,
+};
+use oarchat_protocol::integrations::{
+    BotMessageResponse, BotPatchMessageRequest, BotPostMessageRequest, CardActionRequest,
+    CardActionResponse, CardResolvedStateDto, ChannelEmailInboxDto,
+    CreateCustomSlashCommandRequest, CreateScheduledMessageRequest, CreateWorkspaceBotRequest,
+    CreatedCustomSlashCommandDto, CreatedWorkspaceBotDto, CustomSlashCommandDto,
+    EmailMessageMetaDto, InvokeSlashCommandRequest, InvokeSlashCommandResponse,
+    ScheduledMessageDto, SendEmailReplyRequest, SendEmailReplyResponse,
+    SlashResponseCallbackRequest, StructuredCardDto, TestWebhookResponse,
+    UpdateChannelEmailInboxRequest, UpdateCustomSlashCommandRequest, UpdateScheduledMessageRequest,
+    UpdateWorkspaceBotRequest, WorkspaceBotDto,
 };
 use oarchat_protocol::notebook::{
     CreateNotebookBlobRequest, CreateNotebookFolderRequest, CreateNotebookNoteRequest,
@@ -232,7 +243,29 @@ pub fn router(state: AppState) -> Router {
         "/v1/channels/{channel_id}/clear-history" => post(clear_channel_history),
         "/v1/channels/{channel_id}/webhooks" => get(list_channel_webhooks).post(create_channel_webhook),
         "/v1/webhooks/{webhook_id}" => delete(revoke_channel_webhook),
+        "/v1/webhooks/{webhook_id}/test" => post(test_channel_webhook),
         "/hooks/{token}" => post(receive_incoming_webhook), "/v1/hooks/{token}" => post(receive_incoming_webhook),
+        // V1.0-V1.2 Integrations & Automation: Bots, Email-to-Channel, Schedules, Card Actions, Custom Slash Commands
+        "/v1/workspaces/{workspace_id}/bots" => get(list_workspace_bots).post(create_workspace_bot),
+        "/v1/workspaces/{workspace_id}/bots/{bot_id}" => patch(update_workspace_bot).delete(revoke_workspace_bot),
+        "/v1/workspaces/{workspace_id}/bots/{bot_id}/rotate-token" => post(rotate_workspace_bot_token),
+        "/v1/bot/messages" => post(bot_post_message),
+        "/v1/bot/messages/{message_id}" => patch(bot_patch_message).delete(bot_delete_message),
+        "/v1/bot/files" => post(bot_upload_file).layer(DefaultBodyLimit::disable()),
+        "/v1/channels/{channel_id}/email-inbox" => get(get_channel_email_inbox).put(update_channel_email_inbox),
+        "/v1/channels/{channel_id}/email-inbox/rotate" => post(rotate_channel_email_inbox),
+        "/v1/inbound/email/{provider}" => post(receive_inbound_email).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        "/v1/channels/{channel_id}/email-reply" => post(send_channel_email_reply),
+        "/v1/workspaces/{workspace_id}/scheduled-messages" => get(list_workspace_scheduled_messages),
+        "/v1/channels/{channel_id}/scheduled-messages" => post(create_channel_scheduled_message),
+        "/v1/scheduled-messages/{schedule_id}" => patch(update_scheduled_message).delete(delete_scheduled_message),
+        "/v1/scheduled-messages/{schedule_id}/send-now" => post(send_scheduled_message_now),
+        "/v1/messages/{message_id}/card-action" => post(invoke_message_card_action),
+        "/v1/workspaces/{workspace_id}/slash-commands" => get(list_workspace_slash_commands).post(create_workspace_slash_command),
+        "/v1/workspaces/{workspace_id}/slash-commands/{command_id}" => patch(update_workspace_slash_command).delete(delete_workspace_slash_command),
+        "/v1/workspaces/{workspace_id}/slash-commands/{command_id}/rotate-secret" => post(rotate_workspace_slash_command_secret),
+        "/v1/channels/{channel_id}/slash-commands/invoke" => post(invoke_channel_slash_command),
+        "/v1/slash-responses/{token}" => post(receive_slash_response_callback),
         "/v1/channels/direct" => post(create_direct_channel),
         "/v1/messages/{message_id}" => get(get_message).patch(edit_message).delete(delete_message),
         "/v1/messages/{message_id}/reactions" => post(toggle_reaction),
@@ -2143,6 +2176,8 @@ fn prepare_message_content(
     reply_to_message_id: Option<Uuid>,
     meeting: Option<&MeetingCardDto>,
     notebook_card: Option<&NotebookCardDto>,
+    card: Option<&StructuredCardDto>,
+    internal_only: bool,
 ) -> ApiResult<Value> {
     if blocks.is_some_and(|b| !b.is_empty()) && !snap.release.flag_declarative_blocks_v2 {
         return Err(bad_req("feature_disabled", "声明式卡片功能当前已关闭"));
@@ -2155,7 +2190,7 @@ fn prepare_message_content(
         effective_text,
         attachments.unwrap_or(&[]),
         blocks,
-        notebook_card.is_some(),
+        notebook_card.is_some() || card.is_some(),
         snap.messaging.max_message_chars,
         snap.messaging.max_attachments_per_msg,
     )?;
@@ -2168,6 +2203,26 @@ fn prepare_message_content(
         }
         crate::models::attach_notebook_card(&mut content, card);
     }
+    if let Some(scard) = card {
+        if scard
+            .callback_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return Err(ApiError::forbidden(
+                "card_callback_url_forbidden",
+                "普通用户消息不允许设置卡片回调 URL，请通过 Bot、Webhook 或自定义斜杠命令发送",
+            ));
+        }
+        if scard.resolved.is_some() {
+            return Err(bad_req(
+                "card_resolved_forbidden",
+                "新发送的卡片不能预置已完成状态",
+            ));
+        }
+        crate::models::attach_structured_card(&mut content, scard)?;
+    }
+    crate::models::attach_internal_only(&mut content, internal_only);
     crate::models::attach_mention_user_ids(&mut content, mention_user_ids);
     crate::models::attach_mention_all(&mut content, mention_all);
     crate::models::attach_reply_to_message_id(&mut content, reply_to_message_id);
@@ -2178,7 +2233,7 @@ fn prepare_rest_message_content(snap: &crate::dynamic_config::RuntimeSnapshot, b
     prepare_message_content(
         snap, &b.text, b.attachments.as_deref(), b.blocks.as_deref(),
         &b.mention_user_ids, b.mention_all, b.reply_to_message_id, b.meeting.as_ref(),
-        b.notebook_card.as_ref(),
+        b.notebook_card.as_ref(), b.card.as_ref(), b.internal_only,
     )
 }
 
@@ -3315,9 +3370,24 @@ user_ep! { reorder_channel_categories(st, uid; Json(b): Json<ReorderChannelCateg
 
 user_ep! { create_channel(st, uid, headers; Path(ws_id): Path<Uuid>, Json(body): Json<CreateChannelRequest>) -> (StatusCode, Json<ChannelDto>) {
     let default_chan = st.runtime.load().auth.default_channel_name.clone();
-    let ch = db::create_channel_with_default(&st.db, ws_id, uid, &body.name, body.topic.as_deref().unwrap_or_default(), body.kind.as_deref().unwrap_or("public"), &default_chan).await?;
+    let (ch, added_members) = db::create_channel_with_default_and_members(
+        &st.db,
+        ws_id,
+        uid,
+        &body.name,
+        body.topic.as_deref().unwrap_or_default(),
+        body.kind.as_deref().unwrap_or("public"),
+        &default_chan,
+        &body.member_ids,
+    ).await?;
     publish_event(&st, json!({ "type": "channel.granted", "channel_id": ch.id, "workspace_id": ch.workspace_id, "target_user_id": uid })).await;
-    audit_log!(&st, &headers, Some(ws_id), Some(uid), "channel.create", "channel", ch.id, json!({ "name": ch.name, "kind": ch.kind }));
+    for member_uid in &added_members {
+        publish_event(&st, json!({ "type": "channel.granted", "channel_id": ch.id, "workspace_id": ch.workspace_id, "target_user_id": member_uid })).await;
+    }
+    audit_log!(&st, &headers, Some(ws_id), Some(uid), "channel.create", "channel", ch.id, json!({ "name": ch.name, "kind": ch.kind, "initial_member_count": added_members.len() }));
+    for member_uid in &added_members {
+        audit_log!(&st, &headers, Some(ws_id), Some(uid), "channel.member_added", "user", *member_uid, json!({ "channel_id": ch.id }));
+    }
     Ok((StatusCode::CREATED, Json(ch)))
 } }
 
@@ -4454,6 +4524,13 @@ async fn evaluate_ws_broadcast_event(
     let event_ws_id = || event.get("workspace_id").and_then(Value::as_str).and_then(|v| Uuid::parse_str(v).ok());
 
     if event
+        .get("_only_user_id")
+        .and_then(Value::as_str)
+        .is_some_and(|only_uid| only_uid != user_id.to_string())
+    {
+        return WsBroadcastDecision::Continue;
+    }
+    if event
         .get("_suppressed_user_ids")
         .and_then(Value::as_array)
         .is_some_and(|arr| {
@@ -4512,6 +4589,14 @@ async fn evaluate_ws_broadcast_event(
                     WsBroadcastDecision::Continue
                 };
             }
+            Some("message.ephemeral") => {
+                let Some(cid) = realtime::event_channel_id(&event) else {
+                    return WsBroadcastDecision::Continue;
+                };
+                if !allowed.read().await.channels.contains(&cid) {
+                    return WsBroadcastDecision::Continue;
+                }
+            }
             _ => {}
         }
     } else if let Some(cid) = realtime::event_channel_id(&event) {
@@ -4562,7 +4647,8 @@ async fn handle_ws_client_text(
             let content = match prepare_message_content(
                 &ws_snap, &body.text, body.attachments.as_deref(), body.blocks.as_deref(),
                 &body.mention_user_ids, body.mention_all, body.reply_to_message_id,
-                body.meeting.as_ref(), body.notebook_card.as_ref(),
+                body.meeting.as_ref(), body.notebook_card.as_ref(), body.card.as_ref(),
+                body.internal_only,
             ) {
                 Ok(c) => c,
                 Err(err) => return send_error(direct_tx, auth_stop_tx, err.code(), &err.message(), Some(client_msg_id)),
@@ -5008,15 +5094,17 @@ fn send_error(tx: &mpsc::Sender<String>, stop: &watch::Sender<bool>, code: &str,
 }
 
 fn project_event_for_ws_client(event: &Value, supports_direct_mentions: bool) -> String {
-    let has_internal_suppressed = event.get("_suppressed_user_ids").is_some();
+    let has_internal_meta =
+        event.get("_suppressed_user_ids").is_some() || event.get("_only_user_id").is_some();
     let needs_legacy_mentions = !supports_direct_mentions
         && event.get("type").and_then(Value::as_str) == Some("message.created")
         && event.get("direct_mentions").is_some()
         && event.get("message").and_then(|m| m.get("mentions")) != event.get("direct_mentions");
-    if has_internal_suppressed || needs_legacy_mentions {
+    if has_internal_meta || needs_legacy_mentions {
         let mut projected = event.clone();
         if let Some(root) = projected.as_object_mut() {
             root.remove("_suppressed_user_ids");
+            root.remove("_only_user_id");
         }
         if needs_legacy_mentions
             && let Some(direct) = event.get("direct_mentions")
@@ -5349,7 +5437,24 @@ raw_ep! { receive_incoming_webhook(state, headers; Path(token): Path<String>, bo
     webhooks::verify_provider_webhook_signature(&hook, &headers, &body, &state.config_crypto)?;
     enforce_rate(&state, "webhook_post", &hook.id.to_string(), snap.ratelimit.webhook_per_token_min, 60).await?;
     let payload = webhooks::parse_webhook_json_bounded(&body)?;
-    let content = webhooks::normalize_provider_webhook_payload(&hook, &headers, &payload, snap.release.flag_declarative_blocks_v2)?;
+    let mut content = webhooks::normalize_provider_webhook_payload_with_opts(
+        &hook,
+        &headers,
+        &payload,
+        snap.release.flag_declarative_blocks_v2,
+        !state.is_deployed_env(),
+    )?;
+    if let Some(cb_url) = content
+        .get("card")
+        .and_then(|c| c.get("callback_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        slash_commands::validate_callback_url(cb_url, !state.is_deployed_env())?;
+    }
+    if hook.signing_secret_enc.is_some() && content.get("card").is_some() {
+        content["_card_signing_source"] = json!({ "kind": "webhook", "webhook_id": hook.id });
+    }
     let outcome = messages::create_webhook_message_for_webhook_detailed(&state.db, hook.id, hook.channel_id, hook.created_by, Uuid::new_v4(), content, &snap.plans).await?;
     webhooks::touch_last_used(&state.db, hook.id).await?;
     if outcome.created {
@@ -8226,6 +8331,1373 @@ async fn handle_support_visitor_ws(
     presence_guard.finish().await;
 }
 
+// ── V1.0–V1.2 Integrations & Automation Handlers ─────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+struct ScheduledMessagesListQuery {
+    channel_id: Option<Uuid>,
+}
+
+async fn require_workspace_admin(
+    pool: &sqlx::PgPool,
+    workspace_id: Uuid,
+    actor_id: Uuid,
+) -> ApiResult<()> {
+    let role = db::workspace_role(pool, workspace_id, actor_id).await?;
+    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_ephemeral_event(
+    state: &AppState,
+    channel_id: Uuid,
+    parent_id: Option<Uuid>,
+    target_user_id: Uuid,
+    sender_name: &str,
+    icon_emoji: Option<&str>,
+    text: &str,
+    card: Option<&StructuredCardDto>,
+) {
+    let client_card = card.map(slash_commands::sanitize_card_for_client);
+    publish_event(
+        state,
+        json!({
+            "type": "message.ephemeral",
+            "id": Uuid::new_v4(),
+            "channel_id": channel_id,
+            "parent_id": parent_id,
+            "target_user_id": target_user_id,
+            "sender_name": sender_name,
+            "icon_emoji": icon_emoji,
+            "text": text,
+            "card": client_card,
+            "created_at": Utc::now(),
+        }),
+    )
+    .await;
+}
+
+/// Resolves an active workspace member ID for server-side Bot/Email file uploads so creator
+/// deactivation never breaks ongoing workspace bots or inbound email attachments.
+async fn resolve_active_workspace_uploader(
+    pool: &sqlx::PgPool,
+    workspace_id: Uuid,
+    preferred_user_id: Uuid,
+) -> ApiResult<Uuid> {
+    sqlx::query_scalar(
+        "SELECT m.user_id
+         FROM memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1
+           AND m.deactivated_at IS NULL
+           AND u.deactivated_at IS NULL
+         ORDER BY (m.user_id = $2) DESC,
+                  CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END ASC,
+                  m.joined_at ASC
+         LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(preferred_user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(ApiError::Forbidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_server_side_file_bytes(
+    state: &AppState,
+    headers: &HeaderMap,
+    workspace_id: Uuid,
+    uploader_id: Uuid,
+    uploaded_by_bot_id: Option<Uuid>,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> ApiResult<AttachmentRequest> {
+    let uploader_id =
+        resolve_active_workspace_uploader(&state.db, workspace_id, uploader_id).await?;
+    let snap = state.runtime.load();
+    let global_max = snap.storage.max_file_size_mb * 1024 * 1024;
+    let max_avatar = snap.storage.max_avatar_size_mb.clamp(1, 20) * 1024 * 1024;
+    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    files::validate_file_with_policy(
+        filename,
+        mime,
+        size,
+        global_max,
+        &snap.storage.blocked_extensions,
+    )?;
+    let norm_mime = files::normalize_mime(mime, filename)?;
+    let checksum = files::checksum_hex(bytes);
+    let loc = state.upload_storage_location_for_request(headers);
+    let file = files::create_integration_file_with_quota(
+        &state.db,
+        workspace_id,
+        uploader_id,
+        filename,
+        &norm_mime,
+        size,
+        &checksum,
+        &snap.plans,
+        global_max,
+        max_avatar,
+        snap.billing.extra_storage_pack_gb,
+        &snap.storage.blocked_extensions,
+        snap.storage.presign_ttl_minutes,
+        &loc,
+        files::FILE_PURPOSE_ATTACHMENT,
+        uploaded_by_bot_id,
+    )
+    .await?;
+    let claimed = files::claim_upload(&state.db, file.id, uploader_id).await?;
+    let lease = claimed.upload_lease.ok_or_else(|| {
+        internal_err(anyhow::anyhow!("bot/email file upload claim missing lease"))
+    })?;
+    let storage = state
+        .resolve_storage_for_location(&claimed.storage_location)
+        .await?;
+    if let Err(err) = storage
+        .put_bytes(&claimed.object_key, Bytes::copy_from_slice(bytes))
+        .await
+    {
+        let _ = files::release_upload(&state.db, file.id, lease).await;
+        return Err(ApiError::Internal(err));
+    }
+    let image_meta =
+        if files::is_raster_thumbnail_mime(&norm_mime) && bytes.len() <= 8 * 1024 * 1024 {
+            files::probe_raster_image_dimensions(bytes)
+        } else {
+            None
+        };
+    files::finish_upload_with_image_meta(
+        &state.db,
+        file.id,
+        uploader_id,
+        lease,
+        size,
+        &checksum,
+        image_meta.as_ref(),
+    )
+    .await?;
+    Ok(AttachmentRequest {
+        file_id: file.id,
+        name: file.name,
+        mime: norm_mime,
+        size,
+    })
+}
+
+user_ep! { test_channel_webhook(st, actor_id, headers; Path(webhook_id): Path<Uuid>) -> Json<TestWebhookResponse> {
+    enforce_rate(&st, "webhook_test", &actor_id.to_string(), 15, 60).await?;
+    let hook = webhooks::resolve_by_id_for_test(&st.db, webhook_id).await?;
+    let brief = db::channel_brief(&st.db, hook.channel_id).await?;
+    ensure_channel_manager(&st.db, &brief, actor_id).await?;
+    let snap = st.runtime.load();
+    let sample = json!({
+        "username": hook.name,
+        "icon_emoji": ":white_check_mark:",
+        "text": format!("Webhook「{}」连接测试成功，Slack 兼容负载与结构化卡片已就绪。", hook.name),
+        "card": {
+            "template": "status_alert",
+            "tone": "success",
+            "title": format!("Webhook 测试 · {}", hook.name),
+            "status_items": [
+                { "label": "状态", "value": "已连接", "tone": "green" },
+                { "label": "协议", "value": "Slack Incoming Webhook 兼容", "tone": "green" }
+            ],
+            "footer": "来自 OarChat 频道集成测试"
+        }
+    });
+    let content = webhooks::normalize_slack_webhook_payload_with_flags(&sample, &hook.name, true)?;
+    let outcome = messages::create_webhook_message_for_webhook_detailed(
+        &st.db,
+        hook.id,
+        hook.channel_id,
+        hook.created_by,
+        Uuid::new_v4(),
+        content,
+        &snap.plans,
+    )
+    .await?;
+    webhooks::touch_last_used(&st.db, hook.id).await?;
+    if outcome.created {
+        publish_message(
+            &st,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            Some(hook.workspace_id),
+            "",
+            &[],
+            &[],
+        )
+        .await;
+        audit_log!(&st, &headers, Some(hook.workspace_id), Some(actor_id), "webhook.tested", "webhook", hook.id, json!({ "channel_id": hook.channel_id, "message_id": outcome.message.id }));
+    }
+    Ok(Json(TestWebhookResponse {
+        ok: true,
+        message_id: outcome.message.id,
+        seq: outcome.message.seq,
+    }))
+} }
+
+user_ep! { list_workspace_bots(st, actor_id; Path(ws_id): Path<Uuid>) -> Json<Vec<WorkspaceBotDto>> {
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    Ok(Json(bots::list_workspace_bots(&st.db, ws_id).await?))
+} }
+
+user_ep! { create_workspace_bot(st, actor_id, headers; Path(ws_id): Path<Uuid>, Json(body): Json<CreateWorkspaceBotRequest>) -> (StatusCode, Json<CreatedWorkspaceBotDto>) {
+    enforce_rate(&st, "bot_create", &actor_id.to_string(), 20, 3600).await?;
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let created = bots::create_workspace_bot(&st.db, ws_id, actor_id, &body).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.created", "bot", created.bot.id, json!({ "name": created.bot.name, "scopes": created.bot.scopes, "channel_count": created.bot.channel_ids.len() }));
+    Ok((StatusCode::CREATED, Json(created)))
+} }
+
+user_ep! { update_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>, Json(body): Json<UpdateWorkspaceBotRequest>) -> Json<WorkspaceBotDto> {
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let updated = bots::update_workspace_bot(&st.db, ws_id, bot_id, &body).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.updated", "bot", bot_id, json!({ "enabled": updated.enabled, "channel_count": updated.channel_ids.len() }));
+    Ok(Json(updated))
+} }
+
+user_ep! { rotate_workspace_bot_token(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>) -> Json<CreatedWorkspaceBotDto> {
+    enforce_rate(&st, "bot_rotate", &actor_id.to_string(), 20, 3600).await?;
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let rotated = bots::rotate_bot_token(&st.db, ws_id, bot_id).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.token_rotated", "bot", bot_id, json!({ "token_prefix": rotated.bot.token_prefix }));
+    Ok(Json(rotated))
+} }
+
+user_ep! { revoke_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>) -> Json<Value> {
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    bots::revoke_workspace_bot(&st.db, ws_id, bot_id).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.revoked", "bot", bot_id, json!({}));
+    ok_json()
+} }
+
+raw_ep! { bot_post_message(state, headers; Json(body): Json<BotPostMessageRequest>) -> (StatusCode, Json<BotMessageResponse>) {
+    let raw_tok = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("invalid_bot_token", "缺少 Bot Bearer Token"))?;
+    let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
+    enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
+    if !bot.allows_channel(body.channel_id) {
+        return Err(ApiError::forbidden("bot_channel_forbidden", "该 Bot 未获授权向目标频道发送消息"));
+    }
+    if let Some(ref card) = body.card
+        && let Some(cb) = card.callback_url.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        slash_commands::validate_callback_url(cb, !state.is_deployed_env())?;
+    }
+    let snap = state.runtime.load();
+    let allow_http_local = !state.is_deployed_env();
+    if let Some(target_uid) = body.ephemeral_user_id {
+        if !bot.has_scope("ephemeral:write") {
+            return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 ephemeral:write 权限"));
+        }
+        billing::ensure_workspace_writable(&state.db, bot.workspace_id).await?;
+        if !db::is_channel_member(&state.db, body.channel_id, target_uid).await? {
+            return Err(ApiError::forbidden(
+                "ephemeral_target_not_member",
+                "临时消息目标用户不是该频道成员",
+            ));
+        }
+        let trimmed_text = body.text.trim();
+        let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
+        if trimmed_text.is_empty() && body.card.is_none() {
+            return Err(bad_req("message_empty", "消息不能为空"));
+        }
+        if trimmed_text.chars().count() > max_chars {
+            return Err(bad_req("message_too_long", "消息长度超过上限"));
+        }
+        if let Some(pid) = body.parent_id {
+            messages::ensure_accessible_thread_root(&state.db, body.channel_id, pid, target_uid)
+                .await?;
+        }
+        if let Some(ref card) = body.card {
+            card.validate_with_local_http(allow_http_local)
+                .map_err(|(code, msg)| bad_req(code, msg))?;
+        }
+        let eph_id = Uuid::new_v4();
+        let client_card = body.card.as_ref().map(slash_commands::sanitize_card_for_client);
+        publish_event(
+            &state,
+            json!({
+                "type": "message.ephemeral",
+                "id": eph_id,
+                "channel_id": body.channel_id,
+                "parent_id": body.parent_id,
+                "target_user_id": target_uid,
+                "sender_name": &bot.name,
+                "icon_emoji": bot.icon_emoji.as_deref(),
+                "text": trimmed_text,
+                "card": client_card,
+                "created_at": Utc::now(),
+            }),
+        )
+        .await;
+        bots::touch_bot_last_used(&state.db, bot.id).await;
+        return Ok((StatusCode::OK, Json(BotMessageResponse { ok: true, message: None, ephemeral: true, ephemeral_id: Some(eph_id) })));
+    }
+    if !bot.has_scope("messages:write") {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 messages:write 权限"));
+    }
+    let mut attachments: Vec<AttachmentRequest> = Vec::new();
+    if !body.attachment_file_ids.is_empty() {
+        let max_att = snap.messaging.max_attachments_per_msg.clamp(1, 10);
+        if body.attachment_file_ids.len() > max_att {
+            return Err(bad_req("attachment_limit", format!("单条消息最多附加 {max_att} 个文件")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let unique_ids: Vec<Uuid> = body
+            .attachment_file_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+            "SELECT f.id, f.name, f.mime, f.size
+             FROM files f
+             WHERE f.workspace_id = $1
+               AND f.id = ANY($2)
+               AND f.uploaded_at IS NOT NULL
+               AND f.purpose = 'attachment'
+               AND (
+                   f.uploaded_by_bot_id = $3
+                   OR EXISTS (
+                       SELECT 1
+                       FROM messages m
+                       WHERE m.channel_id = ANY($4::uuid[])
+                         AND m.deleted_at IS NULL
+                         AND ($5::bool OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false)
+                         AND m.body ->> 'only_visible_to_user_id' IS NULL
+                         AND (m.parent_id IS NULL OR EXISTS (
+                             SELECT 1 FROM messages pm
+                             WHERE pm.id = m.parent_id
+                               AND pm.deleted_at IS NULL
+                               AND ($5::bool OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false)
+                               AND pm.body ->> 'only_visible_to_user_id' IS NULL
+                         ))
+                         AND (m.body -> 'attachments')
+                             @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
+                   )
+               )",
+        )
+        .bind(bot.workspace_id)
+        .bind(&unique_ids)
+        .bind(bot.id)
+        .bind(&bot.channel_ids)
+        .bind(body.internal_only)
+        .fetch_all(&state.db)
+        .await?;
+        let by_id: std::collections::HashMap<Uuid, AttachmentRequest> = rows
+            .into_iter()
+            .map(|(id, name, mime, size)| {
+                (
+                    id,
+                    AttachmentRequest {
+                        file_id: id,
+                        name,
+                        mime,
+                        size,
+                    },
+                )
+            })
+            .collect();
+        for fid in &unique_ids {
+            let Some(att) = by_id.get(fid) else {
+                return Err(bad_req(
+                    "attachment_missing",
+                    "部分附件不存在、尚未上传完成或不属于当前工作区",
+                ));
+            };
+            attachments.push(att.clone());
+        }
+    }
+    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+        &body.text,
+        &attachments,
+        None,
+        body.card.is_some(),
+        snap.messaging.max_message_chars,
+        snap.messaging.max_attachments_per_msg,
+    )?;
+    if let Some(ref card) = body.card {
+        crate::models::attach_structured_card_with_opts(&mut content, card, !state.is_deployed_env())?;
+    }
+    crate::models::attach_internal_only(&mut content, body.internal_only);
+    content["sender_name"] = Value::String(bot.name.chars().take(50).collect());
+    content["bot_id"] = Value::String(bot.id.to_string());
+    if let Some(emoji) = bot.icon_emoji.as_deref().and_then(|e| bots::normalize_bot_emoji(Some(e))) {
+        content["icon_emoji"] = Value::String(emoji);
+    }
+    let outcome = messages::create_integration_message_detailed(
+        &state.db,
+        body.channel_id,
+        bot.created_by,
+        body.parent_id,
+        Uuid::new_v4(),
+        content,
+        true,
+    )
+    .await?;
+    bots::touch_bot_last_used(&state.db, bot.id).await;
+    if outcome.created {
+        publish_message(
+            &state,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            outcome.workspace_id,
+            &outcome.channel_kind,
+            &[],
+            &outcome.suppressed_user_ids,
+        )
+        .await;
+    }
+    Ok((StatusCode::CREATED, Json(BotMessageResponse { ok: true, message: Some(outcome.message), ephemeral: false, ephemeral_id: None })))
+} }
+
+raw_ep! { bot_patch_message(state, headers; Path(message_id): Path<Uuid>, Json(body): Json<BotPatchMessageRequest>) -> Json<BotMessageResponse> {
+    let raw_tok = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("invalid_bot_token", "缺少 Bot Bearer Token"))?;
+    let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
+    if !bot.has_scope("messages:write") {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 messages:write 权限"));
+    }
+    enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
+    if let Some(ref card) = body.card
+        && let Some(cb) = card.callback_url.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        slash_commands::validate_callback_url(cb, !state.is_deployed_env())?;
+    }
+    let snap = state.runtime.load();
+    let (updated, suppressed_user_ids) = messages::edit_bot_message(
+        &state.db,
+        message_id,
+        bot.id,
+        &bot.channel_ids,
+        body.text.as_deref(),
+        body.card.as_ref(),
+        snap.messaging.max_message_chars,
+        !state.is_deployed_env(),
+    )
+    .await?;
+    bots::touch_bot_last_used(&state.db, bot.id).await;
+    let mut ev = json!({ "type": "message.updated", "channel_id": updated.channel_id, "message": updated });
+    if !suppressed_user_ids.is_empty()
+        && let Some(obj) = ev.as_object_mut()
+    {
+        obj.insert("_suppressed_user_ids".into(), json!(suppressed_user_ids));
+    }
+    publish_event(&state, ev).await;
+    Ok(Json(BotMessageResponse { ok: true, message: Some(updated), ephemeral: false, ephemeral_id: None }))
+} }
+
+raw_ep! { bot_delete_message(state, headers; Path(message_id): Path<Uuid>) -> Json<Value> {
+    let raw_tok = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("invalid_bot_token", "缺少 Bot Bearer Token"))?;
+    let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
+    if !bot.has_scope("messages:write") {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 messages:write 权限"));
+    }
+    enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
+    let outcome =
+        messages::delete_bot_message(&state.db, message_id, bot.id, &bot.channel_ids).await?;
+    bots::touch_bot_last_used(&state.db, bot.id).await;
+    if !outcome.deleted_files.is_empty() {
+        files::spawn_deleted_storage_object_flush(state.clone());
+    }
+    let mut ev = json!({
+        "type": "message.deleted",
+        "channel_id": outcome.channel_id,
+        "message_id": message_id,
+        "parent_id": outcome.parent_id,
+    });
+    if let Some(obj) = ev.as_object_mut() {
+        if let Some(cnt) = outcome.parent_reply_count {
+            obj.insert("parent_reply_count".into(), json!(cnt));
+        }
+        if !outcome.suppressed_user_ids.is_empty() {
+            obj.insert(
+                "_suppressed_user_ids".into(),
+                json!(outcome.suppressed_user_ids),
+            );
+        }
+    }
+    publish_event(&state, ev).await;
+    ok_json()
+} }
+
+raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Json<BotMessageResponse>) {
+    const MAX_BOT_UPLOAD_BODY_BYTES: usize = 32 * 1024 * 1024;
+    if state.demo_sandbox_mode {
+        return Err(ApiError::forbidden("demo_sandbox_upload_disabled", "在线演示沙盒已禁用文件上传"));
+    }
+    let raw_tok = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("invalid_bot_token", "缺少 Bot Bearer Token"))?;
+    let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
+    if !bot.has_scope("files:write") {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 files:write 权限"));
+    }
+    enforce_rate(&state, "bot_file_upload", &bot.id.to_string(), 30, 60).await?;
+    let declared_len = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    if declared_len.is_some_and(|n| n > MAX_BOT_UPLOAD_BODY_BYTES) {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    let spool_path = state
+        .files_dir
+        .join(format!("bot-upload-{}-{}.tmp", bot.id, Uuid::new_v4()));
+    let Some(mut spool_res) = state.spool_budget.try_reserve_for_upload(
+        0,
+        spool_path,
+        bot.id,
+        bot.workspace_id,
+        6,
+        16,
+    ) else {
+        return Err(ApiError::service_unavailable(
+            "upload_spool_full",
+            "当前节点上传暂存空间繁忙，请稍后重试",
+            3,
+        ));
+    };
+
+    let mut raw_buf = Vec::with_capacity(declared_len.unwrap_or(0).min(1024 * 1024));
+    let mut stream = request_body.into_data_stream();
+    while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await
+        .map_err(|_| bad_req("upload_interrupted", "Bot 文件上传超时中断，请重试"))?
+    {
+        let chunk = chunk_res.map_err(|_| bad_req("upload_interrupted", "Bot 文件上传流中断，请重试"))?;
+        let next_len = raw_buf.len().saturating_add(chunk.len());
+        if next_len > MAX_BOT_UPLOAD_BODY_BYTES {
+            return Err(ApiError::PayloadTooLarge);
+        }
+        if !spool_res.try_grow(chunk.len() as u64) {
+            return Err(ApiError::service_unavailable(
+                "upload_spool_full",
+                "当前节点上传暂存内存繁忙，请稍后重试",
+                3,
+            ));
+        }
+        raw_buf.extend_from_slice(&chunk);
+    }
+
+    let ct = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let parsed = bots::parse_bot_multipart(ct, &raw_buf)?;
+    let channel_id = parsed
+        .channel_id
+        .ok_or_else(|| bad_req("missing_channel_id", "multipart 表单缺少 channel_id 字段"))?;
+    if !bot.allows_channel(channel_id) {
+        return Err(ApiError::forbidden("bot_channel_forbidden", "该 Bot 未获授权向目标频道上传文件"));
+    }
+    let file_slice = &raw_buf[parsed.file_range.clone()];
+    if file_slice.is_empty() {
+        return Err(bad_req("empty_file", "上传的文件内容不能为空"));
+    }
+    let filename = parsed.filename.as_deref().unwrap_or("attachment.bin");
+    let mime = parsed.content_type.as_deref().unwrap_or("application/octet-stream");
+    let att = store_server_side_file_bytes(
+        &state,
+        &headers,
+        bot.workspace_id,
+        bot.created_by,
+        Some(bot.id),
+        filename,
+        mime,
+        file_slice,
+    )
+    .await?;
+    drop(raw_buf);
+    drop(spool_res);
+
+    let snap = state.runtime.load();
+    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+        &parsed.text,
+        &[att],
+        None,
+        false,
+        snap.messaging.max_message_chars,
+        snap.messaging.max_attachments_per_msg,
+    )?;
+    content["sender_name"] = Value::String(bot.name.clone());
+    content["bot_id"] = Value::String(bot.id.to_string());
+    if let Some(ref emoji) = bot.icon_emoji {
+        content["icon_emoji"] = Value::String(emoji.clone());
+    }
+    let outcome = messages::create_integration_message_detailed(
+        &state.db,
+        channel_id,
+        bot.created_by,
+        parsed.parent_id,
+        Uuid::new_v4(),
+        content,
+        true,
+    )
+    .await?;
+    bots::touch_bot_last_used(&state.db, bot.id).await;
+    if outcome.created {
+        publish_message(
+            &state,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            outcome.workspace_id,
+            &outcome.channel_kind,
+            &[],
+            &outcome.suppressed_user_ids,
+        )
+        .await;
+    }
+    Ok((StatusCode::CREATED, Json(BotMessageResponse { ok: true, message: Some(outcome.message), ephemeral: false, ephemeral_id: None })))
+} }
+
+user_ep! { get_channel_email_inbox(st, actor_id; Path(cid): Path<Uuid>) -> Json<ChannelEmailInboxDto> {
+    let brief = require_webhook_channel_manager(&st.db, cid, actor_id).await?;
+    let snap = st.runtime.load();
+    let base = effective_app_base_raw(&st, &snap);
+    Ok(Json(email_inboxes::get_or_init_channel_email_inbox(&st.db, brief.workspace_id, cid, actor_id, base).await?))
+} }
+
+user_ep! { update_channel_email_inbox(st, actor_id, headers; Path(cid): Path<Uuid>, Json(body): Json<UpdateChannelEmailInboxRequest>) -> Json<ChannelEmailInboxDto> {
+    let brief = require_webhook_channel_manager(&st.db, cid, actor_id).await?;
+    let snap = st.runtime.load();
+    let base = effective_app_base_raw(&st, &snap);
+    let updated = email_inboxes::update_channel_email_inbox(&st.db, brief.workspace_id, cid, actor_id, &body, base).await?;
+    audit_log!(&st, &headers, Some(brief.workspace_id), Some(actor_id), "channel_email_inbox.updated", "channel", cid, json!({ "enabled": updated.enabled, "allow_outbound_reply": updated.allow_outbound_reply }));
+    Ok(Json(updated))
+} }
+
+user_ep! { rotate_channel_email_inbox(st, actor_id, headers; Path(cid): Path<Uuid>) -> Json<ChannelEmailInboxDto> {
+    enforce_rate(&st, "email_inbox_rotate", &actor_id.to_string(), 10, 3600).await?;
+    let brief = require_webhook_channel_manager(&st.db, cid, actor_id).await?;
+    let snap = st.runtime.load();
+    let base = effective_app_base_raw(&st, &snap);
+    let rotated = email_inboxes::rotate_channel_email_inbox_address(&st.db, brief.workspace_id, cid, actor_id, base).await?;
+    audit_log!(&st, &headers, Some(brief.workspace_id), Some(actor_id), "channel_email_inbox.rotated", "channel", cid, json!({ "address": rotated.address }));
+    Ok(Json(rotated))
+} }
+
+raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, body: Bytes) -> (StatusCode, Json<Value>) {
+    enforce_rate(&state, "inbound_email_ip", &request_ip(&headers), 120, 60).await?;
+    email_inboxes::verify_inbound_email_webhook_auth(&provider, &headers, &body, state.is_deployed_env())?;
+    let payload = webhooks::parse_webhook_json_bounded(&body)?;
+    let parsed = email_inboxes::parse_inbound_email_payload(&provider, &payload)?;
+    if parsed.is_auto_reply {
+        return Ok((StatusCode::OK, Json(json!({ "ok": true, "ignored": "auto_reply_loop" }))));
+    }
+    let inbox = email_inboxes::resolve_inbox_by_token(&state.db, &parsed.recipient_token).await?;
+    if !inbox.enabled {
+        return Ok((StatusCode::OK, Json(json!({ "ok": true, "ignored": "inbox_disabled" }))));
+    }
+    if !email_inboxes::sender_domain_allowed(&parsed.from_email, &inbox.allowed_sender_domains) {
+        return Ok((StatusCode::OK, Json(json!({ "ok": true, "ignored": "sender_domain_blocked" }))));
+    }
+    let parent_id = match parsed.in_reply_to.as_deref() {
+        Some(irt) => email_inboxes::find_parent_message_for_in_reply_to(&state.db, inbox.channel_id, irt).await?,
+        None => None,
+    };
+    let mut attachments = Vec::new();
+    if !state.demo_sandbox_mode {
+        for att in &parsed.attachments {
+            if let Ok(stored) = store_server_side_file_bytes(
+                &state,
+                &headers,
+                inbox.workspace_id,
+                inbox.created_by,
+                None,
+                &att.filename,
+                &att.content_type,
+                &att.bytes,
+            )
+            .await
+            {
+                attachments.push(stored);
+            }
+        }
+    }
+    let snap = state.runtime.load();
+    let effective_text = if parsed.cleaned_text.is_empty() {
+        parsed.subject.clone()
+    } else {
+        parsed.cleaned_text.clone()
+    };
+    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+        &effective_text,
+        &attachments,
+        None,
+        true,
+        snap.messaging.max_message_chars,
+        snap.messaging.max_attachments_per_msg,
+    )?;
+    let display_sender = parsed
+        .from_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&parsed.from_email);
+    content["sender_name"] = Value::String(display_sender.chars().take(50).collect());
+    content["icon_emoji"] = Value::String("✉️".to_string());
+    let email_meta = EmailMessageMetaDto {
+        from_email: parsed.from_email.clone(),
+        from_name: parsed.from_name.clone().unwrap_or_default(),
+        to_address: parsed.recipient_address.clone(),
+        subject: parsed.subject.clone(),
+        external_message_id: Some(parsed.external_message_id.clone()),
+        provider: provider.clone(),
+        stripped_quotes_count: 0,
+        can_reply: inbox.allow_outbound_reply,
+    };
+    crate::models::attach_email_meta(&mut content, &email_meta);
+    let outcome = messages::create_integration_message_detailed(
+        &state.db,
+        inbox.channel_id,
+        inbox.created_by,
+        parent_id,
+        Uuid::new_v4(),
+        content,
+        true,
+    )
+    .await?;
+    email_inboxes::touch_inbox_received(&state.db, inbox.id).await;
+    let _ = email_inboxes::record_email_thread_mapping(
+        &state.db,
+        outcome.message.id,
+        inbox.workspace_id,
+        inbox.channel_id,
+        &parsed.external_message_id,
+        &parsed.from_email,
+        parsed.from_name.as_deref(),
+        &parsed.recipient_address,
+        &parsed.subject,
+    )
+    .await;
+    if outcome.created {
+        publish_message(
+            &state,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            outcome.workspace_id,
+            &outcome.channel_kind,
+            &[],
+            &[],
+        )
+        .await;
+    }
+    Ok((StatusCode::OK, Json(json!({ "ok": true, "message_id": outcome.message.id }))))
+} }
+
+user_ep! { send_channel_email_reply(st, actor_id, headers; Path(cid): Path<Uuid>, Json(body): Json<SendEmailReplyRequest>) -> (StatusCode, Json<SendEmailReplyResponse>) {
+    if st.demo_sandbox_mode {
+        return Err(ApiError::forbidden(
+            "demo_sandbox_email_disabled",
+            "在线演示沙盒已禁用外发邮件回复",
+        ));
+    }
+    enforce_rate(&st, "channel_email_reply", &actor_id.to_string(), 30, 60).await?;
+    if !db::is_channel_member(&st.db, cid, actor_id).await? {
+        return Err(ApiError::NotChannelMember);
+    }
+    let brief = db::channel_brief(&st.db, cid).await?;
+    let ws_role = db::workspace_role(&st.db, brief.workspace_id, actor_id).await?;
+    if ws_role.is_none() || ws_role.as_deref() == Some("guest") {
+        return Err(ApiError::forbidden(
+            "guest_email_reply_forbidden",
+            "外部访客不能通过频道向外部邮箱发送回复邮件",
+        ));
+    }
+    let reply_text = body.text.trim();
+    if reply_text.is_empty() || reply_text.chars().count() > 4000 {
+        return Err(bad_req("invalid_reply_text", "回复邮件内容需在 1–4000 字符之间"));
+    }
+    let mapping = email_inboxes::get_email_thread_mapping(&st.db, cid, body.parent_message_id).await?;
+    let snap = st.runtime.load();
+    let base = effective_app_base_raw(&st, &snap);
+    let inbox = email_inboxes::get_or_init_channel_email_inbox(&st.db, mapping.workspace_id, cid, actor_id, base).await?;
+    if !inbox.allow_outbound_reply {
+        return Err(ApiError::forbidden("email_reply_disabled", "该频道未开启直接回复邮件功能"));
+    }
+    let sender_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(actor_id)
+        .fetch_one(&st.db)
+        .await?;
+    let subject = if mapping.subject.to_ascii_lowercase().starts_with("re:") {
+        mapping.subject.clone()
+    } else {
+        format!("Re: {}", mapping.subject)
+    };
+    let full_text = format!("✉️ 回复邮件至 {}：\n{}", mapping.from_email, reply_text);
+    let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
+    if full_text.chars().count() > max_chars {
+        return Err(bad_req(
+            "message_too_long",
+            format!("回复邮件内容（含收件人前缀）超过 {max_chars} 字符上限"),
+        ));
+    }
+    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+        &full_text,
+        &[],
+        None,
+        false,
+        max_chars,
+        snap.messaging.max_attachments_per_msg,
+    )?;
+    content["email_outbound_to"] = Value::String(mapping.from_email.clone());
+    let mut tx = st.db.begin().await?;
+    let outcome = messages::create_message_detailed_in_tx(
+        &mut tx,
+        cid,
+        actor_id,
+        Uuid::new_v4(),
+        content,
+        Some(body.parent_message_id),
+    )
+    .await?;
+    let outbox_id = email_tokens::enqueue_channel_email_reply_in_tx(
+        &mut tx,
+        &mapping.from_email,
+        base,
+        &subject,
+        reply_text,
+        &inbox.address,
+        Some(&mapping.external_message_id),
+        &sender_name,
+        snap.mail.max_pending_jobs,
+    )
+    .await?;
+    tx.commit().await?;
+    let mailer = dynamic_mailer(&st);
+    let mail_ready = crate::email_tokens::Mailer::is_ready(&mailer);
+    spawn_mail_outbox_flush_if_ready(&st, mailer, mail_ready);
+    if outcome.created {
+        publish_message(
+            &st,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            outcome.workspace_id,
+            &outcome.channel_kind,
+            &outcome.unhidden_members,
+            &outcome.suppressed_user_ids,
+        )
+        .await;
+        audit_log!(&st, &headers, Some(mapping.workspace_id), Some(actor_id), "channel_email.replied", "message", outcome.message.id, json!({ "channel_id": cid, "to": mapping.from_email }));
+    }
+    Ok((StatusCode::CREATED, Json(SendEmailReplyResponse {
+        ok: true,
+        message: outcome.message,
+        recipient_email: mapping.from_email,
+        queued_outbox_id: Some(outbox_id),
+    })))
+} }
+
+user_ep! { list_workspace_scheduled_messages(st, actor_id; Path(ws_id): Path<Uuid>, Query(q): Query<ScheduledMessagesListQuery>) -> Json<Vec<ScheduledMessageDto>> {
+    let role = db::workspace_role(&st.db, ws_id, actor_id).await?;
+    if role.is_none() {
+        return Err(ApiError::Forbidden);
+    }
+    let is_admin = matches!(role.as_deref(), Some("owner" | "admin"));
+    Ok(Json(schedules::list_scheduled_messages(&st.db, ws_id, actor_id, is_admin, q.channel_id).await?))
+} }
+
+user_ep! { create_channel_scheduled_message(st, actor_id, headers; Path(cid): Path<Uuid>, Json(body): Json<CreateScheduledMessageRequest>) -> (StatusCode, Json<ScheduledMessageDto>) {
+    enforce_rate(&st, "schedule_create", &actor_id.to_string(), 30, 60).await?;
+    if !db::is_channel_member(&st.db, cid, actor_id).await? {
+        return Err(ApiError::NotChannelMember);
+    }
+    let brief = db::channel_brief(&st.db, cid).await?;
+    let snap = st.runtime.load();
+    let created = schedules::create_scheduled_message(
+        &st.db,
+        brief.workspace_id,
+        cid,
+        actor_id,
+        &body,
+        snap.messaging.max_message_chars,
+    )
+    .await?;
+    audit_log!(&st, &headers, Some(brief.workspace_id), Some(actor_id), "scheduled_message.created", "scheduled_message", created.id, json!({ "channel_id": cid, "recurrence": created.recurrence, "next_run_at": created.next_run_at }));
+    Ok((StatusCode::CREATED, Json(created)))
+} }
+
+user_ep! { update_scheduled_message(st, actor_id; Path(schedule_id): Path<Uuid>, Json(body): Json<UpdateScheduledMessageRequest>) -> Json<ScheduledMessageDto> {
+    let snap = st.runtime.load();
+    Ok(Json(schedules::update_scheduled_message(&st.db, schedule_id, actor_id, &body, snap.messaging.max_message_chars).await?))
+} }
+
+user_ep! { delete_scheduled_message(st, actor_id; Path(schedule_id): Path<Uuid>) -> Json<Value> {
+    schedules::cancel_scheduled_message(&st.db, schedule_id, actor_id).await?;
+    ok_json()
+} }
+
+user_ep! { send_scheduled_message_now(st, actor_id; Path(schedule_id): Path<Uuid>) -> Json<Value> {
+    enforce_rate(&st, "schedule_send_now", &actor_id.to_string(), 20, 60).await?;
+    let msg = schedules::send_scheduled_message_now(&st, schedule_id, actor_id).await?;
+    Ok(Json(json!({ "ok": true, "message": msg })))
+} }
+
+user_ep! { invoke_message_card_action(st, actor_id, headers; Path(message_id): Path<Uuid>, Json(body): Json<CardActionRequest>) -> Json<CardActionResponse> {
+    enforce_rate(&st, "card_action", &actor_id.to_string(), 30, 60).await?;
+    let channel_id = messages::accessible_message_channel_id(&st.db, message_id, actor_id).await?;
+    let brief = db::channel_brief(&st.db, channel_id).await?;
+    let ws_role = db::workspace_role(&st.db, brief.workspace_id, actor_id).await?;
+    if ws_role.is_none() || ws_role.as_deref() == Some("guest") {
+        return Err(ApiError::forbidden(
+            "guest_card_action_forbidden",
+            "外部访客无法触发卡片动作回调",
+        ));
+    }
+    let actor_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(actor_id)
+        .fetch_one(&st.db)
+        .await?;
+
+    // Atomically acquire `_pending_claim` under `FOR UPDATE` BEFORE firing any outbound callback
+    // so concurrent clicks immediately receive 409 Conflict and never trigger duplicate callbacks.
+    let claimed = messages::claim_message_card_action(&st.db, message_id, actor_id, &body.action_id).await?;
+
+    let mut status_text: Option<String> = None;
+    let mut ephemeral_text: Option<String> = None;
+    let mut replacement_card: Option<StructuredCardDto> = None;
+
+    if let Some(cb_url) = claimed
+        .callback_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut resolved_secret: Option<String> = None;
+        if let Some(src) = claimed.signing_source.as_ref().and_then(Value::as_object) {
+            match src.get("kind").and_then(Value::as_str) {
+                Some("slash_command") => {
+                    let cid_opt = src
+                        .get("command_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    let cname_opt = src.get("command_name").and_then(Value::as_str);
+                    if let Ok(sec) = slash_commands::load_slash_command_signing_secret(
+                        &st.db,
+                        &st.config_crypto,
+                        claimed.workspace_id,
+                        cid_opt,
+                        cname_opt,
+                    )
+                    .await
+                    {
+                        resolved_secret = sec;
+                    }
+                }
+                Some("webhook") => {
+                    if let Some(wid) = src
+                        .get("webhook_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        && let Ok(sec) = webhooks::load_webhook_signing_secret(
+                            &st.db,
+                            &st.config_crypto,
+                            claimed.workspace_id,
+                            wid,
+                        )
+                        .await
+                    {
+                        resolved_secret = sec;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let secret = resolved_secret.unwrap_or_else(|| {
+            slash_commands::derive_card_action_secret(&st.jwt_secret, claimed.workspace_id, message_id)
+        });
+        let payload = json!({
+            "event": "card_action",
+            "workspace_id": claimed.workspace_id,
+            "channel_id": claimed.channel_id,
+            "message_id": message_id,
+            "action_id": claimed.action_id,
+            "action_label": claimed.action_label,
+            "actor": { "id": actor_id, "display_name": actor_name },
+        });
+        let dispatch_res = slash_commands::dispatch_signed_callback(
+            cb_url,
+            &secret,
+            &payload,
+            !st.is_deployed_env(),
+        )
+        .await;
+        let (status, _lat, reply) = match dispatch_res {
+            Ok(tuple) if (200..300).contains(&tuple.0) => tuple,
+            Ok((status, _, _)) => {
+                let _ = messages::release_message_card_action_claim(&st.db, message_id, claimed.claim_id).await;
+                return Err(bad_req(
+                    "card_callback_failed",
+                    format!("外部回调服务返回异常状态码 HTTP {status}"),
+                ));
+            }
+            Err(err) => {
+                let _ = messages::release_message_card_action_claim(&st.db, message_id, claimed.claim_id).await;
+                return Err(err);
+            }
+        };
+        let _ = status;
+        if let Some(rep) = reply {
+            if let Some(lbl) = rep.resolved_label.filter(|s| !s.trim().is_empty()) {
+                status_text = Some(lbl.trim().chars().take(120).collect());
+            }
+            ephemeral_text = rep.ephemeral_text.or(rep.text);
+            replacement_card = rep.card;
+        }
+    }
+
+    let resolved_state = CardResolvedStateDto {
+        action_id: claimed.action_id.clone(),
+        action_label: claimed.action_label.clone(),
+        actor_id,
+        actor_name,
+        status_text,
+        resolved_at: Utc::now(),
+    };
+    let (updated, suppressed_user_ids) = messages::update_message_card_resolved(
+        &st.db,
+        message_id,
+        actor_id,
+        claimed.claim_id,
+        resolved_state,
+        replacement_card,
+        !st.is_deployed_env(),
+    )
+    .await?;
+    let mut ev = json!({ "type": "message.updated", "channel_id": updated.channel_id, "message": updated });
+    if !suppressed_user_ids.is_empty()
+        && let Some(obj) = ev.as_object_mut()
+    {
+        obj.insert("_suppressed_user_ids".into(), json!(suppressed_user_ids));
+    }
+    publish_event(&st, ev).await;
+    if let Some(ref eph) = ephemeral_text {
+        publish_ephemeral_event(&st, channel_id, updated.parent_id, actor_id, "OarChat", Some("✅"), eph, None).await;
+    }
+    audit_log!(&st, &headers, Some(brief.workspace_id), Some(actor_id), "card_action.invoked", "message", message_id, json!({ "action_id": claimed.action_id }));
+    Ok(Json(CardActionResponse {
+        ok: true,
+        message: updated,
+        ephemeral_text,
+    }))
+} }
+
+user_ep! { list_workspace_slash_commands(st, actor_id; Path(ws_id): Path<Uuid>) -> Json<Vec<CustomSlashCommandDto>> {
+    let Some(role) = db::workspace_role(&st.db, ws_id, actor_id).await? else {
+        return Err(ApiError::Forbidden);
+    };
+    if role == "guest" {
+        return Err(ApiError::Forbidden);
+    }
+    let include_sensitive = matches!(role.as_str(), "owner" | "admin");
+    Ok(Json(slash_commands::list_workspace_slash_commands(&st.db, ws_id, include_sensitive).await?))
+} }
+
+user_ep! { create_workspace_slash_command(st, actor_id, headers; Path(ws_id): Path<Uuid>, Json(body): Json<CreateCustomSlashCommandRequest>) -> (StatusCode, Json<CreatedCustomSlashCommandDto>) {
+    enforce_rate(&st, "slash_cmd_create", &actor_id.to_string(), 20, 3600).await?;
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let created = slash_commands::create_workspace_slash_command(
+        &st.db,
+        ws_id,
+        actor_id,
+        &body,
+        &st.config_crypto,
+        !st.is_deployed_env(),
+    )
+    .await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "slash_command.created", "slash_command", created.command.id, json!({ "command": created.command.command }));
+    Ok((StatusCode::CREATED, Json(created)))
+} }
+
+user_ep! { update_workspace_slash_command(st, actor_id, headers; Path((ws_id, command_id)): Path<(Uuid, Uuid)>, Json(body): Json<UpdateCustomSlashCommandRequest>) -> Json<CustomSlashCommandDto> {
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let updated = slash_commands::update_workspace_slash_command(
+        &st.db,
+        ws_id,
+        command_id,
+        &body,
+        !st.is_deployed_env(),
+    )
+    .await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "slash_command.updated", "slash_command", command_id, json!({ "enabled": updated.enabled }));
+    Ok(Json(updated))
+} }
+
+user_ep! { rotate_workspace_slash_command_secret(st, actor_id, headers; Path((ws_id, command_id)): Path<(Uuid, Uuid)>) -> Json<CreatedCustomSlashCommandDto> {
+    enforce_rate(&st, "slash_cmd_rotate", &actor_id.to_string(), 20, 3600).await?;
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    let rotated = slash_commands::rotate_slash_command_secret(&st.db, ws_id, command_id, &st.config_crypto).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "slash_command.secret_rotated", "slash_command", command_id, json!({}));
+    Ok(Json(rotated))
+} }
+
+user_ep! { delete_workspace_slash_command(st, actor_id, headers; Path((ws_id, command_id)): Path<(Uuid, Uuid)>) -> Json<Value> {
+    require_workspace_admin(&st.db, ws_id, actor_id).await?;
+    slash_commands::delete_workspace_slash_command(&st.db, ws_id, command_id).await?;
+    audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "slash_command.deleted", "slash_command", command_id, json!({}));
+    ok_json()
+} }
+
+user_ep! { invoke_channel_slash_command(st, actor_id; Path(cid): Path<Uuid>, Json(body): Json<InvokeSlashCommandRequest>) -> Json<InvokeSlashCommandResponse> {
+    enforce_rate(&st, "slash_invoke", &actor_id.to_string(), 30, 60).await?;
+    if !db::is_channel_member(&st.db, cid, actor_id).await? {
+        return Err(ApiError::NotChannelMember);
+    }
+    let brief = db::channel_brief(&st.db, cid).await?;
+    let ws_role = db::workspace_role(&st.db, brief.workspace_id, actor_id).await?;
+    if ws_role.is_none() || ws_role.as_deref() == Some("guest") {
+        return Err(ApiError::forbidden(
+            "guest_slash_command_forbidden",
+            "外部访客无法调用工作区自定义斜杠命令",
+        ));
+    }
+    billing::ensure_workspace_writable(&st.db, brief.workspace_id).await?;
+    if let Some(pid) = body.parent_id {
+        messages::ensure_accessible_thread_root(&st.db, cid, pid, actor_id).await?;
+    }
+    let cmd = slash_commands::find_active_slash_command(&st.db, brief.workspace_id, &body.command).await?;
+    let secret = slash_commands::decrypt_secret(&st.config_crypto, &cmd.signing_secret_enc)?;
+    let snap = st.runtime.load();
+    let api_base = if !snap.release.public_api_base_url.trim().is_empty() {
+        snap.release.public_api_base_url.trim_end_matches('/')
+    } else {
+        st.public_api_base_url.trim_end_matches('/')
+    };
+    let resp_token = slash_commands::issue_response_token(
+        &st.db,
+        brief.workspace_id,
+        cid,
+        body.parent_id,
+        actor_id,
+        &cmd.command,
+        cmd.default_ephemeral,
+    )
+    .await?;
+    let response_url = format!("{api_base}/v1/slash-responses/{resp_token}");
+    let actor_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(actor_id)
+        .fetch_one(&st.db)
+        .await?;
+    let payload = json!({
+        "event": "slash_command",
+        "workspace_id": brief.workspace_id,
+        "channel_id": cid,
+        "parent_id": body.parent_id,
+        "command": format!("/{}", cmd.command),
+        "text": body.args.trim(),
+        "user": { "id": actor_id, "display_name": actor_name },
+        "response_url": response_url,
+    });
+    let (status, latency_ms, reply) = slash_commands::dispatch_signed_callback(
+        &cmd.callback_url,
+        &secret,
+        &payload,
+        !st.is_deployed_env(),
+    )
+    .await?;
+    slash_commands::record_command_metrics(&st.db, cmd.id, latency_ms, i32::from(status)).await;
+    if !(200..300).contains(&status) {
+        let err_msg = format!("命令 /{} 回调返回 HTTP {}（{}ms）", cmd.command, status, latency_ms);
+        publish_ephemeral_event(&st, cid, body.parent_id, actor_id, &format!("/{}", cmd.command), Some("⚠️"), &err_msg, None).await;
+        return Ok(Json(InvokeSlashCommandResponse {
+            ok: false,
+            ephemeral: true,
+            text: err_msg,
+            card: None,
+            message: None,
+            deferred: false,
+        }));
+    }
+
+    let sender_label = format!("/{}", cmd.command);
+    if let Some(rep) = reply {
+        let resp_type = rep
+            .response_type
+            .as_deref()
+            .unwrap_or(if cmd.default_ephemeral { "ephemeral" } else { "in_channel" });
+        let text = rep.text.clone().unwrap_or_default();
+        if resp_type.eq_ignore_ascii_case("in_channel") && (!text.trim().is_empty() || rep.card.is_some()) {
+            let mut content = crate::models::normalize_body_full_with_limits_and_card(
+                &text,
+                &[],
+                None,
+                rep.card.is_some(),
+                snap.messaging.max_message_chars,
+                snap.messaging.max_attachments_per_msg,
+            )?;
+            if let Some(ref c) = rep.card {
+                if let Some(cb) = c.callback_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    slash_commands::validate_callback_url(cb, !st.is_deployed_env())?;
+                }
+                crate::models::attach_structured_card_with_opts(&mut content, c, !st.is_deployed_env())?;
+                content["_card_signing_source"] = json!({
+                    "kind": "slash_command",
+                    "command_id": cmd.id,
+                    "command_name": cmd.command,
+                });
+            }
+            content["sender_name"] = Value::String(sender_label);
+            content["icon_emoji"] = Value::String("⚡".to_string());
+            let outcome = messages::create_integration_message_detailed(
+                &st.db,
+                cid,
+                actor_id,
+                body.parent_id,
+                Uuid::new_v4(),
+                content,
+                true,
+            )
+            .await?;
+            if outcome.created {
+                publish_message(
+                    &st,
+                    &outcome.message,
+                    &outcome.direct_mentions,
+                    outcome.parent_reply_count,
+                    outcome.workspace_id,
+                    &outcome.channel_kind,
+                    &[],
+                    &outcome.suppressed_user_ids,
+                )
+                .await;
+            }
+            return Ok(Json(InvokeSlashCommandResponse {
+                ok: true,
+                ephemeral: false,
+                text,
+                card: rep.card.as_ref().map(slash_commands::sanitize_card_for_client),
+                message: Some(outcome.message),
+                deferred: false,
+            }));
+        }
+        let eph_text = if text.trim().is_empty() && rep.card.is_none() {
+            format!("已执行 /{}（{}ms）", cmd.command, latency_ms)
+        } else {
+            text
+        };
+        let client_card = rep
+            .card
+            .as_ref()
+            .filter(|c| c.validate_with_local_http(!st.is_deployed_env()).is_ok())
+            .map(slash_commands::sanitize_card_for_client);
+        publish_ephemeral_event(&st, cid, body.parent_id, actor_id, &sender_label, Some("⚡"), &eph_text, client_card.as_ref()).await;
+        return Ok(Json(InvokeSlashCommandResponse {
+            ok: true,
+            ephemeral: true,
+            text: eph_text,
+            card: client_card,
+            message: None,
+            deferred: false,
+        }));
+    }
+
+    let ack_text = format!("已触发 /{}，等待外部服务通过 response_url 回传结果（{}ms）", cmd.command, latency_ms);
+    publish_ephemeral_event(&st, cid, body.parent_id, actor_id, &sender_label, Some("⚡"), &ack_text, None).await;
+    Ok(Json(InvokeSlashCommandResponse {
+        ok: true,
+        ephemeral: true,
+        text: ack_text,
+        card: None,
+        message: None,
+        deferred: true,
+    }))
+} }
+
+raw_ep! { receive_slash_response_callback(state, headers; Path(token): Path<String>, Json(body): Json<SlashResponseCallbackRequest>) -> Json<Value> {
+    enforce_rate(&state, "slash_response_ip", &request_ip(&headers), 60, 60).await?;
+    let consumed = slash_commands::consume_response_token(&state.db, &token).await?;
+    let snap = state.runtime.load();
+    let sender_label = format!("/{}", consumed.command_name);
+    let is_ephemeral = body.ephemeral.unwrap_or(consumed.default_ephemeral);
+    if !is_ephemeral {
+        let mut content = crate::models::normalize_body_full_with_limits_and_card(
+            &body.text,
+            &[],
+            None,
+            body.card.is_some(),
+            snap.messaging.max_message_chars,
+            snap.messaging.max_attachments_per_msg,
+        )?;
+        if let Some(ref c) = body.card {
+            if let Some(cb) = c.callback_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                slash_commands::validate_callback_url(cb, !state.is_deployed_env())?;
+            }
+            crate::models::attach_structured_card_with_opts(&mut content, c, !state.is_deployed_env())?;
+            content["_card_signing_source"] = json!({
+                "kind": "slash_command",
+                "command_name": consumed.command_name,
+            });
+        }
+        content["sender_name"] = Value::String(sender_label);
+        content["icon_emoji"] = Value::String("⚡".to_string());
+        let outcome = messages::create_integration_message_detailed(
+            &state.db,
+            consumed.channel_id,
+            consumed.user_id,
+            consumed.parent_id,
+            Uuid::new_v4(),
+            content,
+            true,
+        )
+        .await?;
+        if outcome.created {
+            publish_message(
+                &state,
+                &outcome.message,
+                &outcome.direct_mentions,
+                outcome.parent_reply_count,
+                outcome.workspace_id,
+                &outcome.channel_kind,
+                &[],
+                &outcome.suppressed_user_ids,
+            )
+            .await;
+        }
+        return Ok(Json(json!({ "ok": true, "message_id": outcome.message.id })));
+    }
+    billing::ensure_workspace_writable(&state.db, consumed.workspace_id).await?;
+    let trimmed_text = body.text.trim();
+    let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
+    if trimmed_text.is_empty() && body.card.is_none() {
+        return Err(bad_req("message_empty", "消息不能为空"));
+    }
+    if trimmed_text.chars().count() > max_chars {
+        return Err(bad_req("message_too_long", "消息长度超过上限"));
+    }
+    let client_card = if let Some(ref c) = body.card {
+        c.validate_with_local_http(!state.is_deployed_env())
+            .map_err(|(code, msg)| bad_req(code, msg))?;
+        Some(slash_commands::sanitize_card_for_client(c))
+    } else {
+        None
+    };
+    publish_ephemeral_event(
+        &state,
+        consumed.channel_id,
+        consumed.parent_id,
+        consumed.user_id,
+        &sender_label,
+        Some("⚡"),
+        trimmed_text,
+        client_card.as_ref(),
+    )
+    .await;
+    ok_json()
+} }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9461,5 +10933,90 @@ mod tests {
         );
         assert_eq!(webp.headers().get(CONTENT_TYPE).unwrap(), "image/webp");
         assert_eq!(webp.headers().get(CONTENT_DISPOSITION).unwrap(), "inline");
+    }
+
+    #[tokio::test]
+    async fn ws_broadcast_blocks_message_ephemeral_for_unallowed_channel() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "http://127.0.0.1:8091".to_string(),
+            false,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        );
+        let uid = Uuid::new_v4();
+        let allowed_ch = Uuid::new_v4();
+        let foreign_ch = Uuid::new_v4();
+        let allowed = RwLock::new(ChannelAccess {
+            channels: HashSet::from([allowed_ch]),
+            version: 1,
+        });
+        let workspaces = RwLock::new(WorkspaceAccess {
+            workspaces: HashSet::new(),
+            version: 1,
+        });
+
+        // Spoofed `message.ephemeral` targeting `uid` in a channel NOT in `allowed.channels` MUST be dropped (#5)
+        let foreign_ev = json!({
+            "type": "message.ephemeral",
+            "id": Uuid::new_v4(),
+            "channel_id": foreign_ch,
+            "target_user_id": uid,
+            "sender_name": "EvilBot",
+            "text": "Cross-workspace spoof",
+            "created_at": Utc::now(),
+        });
+        let dec = evaluate_ws_broadcast_event(
+            foreign_ev,
+            &st,
+            uid,
+            "tok",
+            "hash",
+            0,
+            None,
+            None,
+            true,
+            &allowed,
+            &workspaces,
+        )
+        .await;
+        assert!(matches!(dec, WsBroadcastDecision::Continue));
+
+        // Legitimate `message.ephemeral` in an allowed channel MUST pass through
+        let ok_ev = json!({
+            "type": "message.ephemeral",
+            "id": Uuid::new_v4(),
+            "channel_id": allowed_ch,
+            "target_user_id": uid,
+            "sender_name": "GoodBot",
+            "text": "Legitimate ephemeral",
+            "created_at": Utc::now(),
+        });
+        let dec_ok = evaluate_ws_broadcast_event(
+            ok_ev,
+            &st,
+            uid,
+            "tok",
+            "hash",
+            0,
+            None,
+            None,
+            true,
+            &allowed,
+            &workspaces,
+        )
+        .await;
+        assert!(matches!(dec_ok, WsBroadcastDecision::Send(_)));
     }
 }

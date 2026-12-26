@@ -805,6 +805,127 @@ fn slack_txt(v: &Value) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn normalize_slack_icon_emoji(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        ":rotating_light:" | ":siren:" | ":alert:" => "🚨",
+        ":white_check_mark:" | ":heavy_check_mark:" | ":check:" => "✅",
+        ":warning:" | ":warn:" => "⚠️",
+        ":x:" | ":red_circle:" | ":error:" => "❌",
+        ":rocket:" | ":deploy:" => "🚀",
+        ":chart_with_upwards_trend:" | ":bar_chart:" => "📈",
+        ":bell:" | ":notifications:" => "🔔",
+        ":robot_face:" | ":bot:" => "🤖",
+        ":bug:" => "🐛",
+        ":fire:" => "🔥",
+        ":sparkles:" => "✨",
+        ":tada:" => "🎉",
+        ":package:" | ":ship:" => "📦",
+        ":shield:" | ":lock:" => "🛡️",
+        ":memo:" | ":pencil:" => "📝",
+        ":email:" | ":envelope:" | ":mailbox:" => "✉️",
+        ":clock1:" | ":alarm_clock:" => "⏰",
+        ":wrench:" | ":hammer_and_wrench:" => "🔧",
+        ":information_source:" | ":info:" => "ℹ️",
+        ":green_circle:" | ":large_green_circle:" => "🟢",
+        ":yellow_circle:" | ":large_yellow_circle:" => "🟡",
+        _ => {
+            if trimmed.starts_with(':') && trimmed.ends_with(':') {
+                return None;
+            }
+            return Some(trimmed.chars().take(8).collect());
+        }
+    };
+    Some(mapped.to_string())
+}
+
+fn extract_rich_text(elements: &[Value]) -> String {
+    let mut out = String::new();
+    for elem in elements.iter().take(32) {
+        let Some(obj) = elem.as_object() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+            "rich_text_section" | "rich_text_quote" => {
+                if let Some(children) = obj.get("elements").and_then(Value::as_array) {
+                    let s = extract_rich_text(children);
+                    if !s.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&s);
+                    }
+                }
+            }
+            "rich_text_list" => {
+                if let Some(children) = obj.get("elements").and_then(Value::as_array) {
+                    for child in children.iter().take(16) {
+                        if let Some(sub) = child.get("elements").and_then(Value::as_array) {
+                            let s = extract_rich_text(sub);
+                            if !s.is_empty() {
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                out.push_str("• ");
+                                out.push_str(&s);
+                            }
+                        }
+                    }
+                }
+            }
+            "rich_text_preformatted" => {
+                if let Some(children) = obj.get("elements").and_then(Value::as_array) {
+                    let s = extract_rich_text(children);
+                    if !s.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str("```\n");
+                        out.push_str(&s);
+                        out.push_str("\n```");
+                    }
+                }
+            }
+            "text" => {
+                if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+            "link" => {
+                if let Some(u) = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    let label = obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(l) = label {
+                        out.push_str(&format!("[{l}]({u})"));
+                    } else {
+                        out.push_str(u);
+                    }
+                }
+            }
+            "emoji" => {
+                if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                    let sc = format!(":{name}:");
+                    if let Some(e) = normalize_slack_icon_emoji(&sc) {
+                        out.push_str(&e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
 fn convert_block(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let sec = |t: String| json!({ "type": "section", "text": t });
@@ -822,6 +943,46 @@ fn convert_block(raw: &Value) -> Option<Value> {
                 .filter_map(slack_txt)
                 .collect();
             (!ps.is_empty()).then(|| sec(trunc(&ps.join(" · "), 600)))
+        }
+        "actions" => {
+            let mut items = Vec::new();
+            for el in jarr(obj, "elements", 6).filter_map(Value::as_object) {
+                let label = el.get("text").and_then(slack_txt);
+                let url = el
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+                match (label, url) {
+                    (Some(l), Some(u)) => items.push(format!("[{l}]({u})")),
+                    (Some(l), None) => items.push(l),
+                    (None, Some(u)) => items.push(u.to_string()),
+                    (None, None) => {}
+                }
+            }
+            (!items.is_empty()).then(|| sec(trunc(&items.join(" · "), 600)))
+        }
+        "image" => {
+            let url = obj
+                .get("image_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            let label = obj
+                .get("title")
+                .and_then(slack_txt)
+                .or_else(|| obj.get("alt_text").and_then(slack_txt));
+            match (label, url) {
+                (Some(l), Some(u)) => Some(sec(trunc(&format!("[{l}]({u})"), 600))),
+                (None, Some(u)) => Some(sec(trunc(u, 600))),
+                (Some(l), None) => Some(sec(trunc(&l, 600))),
+                (None, None) => None,
+            }
+        }
+        "rich_text" => {
+            let elems = obj.get("elements")?.as_array()?;
+            let s = extract_rich_text(elems);
+            (!s.is_empty()).then(|| sec(trunc(&s, 2000)))
         }
         "section" => {
             let text = obj.get("text").and_then(slack_txt);
@@ -894,12 +1055,7 @@ fn convert_slack_attachment(att: &Value) -> Option<Value> {
             fields.push(field_val(l, &slack_mrkdwn_to_markdown(v)));
         }
     }
-    let tone = match gs("color").map(str::to_ascii_lowercase).as_deref() {
-        Some("good" | "success" | "#2eb886" | "#36a64f") => Some("success"),
-        Some("warning" | "warn" | "#daa038" | "#ecb22e") => Some("warning"),
-        Some("danger" | "error" | "#a30200" | "#e01e5a") => Some("danger"),
-        _ => None,
-    };
+    let tone = gs("color").and_then(parse_slack_color_tone);
     if title.is_none() && combined.is_empty() && fields.is_empty() {
         return None;
     }
@@ -930,10 +1086,249 @@ fn convert_slack_attachment(att: &Value) -> Option<Value> {
     Some(Value::Object(card))
 }
 
+fn parse_slack_color_tone(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "good" | "success" | "ok" | "green" | "#2eb886" | "#36a64f" | "#16a34a" | "#22c55e"
+        | "#10b981" => return Some("success"),
+        "warning" | "warn" | "amber" | "yellow" | "#daa038" | "#ecb22e" | "#d97706" | "#f59e0b"
+        | "#eab308" => return Some("warning"),
+        "danger" | "error" | "critical" | "red" | "#a30200" | "#e01e5a" | "#dc2626" | "#ef4444"
+        | "#b91c1c" | "#e11d48" => return Some("danger"),
+        "accent" | "info" | "blue" | "#2563eb" | "#3b82f6" | "#1d4ed8" | "#0ea5e9" => {
+            return Some("accent");
+        }
+        _ => {}
+    }
+    let hex_str = lower.strip_prefix('#')?;
+    if !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (r, g, b): (u8, u8, u8) = match hex_str.len() {
+        6 => (
+            u8::from_str_radix(&hex_str[0..2], 16).ok()?,
+            u8::from_str_radix(&hex_str[2..4], 16).ok()?,
+            u8::from_str_radix(&hex_str[4..6], 16).ok()?,
+        ),
+        3 => {
+            let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+            (
+                expand(&hex_str[0..1])?,
+                expand(&hex_str[1..2])?,
+                expand(&hex_str[2..3])?,
+            )
+        }
+        _ => return None,
+    };
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c.saturating_sub(min_c) < 28 {
+        return Some("neutral");
+    }
+    if r >= 160 && g <= 115 && b <= 130 {
+        Some("danger")
+    } else if r >= 170 && g >= 115 && b <= 95 {
+        Some("warning")
+    } else if g >= 120 && g > r && g >= b {
+        Some("success")
+    } else if b >= 140 && b > r {
+        Some("accent")
+    } else {
+        Some("neutral")
+    }
+}
+
+/// Synthesizes a valid `StructuredCardDto` (`kv_summary`) from converted Slack `blocks`/`attachments`
+/// when no explicit `card` was supplied, so Slack alerts render cleanly in the client stream.
+fn synthesize_card_from_blocks(
+    blocks: &[Value],
+    fallback_title: &str,
+) -> Option<oarchat_protocol::StructuredCardDto> {
+    let mut title = String::new();
+    let mut subtitle = None::<String>;
+    let mut badge = None::<String>;
+    let mut tone = None::<String>;
+    let mut url = None::<String>;
+    let mut fields = Vec::new();
+    let mut extra_text = Vec::new();
+
+    for b in blocks {
+        let Some(obj) = b.as_object() else {
+            continue;
+        };
+        let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(t) = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && title.is_empty()
+        {
+            title = trunc(t, 120);
+        }
+        if let Some(st) = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && badge.is_none()
+        {
+            badge = Some(trunc(st, 32));
+            if tone.is_none() {
+                tone = parse_slack_color_tone(st).map(str::to_string);
+            }
+        }
+        if let Some(tn) = obj
+            .get("tone")
+            .and_then(Value::as_str)
+            .and_then(parse_slack_color_tone)
+            && tone.is_none()
+        {
+            tone = Some(tn.to_string());
+        }
+        if let Some(u) = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && url.is_none()
+        {
+            url = Some(trunc(u, 1024));
+        }
+        if let Some(arr) = obj.get("fields").and_then(Value::as_array) {
+            for f in arr {
+                if fields.len() >= 8 {
+                    break;
+                }
+                let lbl = f
+                    .get("label")
+                    .or_else(|| f.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let val = f.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                if !lbl.is_empty() || !val.is_empty() {
+                    fields.push(oarchat_protocol::CardFieldDto {
+                        label: trunc(if lbl.is_empty() { "Info" } else { lbl }, 64),
+                        value: trunc(if val.is_empty() { "-" } else { val }, 240),
+                    });
+                }
+            }
+        }
+        if let Some(txt) = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if btype == "card" || btype == "callout" {
+                if subtitle.is_none() {
+                    subtitle = Some(trunc(txt, 240));
+                } else {
+                    extra_text.push(trunc(txt, 160));
+                }
+            } else {
+                extra_text.push(trunc(txt, 160));
+            }
+        }
+    }
+
+    if title.is_empty() {
+        if let Some(first_extra) = extra_text.first() {
+            title = trunc(first_extra, 120);
+            extra_text.remove(0);
+        } else if !fallback_title.trim().is_empty() {
+            title = trunc(fallback_title.trim(), 120);
+        } else {
+            return None;
+        }
+    }
+    if subtitle.is_none() && !extra_text.is_empty() {
+        subtitle = Some(trunc(&extra_text.join(" · "), 240));
+    }
+    if fields.is_empty() && subtitle.is_none() && badge.is_none() {
+        return None;
+    }
+
+    let card = oarchat_protocol::StructuredCardDto {
+        template: oarchat_protocol::CARD_TEMPLATE_KV_SUMMARY.to_string(),
+        tone: tone.or_else(|| Some("neutral".to_string())),
+        title,
+        subtitle,
+        badge,
+        url,
+        fields,
+        ..Default::default()
+    };
+    card.validate().ok()?;
+    Some(card)
+}
+
+fn infer_integration_tone(badge: &str, sender_name: &str) -> &'static str {
+    let b = badge.to_ascii_uppercase();
+    if b.contains("ERROR")
+        || b.contains("FAIL")
+        || b.contains("CRITICAL")
+        || b.contains("ALERT")
+        || b.contains("CRASH")
+        || sender_name.eq_ignore_ascii_case("Sentry")
+    {
+        "danger"
+    } else if b.contains("MERGED")
+        || b.contains("SUCCESS")
+        || b.contains("RELEASE")
+        || b.contains("PASSED")
+        || b.contains("DONE")
+    {
+        "success"
+    } else if b.contains("WARN") || b.contains("PENDING") || b.contains("REVIEW") {
+        "warning"
+    } else {
+        "accent"
+    }
+}
+
+/// Loads and decrypts an incoming webhook's HMAC signing secret if configured.
+pub async fn load_webhook_signing_secret(
+    pool: &PgPool,
+    crypto: &ConfigCrypto,
+    workspace_id: Uuid,
+    webhook_id: Uuid,
+) -> ApiResult<Option<String>> {
+    let enc: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT signing_secret_enc FROM incoming_webhooks
+         WHERE id = $1 AND workspace_id = $2 AND signing_secret_enc IS NOT NULL",
+    )
+    .bind(webhook_id)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(bytes) = enc else {
+        return Ok(None);
+    };
+    let map = crypto
+        .decrypt_json("webhook_secret", &bytes)
+        .map_err(ApiError::Internal)?;
+    Ok(map
+        .get("secret")
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
 pub fn normalize_slack_webhook_payload_with_flags(
     payload: &Value,
     def_name: &str,
     allow_blocks: bool,
+) -> ApiResult<Value> {
+    normalize_slack_webhook_payload_with_opts(payload, def_name, allow_blocks, false)
+}
+
+pub fn normalize_slack_webhook_payload_with_opts(
+    payload: &Value,
+    def_name: &str,
+    allow_blocks: bool,
+    allow_http_local: bool,
 ) -> ApiResult<Value> {
     let Some(obj) = payload.as_object() else {
         return Err(bad_err(
@@ -952,9 +1347,25 @@ pub fn normalize_slack_webhook_payload_with_flags(
         jarr(obj, "attachments", 20usize.saturating_sub(blocks.len()))
             .filter_map(convert_slack_attachment),
     );
+    let structured_card: Option<oarchat_protocol::StructuredCardDto> =
+        if let Some(raw_card) = obj.get("card").filter(|v| !v.is_null()) {
+            let parsed: oarchat_protocol::StructuredCardDto =
+                serde_json::from_value(raw_card.clone()).map_err(|_| {
+                    bad_err(
+                        "invalid_structured_card",
+                        "结构化卡片格式不符合 4 种模板规范",
+                    )
+                })?;
+            parsed
+                .validate_with_local_http(allow_http_local)
+                .map_err(|(code, msg)| bad_err(code, msg))?;
+            Some(parsed)
+        } else {
+            None
+        };
     err_if! {
         !blocks.is_empty() && !allow_blocks => bad_err("feature_disabled", "声明式卡片功能当前已关闭");
-        text.is_empty() && blocks.is_empty() => bad_err("webhook_payload_empty", "Webhook 消息内容不能为空");
+        text.is_empty() && blocks.is_empty() && structured_card.is_none() => bad_err("webhook_payload_empty", "Webhook 消息内容不能为空");
     }
     let sender = trunc(
         obj.get("username")
@@ -964,11 +1375,55 @@ pub fn normalize_slack_webhook_payload_with_flags(
             .unwrap_or(def_name),
         50,
     );
-    let mut body = normalize_body_full(&text, &[], Some(&blocks))?;
+    let icon_emoji = obj
+        .get("icon_emoji")
+        .and_then(Value::as_str)
+        .and_then(normalize_slack_icon_emoji);
+    let effective_card = structured_card.or_else(|| {
+        if blocks.is_empty() {
+            None
+        } else {
+            synthesize_card_from_blocks(&blocks, &sender)
+        }
+    });
+    let mut body = crate::models::normalize_body_full_with_limits_and_card(
+        &text,
+        &[],
+        Some(&blocks),
+        effective_card.is_some(),
+        4000,
+        10,
+    )?;
+    if let Some(ref card) = effective_card {
+        crate::models::attach_structured_card_with_opts(&mut body, card, allow_http_local)?;
+    }
     if !sender.is_empty() {
         body["sender_name"] = Value::String(sender);
     }
+    if let Some(emoji) = icon_emoji {
+        body["icon_emoji"] = Value::String(emoji);
+    }
     Ok(body)
+}
+
+pub async fn resolve_by_id_for_test(p: &PgPool, webhook_id: Uuid) -> ApiResult<ResolvedWebhook> {
+    let sql = "SELECT w.id, w.workspace_id, w.channel_id, w.created_by, w.name, w.provider, w.signing_secret_enc, w.signing_secret_hash
+               FROM incoming_webhooks w
+               WHERE w.id = $1 AND w.revoked_at IS NULL AND w.quota_suspended_at IS NULL";
+    let r = qo!(p, sql, webhook_id)?.ok_or(ApiError::NotFound)?;
+    Ok(from_row!(
+        r,
+        ResolvedWebhook {
+            id: 0,
+            workspace_id: 1,
+            channel_id: 2,
+            created_by: 3,
+            name: 4,
+            provider: 5,
+            signing_secret_enc: 6,
+            signing_secret_hash: 7
+        }
+    ))
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -1119,19 +1574,47 @@ fn build_integration_card(
     }
     let mut card = Map::new();
     card.insert("type".into(), "card".into());
-    card.insert("title".into(), safe_title.into());
+    card.insert("title".into(), safe_title.clone().into());
     card.insert("status".into(), trunc(badge, 40).into());
     if let Some(s) = summary.filter(|s| !s.is_empty()) {
         card.insert("text".into(), trunc(s, 800).into());
     }
-    if let Some(u) = url {
-        card.insert("url".into(), u.into());
+    if let Some(ref u) = url {
+        card.insert("url".into(), u.clone().into());
     }
     if !fields.is_empty() {
-        card.insert("fields".into(), Value::Array(fields));
+        card.insert("fields".into(), Value::Array(fields.clone()));
     }
     let blocks = vec![Value::Object(card)];
     let mut body = normalize_body_full(&text_lines.join("\n"), &[], Some(&blocks))?;
+    let dto_fields: Vec<oarchat_protocol::CardFieldDto> = fields
+        .iter()
+        .take(8)
+        .filter_map(|f| {
+            let lbl = f.get("label").and_then(Value::as_str)?.trim();
+            let val = f.get("value").and_then(Value::as_str)?.trim();
+            if lbl.is_empty() && val.is_empty() {
+                return None;
+            }
+            Some(oarchat_protocol::CardFieldDto {
+                label: trunc(if lbl.is_empty() { "Info" } else { lbl }, 64),
+                value: trunc(if val.is_empty() { "-" } else { val }, 240),
+            })
+        })
+        .collect();
+    let structured = oarchat_protocol::StructuredCardDto {
+        template: oarchat_protocol::CARD_TEMPLATE_KV_SUMMARY.to_string(),
+        tone: Some(infer_integration_tone(badge, sender_name).to_string()),
+        title: trunc(&safe_title, 120),
+        subtitle: summary
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| trunc(s.trim(), 240)),
+        badge: Some(trunc(badge, 32)),
+        url,
+        fields: dto_fields,
+        ..Default::default()
+    };
+    let _ = crate::models::attach_structured_card(&mut body, &structured);
     body["sender_name"] = Value::String(trunc(sender_name, 50));
     Ok(body)
 }
@@ -1490,12 +1973,27 @@ pub fn normalize_provider_webhook_payload(
     payload: &Value,
     allow_blocks: bool,
 ) -> ApiResult<Value> {
+    normalize_provider_webhook_payload_with_opts(hook, headers, payload, allow_blocks, false)
+}
+
+pub fn normalize_provider_webhook_payload_with_opts(
+    hook: &ResolvedWebhook,
+    headers: &HeaderMap,
+    payload: &Value,
+    allow_blocks: bool,
+    allow_http_local: bool,
+) -> ApiResult<Value> {
     match hook.provider.as_str() {
         "github" => format_github_webhook(headers, payload, &hook.name),
         "gitlab" => format_gitlab_webhook(headers, payload, &hook.name),
         "linear" => format_linear_webhook(payload, &hook.name),
         "sentry" => format_sentry_webhook(payload, &hook.name),
-        _ => normalize_slack_webhook_payload_with_flags(payload, &hook.name, allow_blocks),
+        _ => normalize_slack_webhook_payload_with_opts(
+            payload,
+            &hook.name,
+            allow_blocks,
+            allow_http_local,
+        ),
     }
 }
 
@@ -1630,5 +2128,138 @@ mod tests {
         let string_braces = br#"{"text":"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{}}"}"#;
         let parsed = parse_webhook_json_bounded(string_braces).expect("string braces are safe");
         assert!(parsed.is_object());
+    }
+
+    #[test]
+    fn converts_icon_emoji_rich_text_actions_image_and_structured_card() {
+        let payload = json!({
+            "username": "Sentry Alerts",
+            "icon_emoji": ":rotating_light:",
+            "blocks": [
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_section",
+                            "elements": [
+                                { "type": "text", "text": "Spike detected in " },
+                                { "type": "link", "url": "https://sentry.io/issues/1", "text": "api-eu-west" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": { "type": "plain_text", "text": "Inspect" },
+                            "url": "https://sentry.io/issues/1"
+                        }
+                    ]
+                },
+                {
+                    "type": "image",
+                    "title": { "type": "plain_text", "text": "Latency Graph" },
+                    "image_url": "https://cdn.example.com/graph.png"
+                }
+            ]
+        });
+        let body = normalize_slack_webhook_payload(&payload, "Fallback").unwrap();
+        assert_eq!(body["icon_emoji"], "🚨");
+        assert_eq!(body["sender_name"], "Sentry Alerts");
+        let blocks = body["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[api-eu-west](https://sentry.io/issues/1)")
+        );
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[Inspect](https://sentry.io/issues/1)")
+        );
+        assert!(
+            blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[Latency Graph](https://cdn.example.com/graph.png)")
+        );
+
+        let card_payload = json!({
+            "username": "KPI Bot",
+            "icon_emoji": "📊",
+            "card": {
+                "template": "kpi_metric",
+                "title": "Daily Traffic",
+                "kpis": [{ "label": "UV", "value": "18,420", "delta": "+14%", "delta_tone": "positive" }]
+            }
+        });
+        let card_body = normalize_slack_webhook_payload(&card_payload, "KPI").unwrap();
+        assert_eq!(card_body["icon_emoji"], "📊");
+        assert_eq!(card_body["card"]["template"], "kpi_metric");
+        assert!(
+            card_body["search_text"]
+                .as_str()
+                .unwrap()
+                .contains("Daily Traffic")
+        );
+
+        // Slack attachment with modern Tailwind hex `#DC2626` must synthesize a danger kv_summary card
+        let hex_alert = json!({
+            "username": "Alertmanager",
+            "attachments": [{
+                "color": "#DC2626",
+                "title": "EU DB Primary CPU > 95%",
+                "text": "Sustained for 5m",
+                "fields": [{ "title": "Cluster", "value": "eu-west-1" }]
+            }]
+        });
+        let alert_body = normalize_slack_webhook_payload(&hex_alert, "Alerts").unwrap();
+        assert_eq!(alert_body["card"]["template"], "kv_summary");
+        assert_eq!(alert_body["card"]["tone"], "danger");
+        assert_eq!(alert_body["card"]["title"], "EU DB Primary CPU > 95%");
+        assert_eq!(alert_body["card"]["fields"][0]["value"], "eu-west-1");
+
+        // Official GitHub formatter must populate `body.card` alongside `body.blocks`
+        let mut gh_hdrs = HeaderMap::new();
+        gh_hdrs.insert("x-github-event", "pull_request".parse().unwrap());
+        let gh_payload = json!({
+            "action": "merged",
+            "repository": { "full_name": "OarChat/OarChat" },
+            "sender": { "login": "alice" },
+            "pull_request": {
+                "number": 210,
+                "title": "Fix action card TOCTOU",
+                "head": { "ref": "fix/card" },
+                "base": { "ref": "main" },
+                "html_url": "https://github.com/OarChat/OarChat/pull/210"
+            }
+        });
+        let gh_body = format_github_webhook(&gh_hdrs, &gh_payload, "GitHub").unwrap();
+        assert_eq!(gh_body["card"]["template"], "kv_summary");
+        assert_eq!(gh_body["card"]["tone"], "success");
+        assert_eq!(gh_body["card"]["badge"], "PR MERGED");
+        assert_eq!(gh_body["card"]["fields"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn slack_non_ascii_color_never_panics_and_null_card_is_ignored() {
+        // Non-ASCII hex color must not panic on UTF-8 char boundary (#13)
+        let payload = json!({
+            "text": "Alert body",
+            "card": null,
+            "attachments": [{
+                "color": "#中文颜色",
+                "title": "Unicode Color Test",
+                "text": "Safe fallback"
+            }]
+        });
+        let body = normalize_slack_webhook_payload(&payload, "Hook").unwrap();
+        assert_eq!(body["card"]["title"], "Unicode Color Test");
+        assert_eq!(body["card"]["tone"], "neutral");
     }
 }

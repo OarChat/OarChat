@@ -1990,6 +1990,36 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
             s.avatar_crop_rotation_turns.get(),
         )
     });
+    let pinch_ratio = animated_value(1.0);
+    // Keep 1:1 tracking across [1.0, 4.0] so releasing a zoom-in pinch never jumps.
+    let live_pinch_scale = pinch_ratio.interpolate(&[0.25, 1.0, 4.0], &[0.45, 1.0, 4.0]);
+    let pinching: Stored<bool> = stored(false);
+    let pinch_start_zoom: Stored<f32> = stored(1.0);
+    let pinch_consumed_touch: Stored<bool> = stored(false);
+    let pan_prev: Stored<Option<(f32, f32)>> = stored(None);
+    let drag_anchor: Stored<Option<(f32, f32)>> = stored(None);
+
+    let apply_crop_pan = move |dx: f32, dy: f32| {
+        if s.avatar_crop_busy.get_untracked() || (dx.abs() <= 0.01 && dy.abs() <= 0.01) {
+            return;
+        }
+        let src_dims = s.avatar_crop_dims.get_untracked().or(fallback_dims);
+        let (nx, ny) = media::apply_avatar_crop_screen_pan(
+            src_dims,
+            frame_sz,
+            s.avatar_crop_zoom.get_untracked(),
+            s.avatar_crop_pan_x.get_untracked(),
+            s.avatar_crop_pan_y.get_untracked(),
+            s.avatar_crop_rotation_turns.get_untracked(),
+            dx,
+            dy,
+        );
+        batch(|| {
+            s.avatar_crop_pan_x.set(nx);
+            s.avatar_crop_pan_y.set(ny);
+        });
+    };
+
     let img = image(puri)
         .test_id("avatar-crop-preview-img")
         .absolute()
@@ -1999,13 +2029,135 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
         .h(move || px(preview_layout.get().img_h))
         .object_fit(ResizeMode::Cover)
         .rotate(move || deg(preview_layout.get().rotate_deg));
-    let viewport_box = view()
+    #[allow(unused_mut)]
+    let mut viewport_box = view()
         .test_id("avatar-crop-stage")
         .relative()
         .w(px(frame_sz))
         .h(px(frame_sz))
         .overflow_hidden()
-        .child(img);
+        .cursor(Cursor::Grab)
+        .pinch_value(&pinch_ratio)
+        .on_pinch_start(move |_: &GestureEvent| {
+            if s.avatar_crop_busy.get_untracked() {
+                return;
+            }
+            pinching.replace(true);
+            pinch_start_zoom.replace(s.avatar_crop_zoom.get_untracked());
+            pan_prev.replace(None);
+            drag_anchor.replace(None);
+        })
+        .on_pinch_end(move |ev: &GestureEvent| {
+            let was_pinching = pinching.replace(false);
+            if !was_pinching {
+                pinch_ratio.set(1.0);
+                return;
+            }
+            if !s.avatar_crop_busy.get_untracked() && ev.value.is_finite() && ev.value > 0.0 {
+                let next_zoom = (pinch_start_zoom.get() * ev.value).clamp(1.0, 4.0);
+                s.avatar_crop_zoom.set(next_zoom);
+            }
+            pinch_ratio.set(1.0);
+        })
+        .on_wheel(move |ev: &WheelEvent| {
+            if s.avatar_crop_busy.get_untracked() {
+                return;
+            }
+            let dy = ev.delta.points(px(28.0)).y.0;
+            if dy.abs() > 0.1 {
+                let factor = if dy < 0.0 { 1.10 } else { 0.91 };
+                let next_zoom = (s.avatar_crop_zoom.get_untracked() * factor).clamp(1.0, 4.0);
+                s.avatar_crop_zoom.set(next_zoom);
+            }
+        })
+        .on_press(move |ev: &PressEvent| {
+            if s.avatar_crop_busy.get_untracked() || pinching.get() || ev.clicks < 2 {
+                return;
+            }
+            let cur = s.avatar_crop_zoom.get_untracked();
+            batch(|| {
+                if cur > 1.05 {
+                    s.avatar_crop_zoom.set(1.0);
+                    s.avatar_crop_pan_x.set(0.0);
+                    s.avatar_crop_pan_y.set(0.0);
+                } else {
+                    s.avatar_crop_zoom.set(2.0);
+                }
+            });
+        })
+        .child(
+            view()
+                .relative()
+                .size_full()
+                .bind_scale(&live_pinch_scale)
+                .child(img),
+        );
+    if p.is_touch {
+        viewport_box = viewport_box
+            .claim_touches(nsh_core::element::TouchClaim::on_pan(
+                nsh_core::PanActivation::default(),
+            ))
+            .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                if pinching.get() || ev.gesture.active_touches >= 2 {
+                    pinch_consumed_touch.replace(true);
+                    pan_prev.replace(None);
+                    return;
+                }
+                if pinch_consumed_touch.get() {
+                    return;
+                }
+                let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+                let (dx, dy) = match pan_prev.with(|prev| *prev) {
+                    Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
+                    None => cur_delta,
+                };
+                pan_prev.replace(Some(cur_delta));
+                apply_crop_pan(dx, dy);
+            })
+            .on_responder_release(move |_: &nsh_core::element::ResponderEvent| {
+                pinch_consumed_touch.replace(false);
+                pan_prev.replace(None);
+            })
+            .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                pinch_consumed_touch.replace(false);
+                pan_prev.replace(None);
+            });
+    } else {
+        viewport_box = viewport_box
+            .on_press_down(move |ev: &PressEvent| {
+                if !s.avatar_crop_busy.get_untracked() {
+                    drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
+                }
+            })
+            .on_mouse_move(move |ev: &MouseEvent| {
+                if ev.pressed_button.is_none() {
+                    drag_anchor.replace(None);
+                    return;
+                }
+                if let Some((lx, ly)) = drag_anchor.with(|a| *a) {
+                    let (dx, dy) = (ev.page_position.x.0 - lx, ev.page_position.y.0 - ly);
+                    drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
+                    apply_crop_pan(dx, dy);
+                }
+            })
+            .on_mouse_up(move |_: &MouseEvent| {
+                drag_anchor.replace(None);
+            });
+    }
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    {
+        viewport_box = viewport_box.on_pinch(move |ev: &PinchEvent| {
+            if s.avatar_crop_busy.get_untracked() {
+                return;
+            }
+            let factor = (1.0 + ev.delta.0).clamp(0.5, 2.0);
+            let next_zoom = (s.avatar_crop_zoom.get_untracked() * factor).clamp(1.0, 4.0);
+            s.avatar_crop_zoom.set(next_zoom);
+        });
+    }
     let stage = view()
         .rounded(px((frame_sz * 0.28).round()))
         .bg(P::canvas())

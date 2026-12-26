@@ -638,7 +638,9 @@ pub fn primary_available_action_key(
         return "updaterActionDownloadInstall";
     }
     match blocked_reason {
-        InstallBlockedReason::ReadOnlyVolume | InstallBlockedReason::PermissionDenied => {
+        InstallBlockedReason::ReadOnlyVolume
+        | InstallBlockedReason::AppSandboxed
+        | InstallBlockedReason::PermissionDenied => {
             if cfg!(target_os = "macos") {
                 "updaterActionDownloadDmg"
             } else if cfg!(target_os = "windows") {
@@ -652,6 +654,12 @@ pub fn primary_available_action_key(
             "updaterActionOpenGithub"
         }
     }
+}
+
+/// Returns `true` iff the running macOS process is inside App Sandbox (`APP_SANDBOX_CONTAINER_ID`),
+/// where Seatbelt rejects staging directories next to `/Applications/OarChat.app` with `EPERM`.
+pub fn is_macos_app_sandboxed() -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
 }
 
 /// Returns `true` iff `path` is inside macOS Gatekeeper App Translocation (always read-only).
@@ -1153,6 +1161,9 @@ mod engine {
             || canon_opt.as_deref().is_some_and(is_app_translocation_path)
         {
             return (false, InstallBlockedReason::ReadOnlyVolume);
+        }
+        if is_macos_app_sandboxed() {
+            return (false, InstallBlockedReason::AppSandboxed);
         }
         match nsh_updater::install::Installation::current(&meta.config.id, &meta.raw_bytes) {
             Some(inst) if inst.can_install() => (true, InstallBlockedReason::None),
@@ -2613,6 +2624,8 @@ mod engine {
             InstallBlockedReason::None
         } else if !signed {
             InstallBlockedReason::UnsignedOrDev
+        } else if is_macos_app_sandboxed() {
+            InstallBlockedReason::AppSandboxed
         } else {
             std::env::current_exe()
                 .ok()
@@ -2704,6 +2717,7 @@ mod engine {
         let dir = data_dir();
         spawn_updater_task(async move {
             let loaded = run_off_engine(move || {
+                oarchat_nshm::migrate_macos_sandbox_data_if_needed();
                 let prefs = UpdaterPrefs::load_from(dir.as_deref());
                 let packaged = read_packaged_config();
                 (prefs, packaged)
@@ -4357,13 +4371,25 @@ mod mobile_engine {
             {
                 oarchat_nshm::AndroidApkInstallOutcome::DeferredInBackground
             } else {
-                // `nsh::presenting_activity(env)` reads a thread-local `CURRENT` only set on
-                // the Android UI main thread inside `run_on_main_thread`.
-                nsh_core::prelude::run_on_main_thread(move || {
-                    oarchat_nshm::launch_android_apk_installer(&apk_path)
-                })
-                .await
-                .unwrap_or(oarchat_nshm::AndroidApkInstallOutcome::Unavailable)
+                // Persist boot snapshot, flush any dirty rotated refresh tokens to
+                // AndroidKeyStore/SharedPreferences, and checkpoint SQLite WAL BEFORE
+                // handing off to Android's PackageInstaller (which SIGKILLs the process
+                // during package replacement).
+                if store.auth_stage.get_untracked() == crate::state::AuthStage::Authenticated {
+                    store.persist_boot_snapshot();
+                }
+                crate::local_cache::flush_for_app_restart_async().await;
+                if nsh_core::prelude::lifecycle() != nsh_core::platform::Lifecycle::Active {
+                    oarchat_nshm::AndroidApkInstallOutcome::DeferredInBackground
+                } else {
+                    // `nsh::presenting_activity(env)` reads a thread-local `CURRENT` only set on
+                    // the Android UI main thread inside `run_on_main_thread`.
+                    nsh_core::prelude::run_on_main_thread(move || {
+                        oarchat_nshm::launch_android_apk_installer(&apk_path)
+                    })
+                    .await
+                    .unwrap_or(oarchat_nshm::AndroidApkInstallOutcome::Unavailable)
+                }
             };
             match outcome {
                 oarchat_nshm::AndroidApkInstallOutcome::Launched => {
@@ -4800,6 +4826,7 @@ enum StatusPillTone {
 fn blocked_banner_key(reason: InstallBlockedReason) -> Option<&'static str> {
     match reason {
         InstallBlockedReason::ReadOnlyVolume => Some("updaterDialogReadOnlyBanner"),
+        InstallBlockedReason::AppSandboxed => Some("updaterDialogSandboxBanner"),
         InstallBlockedReason::PermissionDenied => Some("updaterDialogPermissionBanner"),
         InstallBlockedReason::UnsignedOrDev => Some("updaterDialogUnsignedBanner"),
         InstallBlockedReason::None | InstallBlockedReason::MobileAppStore => None,
@@ -4810,7 +4837,9 @@ fn is_env_blocked(info: &DesktopUpdateInfo) -> bool {
     !info.can_install
         && matches!(
             info.blocked_reason,
-            InstallBlockedReason::ReadOnlyVolume | InstallBlockedReason::PermissionDenied
+            InstallBlockedReason::ReadOnlyVolume
+                | InstallBlockedReason::AppSandboxed
+                | InstallBlockedReason::PermissionDenied
         )
 }
 
@@ -5639,32 +5668,48 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                     } else {
                         store.tr_args("updaterDialogArchiveSizeBadge", &[("size", &sz_s)])
                     };
-                    row = row.child(tc("·", 12.5, P::ink4())).child(
-                        tc(lbl, 12.5, P::ink3())
-                            .test_id("updater-badge-size")
-                            .tabular_nums(),
+                    row = row.child(
+                        ui_row(5.0)
+                            .items_center()
+                            .child(tc("·", 12.5, P::ink4()))
+                            .child(
+                                tc(lbl, 12.5, P::ink3())
+                                    .test_id("updater-badge-size")
+                                    .tabular_nums(),
+                            ),
                     );
                 }
                 if !i.platform_label.is_empty() {
-                    row = row.child(tc("·", 12.5, P::ink4())).child(
-                        tc(i.platform_label.clone(), 12.5, P::ink3())
-                            .test_id("updater-badge-platform"),
+                    row = row.child(
+                        ui_row(5.0)
+                            .items_center()
+                            .child(tc("·", 12.5, P::ink4()))
+                            .child(
+                                tc(i.platform_label.clone(), 12.5, P::ink3())
+                                    .test_id("updater-badge-platform"),
+                            ),
                     );
                 }
                 if i.is_signed {
                     let verified = ui_row(4.0)
                         .test_id("updater-badge-signed")
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(R::FULL))
+                        .bg(P::green_soft())
+                        .border_1()
+                        .border_color(P::green_border())
                         .items_center()
                         .tooltip(oarchat_tooltip(move || {
                             SharedString::from(store.tr("updaterDialogSignedTooltip"))
                         }))
-                        .child(tide_icon(I::Shield, 12.5, P::green_text()))
+                        .child(tide_icon(I::Shield, 11.5, P::green_text()))
                         .child(tm(
                             store.tr("updaterDialogSignedBadge"),
-                            12.0,
+                            11.5,
                             P::green_text(),
                         ));
-                    row = row.child(tc("·", 12.5, P::ink4())).child(verified);
+                    row = row.child(verified);
                 }
             }
             row
@@ -7724,6 +7769,14 @@ mod tests {
             assert_eq!(
                 primary_available_action_key(false, InstallBlockedReason::ReadOnlyVolume),
                 "updaterActionDownloadDmg"
+            );
+            assert_eq!(
+                primary_available_action_key(false, InstallBlockedReason::AppSandboxed),
+                "updaterActionDownloadDmg"
+            );
+            assert_eq!(
+                blocked_banner_key(InstallBlockedReason::AppSandboxed),
+                Some("updaterDialogSandboxBanner")
             );
             assert!(
                 direct_installer_fallback_url("1.0.3", true, None).ends_with(".dmg"),

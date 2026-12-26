@@ -1,6 +1,6 @@
 use crate::db::{
-    channel_display_name_sql, channel_member_cleared_before_seq, is_channel_member,
-    lock_channel_membership_access, lock_channel_membership_access_with_kind,
+    channel_display_name_sql, channel_member_cleared_before_seq, lock_channel_membership_access,
+    lock_channel_membership_access_with_kind,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::models::{
@@ -14,10 +14,13 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
+#[cfg(test)]
 const MESSAGE_SELECT_COLS: &str = "m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name) AS sender_name, m.seq, m.body, m.client_msg_id, m.created_at, m.edited_at, (SELECT count(*) FROM messages child WHERE child.parent_id = m.id AND child.deleted_at IS NULL) AS reply_count";
+const MESSAGE_SELECT_COLS_WM_AWARE: &str = "m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name) AS sender_name, m.seq, m.body, m.client_msg_id, m.created_at, m.edited_at, (SELECT count(*) FROM messages child WHERE child.parent_id = m.id AND child.deleted_at IS NULL AND (wm.role <> 'guest' OR COALESCE((child.body ->> 'internal_only')::boolean, false) = false) AND (child.body ->> 'only_visible_to_user_id' IS NULL OR child.body ->> 'only_visible_to_user_id' = wm.user_id::text)) AS reply_count";
 const MESSAGE_SELECT_FROM: &str = "FROM messages m JOIN users u ON u.id = m.sender_id ";
 const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name) AS sender_name, m.seq, m.body, m.client_msg_id, m.created_at, m.edited_at, (SELECT count(*) FROM messages child WHERE child.parent_id = m.id AND child.deleted_at IS NULL) AS reply_count FROM messages m JOIN users u ON u.id = m.sender_id ";
 
+#[cfg(test)]
 fn message_select_with_extra(extra_select: &str) -> String {
     let extra = extra_select.trim();
     if extra.is_empty() {
@@ -26,7 +29,98 @@ fn message_select_with_extra(extra_select: &str) -> String {
         format!("SELECT {MESSAGE_SELECT_COLS}, {extra} {MESSAGE_SELECT_FROM}")
     }
 }
+
+fn message_select_wm_aware(extra_select: &str) -> String {
+    let extra = extra_select.trim();
+    if extra.is_empty() {
+        format!("SELECT {MESSAGE_SELECT_COLS_WM_AWARE} {MESSAGE_SELECT_FROM}")
+    } else {
+        format!("SELECT {MESSAGE_SELECT_COLS_WM_AWARE}, {extra} {MESSAGE_SELECT_FROM}")
+    }
+}
+
+fn message_select_for_channel_viewer(is_guest: bool, user_id_param: &str) -> String {
+    let guest_child = if is_guest {
+        " AND COALESCE((child.body ->> 'internal_only')::boolean, false) = false"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name) AS sender_name, m.seq, m.body, m.client_msg_id, m.created_at, m.edited_at, (SELECT count(*) FROM messages child WHERE child.parent_id = m.id AND child.deleted_at IS NULL{guest_child} AND (child.body ->> 'only_visible_to_user_id' IS NULL OR child.body ->> 'only_visible_to_user_id' = {user_id_param}::text)) AS reply_count {MESSAGE_SELECT_FROM}"
+    )
+}
+
 const THREAD_ALIVE_CLAUSE: &str = "(m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages parent_msg WHERE parent_msg.id = m.parent_id AND parent_msg.deleted_at IS NULL))";
+const GUEST_INTERNAL_NOTE_CLAUSE: &str = "(wm.role <> 'guest' OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false) AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = wm.user_id::text)";
+const PM_GUEST_INTERNAL_NOTE_CLAUSE: &str = "(wm.role <> 'guest' OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false) AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = wm.user_id::text)";
+
+/// Strips server-only secrets/metadata (`callback_url`, `_pending_claim`, `_card_signing_source`)
+/// from a message `body` JSONB before returning it over HTTP, WebSocket, or exports.
+pub fn sanitize_message_body_for_client(body: &mut Value) {
+    if let Some(root) = body.as_object_mut() {
+        root.remove("_card_signing_source");
+        if let Some(card) = root.get_mut("card").and_then(Value::as_object_mut) {
+            card.remove("callback_url");
+            card.remove("_pending_claim");
+        }
+    }
+}
+
+/// Returns a sanitized copy of a message `body` JSONB safe for client delivery.
+pub fn sanitized_message_body_for_client(body: &Value) -> Value {
+    let mut cleaned = body.clone();
+    sanitize_message_body_for_client(&mut cleaned);
+    cleaned
+}
+
+async fn append_restricted_visibility_suppressions_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_id: Uuid,
+    workspace_id: Uuid,
+    body: &Value,
+    suppressed_user_ids: &mut Vec<Uuid>,
+) -> ApiResult<()> {
+    let is_internal_only = body
+        .get("internal_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_internal_only {
+        let guest_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT cm.user_id
+             FROM channel_members cm
+             JOIN memberships wm ON wm.workspace_id = $2 AND wm.user_id = cm.user_id
+             WHERE cm.channel_id = $1 AND wm.role = 'guest'",
+        )
+        .bind(channel_id)
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for gid in guest_ids {
+            if !suppressed_user_ids.contains(&gid) {
+                suppressed_user_ids.push(gid);
+            }
+        }
+    }
+    if let Some(only_uid) = body
+        .get("only_visible_to_user_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        let others: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM channel_members WHERE channel_id = $1 AND user_id <> $2",
+        )
+        .bind(channel_id)
+        .bind(only_uid)
+        .fetch_all(&mut **tx)
+        .await?;
+        for oid in others {
+            if !suppressed_user_ids.contains(&oid) {
+                suppressed_user_ids.push(oid);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Canonical SQL predicate enforcing that a message `m` (and, if it is a thread
 /// reply, its parent root message) is alive and strictly newer than the user's
@@ -35,6 +129,43 @@ fn visible_thread_clause(alias: &str, watermark_expr: &str) -> String {
     format!(
         "{alias}.deleted_at IS NULL AND {alias}.seq > {watermark_expr} AND ({alias}.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_vis WHERE pm_vis.id = {alias}.parent_id AND pm_vis.deleted_at IS NULL AND pm_vis.seq > {watermark_expr}))"
     )
+}
+
+fn visible_thread_clause_wm_aware(alias: &str, watermark_expr: &str) -> String {
+    format!(
+        "{alias}.deleted_at IS NULL AND {alias}.seq > {watermark_expr} AND ({alias}.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_vis WHERE pm_vis.id = {alias}.parent_id AND pm_vis.deleted_at IS NULL AND pm_vis.seq > {watermark_expr} AND (wm.role <> 'guest' OR COALESCE((pm_vis.body ->> 'internal_only')::boolean, false) = false) AND (pm_vis.body ->> 'only_visible_to_user_id' IS NULL OR pm_vis.body ->> 'only_visible_to_user_id' = wm.user_id::text)))"
+    )
+}
+
+async fn hydrate_broadcast_message_fields_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    message_id: Uuid,
+) -> ApiResult<(Vec<ReactionDto>, Vec<Uuid>, bool)> {
+    let reaction_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT emoji, COUNT(*)::bigint FROM reactions WHERE message_id = $1 GROUP BY emoji ORDER BY emoji ASC",
+    )
+    .bind(message_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let reactions = reaction_rows
+        .into_iter()
+        .map(|(emoji, count)| ReactionDto {
+            emoji,
+            count,
+            mine: false,
+        })
+        .collect();
+    let mentions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM mentions WHERE message_id = $1")
+            .bind(message_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    let pinned: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pinned_messages WHERE message_id = $1)")
+            .bind(message_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok((reactions, mentions, pinned))
 }
 
 macro_rules! fns {
@@ -789,31 +920,52 @@ pub async fn list_messages(
     let cleared_before_seq = channel_member_cleared_before_seq(pool, channel_id, user_id)
         .await?
         .ok_or(ApiError::NotChannelMember)?;
+    let is_guest: bool = sqlx::query_scalar(
+        "SELECT COALESCE(wm.role = 'guest', false)
+         FROM channels c
+         JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = $2
+         WHERE c.id = $1",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false);
+    let internal_clause = if is_guest {
+        " AND COALESCE((m.body ->> 'internal_only')::boolean, false) = false"
+    } else {
+        ""
+    };
     let limit = limit.clamp(1, 100);
     let fetch_limit = limit + 1;
-    let base = format!(
-        "{MESSAGE_SELECT} WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.parent_id IS NULL AND m.seq > $2"
-    );
 
     let (rows, has_more) = if let Some(after_seq) = after_seq {
         let floor = after_seq.max(cleared_before_seq);
-        let sql = format!("{base} ORDER BY m.seq ASC LIMIT $3");
+        let select = message_select_for_channel_viewer(is_guest, "$4");
+        let sql = format!(
+            "{select} WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.parent_id IS NULL AND m.seq > $2{internal_clause} AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $4::text) ORDER BY m.seq ASC LIMIT $3"
+        );
         let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(channel_id)
             .bind(floor)
             .bind(fetch_limit)
+            .bind(user_id)
             .fetch_all(pool)
             .await?;
         let has_more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         (rows, has_more)
     } else if let Some(before_seq) = before_seq {
-        let sql = format!("{base} AND m.seq < $3 ORDER BY m.seq DESC LIMIT $4");
+        let select = message_select_for_channel_viewer(is_guest, "$5");
+        let sql = format!(
+            "{select} WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.parent_id IS NULL AND m.seq > $2{internal_clause} AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $5::text) AND m.seq < $3 ORDER BY m.seq DESC LIMIT $4"
+        );
         let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(channel_id)
             .bind(cleared_before_seq)
             .bind(before_seq)
             .bind(fetch_limit)
+            .bind(user_id)
             .fetch_all(pool)
             .await?;
         let has_more = rows.len() > limit as usize;
@@ -821,11 +973,15 @@ pub async fn list_messages(
         rows.reverse();
         (rows, has_more)
     } else {
-        let sql = format!("{base} ORDER BY m.seq DESC LIMIT $3");
+        let select = message_select_for_channel_viewer(is_guest, "$4");
+        let sql = format!(
+            "{select} WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.parent_id IS NULL AND m.seq > $2{internal_clause} AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $4::text) ORDER BY m.seq DESC LIMIT $3"
+        );
         let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(channel_id)
             .bind(cleared_before_seq)
             .bind(fetch_limit)
+            .bind(user_id)
             .fetch_all(pool)
             .await?;
         let has_more = rows.len() > limit as usize;
@@ -864,7 +1020,7 @@ async fn load_accessible_message_meta_full(
     require_thread_alive: bool,
 ) -> ApiResult<AccessibleMessageMeta> {
     let where_clause = if require_thread_alive {
-        visible_thread_clause("m", "cm.cleared_before_seq")
+        visible_thread_clause_wm_aware("m", "cm.cleared_before_seq")
     } else {
         "m.deleted_at IS NULL".to_string()
     };
@@ -879,7 +1035,7 @@ async fn load_accessible_message_meta_full(
            AND wm.deactivated_at IS NULL
          JOIN channel_members cm ON cm.channel_id = m.channel_id
            AND cm.user_id = $2
-         WHERE m.id = $1 AND {where_clause}"
+         WHERE m.id = $1 AND {where_clause} AND {GUEST_INTERNAL_NOTE_CLAUSE}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(message_id)
@@ -894,6 +1050,22 @@ async fn load_accessible_message_meta_full(
         seq: row.get("seq"),
         cleared_before_seq: row.get("cleared_before_seq"),
     })
+}
+
+pub(crate) async fn ensure_accessible_thread_root(
+    pool: &PgPool,
+    channel_id: Uuid,
+    parent_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    let meta = load_accessible_message_meta_full(pool, parent_id, user_id, true).await?;
+    if meta.channel_id != channel_id {
+        return Err(ApiError::NotFound);
+    }
+    if meta.parent_id.is_some() {
+        return Err(ApiError::bad_request("thread_depth", "话题串只能有一层"));
+    }
+    Ok(())
 }
 
 async fn load_accessible_message_meta(
@@ -923,13 +1095,31 @@ pub async fn list_thread_replies(
 ) -> ApiResult<Vec<MessageDto>> {
     let meta = load_accessible_message_meta_full(pool, parent_id, user_id, true).await?;
     let cleared_before_seq = meta.cleared_before_seq;
+    let is_guest: bool = sqlx::query_scalar(
+        "SELECT COALESCE(wm.role = 'guest', false)
+         FROM channels c
+         JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = $2
+         WHERE c.id = $1",
+    )
+    .bind(meta.channel_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false);
+    let internal_clause = if is_guest {
+        " AND COALESCE((m.body ->> 'internal_only')::boolean, false) = false"
+    } else {
+        ""
+    };
 
+    let select = message_select_for_channel_viewer(is_guest, "$3");
     let sql = format!(
-        "{MESSAGE_SELECT} WHERE m.parent_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 ORDER BY m.seq ASC LIMIT 200"
+        "{select} WHERE m.parent_id = $1 AND m.deleted_at IS NULL AND m.seq > $2{internal_clause} AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $3::text) ORDER BY m.seq ASC LIMIT 200"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(parent_id)
         .bind(cleared_before_seq)
+        .bind(user_id)
         .fetch_all(pool)
         .await?;
     hydrate_messages(pool, rows, user_id).await
@@ -939,6 +1129,7 @@ async fn resolve_attachments(
     tx: &mut Transaction<'_, Postgres>,
     channel_id: Uuid,
     user_id: Uuid,
+    is_guest: bool,
     body: &mut Value,
 ) -> ApiResult<()> {
     let Some(attachments) = body.get("attachments").and_then(Value::as_array).cloned() else {
@@ -976,6 +1167,7 @@ async fn resolve_attachments(
                AND f.workspace_id = $2
                AND (
                    (f.uploader_id = $3
+                    AND NOT f.is_integration_upload
                     AND NOT EXISTS (
                         SELECT 1
                         FROM messages m_clr
@@ -1001,11 +1193,15 @@ async fn resolve_attachments(
                        WHERE c.workspace_id = f.workspace_id
                          AND m.deleted_at IS NULL
                          AND m.seq > cm.cleared_before_seq
+                         AND (NOT $4::bool OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false)
+                         AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $3::text)
                          AND (m.parent_id IS NULL OR EXISTS (
                              SELECT 1 FROM messages pm
                              WHERE pm.id = m.parent_id
                                AND pm.deleted_at IS NULL
                                AND pm.seq > cm.cleared_before_seq
+                               AND (NOT $4::bool OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false)
+                               AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = $3::text)
                          ))
                          AND (m.body -> 'attachments')
                              @> jsonb_build_array(jsonb_build_object('file_id', $1::text))
@@ -1015,6 +1211,7 @@ async fn resolve_attachments(
         .bind(file_id)
         .bind(workspace_id)
         .bind(user_id)
+        .bind(is_guest)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| ApiError::bad_request("attachment_missing", "附件不存在"))?;
@@ -1104,12 +1301,16 @@ fn quote_preview_text(body: &Value) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_reply_to(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     channel_id: Uuid,
     parent_id: Option<Uuid>,
     reply_to_message_id: Option<Uuid>,
     cleared_before_seq: i64,
+    viewer_id: Uuid,
+    is_guest: bool,
+    new_msg_is_internal_only: bool,
     body: &mut Value,
 ) -> ApiResult<()> {
     let Some(target_id) = reply_to_message_id else {
@@ -1147,6 +1348,26 @@ async fn resolve_reply_to(
     let target_sender_id: Uuid = row.get("sender_id");
     let target_sender_name: String = row.get("sender_name");
     let target_body: Value = row.get("body");
+    let target_internal_only = target_body
+        .get("internal_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if target_internal_only && (is_guest || !new_msg_is_internal_only) {
+        return Err(ApiError::bad_request(
+            "reply_target_invalid",
+            "不能在访客会话或公开消息中引用仅内部可见备注",
+        ));
+    }
+    if let Some(only_uid) = target_body
+        .get("only_visible_to_user_id")
+        .and_then(Value::as_str)
+        && only_uid != viewer_id.to_string()
+    {
+        return Err(ApiError::bad_request(
+            "reply_target_invalid",
+            "引用的消息不存在或无权访问",
+        ));
+    }
     let preview = quote_preview_text(&target_body);
     let attachment_count = target_body
         .get("attachments")
@@ -1204,6 +1425,22 @@ pub async fn create_message_detailed(
     channel_id: Uuid,
     user_id: Uuid,
     client_msg_id: Uuid,
+    body: Value,
+    parent_id: Option<Uuid>,
+) -> ApiResult<CreatedMessage> {
+    let mut tx = pool.begin().await?;
+    let outcome =
+        create_message_detailed_in_tx(&mut tx, channel_id, user_id, client_msg_id, body, parent_id)
+            .await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+pub(crate) async fn create_message_detailed_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_id: Uuid,
+    user_id: Uuid,
+    client_msg_id: Uuid,
     mut body: Value,
     parent_id: Option<Uuid>,
 ) -> ApiResult<CreatedMessage> {
@@ -1213,13 +1450,30 @@ pub async fn create_message_detailed(
     let reply_to_message_id = take_reply_to_message_id(&mut body);
     let sender_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?;
-    let mut tx = pool.begin().await?;
 
     let (workspace_id, cleared_before_seq, initial_channel_kind) =
-        lock_channel_membership_access_with_kind(&mut tx, channel_id, user_id).await?;
-    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+        lock_channel_membership_access_with_kind(tx, channel_id, user_id).await?;
+    crate::billing::ensure_workspace_writable_in_tx(tx, workspace_id).await?;
+
+    let sender_role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2")
+            .bind(workspace_id)
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let is_guest = sender_role.as_deref() == Some("guest");
+    let mut is_internal_only = body
+        .get("internal_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_internal_only && is_guest {
+        return Err(ApiError::forbidden(
+            "guest_internal_note_forbidden",
+            "外部访客不能发送仅内部成员可见的备注消息",
+        ));
+    }
 
     // Lock the thread root before touching attachment rows. Deleting a root
     // message locks the root first and then its attachment rows; keeping the
@@ -1230,12 +1484,12 @@ pub async fn create_message_detailed(
     let mut parent_seq_opt: Option<i64> = None;
     if let Some(parent_id) = parent_id {
         let parent = sqlx::query(
-            "SELECT channel_id, parent_id, seq
+            "SELECT channel_id, parent_id, seq, body
              FROM messages WHERE id = $1 AND deleted_at IS NULL
              FOR SHARE",
         )
         .bind(parent_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(parent) = parent else {
             return Err(ApiError::NotFound);
@@ -1243,22 +1497,54 @@ pub async fn create_message_detailed(
         let parent_channel: Uuid = parent.get("channel_id");
         let parent_of_parent: Option<Uuid> = parent.get("parent_id");
         let parent_seq: i64 = parent.get("seq");
+        let parent_body: Value = parent.get("body");
         if parent_channel != channel_id || parent_of_parent.is_some() {
             return Err(ApiError::bad_request("thread_depth", "话题串只能有一层"));
         }
         if parent_seq <= cleared_before_seq {
             return Err(ApiError::NotFound);
         }
+        let parent_internal_only = parent_body
+            .get("internal_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if parent_internal_only && is_guest {
+            return Err(ApiError::NotFound);
+        }
+        let parent_only_uid = parent_body
+            .get("only_visible_to_user_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if parent_only_uid
+            .as_deref()
+            .is_some_and(|uid| uid != user_id.to_string())
+        {
+            return Err(ApiError::NotFound);
+        }
+        if parent_internal_only && !is_internal_only {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("internal_only".into(), Value::Bool(true));
+            }
+            is_internal_only = true;
+        }
+        if let Some(only_uid) = parent_only_uid
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("only_visible_to_user_id".into(), Value::String(only_uid));
+        }
         parent_seq_opt = Some(parent_seq);
     }
 
-    resolve_attachments(&mut tx, channel_id, user_id, &mut body).await?;
+    resolve_attachments(tx, channel_id, user_id, is_guest, &mut body).await?;
     resolve_reply_to(
-        &mut tx,
+        tx,
         channel_id,
         parent_id,
         reply_to_message_id,
         cleared_before_seq,
+        user_id,
+        is_guest,
+        is_internal_only,
         &mut body,
     )
     .await?;
@@ -1268,23 +1554,22 @@ pub async fn create_message_detailed(
     )
     .bind(channel_id)
     .bind(client_msg_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if let Some((id, existing_sender)) = existing {
-        tx.rollback().await?;
         if existing_sender != user_id {
             return Err(ApiError::conflict(
                 "client_msg_id_conflict",
                 "消息幂等标识已被使用",
             ));
         }
-        let message = fetch_idempotent_message(pool, id, user_id).await?;
+        let message = fetch_idempotent_message_in_tx(tx, id, user_id).await?;
         let parent_reply_count = if let Some(pid) = message.parent_id {
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
             )
             .bind(pid)
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await?;
             Some(count)
         } else {
@@ -1311,7 +1596,7 @@ pub async fn create_message_detailed(
             "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY user_id ASC FOR NO KEY UPDATE",
         )
         .bind(channel_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
     }
 
@@ -1330,7 +1615,7 @@ pub async fn create_message_detailed(
          RETURNING last_seq, kind",
     )
     .bind(channel_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(seq_row) = seq_row else {
         return Err(ApiError::NotFound);
@@ -1357,17 +1642,16 @@ pub async fn create_message_detailed(
     .bind(parent_id)
     .bind(&explicit_mentions)
     .bind(explicit_broadcast_opt)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let Some(inserted_row) = inserted else {
-        tx.rollback().await?;
         let (id, existing_sender): (Uuid, Uuid) = sqlx::query_as(
             "SELECT id, sender_id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
         )
         .bind(channel_id)
         .bind(client_msg_id)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?;
         if existing_sender != user_id {
             return Err(ApiError::conflict(
@@ -1375,13 +1659,13 @@ pub async fn create_message_detailed(
                 "消息幂等标识已被使用",
             ));
         }
-        let message = fetch_idempotent_message(pool, id, user_id).await?;
+        let message = fetch_idempotent_message_in_tx(tx, id, user_id).await?;
         let parent_reply_count = if let Some(pid) = message.parent_id {
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
             )
             .bind(pid)
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await?;
             Some(count)
         } else {
@@ -1400,8 +1684,8 @@ pub async fn create_message_detailed(
     };
     let created_at = inserted_row.get("created_at");
 
-    let mentions = sync_mentions(
-        &mut tx,
+    let mut mentions = sync_mentions(
+        tx,
         channel_id,
         message_id,
         message_search_text(&body),
@@ -1410,6 +1694,48 @@ pub async fn create_message_detailed(
         Some(user_id),
     )
     .await?;
+
+    let visibility_seq = parent_seq_opt.unwrap_or(seq);
+    let mut suppressed_user_ids: Vec<Uuid> = if let Some(pseq) = parent_seq_opt {
+        sqlx::query_scalar(
+            "SELECT user_id
+             FROM channel_members
+             WHERE channel_id = $1 AND cleared_before_seq >= $2",
+        )
+        .bind(channel_id)
+        .bind(pseq)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    let has_restricted_visibility =
+        is_internal_only || body.get("only_visible_to_user_id").is_some();
+    if has_restricted_visibility {
+        append_restricted_visibility_suppressions_tx(
+            tx,
+            channel_id,
+            workspace_id,
+            &body,
+            &mut suppressed_user_ids,
+        )
+        .await?;
+        // Remove any guest/suppressed mentions BEFORE inserting `thread_follows` so suppressed
+        // members never get auto-followed into internal-only notes or personal reminders.
+        if !suppressed_user_ids.is_empty() {
+            sqlx::query("DELETE FROM mentions WHERE message_id = $1 AND user_id = ANY($2::uuid[])")
+                .bind(message_id)
+                .bind(&suppressed_user_ids)
+                .execute(&mut **tx)
+                .await?;
+            mentions
+                .direct
+                .retain(|uid| !suppressed_user_ids.contains(uid));
+            mentions
+                .all
+                .retain(|uid| !suppressed_user_ids.contains(uid));
+        }
+    }
 
     // SET-12: auto-follow. Senders/repliers respect `thread_auto_follow`;
     // directly mentioned users always follow because a direct @ is explicit
@@ -1426,7 +1752,7 @@ pub async fn create_message_detailed(
              true)",
     )
     .bind(user_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let root_id = parent_id.unwrap_or(message_id);
     if auto_follow {
@@ -1437,14 +1763,16 @@ pub async fn create_message_detailed(
         )
         .bind(user_id)
         .bind(root_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     let follow_mentioned: Vec<Uuid> = mentions
         .direct
         .iter()
         .copied()
-        .filter(|mentioned_id| *mentioned_id != user_id)
+        .filter(|mentioned_id| {
+            *mentioned_id != user_id && !suppressed_user_ids.contains(mentioned_id)
+        })
         .collect();
     if !follow_mentioned.is_empty() {
         sqlx::query(
@@ -1454,7 +1782,7 @@ pub async fn create_message_detailed(
         )
         .bind(root_id)
         .bind(&follow_mentioned)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -1471,7 +1799,7 @@ pub async fn create_message_detailed(
     .bind(channel_id)
     .bind(seq)
     .bind(event_payload)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query(
@@ -1481,7 +1809,7 @@ pub async fn create_message_detailed(
     )
     .bind(message_id)
     .bind(channel_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     let parent_reply_count = if let Some(pid) = parent_id {
@@ -1489,26 +1817,11 @@ pub async fn create_message_detailed(
             "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
         )
         .bind(pid)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         Some(count)
     } else {
         None
-    };
-
-    let visibility_seq = parent_seq_opt.unwrap_or(seq);
-    let suppressed_user_ids: Vec<Uuid> = if let Some(pseq) = parent_seq_opt {
-        sqlx::query_scalar(
-            "SELECT user_id
-             FROM channel_members
-             WHERE channel_id = $1 AND cleared_before_seq >= $2",
-        )
-        .bind(channel_id)
-        .bind(pseq)
-        .fetch_all(&mut *tx)
-        .await?
-    } else {
-        Vec::new()
     };
 
     let unhidden_members: Vec<(Uuid, String)> = if channel_kind == "direct" {
@@ -1522,13 +1835,13 @@ pub async fn create_message_detailed(
         )
         .bind(channel_id)
         .bind(visibility_seq)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?
     } else {
         Vec::new()
     };
 
-    tx.commit().await?;
+    let client_body = sanitized_message_body_for_client(&body);
     // The message was just created, so reactions/pins/saves are empty and the
     // reply count is zero. Building the DTO directly avoids five post-commit
     // SELECTs on the ACK path.
@@ -1541,7 +1854,7 @@ pub async fn create_message_detailed(
             sender_name,
             webhook: false,
             seq,
-            body,
+            body: client_body,
             client_msg_id,
             created_at,
             edited_at: None,
@@ -1729,6 +2042,7 @@ async fn create_webhook_message_inner(
     .await?;
 
     tx.commit().await?;
+    let client_body = sanitized_message_body_for_client(&body);
     Ok(CreatedMessage {
         message: MessageDto {
             id: message_id,
@@ -1738,7 +2052,7 @@ async fn create_webhook_message_inner(
             sender_name,
             webhook: true,
             seq,
-            body,
+            body: client_body,
             client_msg_id,
             created_at,
             edited_at: None,
@@ -1757,6 +2071,1240 @@ async fn create_webhook_message_inner(
         unhidden_members: Vec::new(),
         suppressed_user_ids: Vec::new(),
     })
+}
+
+/// Canonicalizes and validates attachment entries for integration messages (Bot / Email)
+/// scoped to `workspace_id`, enriching canonical metadata (`name`, `mime`, `size`, image dims).
+async fn resolve_integration_attachments(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    body: &mut Value,
+) -> ApiResult<()> {
+    let Some(attachments) = body.get("attachments").and_then(Value::as_array).cloned() else {
+        return Ok(());
+    };
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    if attachments.len() > 10 {
+        return Err(ApiError::bad_request(
+            "attachment_limit",
+            "一条消息最多 10 个附件",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut ordered_ids = Vec::with_capacity(attachments.len());
+    for attachment in &attachments {
+        let file_id = attachment
+            .get("file_id")
+            .and_then(Value::as_str)
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .ok_or_else(|| ApiError::bad_request("attachment_missing", "附件 file_id 不合法"))?;
+        if !seen.insert(file_id) {
+            return Err(ApiError::bad_request("attachment_duplicate", "附件重复"));
+        }
+        ordered_ids.push(file_id);
+    }
+    let mut lock_ids = ordered_ids.clone();
+    lock_ids.sort_unstable();
+    let rows = sqlx::query(
+        "SELECT id, uploaded_at, name, mime, size, image_width, image_height, thumbhash
+         FROM files
+         WHERE id = ANY($1::uuid[]) AND workspace_id = $2 AND purpose = 'attachment'
+         ORDER BY id
+         FOR SHARE",
+    )
+    .bind(&lock_ids)
+    .bind(workspace_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut by_id: HashMap<Uuid, Value> = HashMap::with_capacity(rows.len());
+    for file in rows {
+        let fid: Uuid = file.get("id");
+        let uploaded_at: Option<DateTime<Utc>> = file.get("uploaded_at");
+        if uploaded_at.is_none() {
+            return Err(ApiError::bad_request(
+                "attachment_not_uploaded",
+                "附件尚未上传完成",
+            ));
+        }
+        let mut entry = json!({
+            "file_id": fid,
+            "name": file.get::<String, _>("name"),
+            "mime": file.get::<String, _>("mime"),
+            "size": file.get::<i64, _>("size"),
+        });
+        if let Some(obj) = entry.as_object_mut() {
+            if let Some(w) = file.get::<Option<i32>, _>("image_width") {
+                obj.insert("width".into(), json!(w));
+            }
+            if let Some(h) = file.get::<Option<i32>, _>("image_height") {
+                obj.insert("height".into(), json!(h));
+            }
+            if let Some(th) = file.get::<Option<String>, _>("thumbhash") {
+                obj.insert("thumbhash".into(), json!(th));
+            }
+        }
+        by_id.insert(fid, entry);
+    }
+    let mut canonical = Vec::with_capacity(ordered_ids.len());
+    for file_id in &ordered_ids {
+        let Some(entry) = by_id.remove(file_id) else {
+            return Err(ApiError::bad_request(
+                "attachment_missing",
+                "附件不存在或不属于当前工作区",
+            ));
+        };
+        canonical.push(entry);
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("attachments".into(), Value::Array(canonical));
+    }
+    Ok(())
+}
+
+/// Inserts a Bot REST API, Email-to-Channel, or Custom Slash Command message into `channel_id`
+/// (with optional `parent_id` thread reply).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_integration_message_detailed(
+    pool: &PgPool,
+    channel_id: Uuid,
+    actor_user_id: Uuid,
+    parent_id: Option<Uuid>,
+    client_msg_id: Uuid,
+    body: Value,
+    mark_as_webhook: bool,
+) -> ApiResult<CreatedMessage> {
+    let mut tx = pool.begin().await?;
+    let outcome = create_integration_message_detailed_in_tx(
+        &mut tx,
+        channel_id,
+        actor_user_id,
+        parent_id,
+        client_msg_id,
+        body,
+        mark_as_webhook,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_integration_message_detailed_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_id: Uuid,
+    actor_user_id: Uuid,
+    parent_id: Option<Uuid>,
+    client_msg_id: Uuid,
+    mut body: Value,
+    mark_as_webhook: bool,
+) -> ApiResult<CreatedMessage> {
+    let fallback_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(actor_user_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or_else(|| "Bot".to_string());
+    let sender_name = body
+        .get("sender_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(fallback_name);
+
+    let workspace_id: Uuid = sqlx::query_scalar(
+        "SELECT c.workspace_id
+         FROM channels c
+         JOIN workspaces w ON w.id = c.workspace_id
+         WHERE c.id = $1 AND w.suspended_at IS NULL
+         FOR SHARE OF w",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    crate::billing::ensure_workspace_writable_in_tx(tx, workspace_id).await?;
+
+    // Lock parent root BEFORE locking attachment files to match global `parent -> files` lock order.
+    let mut parent_seq_opt: Option<i64> = None;
+    if let Some(pid) = parent_id {
+        let parent = sqlx::query(
+            "SELECT channel_id, parent_id, seq, body FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(pid)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+        let p_ch: Uuid = parent.get("channel_id");
+        let p_of_p: Option<Uuid> = parent.get("parent_id");
+        let parent_body: Value = parent.get("body");
+        if p_ch != channel_id {
+            return Err(ApiError::NotFound);
+        }
+        if p_of_p.is_some() {
+            return Err(ApiError::bad_request("thread_depth", "话题串只能有一层"));
+        }
+        if parent_body
+            .get("internal_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("internal_only".into(), Value::Bool(true));
+        }
+        if let Some(parent_only_uid) = parent_body
+            .get("only_visible_to_user_id")
+            .and_then(Value::as_str)
+        {
+            let body_only_uid = body.get("only_visible_to_user_id").and_then(Value::as_str);
+            if body_only_uid != Some(parent_only_uid)
+                && actor_user_id.to_string() != parent_only_uid
+            {
+                return Err(ApiError::NotFound);
+            }
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "only_visible_to_user_id".into(),
+                    Value::String(parent_only_uid.to_string()),
+                );
+            }
+        }
+        parent_seq_opt = Some(parent.get("seq"));
+    }
+
+    resolve_integration_attachments(tx, workspace_id, &mut body).await?;
+
+    let existing: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, sender_id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
+    )
+    .bind(channel_id)
+    .bind(client_msg_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((id, _)) = existing {
+        let message = fetch_message_raw_in_tx(tx, id, actor_user_id).await?;
+        let parent_reply_count = if let Some(pid) = message.parent_id {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(pid)
+            .fetch_one(&mut **tx)
+            .await?;
+            Some(count)
+        } else {
+            None
+        };
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count,
+            workspace_id: Some(workspace_id),
+            channel_kind: String::new(),
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    }
+
+    let seq_row = sqlx::query(
+        "UPDATE channels
+         SET last_seq = GREATEST(
+             last_seq,
+             COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = $1), 0),
+             COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
+         ) + 1
+         WHERE id = $1
+         RETURNING last_seq, kind",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let seq: i64 = seq_row.get("last_seq");
+    let channel_kind: String = seq_row.get("kind");
+
+    let message_id = Uuid::new_v4();
+    let inserted = sqlx::query(
+        "INSERT INTO messages (id, channel_id, sender_id, seq, body, client_msg_id, parent_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (channel_id, client_msg_id) DO NOTHING
+         RETURNING created_at",
+    )
+    .bind(message_id)
+    .bind(channel_id)
+    .bind(actor_user_id)
+    .bind(seq)
+    .bind(&body)
+    .bind(client_msg_id)
+    .bind(parent_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(inserted_row) = inserted else {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
+        )
+        .bind(channel_id)
+        .bind(client_msg_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let message = fetch_message_raw_in_tx(tx, id, actor_user_id).await?;
+        let parent_reply_count = if let Some(pid) = message.parent_id {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(pid)
+            .fetch_one(&mut **tx)
+            .await?;
+            Some(count)
+        } else {
+            None
+        };
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count,
+            workspace_id: Some(workspace_id),
+            channel_kind,
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    };
+    let created_at = inserted_row.get("created_at");
+
+    let mut mentions = sync_mentions(
+        tx,
+        channel_id,
+        message_id,
+        message_search_text(&body),
+        &[],
+        false,
+        None,
+    )
+    .await?;
+
+    let mut suppressed_user_ids: Vec<Uuid> = if let Some(pseq) = parent_seq_opt {
+        sqlx::query_scalar(
+            "SELECT user_id
+             FROM channel_members
+             WHERE channel_id = $1 AND cleared_before_seq >= $2",
+        )
+        .bind(channel_id)
+        .bind(pseq)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    append_restricted_visibility_suppressions_tx(
+        tx,
+        channel_id,
+        workspace_id,
+        &body,
+        &mut suppressed_user_ids,
+    )
+    .await?;
+    if !suppressed_user_ids.is_empty() {
+        sqlx::query("DELETE FROM mentions WHERE message_id = $1 AND user_id = ANY($2::uuid[])")
+            .bind(message_id)
+            .bind(&suppressed_user_ids)
+            .execute(&mut **tx)
+            .await?;
+        mentions
+            .direct
+            .retain(|uid| !suppressed_user_ids.contains(uid));
+        mentions
+            .all
+            .retain(|uid| !suppressed_user_ids.contains(uid));
+    }
+
+    let parent_reply_count = if let Some(pid) = parent_id {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(pid)
+        .fetch_one(&mut **tx)
+        .await?;
+        Some(count)
+    } else {
+        None
+    };
+
+    let client_body = sanitized_message_body_for_client(&body);
+    let event_payload = json!({
+        "message_id": message_id,
+        "sender_id": actor_user_id,
+        "parent_id": parent_id,
+        "body": client_body,
+    });
+    sqlx::query(
+        "INSERT INTO channel_events (channel_id, seq, event_type, payload)
+         VALUES ($1, $2, 'message.created', $3)",
+    )
+    .bind(channel_id)
+    .bind(seq)
+    .bind(event_payload)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO push_message_intents (message_id, channel_id)
+         VALUES ($1, $2)
+         ON CONFLICT (message_id) DO NOTHING",
+    )
+    .bind(message_id)
+    .bind(channel_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(CreatedMessage {
+        message: MessageDto {
+            id: message_id,
+            channel_id,
+            parent_id,
+            sender_id: actor_user_id,
+            sender_name,
+            webhook: mark_as_webhook,
+            seq,
+            body: client_body,
+            client_msg_id,
+            created_at,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: mentions.all,
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        },
+        created: true,
+        direct_mentions: mentions.direct,
+        parent_reply_count,
+        workspace_id: Some(workspace_id),
+        channel_kind,
+        unhidden_members: Vec::new(),
+        suppressed_user_ids,
+    })
+}
+
+/// Edits a message previously posted by `bot_id` (enforcing ownership via `body->>'bot_id'`).
+/// Returns the sanitized updated `MessageDto` plus any `suppressed_user_ids` (e.g. guests for `internal_only`).
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_bot_message(
+    pool: &PgPool,
+    message_id: Uuid,
+    bot_id: Uuid,
+    allowed_channel_ids: &[Uuid],
+    text: Option<&str>,
+    card: Option<&oarchat_protocol::StructuredCardDto>,
+    max_message_chars: usize,
+    allow_http_local: bool,
+) -> ApiResult<(MessageDto, Vec<Uuid>)> {
+    let hint_parent_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT parent_id FROM messages WHERE id = $1 AND deleted_at IS NULL")
+            .bind(message_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+
+    let mut tx = pool.begin().await?;
+    // Acquire parent `FOR SHARE` BEFORE child `FOR UPDATE OF m` to match global parent -> child lock order.
+    let mut parent_seq_opt: Option<i64> = None;
+    if let Some(pid) = hint_parent_id {
+        parent_seq_opt = sqlx::query_scalar(
+            "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(pid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
+    let row = sqlx::query(
+        "SELECT m.channel_id, m.parent_id, m.sender_id, m.seq, m.body, m.client_msg_id, m.created_at,
+                c.workspace_id
+         FROM messages m
+         JOIN channels c ON c.id = m.channel_id
+         JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
+         WHERE m.id = $1 AND m.deleted_at IS NULL
+         FOR UPDATE OF m",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let channel_id: Uuid = row.get("channel_id");
+    let workspace_id: Uuid = row.get("workspace_id");
+    let parent_id: Option<Uuid> = row.get("parent_id");
+    let msg_seq: i64 = row.get("seq");
+    let mut body: Value = row.get("body");
+    let owner_bot = body
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if owner_bot != Some(bot_id) || !allowed_channel_ids.contains(&channel_id) {
+        return Err(ApiError::Forbidden);
+    }
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    if let Some(pid) = parent_id {
+        if hint_parent_id != Some(pid) {
+            parent_seq_opt = sqlx::query_scalar(
+                "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            )
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if parent_seq_opt.is_none() {
+            return Err(ApiError::NotFound);
+        }
+    }
+
+    if let Some(new_text) = text {
+        let trimmed = new_text.trim();
+        if trimmed.chars().count() > max_message_chars.clamp(1, 100_000) {
+            return Err(ApiError::bad_request(
+                "message_too_long",
+                "消息长度超过上限",
+            ));
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("text".into(), Value::String(trimmed.to_string()));
+        }
+    }
+    if let Some(new_card) = card {
+        crate::models::attach_structured_card_with_opts(&mut body, new_card, allow_http_local)?;
+    } else {
+        refresh_message_search_text(&mut body);
+    }
+    let has_text = !body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty();
+    let has_card = body.get("card").is_some();
+    let has_att = body
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_text && !has_card && !has_att {
+        return Err(ApiError::bad_request("message_empty", "消息不能为空"));
+    }
+
+    let edited_at: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE messages SET body = $2, edited_at = now() WHERE id = $1 RETURNING edited_at",
+    )
+    .bind(message_id)
+    .bind(&body)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let _ = sync_mentions(
+        &mut tx,
+        channel_id,
+        message_id,
+        message_search_text(&body),
+        &[],
+        false,
+        None,
+    )
+    .await?;
+
+    let visibility_seq = parent_seq_opt.unwrap_or(msg_seq);
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id
+         FROM channel_members
+         WHERE channel_id = $1 AND cleared_before_seq >= $2",
+    )
+    .bind(channel_id)
+    .bind(visibility_seq)
+    .fetch_all(&mut *tx)
+    .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &body,
+        &mut suppressed_user_ids,
+    )
+    .await?;
+    if !suppressed_user_ids.is_empty() {
+        sqlx::query("DELETE FROM mentions WHERE message_id = $1 AND user_id = ANY($2::uuid[])")
+            .bind(message_id)
+            .bind(&suppressed_user_ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let client_body = sanitized_message_body_for_client(&body);
+    let seq_row =
+        sqlx::query("UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq")
+            .bind(channel_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let event_seq: i64 = seq_row.get("last_seq");
+    sqlx::query(
+        "INSERT INTO channel_events (channel_id, seq, event_type, payload)
+         VALUES ($1, $2, 'message.updated', $3)",
+    )
+    .bind(channel_id)
+    .bind(event_seq)
+    .bind(json!({ "message_id": message_id, "body": client_body, "edited_at": edited_at }))
+    .execute(&mut *tx)
+    .await?;
+
+    let sender_id: Uuid = row.get("sender_id");
+    let sender_name = body
+        .get("sender_name")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "Bot".to_string());
+    let parent_id: Option<Uuid> = row.get("parent_id");
+    let seq: i64 = row.get("seq");
+    let client_msg_id: Uuid = row.get("client_msg_id");
+    let created_at: DateTime<Utc> = row.get("created_at");
+    let reply_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (reactions, mentions, pinned) =
+        hydrate_broadcast_message_fields_in_tx(&mut tx, message_id).await?;
+
+    tx.commit().await?;
+    Ok((
+        MessageDto {
+            id: message_id,
+            channel_id,
+            parent_id,
+            sender_id,
+            sender_name,
+            webhook: true,
+            seq,
+            body: client_body,
+            client_msg_id,
+            created_at,
+            edited_at: Some(edited_at),
+            reactions,
+            mentions,
+            reply_count,
+            rank: None,
+            pinned,
+            saved: false,
+        },
+        suppressed_user_ids,
+    ))
+}
+
+/// Soft-deletes a message previously posted by `bot_id`, preserving global lock order,
+/// cleaning up pins/saves/later items and unreferenced attachments, and returning
+/// restricted-visibility suppressions.
+pub async fn delete_bot_message(
+    pool: &PgPool,
+    message_id: Uuid,
+    bot_id: Uuid,
+    allowed_channel_ids: &[Uuid],
+) -> ApiResult<DeletedMessageOutcome> {
+    let hint_parent_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT parent_id FROM messages WHERE id = $1 AND deleted_at IS NULL")
+            .bind(message_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+
+    let mut tx = pool.begin().await?;
+    let mut parent_seq_opt: Option<i64> = None;
+    if let Some(pid) = hint_parent_id {
+        parent_seq_opt = sqlx::query_scalar(
+            "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(pid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
+    let row = sqlx::query(
+        "SELECT m.channel_id, m.parent_id, m.seq, m.body, c.workspace_id
+         FROM messages m
+         JOIN channels c ON c.id = m.channel_id
+         JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
+         WHERE m.id = $1 AND m.deleted_at IS NULL
+         FOR UPDATE OF m",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let channel_id: Uuid = row.get("channel_id");
+    let workspace_id: Uuid = row.get("workspace_id");
+    let parent_id: Option<Uuid> = row.get("parent_id");
+    let msg_seq: i64 = row.get("seq");
+    let body: Value = row.get("body");
+    let owner_bot = body
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if owner_bot != Some(bot_id) || !allowed_channel_ids.contains(&channel_id) {
+        return Err(ApiError::Forbidden);
+    }
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    if let Some(pid) = parent_id {
+        if hint_parent_id != Some(pid) {
+            parent_seq_opt = sqlx::query_scalar(
+                "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            )
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if parent_seq_opt.is_none() {
+            return Err(ApiError::NotFound);
+        }
+    }
+
+    let mut candidate_file_ids = Vec::new();
+    extract_attachment_file_ids(&body, &mut candidate_file_ids);
+    if parent_id.is_none() {
+        let reply_bodies: Vec<Value> = sqlx::query_scalar(
+            "SELECT body FROM messages
+             WHERE parent_id = $1 AND deleted_at IS NULL AND body ->> 'bot_id' = $2",
+        )
+        .bind(message_id)
+        .bind(bot_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        for reply_body in &reply_bodies {
+            extract_attachment_file_ids(reply_body, &mut candidate_file_ids);
+        }
+    }
+
+    sqlx::query("UPDATE messages SET deleted_at = now() WHERE id = $1")
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    if parent_id.is_none() {
+        sqlx::query(
+            "DELETE FROM pinned_messages
+             WHERE message_id = $1
+                OR message_id IN (SELECT id FROM messages WHERE parent_id = $1)",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM saved_messages
+             WHERE message_id = $1
+                OR message_id IN (SELECT id FROM messages WHERE parent_id = $1)",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM later_items
+             WHERE message_id = $1
+                OR message_id IN (SELECT id FROM messages WHERE parent_id = $1)",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM pinned_messages WHERE message_id = $1")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM saved_messages WHERE message_id = $1")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM later_items WHERE message_id = $1")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let deleted_files = if candidate_file_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut lock_ids = candidate_file_ids;
+        lock_ids.sort_unstable();
+        lock_ids.dedup();
+        let locked_candidates = sqlx::query(
+            "SELECT id, object_key, storage_backend, storage_endpoint, storage_bucket FROM files WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+        )
+        .bind(&lock_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut obj_locks: Vec<(String, String, crate::files::FileStorageLocation)> =
+            locked_candidates
+                .iter()
+                .map(|r| {
+                    let key: String = r.get("object_key");
+                    let loc = crate::files::FileStorageLocation {
+                        backend: r.get("storage_backend"),
+                        endpoint: r.get("storage_endpoint"),
+                        bucket: r.get("storage_bucket"),
+                    };
+                    let sort_key = crate::files::storage_object_ref_lock_key(&key, &loc);
+                    (sort_key, key, loc)
+                })
+                .collect();
+        obj_locks.sort_by(|a, b| a.0.cmp(&b.0));
+        obj_locks.dedup_by(|a, b| a.0 == b.0);
+        for (_, key, loc) in &obj_locks {
+            crate::files::lock_storage_object_ref_tx(&mut tx, key, loc).await?;
+        }
+
+        let deleted_rows = sqlx::query(
+            "DELETE FROM files f
+             WHERE f.id = ANY($1::uuid[])
+               AND f.workspace_id = $2
+               AND f.purpose = 'attachment'
+               AND NOT EXISTS (
+                   SELECT 1 FROM users u WHERE u.avatar_file_id = f.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM messages m
+                   JOIN channels c ON c.id = m.channel_id
+                   WHERE c.workspace_id = f.workspace_id
+                     AND m.deleted_at IS NULL
+                     AND (
+                         m.parent_id IS NULL
+                         OR EXISTS (
+                             SELECT 1 FROM messages pm
+                             WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL
+                         )
+                         OR m.body ->> 'bot_id' IS DISTINCT FROM $3::text
+                         OR f.uploaded_by_bot_id IS DISTINCT FROM $3
+                     )
+                     AND (m.body -> 'attachments')
+                         @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
+               )
+             RETURNING f.id, f.workspace_id, f.uploader_id, f.object_key, f.name,
+                       f.mime, f.size, f.checksum, f.uploaded_at, f.presign_expires_at,
+                       f.upload_started_at, f.upload_lease,
+                       f.storage_backend, f.storage_endpoint, f.storage_bucket",
+        )
+        .bind(&lock_ids)
+        .bind(workspace_id)
+        .bind(bot_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        deleted_rows
+            .iter()
+            .map(crate::files::file_from_row)
+            .collect()
+    };
+
+    let mut enqueued_obj_keys = std::collections::HashSet::new();
+    for file in &deleted_files {
+        let dedup_key =
+            crate::files::storage_object_ref_lock_key(&file.object_key, &file.storage_location);
+        if enqueued_obj_keys.insert(dedup_key) {
+            let _ =
+                crate::files::enqueue_deleted_storage_object_if_unreferenced(&mut tx, file).await?;
+        }
+    }
+
+    let parent_reply_count = if let Some(pid) = parent_id {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await?;
+        Some(count)
+    } else {
+        None
+    };
+    let event_seq: i64 = sqlx::query_scalar(
+        "UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+    )
+    .bind(channel_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_events (channel_id, seq, event_type, payload)
+         VALUES ($1, $2, 'message.deleted', $3)",
+    )
+    .bind(channel_id)
+    .bind(event_seq)
+    .bind(json!({ "message_id": message_id, "parent_id": parent_id, "parent_reply_count": parent_reply_count }))
+    .execute(&mut *tx)
+    .await?;
+
+    let visibility_seq = parent_seq_opt.unwrap_or(msg_seq);
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id
+         FROM channel_members
+         WHERE channel_id = $1 AND cleared_before_seq >= $2",
+    )
+    .bind(channel_id)
+    .bind(visibility_seq)
+    .fetch_all(&mut *tx)
+    .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &body,
+        &mut suppressed_user_ids,
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(DeletedMessageOutcome {
+        channel_id,
+        parent_id,
+        parent_reply_count,
+        deleted_files,
+        suppressed_user_ids,
+    })
+}
+
+/// Atomic claim metadata held while an Action Card's external callback is in flight.
+#[derive(Debug, Clone)]
+pub struct ClaimedCardAction {
+    pub claim_id: Uuid,
+    pub workspace_id: Uuid,
+    pub channel_id: Uuid,
+    pub action_id: String,
+    pub action_label: String,
+    pub callback_url: Option<String>,
+    pub signing_source: Option<Value>,
+}
+
+const CARD_ACTION_CLAIM_TTL_SECS: i64 = 20;
+
+/// Atomically claims an unresolved `action_card` under `SELECT ... FOR UPDATE` BEFORE any
+/// outbound HTTP callback runs, preventing TOCTOU double-approvals under concurrent clicks.
+pub async fn claim_message_card_action(
+    pool: &PgPool,
+    message_id: Uuid,
+    actor_user_id: Uuid,
+    action_id: &str,
+) -> ApiResult<ClaimedCardAction> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT m.channel_id, m.body, c.workspace_id
+         FROM messages m
+         JOIN channels c ON c.id = m.channel_id
+         WHERE m.id = $1 AND m.deleted_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let channel_id: Uuid = row.get("channel_id");
+    let workspace_id: Uuid = row.get("workspace_id");
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+
+    let mut body: Value = row.get("body");
+    let signing_source = body.get("_card_signing_source").cloned();
+    let card_val = body
+        .get("card")
+        .ok_or_else(|| ApiError::bad_request("card_not_found", "该消息不包含可交互卡片"))?;
+    let card: oarchat_protocol::StructuredCardDto = serde_json::from_value(card_val.clone())
+        .map_err(|_| ApiError::bad_request("invalid_structured_card", "卡片数据结构异常"))?;
+    if card.template != oarchat_protocol::CARD_TEMPLATE_ACTION_CARD {
+        return Err(ApiError::bad_request(
+            "card_not_actionable",
+            "只有动作卡片支持按钮回调",
+        ));
+    }
+    if card.resolved.is_some() {
+        return Err(ApiError::conflict(
+            "card_already_resolved",
+            "该动作卡片已完成处理",
+        ));
+    }
+    if let Some(pending) = card_val.get("_pending_claim").and_then(Value::as_object)
+        && let Some(claimed_at_str) = pending.get("claimed_at").and_then(Value::as_str)
+        && let Ok(claimed_at) = DateTime::parse_from_rfc3339(claimed_at_str)
+        && (Utc::now() - claimed_at.with_timezone(&Utc)).num_seconds() < CARD_ACTION_CLAIM_TTL_SECS
+    {
+        return Err(ApiError::conflict(
+            "card_action_in_progress",
+            "该动作卡片正在处理中，请勿重复提交",
+        ));
+    }
+    let btn = card
+        .actions
+        .iter()
+        .find(|a| a.id == action_id)
+        .ok_or_else(|| {
+            ApiError::bad_request("card_action_not_found", "未找到对应的卡片动作按钮")
+        })?;
+    let action_id_owned = btn.id.clone();
+    let action_label = btn.label.clone();
+    let callback_url = card
+        .callback_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let claim_id = Uuid::new_v4();
+    if let Some(card_obj) = body.get_mut("card").and_then(Value::as_object_mut) {
+        card_obj.insert(
+            "_pending_claim".into(),
+            json!({
+                "claim_id": claim_id,
+                "action_id": action_id_owned,
+                "actor_id": actor_user_id,
+                "claimed_at": Utc::now().to_rfc3339(),
+            }),
+        );
+    }
+    sqlx::query("UPDATE messages SET body = $2 WHERE id = $1")
+        .bind(message_id)
+        .bind(&body)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ClaimedCardAction {
+        claim_id,
+        workspace_id,
+        channel_id,
+        action_id: action_id_owned,
+        action_label,
+        callback_url,
+        signing_source,
+    })
+}
+
+/// Releases an in-flight Action Card claim when the outbound webhook fails, allowing clean retry.
+pub async fn release_message_card_action_claim(
+    pool: &PgPool,
+    message_id: Uuid,
+    claim_id: Uuid,
+) -> ApiResult<()> {
+    let mut tx = pool.begin().await?;
+    let Some(mut body): Option<Value> = sqlx::query_scalar(
+        "SELECT body FROM messages WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let matches = body
+        .get("card")
+        .and_then(|c| c.get("_pending_claim"))
+        .and_then(|p| p.get("claim_id"))
+        .and_then(Value::as_str)
+        == Some(claim_id.to_string().as_str());
+    if matches && let Some(card_obj) = body.get_mut("card").and_then(Value::as_object_mut) {
+        card_obj.remove("_pending_claim");
+        sqlx::query("UPDATE messages SET body = $2 WHERE id = $1")
+            .bind(message_id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Atomically updates `body.card.resolved` (or replaces `body.card`) after an Action Card button callback succeeds.
+/// Enforces `resolved.is_none()` and verifies `expected_claim_id` under `FOR UPDATE`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_message_card_resolved(
+    pool: &PgPool,
+    message_id: Uuid,
+    actor_user_id: Uuid,
+    expected_claim_id: Uuid,
+    resolved: oarchat_protocol::CardResolvedStateDto,
+    replacement_card: Option<oarchat_protocol::StructuredCardDto>,
+    allow_http_local: bool,
+) -> ApiResult<(MessageDto, Vec<Uuid>)> {
+    let hint_parent_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT parent_id FROM messages WHERE id = $1 AND deleted_at IS NULL")
+            .bind(message_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+
+    let mut tx = pool.begin().await?;
+    // Acquire parent `FOR SHARE` BEFORE child `FOR UPDATE OF m` to match global parent -> child lock order.
+    let mut parent_seq_opt: Option<i64> = None;
+    if let Some(pid) = hint_parent_id {
+        parent_seq_opt = sqlx::query_scalar(
+            "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(pid)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
+    let row = sqlx::query(
+        "SELECT m.channel_id, m.parent_id, m.sender_id, m.seq, m.body, m.client_msg_id, m.created_at,
+                COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name) AS sender_name,
+                (m.body ? 'sender_name') AS is_webhook,
+                c.workspace_id
+         FROM messages m
+         JOIN users u ON u.id = m.sender_id
+         JOIN channels c ON c.id = m.channel_id
+         WHERE m.id = $1 AND m.deleted_at IS NULL
+         FOR UPDATE OF m",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let channel_id: Uuid = row.get("channel_id");
+    let workspace_id: Uuid = row.get("workspace_id");
+    let parent_id: Option<Uuid> = row.get("parent_id");
+    let msg_seq: i64 = row.get("seq");
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    if let Some(pid) = parent_id {
+        if hint_parent_id != Some(pid) {
+            parent_seq_opt = sqlx::query_scalar(
+                "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            )
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        if parent_seq_opt.is_none() {
+            return Err(ApiError::NotFound);
+        }
+    }
+    let mut body: Value = row.get("body");
+    let already_resolved = body
+        .get("card")
+        .and_then(|c| c.get("resolved"))
+        .is_some_and(|v| !v.is_null());
+    if already_resolved {
+        return Err(ApiError::conflict(
+            "card_already_resolved",
+            "该动作卡片已完成处理",
+        ));
+    }
+    let claim_matches = body
+        .get("card")
+        .and_then(|c| c.get("_pending_claim"))
+        .and_then(|p| p.get("claim_id"))
+        .and_then(Value::as_str)
+        == Some(expected_claim_id.to_string().as_str());
+    if !claim_matches {
+        return Err(ApiError::conflict(
+            "card_action_in_progress",
+            "该动作卡片已被其他请求接管处理",
+        ));
+    }
+    let mut applied_replacement = false;
+    if let Some(mut new_card) = replacement_card {
+        new_card.callback_url = None;
+        if new_card.resolved.is_none() {
+            new_card.resolved = Some(resolved.clone());
+        }
+        match crate::models::attach_structured_card_with_opts(
+            &mut body,
+            &new_card,
+            allow_http_local,
+        ) {
+            Ok(()) => applied_replacement = true,
+            Err(err) => {
+                tracing::warn!(
+                    message_id = %message_id,
+                    error = %err,
+                    "action card callback returned invalid replacement_card; falling back to resolving original card"
+                );
+            }
+        }
+    }
+    if !applied_replacement {
+        if let Some(card_obj) = body.get_mut("card").and_then(Value::as_object_mut) {
+            card_obj.remove("_pending_claim");
+            card_obj.insert(
+                "resolved".into(),
+                serde_json::to_value(&resolved).unwrap_or(Value::Null),
+            );
+            refresh_message_search_text(&mut body);
+        } else {
+            return Err(ApiError::bad_request(
+                "card_not_found",
+                "该消息不包含可交互卡片",
+            ));
+        }
+    }
+    let edited_at: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE messages SET body = $2, edited_at = now() WHERE id = $1 RETURNING edited_at",
+    )
+    .bind(message_id)
+    .bind(&body)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let visibility_seq = parent_seq_opt.unwrap_or(msg_seq);
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id
+         FROM channel_members
+         WHERE channel_id = $1 AND cleared_before_seq >= $2",
+    )
+    .bind(channel_id)
+    .bind(visibility_seq)
+    .fetch_all(&mut *tx)
+    .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &body,
+        &mut suppressed_user_ids,
+    )
+    .await?;
+
+    let client_body = sanitized_message_body_for_client(&body);
+    let event_seq: i64 = sqlx::query_scalar(
+        "UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+    )
+    .bind(channel_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_events (channel_id, seq, event_type, payload)
+         VALUES ($1, $2, 'message.updated', $3)",
+    )
+    .bind(channel_id)
+    .bind(event_seq)
+    .bind(json!({ "message_id": message_id, "body": client_body, "edited_at": edited_at, "actor_id": actor_user_id }))
+    .execute(&mut *tx)
+    .await?;
+
+    let reply_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (reactions, mentions, pinned) =
+        hydrate_broadcast_message_fields_in_tx(&mut tx, message_id).await?;
+    tx.commit().await?;
+    Ok((
+        MessageDto {
+            id: message_id,
+            channel_id,
+            parent_id: row.get("parent_id"),
+            sender_id: row.get("sender_id"),
+            sender_name: row.get("sender_name"),
+            webhook: row.get("is_webhook"),
+            seq: row.get("seq"),
+            body: client_body,
+            client_msg_id: row.get("client_msg_id"),
+            created_at: row.get("created_at"),
+            edited_at: Some(edited_at),
+            reactions,
+            mentions,
+            reply_count,
+            rank: None,
+            pinned,
+            saved: false,
+        },
+        suppressed_user_ids,
+    ))
 }
 
 pub async fn edit_message(
@@ -2058,8 +3606,7 @@ pub async fn edit_message_detailed_with_limit(
     if updated.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    let edited = fetch_message_in_tx(&mut tx, message_id, user_id).await?;
-    let suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id
          FROM channel_members
          WHERE channel_id = $1 AND cleared_before_seq >= $2",
@@ -2068,6 +3615,22 @@ pub async fn edit_message_detailed_with_limit(
     .bind(visibility_seq)
     .fetch_all(&mut *tx)
     .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &original_body,
+        &mut suppressed_user_ids,
+    )
+    .await?;
+    if !suppressed_user_ids.is_empty() {
+        sqlx::query("DELETE FROM mentions WHERE message_id = $1 AND user_id = ANY($2::uuid[])")
+            .bind(message_id)
+            .bind(&suppressed_user_ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let edited = fetch_message_in_tx(&mut tx, message_id, user_id).await?;
     tx.commit().await?;
     Ok(EditedMessage {
         message: edited,
@@ -2192,7 +3755,7 @@ pub async fn delete_message_with_files(
     if parent_id.is_none() {
         let reply_bodies: Vec<Value> = sqlx::query_scalar(
             "SELECT body FROM messages
-             WHERE parent_id = $1 AND sender_id = $2 AND deleted_at IS NULL",
+             WHERE parent_id = $1 AND sender_id = $2 AND deleted_at IS NULL AND NOT (body ? 'bot_id')",
         )
         .bind(message_id)
         .bind(user_id)
@@ -2306,7 +3869,9 @@ pub async fn delete_message_with_files(
                              WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL
                          )
                          OR m.sender_id <> $3
+                         OR (m.body ? 'bot_id')
                          OR f.uploader_id <> $3
+                         OR f.is_integration_upload
                      )
                      AND (m.body -> 'attachments')
                          @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
@@ -2353,7 +3918,7 @@ pub async fn delete_message_with_files(
         None
     };
 
-    let suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id
          FROM channel_members
          WHERE channel_id = $1 AND cleared_before_seq >= $2",
@@ -2361,6 +3926,14 @@ pub async fn delete_message_with_files(
     .bind(channel_id)
     .bind(visibility_seq)
     .fetch_all(&mut *tx)
+    .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &body,
+        &mut suppressed_user_ids,
+    )
     .await?;
 
     tx.commit().await?;
@@ -2411,15 +3984,17 @@ pub async fn toggle_reaction_detailed(
         }
         parent_seq_opt = Some(pseq);
     }
-    let msg_seq: Option<i64> = sqlx::query_scalar(
-        "SELECT seq FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+    let msg_row = sqlx::query(
+        "SELECT seq, body FROM messages WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
     )
     .bind(message_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(msg_seq) = msg_seq else {
+    let Some(msg_row) = msg_row else {
         return Err(ApiError::NotFound);
     };
+    let msg_seq: i64 = msg_row.get("seq");
+    let msg_body: Value = msg_row.get("body");
     if msg_seq <= cleared_before_seq {
         return Err(ApiError::NotFound);
     }
@@ -2446,7 +4021,7 @@ pub async fn toggle_reaction_detailed(
         .await?;
     }
 
-    let suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
+    let mut suppressed_user_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id
          FROM channel_members
          WHERE channel_id = $1 AND cleared_before_seq >= $2",
@@ -2454,6 +4029,14 @@ pub async fn toggle_reaction_detailed(
     .bind(channel_id)
     .bind(visibility_seq)
     .fetch_all(&mut *tx)
+    .await?;
+    append_restricted_visibility_suppressions_tx(
+        &mut tx,
+        channel_id,
+        workspace_id,
+        &msg_body,
+        &mut suppressed_user_ids,
+    )
     .await?;
 
     tx.commit().await?;
@@ -2580,8 +4163,9 @@ pub async fn search_messages_filtered_with_limits(
                 total: 0,
             });
         }
+        let select = message_select_wm_aware("");
         let sql = format!(
-            "{MESSAGE_SELECT}
+            "{select}
              JOIN channels c ON c.id = m.channel_id
              JOIN workspaces w ON w.id = c.workspace_id
              JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $1
@@ -2592,8 +4176,9 @@ pub async fn search_messages_filtered_with_limits(
              AND ($3::uuid IS NULL OR m.channel_id = $3)
              AND ($4::uuid IS NULL OR m.sender_id = $4)
              AND m.deleted_at IS NULL
+             AND {GUEST_INTERNAL_NOTE_CLAUSE}
              AND m.seq > cm.cleared_before_seq
-             AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+             AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
              AND {thread_alive_clause}
              ORDER BY m.created_at DESC, m.id DESC
              LIMIT $5 OFFSET $6"
@@ -2620,8 +4205,9 @@ pub async fn search_messages_filtered_with_limits(
              AND ($3::uuid IS NULL OR m.channel_id = $3)
              AND ($4::uuid IS NULL OR m.sender_id = $4)
              AND m.deleted_at IS NULL
+             AND {GUEST_INTERNAL_NOTE_CLAUSE}
              AND m.seq > cm.cleared_before_seq
-             AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+             AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
              AND {thread_alive_clause}"
         );
         let total: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
@@ -2682,7 +4268,7 @@ pub async fn search_messages_filtered_with_limits(
             + CASE WHEN ({searchable_expr}) ILIKE $9 ESCAPE '\\' THEN 0.25 ELSE 0.0 END
         )::float8 AS rank"
     );
-    let select = message_select_with_extra(&rank_expr);
+    let select = message_select_wm_aware(&rank_expr);
     let sql = format!(
         "{select}
          JOIN channels c ON c.id = m.channel_id
@@ -2695,8 +4281,9 @@ pub async fn search_messages_filtered_with_limits(
          AND ($5::uuid IS NULL OR m.channel_id = $5)
          AND ($10::uuid IS NULL OR m.sender_id = $10)
          AND m.deleted_at IS NULL
+         AND {GUEST_INTERNAL_NOTE_CLAUSE}
          AND m.seq > cm.cleared_before_seq
-         AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+         AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
          AND {thread_alive_clause}
          AND ({searchable_expr}) ILIKE $2 ESCAPE '\\'
          AND {extra_terms_clause}
@@ -2730,8 +4317,9 @@ pub async fn search_messages_filtered_with_limits(
          AND ($3::uuid IS NULL OR m.channel_id = $3)
          AND ($6::uuid IS NULL OR m.sender_id = $6)
          AND m.deleted_at IS NULL
+         AND {GUEST_INTERNAL_NOTE_CLAUSE}
          AND m.seq > cm.cleared_before_seq
-         AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+         AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
          AND {thread_alive_clause}
          AND ({searchable_expr}) ILIKE $4 ESCAPE '\\'
          AND NOT EXISTS (
@@ -2781,7 +4369,7 @@ pub async fn list_mentions_in_workspace(
     };
     let display_name = channel_display_name_sql("c", "$1");
     let extra_select = format!("{display_name} AS channel_name, ({unread_expr}) AS unread");
-    let select = message_select_with_extra(&extra_select);
+    let select = message_select_wm_aware(&extra_select);
     let sql = format!(
         "{select}
          JOIN channels c ON c.id = m.channel_id
@@ -2794,8 +4382,9 @@ pub async fn list_mentions_in_workspace(
          WHERE mn.user_id = $1
            AND ($2::uuid IS NULL OR c.workspace_id = $2)
            AND m.deleted_at IS NULL
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}
            AND m.seq > cm.cleared_before_seq
-           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
            AND {THREAD_ALIVE_CLAUSE}
            {unread_filter}
          ORDER BY m.created_at DESC
@@ -2874,7 +4463,7 @@ pub async fn list_later_in_workspace(
 ) -> ApiResult<Vec<LaterItemDto>> {
     let display_name = channel_display_name_sql("c", "$1");
     let extra_select = format!("{display_name} AS channel_name, li.created_at AS saved_at");
-    let select = message_select_with_extra(&extra_select);
+    let select = message_select_wm_aware(&extra_select);
     let sql = format!(
         "{select}
          JOIN later_items li ON li.message_id = m.id AND li.user_id = $1
@@ -2886,8 +4475,9 @@ pub async fn list_later_in_workspace(
          WHERE li.user_id = $1
            AND ($2::uuid IS NULL OR c.workspace_id = $2)
            AND m.deleted_at IS NULL
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}
            AND m.seq > cm.cleared_before_seq
-           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
            AND {THREAD_ALIVE_CLAUSE}
          ORDER BY li.created_at DESC
          LIMIT 100"
@@ -2988,13 +4578,16 @@ pub async fn list_pinned(
         .ok_or(ApiError::NotChannelMember)?;
     let display_name = channel_display_name_sql("c", "$2");
     let extra_select = format!("{display_name} AS channel_name, pm.pinned_at");
-    let select = message_select_with_extra(&extra_select);
-    let visible = visible_thread_clause("m", "$3");
+    let select = message_select_wm_aware(&extra_select);
+    let visible = visible_thread_clause_wm_aware("m", "$3");
     let sql = format!(
         "{select}
          JOIN pinned_messages pm ON pm.message_id = m.id AND pm.channel_id = $1
          JOIN channels c ON c.id = m.channel_id
+         JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = $2
+          AND wm.deactivated_at IS NULL
          WHERE {visible}
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}
          ORDER BY pm.pinned_at DESC
          LIMIT 100"
     );
@@ -3072,7 +4665,7 @@ pub async fn list_saved_in_workspace(
 ) -> ApiResult<Vec<SavedItemDto>> {
     let display_name = channel_display_name_sql("c", "$1");
     let extra_select = format!("{display_name} AS channel_name, sm.created_at AS saved_at");
-    let select = message_select_with_extra(&extra_select);
+    let select = message_select_wm_aware(&extra_select);
     let sql = format!(
         "{select}
          JOIN saved_messages sm ON sm.message_id = m.id AND sm.user_id = $1
@@ -3083,8 +4676,9 @@ pub async fn list_saved_in_workspace(
           AND wm.deactivated_at IS NULL
          WHERE m.deleted_at IS NULL
            AND ($2::uuid IS NULL OR c.workspace_id = $2)
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}
            AND m.seq > cm.cleared_before_seq
-           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))
+           AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND {PM_GUEST_INTERNAL_NOTE_CLAUSE}))
            AND {THREAD_ALIVE_CLAUSE}
          ORDER BY sm.created_at DESC
          LIMIT 100"
@@ -3152,10 +4746,12 @@ pub async fn list_threads_in_workspace(
                (SELECT count(*) FROM messages child
                 WHERE child.parent_id = m.id
                   AND child.deleted_at IS NULL
+                  AND (wm.role <> 'guest' OR COALESCE((child.body ->> 'internal_only')::boolean, false) = false)
+                  AND (child.body ->> 'only_visible_to_user_id' IS NULL OR child.body ->> 'only_visible_to_user_id' = wm.user_id::text)
                   AND child.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq, COALESCE(tr.last_read_seq, 0))
                   AND (child.sender_id <> $1 OR (child.body ? 'sender_name'))) AS unread_reply_count"
     );
-    let select = message_select_with_extra(&extra_select);
+    let select = message_select_wm_aware(&extra_select);
     let sql = format!(
         "{select}
          JOIN channels c ON c.id = m.channel_id
@@ -3174,12 +4770,17 @@ pub async fn list_threads_in_workspace(
                     r.body -> 'attachments' AS attachments
              FROM messages r
              JOIN users ru ON ru.id = r.sender_id
-             WHERE r.parent_id = m.id AND r.deleted_at IS NULL AND r.seq > cm.cleared_before_seq
+             WHERE r.parent_id = m.id
+               AND r.deleted_at IS NULL
+               AND r.seq > cm.cleared_before_seq
+               AND (wm.role <> 'guest' OR COALESCE((r.body ->> 'internal_only')::boolean, false) = false)
+               AND (r.body ->> 'only_visible_to_user_id' IS NULL OR r.body ->> 'only_visible_to_user_id' = wm.user_id::text)
              ORDER BY r.seq DESC
              LIMIT 1
          ) lr ON true
          WHERE m.parent_id IS NULL
            AND m.deleted_at IS NULL
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}
            AND m.seq > cm.cleared_before_seq
            AND ($2::uuid IS NULL OR c.workspace_id = $2)
          ORDER BY lr.created_at DESC
@@ -3234,15 +4835,20 @@ pub async fn list_threads_in_workspace(
                      ROW_NUMBER() OVER (PARTITION BY r.parent_id ORDER BY MAX(r.seq) DESC) AS rn
                  FROM messages r
                  JOIN users u ON u.id = r.sender_id
+                 JOIN channels c ON c.id = r.channel_id
+                 JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = $2
                  WHERE r.parent_id = ANY($1)
                    AND r.deleted_at IS NULL
                    AND NOT (r.body ? 'sender_name')
+                   AND (wm.role <> 'guest' OR COALESCE((r.body ->> 'internal_only')::boolean, false) = false)
+                   AND (r.body ->> 'only_visible_to_user_id' IS NULL OR r.body ->> 'only_visible_to_user_id' = $2::text)
                  GROUP BY r.parent_id, r.sender_id, u.display_name
              ) ranked
              WHERE rn <= 3
              ORDER BY parent_id, rn DESC",
         )
         .bind(&parent_ids)
+        .bind(user_id)
         .fetch_all(pool)
         .await?;
         for (parent_id, sender_id, display_name) in participant_rows {
@@ -3287,14 +4893,16 @@ pub async fn mark_thread_read(
     seq: i64,
 ) -> ApiResult<ThreadReadReceiptDto> {
     let clamped_req = seq.max(0);
-    let access_row: Option<(i64,)> = sqlx::query_as(
+    let sql = format!(
         "SELECT GREATEST(
                     m.seq,
                     COALESCE(
                         (SELECT MAX(r.seq) FROM messages r
                          WHERE r.parent_id = m.id
                            AND r.deleted_at IS NULL
-                           AND r.seq > cm.cleared_before_seq),
+                           AND r.seq > cm.cleared_before_seq
+                           AND (wm.role <> 'guest' OR COALESCE((r.body ->> 'internal_only')::boolean, false) = false)
+                           AND (r.body ->> 'only_visible_to_user_id' IS NULL OR r.body ->> 'only_visible_to_user_id' = wm.user_id::text)),
                         m.seq
                     )
                 ) AS max_seq
@@ -3309,12 +4917,14 @@ pub async fn mark_thread_read(
          WHERE m.id = $1
            AND m.parent_id IS NULL
            AND m.deleted_at IS NULL
-           AND m.seq > cm.cleared_before_seq",
-    )
-    .bind(root_message_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
+           AND m.seq > cm.cleared_before_seq
+           AND {GUEST_INTERNAL_NOTE_CLAUSE}"
+    );
+    let access_row: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(root_message_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
     let Some((max_seq,)) = access_row else {
         return Err(ApiError::NotFound);
     };
@@ -3395,7 +5005,7 @@ pub async fn mark_all_threads_read_detailed(
         ));
     }
     let (cursor_ids, cursor_seqs): (Vec<Uuid>, Vec<i64>) = cursor_map.into_iter().unzip();
-    let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+    let sql = format!(
         "WITH req_cursors AS (
              SELECT root_message_id, MAX(max_seq) AS max_seq
              FROM UNNEST($4::uuid[], $5::bigint[]) AS t(root_message_id, max_seq)
@@ -3435,6 +5045,8 @@ pub async fn mark_all_threads_read_detailed(
                ON r.parent_id = m.id
               AND r.deleted_at IS NULL
               AND r.seq > cm.cleared_before_seq
+              AND (wm.role <> 'guest' OR COALESCE((r.body ->> 'internal_only')::boolean, false) = false)
+              AND (r.body ->> 'only_visible_to_user_id' IS NULL OR r.body ->> 'only_visible_to_user_id' = wm.user_id::text)
              LEFT JOIN thread_reads tr
                ON tr.user_id = $1 AND tr.root_message_id = m.id
              LEFT JOIN req_cursors rc
@@ -3442,6 +5054,7 @@ pub async fn mark_all_threads_read_detailed(
              WHERE m.parent_id IS NULL
                AND m.deleted_at IS NULL
                AND m.seq > cm.cleared_before_seq
+               AND {GUEST_INTERNAL_NOTE_CLAUSE}
                AND ($2::uuid IS NULL OR c.workspace_id = $2)
                AND ($3::uuid[] IS NULL OR m.id = ANY($3))
                AND (
@@ -3471,17 +5084,18 @@ pub async fn mark_all_threads_read_detailed(
          FROM eligible_threads e
          WHERE e.requested_cap_seq IS NOT NULL
            AND NOT COALESCE(e.has_unread_in_scope, false)
-           AND e.root_message_id NOT IN (SELECT root_message_id FROM upserted)",
-    )
-    .bind(user_id)
-    .bind(workspace_id)
-    .bind(root_message_ids)
-    .bind(&cursor_ids)
-    .bind(&cursor_seqs)
-    .bind(effective_include_unlisted)
-    .bind(unlisted_before)
-    .fetch_all(pool)
-    .await?;
+           AND e.root_message_id NOT IN (SELECT root_message_id FROM upserted)"
+    );
+    let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(workspace_id)
+        .bind(root_message_ids)
+        .bind(&cursor_ids)
+        .bind(&cursor_seqs)
+        .bind(effective_include_unlisted)
+        .bind(unlisted_before)
+        .fetch_all(pool)
+        .await?;
     let mut marked_count = 0_i64;
     let mut persisted_cursors = Vec::with_capacity(rows.len());
     let mut newly_marked_cursors = Vec::new();
@@ -3532,9 +5146,10 @@ pub async fn fetch_message(
     message_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<MessageDto> {
-    let visible = visible_thread_clause("m", "cm.cleared_before_seq");
+    let visible = visible_thread_clause_wm_aware("m", "cm.cleared_before_seq");
+    let select = message_select_wm_aware("");
     let sql = format!(
-        "{MESSAGE_SELECT}
+        "{select}
          JOIN channels c ON c.id = m.channel_id
          JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
          JOIN memberships wm ON wm.workspace_id = c.workspace_id
@@ -3542,7 +5157,7 @@ pub async fn fetch_message(
            AND wm.deactivated_at IS NULL
          JOIN channel_members cm ON cm.channel_id = m.channel_id
            AND cm.user_id = $2
-         WHERE m.id = $1 AND {visible}"
+         WHERE m.id = $1 AND {visible} AND {GUEST_INTERNAL_NOTE_CLAUSE}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(message_id)
@@ -3556,22 +5171,46 @@ pub async fn fetch_message(
         .ok_or(ApiError::NotFound)
 }
 
-async fn fetch_idempotent_message(
-    pool: &PgPool,
+async fn fetch_idempotent_message_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
     message_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<MessageDto> {
     let sql = format!("{MESSAGE_SELECT} WHERE m.id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(message_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(ApiError::NotFound)?;
     let channel_id: Uuid = row.get("channel_id");
-    if !is_channel_member(pool, channel_id, user_id).await? {
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !is_member {
         return Err(ApiError::NotChannelMember);
     }
-    hydrate_messages(pool, vec![row], user_id)
+    hydrate_messages_with_conn(tx, vec![row], user_id)
+        .await?
+        .pop()
+        .ok_or(ApiError::NotFound)
+}
+
+async fn fetch_message_raw_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    message_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<MessageDto> {
+    let sql = format!("{MESSAGE_SELECT} WHERE m.id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(message_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    hydrate_messages_with_conn(tx, vec![row], user_id)
         .await?
         .pop()
         .ok_or(ApiError::NotFound)
@@ -3691,7 +5330,8 @@ async fn hydrate_messages_with_conn(
 }
 
 fn message_from_row(row: &PgRow) -> MessageDto {
-    let body: Value = row.get("body");
+    let mut body: Value = row.get("body");
+    sanitize_message_body_for_client(&mut body);
     // Webhook payloads keep the webhook label in `body.sender_name`; the
     // channel unread query uses the same marker to exclude the creator's own
     // webhook posts from being treated as read.

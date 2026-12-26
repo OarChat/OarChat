@@ -2,8 +2,8 @@
 
 use crate::state::{
     ActiveOverlay as Ov, AuditLogItem, ClientStore, ExportJobItem, ImportJobItem,
-    LocalePreference as LP, MessageDensity as MD, MobileTab, SettingsSection as S,
-    ThemePreference as TP, reactive_avatar,
+    LocalePreference as LP, MessageDensity as MD, SettingsSection as S, ThemePreference as TP,
+    reactive_avatar,
 };
 use crate::{
     danger_row_press_wash, live_api, live_api_ext, row_hover_wash, row_press_wash,
@@ -260,6 +260,7 @@ const WORKSPACE_SECTIONS: &[(S, I, &str)] = &[
     (S::Billing, I::CreditCard, "settingsNavBilling"),
     (S::Members, I::Users, "settingsNavMembers"),
     (S::LiveSupport, I::Headset, "settingsNavLiveSupport"),
+    (S::Developer, I::Code, "settingsNavDeveloper"),
     (S::DataExport, I::Download, "settingsNavDataExport"),
     (S::AuditLogs, I::FileText, "settingsNavAudit"),
 ];
@@ -288,6 +289,7 @@ fn section_heading(sec: S, mobile: bool) -> (&'static str, &'static str) {
         S::Billing => ("settingsNavBilling", "settingsBillingSubtitle"),
         S::Members => ("settingsNavMembers", "settingsMembersDescription"),
         S::LiveSupport => ("settingsNavLiveSupport", "settingsLiveSupportHint"),
+        S::Developer => ("settingsNavDeveloper", "settingsDeveloperHint"),
         S::DataExport => ("settingsNavDataExport", "settingsDataExportHint"),
         S::AuditLogs => ("settingsNavAudit", "settingsAuditDescription"),
     }
@@ -315,6 +317,7 @@ fn render_section_body(store: ClientStore, sec: S) -> View {
         S::Billing => crate::billing_view::billing_section(store),
         S::Members => crate::members_view::members_invites_section(store),
         S::LiveSupport => crate::support_view::live_support_settings_section(store),
+        S::Developer => crate::developer_view::developer_section(store),
         S::DataExport => data_export_section(store),
         S::AuditLogs => crate::audit_view::audit_section(store),
     }
@@ -696,24 +699,6 @@ fn render_desktop_settings(store: ClientStore) -> View {
         }
     });
 
-    let esc = surf_btn(
-        "settings-esc-close",
-        if touch_init { 40.0 } else { 28.0 },
-        if touch_init { 14.0 } else { 10.0 },
-        R::SM,
-        move || {
-            batch(|| {
-                store.close_settings();
-                store.mobile_tab.set(MobileTab::Home);
-            });
-        },
-    );
-    let esc = esc.active(|s| s.opacity(0.82));
-    let esc = esc.child(tm(
-        move || store.tr("nshSettingsEscClose"),
-        T::MICRO,
-        P::ink2(),
-    ));
     let trailing_bar = when(
         move || store.viewport_flags_memo.get().win_trailing_controls,
         move || {
@@ -737,34 +722,11 @@ fn render_desktop_settings(store: ClientStore) -> View {
                 .absolute()
                 .top(px(0.0))
                 .left_0()
-                .right(px(120.0))
+                .right_0()
                 .h(move || px(store.viewport_chrome_memo.get().titlebar_height))
                 .window_drag(true)
         },
     );
-    let esc_wrap = view()
-        .absolute()
-        .top(move || {
-            let vf = store.viewport_flags_memo.get();
-            px(if vf.win_trailing_controls {
-                8.0
-            } else if vf.is_touch {
-                store.viewport_chrome_memo.get().safe_top + 14.0
-            } else {
-                18.0
-            })
-        })
-        .right(move || {
-            let occ = store.fold_geometry.get().top_right_occlusion_inset;
-            px(24.0
-                + occ
-                + if store.viewport_flags_memo.get().is_touch {
-                    store.viewport_chrome_memo.get().safe_right
-                } else {
-                    0.0
-                })
-        })
-        .child(esc);
 
     let pad_px = computed(move || {
         let w = store.viewport.get().width;
@@ -818,8 +780,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .w_full()
         .flex_col()
         .child(sc)
-        .child(leading_drag)
-        .child(esc_wrap);
+        .child(leading_drag);
     let main = view()
         .relative()
         .flex_1()

@@ -2576,8 +2576,15 @@ ms_fns! {
             (None, None) if !store.is_live_connected_untracked() && store.current_user_id.get_untracked().is_none() => prev.sender_name == msg.sender_name,
             _ => false,
         };
+        let internal_boundary = store.internal_only_msg_ids.with_untracked(|set| {
+            set.contains(&msg.id)
+                || set.contains(&msg.stable_key())
+                || set.contains(&prev.id)
+                || set.contains(&prev.stable_key())
+        });
         !date_d
             && !unr_d
+            && !internal_boundary
             && !msg.pinned
             && !msg.saved
             && !store.saved_ids.with_untracked(|s| s.contains(&msg.id))
@@ -3721,8 +3728,10 @@ ms_fns! {
         let typing = when(move || store.typing_indicator.get().is_some(), move || {
             view().px(px(20.0)).py(px(4.0)).child(text(move || store.typing_indicator.get().unwrap_or_default()).text_size(px(T::MICRO)).text_color(P::ink3()))
         });
+        let sched_bar = crate::stream_cards::render_channel_scheduled_banner(store);
+        let eph_dock = crate::stream_cards::render_ephemeral_dock(store);
         view().relative().flex_1().min_h(px(0.0)).w_full().overflow_hidden().flex_col()
-            .child(maint).child(feed).child(typing).child(ms_bar).child(btm_pill)
+            .child(maint).child(sched_bar).child(feed).child(eph_dock).child(typing).child(ms_bar).child(btm_pill)
     };
     pub(crate) fn render_editing_status_badge(store: ClientStore) -> View => {
         ui_row(3.0)
@@ -4180,6 +4189,7 @@ ms_fns! {
                     .child(tide_icon(I::Bot, 10.0, P::accent()))
                     .child(ui_txt(s.t("nshBotBadge"), 9.5, FontWeight::BOLD, P::accent()).font_family(TideFontFamilies::MONO)));
             }
+            row = row.child(crate::stream_cards::render_internal_note_badge_el(s, stable_key));
             if let Some(ref ts) = r_title { row = row.child(render_sender_title_badge(m_uid.or(sid), Some(ts.as_str()))); }
             if let Some((ref em, ref tx)) = r_stat { row = row.child(render_sender_status_badge(m_uid.or(sid), em, tx)); }
             row = row.child(text(time_str.clone()).text_size(px(T::CAPTION)).tabular_nums().text_color(P::ink3()));
@@ -4376,7 +4386,18 @@ ms_fns! {
                 col = col.child(body_inner.select_none());
             }
         }
+        col = col.child(crate::stream_cards::render_email_card_el(
+            store,
+            stable_key,
+            msg.channel_id,
+            touch,
+        ));
         col = col.child(render_meeting_card_el(store, stable_key, &msg.body, touch));
+        col = col.child(crate::stream_cards::render_structured_card_el(
+            store,
+            stable_key,
+            touch,
+        ));
         col = col.child(crate::notebook_view::render_notebook_card_el(
             store,
             stable_key,
@@ -4713,8 +4734,13 @@ ms_fns! {
                     text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(10.0)).tabular_nums().text_color(P::ink4())
                 })).into_element()
         } else if msg.is_webhook {
+            let emoji_opt = store.message_icon_emojis.with_untracked(|m| m.get(&stable_key).cloned());
+            let av_child: AnyElement = match emoji_opt {
+                Some(em) => text(em).text_size(px([18.0, 14.0][compact as usize])).into_element(),
+                None => tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent()).into_element(),
+            };
             view().flex_shrink_0().w(px(asz)).h(px(asz)).rounded(px(R::MD)).bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                .items_center().justify_center().child(tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent())).into_element()
+                .items_center().justify_center().child(av_child).into_element()
         } else {
             let (asid, anm, anm2) = (msg.sender_id, msg.sender_name.clone(), msg.sender_name.clone());
             let av_retried = stored(None::<(Uuid, u64)>);

@@ -596,7 +596,7 @@ fn attach_row_dnd(
     };
     let line = |w: bool| {
         let vis = move || is_row_drop_hit(st.sidebar_drop_target.get(), is_dm, pair, Some(w));
-        drag_insertion_line(vis, w)
+        drag_insertion_line(vis, w).key(["dnd-line-top", "dnd-line-bottom"][w as usize])
     };
     let v = v.opacity(move || {
         let hit = st
@@ -674,7 +674,7 @@ fn attach_category_header_dnd(v: View, st: ClientStore, cat_id: uuid::Uuid, titl
     let payload = DragP::Category(cat_id);
     let line = |want: bool| {
         let vis = move || matches!(st.sidebar_drop_target.get(), Some(DropT::CategoryEdge { target_category_id: tc, after, .. }) if tc == cat_id && after == want);
-        drag_insertion_line(vis, want)
+        drag_insertion_line(vis, want).key(["dnd-line-top", "dnd-line-bottom"][want as usize])
     };
     let fld_ic = tide_icon(I::Folder, 13.0, P::accent());
     let v = v.drag_value(DragValue::new(payload));
@@ -1801,7 +1801,8 @@ fn render_sidebar_ch_row(
     let show_unread_dot = computed(move || u_cnt.get() > 0 && !is_muted.get());
     let emph_eff = computed(move || sel.get() || show_unread_dot.get());
     let ic = [I::Hash, I::Lock][(ch.kind == "private") as usize];
-    let r = sidebar_row_shell(store, format!("sidebar-ch-{}", ch.name), sel, cid, row_h);
+    let r = sidebar_row_shell(store, format!("sidebar-ch-{}", ch.name), sel, cid, row_h)
+        .key(format!("sidebar-ch-row-{cid}"));
     let r = r.on_aux_click(move |ev: &AuxClickEvent| {
         if ev.button == AuxClickButton::Middle {
             store.open_channel_settings(cid);
@@ -1826,12 +1827,16 @@ fn render_sidebar_ch_row(
         };
         ui_txt(ch_nm.clone(), 13.0, fw, col).truncate()
     }));
-    let left = flex_min0(ui_row(8.0)).child(lead).child(nm_el);
+    let left = flex_min0(ui_row(8.0))
+        .key("sidebar-row-left")
+        .child(lead)
+        .child(nm_el);
     let mk_dot = || {
         let d = view().flex_shrink_0().w(px(6.0)).h(px(6.0));
         d.rounded(px(R::FULL)).bg(P::brand_surface())
     };
     let trailing = ui_row(5.0)
+        .key("sidebar-row-trailing")
         .flex_shrink_0()
         .items_center()
         .child(render_channel_attachment_badge(store, cid, true))
@@ -1956,7 +1961,8 @@ fn render_sidebar_dm_row(
         .map(|s| s.to_string());
     let i_on = i_uid.is_some_and(|u| store.is_user_online_untracked(u));
 
-    let r = sidebar_row_shell(store, format!("sidebar-dm-{nm}"), sel, cid, row_h);
+    let r = sidebar_row_shell(store, format!("sidebar-dm-{nm}"), sel, cid, row_h)
+        .key(format!("sidebar-dm-row-{cid}"));
     let r = r.on_aux_click(move |ev: &AuxClickEvent| {
         if ev.button == AuxClickButton::Middle {
             store.select_channel(cid);
@@ -1990,10 +1996,12 @@ fn render_sidebar_dm_row(
         })
     });
     let left = flex_min0(ui_row(7.0))
+        .key("sidebar-row-left")
         .child(av_el)
         .child(nm_el)
         .child(emoji_el);
     let trailing = ui_row(4.0)
+        .key("sidebar-row-trailing")
         .flex_shrink_0()
         .items_center()
         .child(render_channel_attachment_badge(store, cid, true))
@@ -2035,7 +2043,7 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
         [32.0, 24.0][st.compact as usize]
     };
     let cat_hdr_h = if st.is_touch { 34.0 } else { 26.0 };
-    let mut col = ui_col(1.0).mt(px(4.0));
+    let mut col = ui_col(1.0).key("sidebar-cat-list").mt(px(4.0));
 
     for (sec_i, cat) in st.sections.iter().enumerate() {
         let (cat_id, cat_title) = (cat.id, cat.display_name.clone());
@@ -2046,9 +2054,12 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
         };
         let tids = (btn_tid, format!("cat-actions-menu-{cat_id}"));
         let cat_p = (cat_id, cat_title.clone());
-        let acts = category_actions_menu_button(store, cat_p, (false, cat.is_custom, false), tids);
+        let acts = category_actions_menu_button(store, cat_p, (false, cat.is_custom, false), tids)
+            .key(format!("sidebar-cat-acts-{cat_id}"));
         let drag_c = DragP::Category(cat_id);
-        let hdr = ui_row(4.0).test_id(&format!("sidebar-cat-header-{cat_id}"));
+        let hdr = ui_row(4.0)
+            .key(format!("sidebar-cat-hdr-{cat_id}"))
+            .test_id(&format!("sidebar-cat-header-{cat_id}"));
         let hdr = hdr.relative().w_full().h(px(cat_hdr_h)).px(px(6.0));
         let hdr = bucket_bg(hdr.rounded(px(6.0)).border_1(), store, cat_id);
         let hdr = bucket_bd(hdr, store, cat_id, P::transparent());
@@ -2061,7 +2072,8 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
             [1.0_f32, 0.40_f32][hit as usize]
         });
         let hdr = attach_category_header_dnd(hdr, store, cat_id, cat_title.clone());
-        let tog = sidebar_cat_toggle(store, cat_id, !cat.collapsed, cat_title);
+        let tog = sidebar_cat_toggle(store, cat_id, !cat.collapsed, cat_title)
+            .key(format!("sidebar-cat-tog-{cat_id}"));
         let mut hdr = hdr.child(tog).child(acts);
         if sec_i > 0 {
             hdr = hdr.mt(px(8.0));
@@ -2070,7 +2082,9 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
 
         if !cat.collapsed {
             if cat.channels.is_empty() && !cat.is_default_channels {
-                let emp = ui_row(0.0).test_id(&format!("sidebar-cat-empty-{cat_id}"));
+                let emp = ui_row(0.0)
+                    .key(format!("sidebar-cat-empty-{cat_id}"))
+                    .test_id(&format!("sidebar-cat-empty-{cat_id}"));
                 let emp = emp.w_full().h(px(28.0)).px(px(10.0)).rounded(px(7.0));
                 let emp = bucket_bg(emp.border_1(), store, cat_id);
                 let emp = bucket_bd(emp, store, cat_id, P::transparent());
@@ -2092,10 +2106,17 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
             format!("cat-actions-menu-{dcat}"),
         );
         let acts =
-            category_actions_menu_button(store, (dcat, dtitle.clone()), (true, false, false), tids);
-        let dhdr = ui_row(4.0).w_full().h(px(26.0)).px(px(6.0)).mt(px(14.0));
+            category_actions_menu_button(store, (dcat, dtitle.clone()), (true, false, false), tids)
+                .key(format!("sidebar-cat-acts-{dcat}"));
+        let dhdr = ui_row(4.0)
+            .key(format!("sidebar-dm-hdr-{dcat}"))
+            .w_full()
+            .h(px(26.0))
+            .px(px(6.0))
+            .mt(px(14.0));
         let dhdr = dhdr.rounded(px(6.0)).hover(|s| s.bg(P::subtle()));
-        let tog = sidebar_cat_toggle(store, dcat, dopen, dtitle);
+        let tog =
+            sidebar_cat_toggle(store, dcat, dopen, dtitle).key(format!("sidebar-cat-tog-{dcat}"));
         col = col.child(dhdr.justify_between().child(tog).child(acts));
         if dopen {
             for (di, dm) in st.dms.iter().enumerate() {
@@ -3304,7 +3325,9 @@ fn render_mobile_hub_ch_row(
         .child(muted_ic)
         .child(bdg);
 
-    let row = view().test_id(&format!("mobile-ch-row-{}", ch.name));
+    let row = view()
+        .key(format!("mobile-ch-row-{cid}"))
+        .test_id(&format!("mobile-ch-row-{}", ch.name));
     let row = row.relative().w_full().min_h(px(48.0));
     let row = attach_channel_row_dnd(row, store, (cid, cat_id, ri), ic, ch.name.clone());
     row.child(tap.child(left).child(trailing))
@@ -3354,13 +3377,25 @@ fn render_mobile_cat_card(store: ClientStore, cat: &CatStub) -> View {
         .justify_center()
         .pointer_events(PointerEvents::BoxNone)
         .child(acts);
-    let hdr = view().test_id(&format!("mobile-cat-header-{cat_id}"));
+    let hdr = view()
+        .key(format!("mobile-cat-hdr-{cat_id}"))
+        .test_id(&format!("mobile-cat-header-{cat_id}"));
     let hdr = bucket_bg(hdr.relative().w_full().min_h(px(46.0)), store, cat_id);
     let hdr = attach_category_header_dnd(hdr, store, cat_id, cat_title);
-    let hdr = hdr.child(tog.child(chev).child(c_lbl)).child(acts_wrap);
+    let hdr = hdr
+        .child(
+            tog.key(format!("mobile-cat-tog-{cat_id}"))
+                .child(chev)
+                .child(c_lbl),
+        )
+        .child(acts_wrap.key(format!("mobile-cat-acts-{cat_id}")));
 
     let cat_p = DragP::Category(cat_id);
-    let card = view().w_full().rounded(px(R::LG)).bg(P::surface());
+    let card = view()
+        .key(format!("mobile-cat-card-{cat_id}"))
+        .w_full()
+        .rounded(px(R::LG))
+        .bg(P::surface());
     let card = bucket_bd(card.border_1(), store, cat_id, P::line());
     let card = card.opacity(move || {
         let hit = store
@@ -3375,7 +3410,8 @@ fn render_mobile_cat_card(store: ClientStore, cat: &CatStub) -> View {
         if cat.channels.is_empty() && !cat.is_default_channels {
             let emp = ui_pressable(&format!("mobile-cat-empty-{cat_id}"), move || {
                 store.open_create_channel(Some(cat_id));
-            });
+            })
+            .key(format!("mobile-cat-empty-{cat_id}"));
             let emp = emp.w_full().min_h(px(44.0)).px(px(16.0)).py(px(10.0));
             let emp = with_row_press_feedback(bucket_bg(emp, store, cat_id), store);
             let emp =
@@ -3386,7 +3422,13 @@ fn render_mobile_cat_card(store: ClientStore, cat: &CatStub) -> View {
         } else {
             for (ri, ch) in cat.channels.iter().enumerate() {
                 if ri > 0 {
-                    card = card.child(view().w_full().px(px(14.0)).child(ui_divider()));
+                    card = card.child(
+                        view()
+                            .key(format!("mobile-ch-div-{}", ch.id))
+                            .w_full()
+                            .px(px(14.0))
+                            .child(ui_divider()),
+                    );
                 }
                 card = card.child(render_mobile_hub_ch_row(store, ch, cat_id, ri));
             }

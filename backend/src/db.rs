@@ -287,10 +287,10 @@ fn channel_last_message_preview_from_row(row: &PgRow) -> Option<ChannelLastMessa
 
 const CHANNEL_METRICS_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.kind, c.created_by, wm.role AS viewer_role, c.last_seq, cm.last_read_seq, cm.cleared_before_seq,
     (c.kind = 'direct' AND (c.dm_key LIKE 'group:%' OR c.dm_key LIKE '%:%:%' OR (c.dm_key IS NULL AND (SELECT count(*) FROM channel_members dm_c WHERE dm_c.channel_id = c.id) >= 3))) AS is_group_dm,
-    (SELECT count(*) FROM messages m WHERE m.channel_id = c.id AND m.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq) AND m.deleted_at IS NULL AND m.parent_id IS NULL AND NOT (m.body @> '{\"imported_silent\":true}'::jsonb) AND (m.sender_id <> $2 OR (m.body ? 'sender_name'))) AS unread_count,
-    (SELECT count(*) FROM mentions mn JOIN messages m_mn ON m_mn.id = mn.message_id LEFT JOIN thread_reads tr_mn ON tr_mn.user_id = $2 AND tr_mn.root_message_id = m_mn.parent_id WHERE m_mn.channel_id = c.id AND mn.user_id = $2 AND m_mn.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq, CASE WHEN m_mn.parent_id IS NOT NULL THEN COALESCE(tr_mn.last_read_seq, 0) ELSE 0 END) AND m_mn.deleted_at IS NULL AND NOT (m_mn.body @> '{\"imported_silent\":true}'::jsonb) AND (m_mn.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m_mn.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq))) AS unread_mention_count,
-    (SELECT count(*) FROM pinned_messages pm JOIN messages m_pin ON m_pin.id = pm.message_id WHERE pm.channel_id = c.id AND m_pin.deleted_at IS NULL AND m_pin.seq > cm.cleared_before_seq AND (m_pin.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_pin WHERE pm_pin.id = m_pin.parent_id AND pm_pin.deleted_at IS NULL AND pm_pin.seq > cm.cleared_before_seq))) AS pinned_count,
-    (SELECT max(m2.created_at) FROM messages m2 WHERE m2.channel_id = c.id AND m2.deleted_at IS NULL AND m2.seq > cm.cleared_before_seq AND (m2.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm2 WHERE pm2.id = m2.parent_id AND pm2.deleted_at IS NULL AND pm2.seq > cm.cleared_before_seq))) AS last_message_at,
+    (SELECT count(*) FROM messages m WHERE m.channel_id = c.id AND m.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq) AND m.deleted_at IS NULL AND m.parent_id IS NULL AND NOT (m.body @> '{\"imported_silent\":true}'::jsonb) AND (m.sender_id <> $2 OR (m.body ? 'sender_name')) AND (wm.role <> 'guest' OR COALESCE((m.body ->> 'internal_only')::boolean, false) = false) AND (m.body ->> 'only_visible_to_user_id' IS NULL OR m.body ->> 'only_visible_to_user_id' = $2::text)) AS unread_count,
+    (SELECT count(*) FROM mentions mn JOIN messages m_mn ON m_mn.id = mn.message_id LEFT JOIN thread_reads tr_mn ON tr_mn.user_id = $2 AND tr_mn.root_message_id = m_mn.parent_id WHERE m_mn.channel_id = c.id AND mn.user_id = $2 AND m_mn.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq, CASE WHEN m_mn.parent_id IS NOT NULL THEN COALESCE(tr_mn.last_read_seq, 0) ELSE 0 END) AND m_mn.deleted_at IS NULL AND NOT (m_mn.body @> '{\"imported_silent\":true}'::jsonb) AND (wm.role <> 'guest' OR COALESCE((m_mn.body ->> 'internal_only')::boolean, false) = false) AND (m_mn.body ->> 'only_visible_to_user_id' IS NULL OR m_mn.body ->> 'only_visible_to_user_id' = $2::text) AND (m_mn.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m_mn.parent_id AND pm.deleted_at IS NULL AND pm.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((pm.body ->> 'internal_only')::boolean, false) = false) AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR pm.body ->> 'only_visible_to_user_id' = $2::text)))) AS unread_mention_count,
+    (SELECT count(*) FROM pinned_messages pm JOIN messages m_pin ON m_pin.id = pm.message_id WHERE pm.channel_id = c.id AND m_pin.deleted_at IS NULL AND m_pin.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((m_pin.body ->> 'internal_only')::boolean, false) = false) AND (m_pin.body ->> 'only_visible_to_user_id' IS NULL OR m_pin.body ->> 'only_visible_to_user_id' = $2::text) AND (m_pin.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_pin WHERE pm_pin.id = m_pin.parent_id AND pm_pin.deleted_at IS NULL AND pm_pin.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((pm_pin.body ->> 'internal_only')::boolean, false) = false) AND (pm_pin.body ->> 'only_visible_to_user_id' IS NULL OR pm_pin.body ->> 'only_visible_to_user_id' = $2::text)))) AS pinned_count,
+    (SELECT max(m2.created_at) FROM messages m2 WHERE m2.channel_id = c.id AND m2.deleted_at IS NULL AND m2.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((m2.body ->> 'internal_only')::boolean, false) = false) AND (m2.body ->> 'only_visible_to_user_id' IS NULL OR m2.body ->> 'only_visible_to_user_id' = $2::text) AND (m2.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm2 WHERE pm2.id = m2.parent_id AND pm2.deleted_at IS NULL AND pm2.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((pm2.body ->> 'internal_only')::boolean, false) = false) AND (pm2.body ->> 'only_visible_to_user_id' IS NULL OR pm2.body ->> 'only_visible_to_user_id' = $2::text)))) AS last_message_at,
     lm.last_msg_seq, lm.last_msg_sender_id, COALESCE(lm.last_msg_sender_name, '') AS last_msg_sender_name,
     COALESCE(lm.last_msg_text, '') AS last_msg_text, COALESCE(lm.last_msg_attachment_count, 0) AS last_msg_attachment_count,
     COALESCE(lm.last_msg_first_mime, '') AS last_msg_first_mime";
@@ -303,7 +303,7 @@ const CHANNEL_LATERAL_JOIN: &str = "LEFT JOIN LATERAL (
            CASE WHEN jsonb_typeof(m_last.body->'attachments') = 'array' THEN jsonb_array_length(m_last.body->'attachments')::bigint ELSE 0::bigint END AS last_msg_attachment_count,
            CASE WHEN jsonb_typeof(m_last.body->'attachments') = 'array' AND jsonb_array_length(m_last.body->'attachments') > 0 THEN COALESCE(m_last.body->'attachments'->0->>'mime', '') ELSE '' END AS last_msg_first_mime
     FROM messages m_last LEFT JOIN users u_last ON u_last.id = m_last.sender_id
-    WHERE m_last.channel_id = c.id AND m_last.deleted_at IS NULL AND m_last.parent_id IS NULL AND m_last.seq > cm.cleared_before_seq ORDER BY m_last.seq DESC LIMIT 1
+    WHERE m_last.channel_id = c.id AND m_last.deleted_at IS NULL AND m_last.parent_id IS NULL AND m_last.seq > cm.cleared_before_seq AND (wm.role <> 'guest' OR COALESCE((m_last.body ->> 'internal_only')::boolean, false) = false) AND (m_last.body ->> 'only_visible_to_user_id' IS NULL OR m_last.body ->> 'only_visible_to_user_id' = $2::text) ORDER BY m_last.seq DESC LIMIT 1
 ) lm ON TRUE";
 
 fn channel_dto_from_metrics_row(
@@ -982,8 +982,51 @@ pub async fn create_channel_with_default(
     kind: &str,
     default_channel_name: &str,
 ) -> ApiResult<ChannelDto> {
+    create_channel_with_default_and_members(
+        pool,
+        workspace_id,
+        user_id,
+        name,
+        topic,
+        kind,
+        default_channel_name,
+        &[],
+    )
+    .await
+    .map(|(ch, _)| ch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_channel_with_default_and_members(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    user_id: Uuid,
+    name: &str,
+    topic: &str,
+    kind: &str,
+    default_channel_name: &str,
+    initial_member_ids: &[Uuid],
+) -> ApiResult<(ChannelDto, Vec<Uuid>)> {
+    let mut seen_members: std::collections::HashSet<Uuid> =
+        std::collections::HashSet::with_capacity(initial_member_ids.len().min(501));
+    let mut extra_members: Vec<Uuid> = Vec::with_capacity(initial_member_ids.len().min(501));
+    for &uid in initial_member_ids {
+        if uid != user_id && !uid.is_nil() && seen_members.insert(uid) {
+            if extra_members.len() >= 500 {
+                return Err(ApiError::bad_request(
+                    "too_many_channel_members",
+                    "单次最多添加 500 位初始成员",
+                ));
+            }
+            extra_members.push(uid);
+        }
+    }
+    let mut all_lock_uids = Vec::with_capacity(1 + extra_members.len());
+    all_lock_uids.push(user_id);
+    all_lock_uids.extend_from_slice(&extra_members);
+
     let mut tx = pool.begin().await?;
-    lock_workspace_memberships(&mut tx, workspace_id, &[user_id]).await?;
+    lock_workspace_memberships_for_no_key_update(&mut tx, workspace_id, &all_lock_uids).await?;
     let actor_role: Option<String> = sc_opt! { &mut *tx, "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL", workspace_id, user_id }?;
     if actor_role.as_deref() == Some("guest") {
         return Err(ApiError::forbidden(
@@ -998,6 +1041,15 @@ pub async fn create_channel_with_default(
         name.is_empty() || name.chars().count() > 80 => ("name_length", "频道名需在 1–80 个字符之间");
         topic.chars().count() > 200 => ("channel_topic_too_long", "频道主题不能超过 200 个字符");
         kind != "public" && kind != "private" => ("invalid_channel_kind", "频道类型不合法");
+    }
+    if !extra_members.is_empty() {
+        enforce_single_channel_guest_limit_for_participants_in_tx(
+            &mut tx,
+            workspace_id,
+            &extra_members,
+            None,
+        )
+        .await?;
     }
     let row = insert_channel_with_creator_in_tx(
         &mut tx,
@@ -1017,19 +1069,33 @@ pub async fn create_channel_with_default(
             "这个频道名已经存在",
         )
     })?;
+    let channel_id: Uuid = row.get("id");
+    if !extra_members.is_empty() {
+        q_exec! {
+            &mut *tx,
+            "INSERT INTO channel_members (channel_id, user_id)
+             SELECT $1, uid FROM UNNEST($2::uuid[]) AS uid
+             ON CONFLICT (channel_id, user_id) DO NOTHING",
+            channel_id,
+            &extra_members
+        }?;
+    }
     tx.commit().await?;
     let (cname, ckind) = row_tuple! { row => "name": String, "kind": String };
     let is_def = ckind != "direct" && is_default_channel_name(&cname, default_channel_name);
-    Ok(empty_channel_dto(
-        row.get("id"),
-        row.get("workspace_id"),
-        cname,
-        row.get("topic"),
-        ckind,
-        Some(user_id),
-        true,
-        is_def,
-        row.get("last_seq"),
+    Ok((
+        empty_channel_dto(
+            channel_id,
+            row.get("workspace_id"),
+            cname,
+            row.get("topic"),
+            ckind,
+            Some(user_id),
+            true,
+            is_def,
+            row.get("last_seq"),
+        ),
+        extra_members,
     ))
 }
 

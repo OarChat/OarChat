@@ -80,17 +80,54 @@ compact_items! {
         }
     }
 
-    pub(crate) fn explicit_api_base_url() -> Option<String> {
+    /// Returns an explicit **runtime** `OARCHAT_API_BASE_URL` environment override
+    /// (used for CLI/test origin pinning). Deliberately excludes the compile-time
+    /// default `option_env!("OARCHAT_API_BASE_URL")` baked into release builds so
+    /// users logged into China Mainland (`OARCHAT_API_CN_BASE_URL`) or Self-Hosted
+    /// servers are NEVER forced back to `https://api.oarchat.com` on cold start or
+    /// app update.
+    pub(crate) fn runtime_pinned_api_base_url() -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(v) = std::env::var("OARCHAT_API_BASE_URL") {
             let t = v.trim().trim_end_matches('/');
             if !t.is_empty() { return Some(t.to_string()); }
+        }
+        None
+    }
+    pub(crate) fn explicit_api_base_url() -> Option<String> {
+        if let Some(v) = runtime_pinned_api_base_url() {
+            return Some(v);
         }
         if let Some(v) = option_env!("OARCHAT_API_BASE_URL") {
             let t = v.trim().trim_end_matches('/');
             if !t.is_empty() { return Some(t.to_string()); }
         }
         None
+    }
+    /// Decodes the unverified `exp` claim from a standard 3-segment JWT access token
+    /// and returns `true` when the token is expired or within `leeway_secs` of expiry.
+    /// Non-JWT synthetic tokens return `false` so callers rely on server 401 signals.
+    pub(crate) fn jwt_access_token_needs_refresh(token: &str, leeway_secs: i64) -> bool {
+        use base64::Engine as _;
+        let mut parts = token.trim().split('.');
+        let (Some(_hdr), Some(payload), Some(_sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload));
+        let Ok(bytes) = bytes else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        let Some(exp) = val.get("exp").and_then(Value::as_i64) else {
+            return false;
+        };
+        Utc::now().timestamp().saturating_add(leeway_secs.max(0)) >= exp
     }
     pub fn default_api_base_url() -> String {
         if let Some(explicit) = explicit_api_base_url() {
@@ -2221,6 +2258,13 @@ compact_items! {
         {
             return SessionRestoreRetryPlan::Ignored;
         }
+        // On mobile (notably iOS 15+ App Pre-warming right after an update or reboot while
+        // the device is still locked), do not burn through the splash retry budget or fall
+        // back to SignIn while the app is not active in the foreground; foreground resume
+        // immediately retries `restore_saved_session_if_any`.
+        if nsh_core::prelude::lifecycle() != nsh_core::platform::Lifecycle::Active {
+            return SessionRestoreRetryPlan::Ignored;
+        }
         let attempt = store.session_restore_retry_attempt.with(|n| {
             let cur = *n;
             *n = cur.saturating_add(1);
@@ -2797,7 +2841,7 @@ compact_items! {
                     };
                     let saved_base = creds.api_base_url.trim().trim_end_matches('/');
                     let saved_origin = crate::state::normalize_api_origin(saved_base);
-                    let pinned_origin = explicit_api_base_url()
+                    let pinned_origin = runtime_pinned_api_base_url()
                         .map(|u| crate::state::normalize_api_origin(&u))
                         .or_else(|| store.deep_link_pinned_origin.with(|o| o.clone()));
                     if let Some(pinned) = pinned_origin
@@ -2813,7 +2857,7 @@ compact_items! {
                         }
                         return sign_in_keep_session();
                     }
-                    let (active_sgen, hydrated_local) = reconcile_native_loaded_credentials(
+                    let (active_sgen, _hydrated_local) = reconcile_native_loaded_credentials(
                         store,
                         sgen,
                         creds.user_id,
@@ -2841,15 +2885,11 @@ compact_items! {
                             crate::live_api_ext::fetch_auth_providers(store);
                         }
                         Err(_) if still_same_origin() => {
+                            // Transient network / 5xx / 409 error during boot restore: always
+                            // retry with bounded backoff (and show manual Retry controls on the
+                            // Restoring splash) instead of immediately dumping users to SignIn.
                             finish_session_restore_flight(store, active_sgen);
-                            if hydrated_local
-                                || store.auth_stage.get_untracked() == AuthStage::Authenticated
-                            {
-                                schedule_session_restore_retry(store, active_sgen, restore_origin);
-                            } else {
-                                store.auth_stage.set(AuthStage::SignIn);
-                                crate::live_api_ext::fetch_auth_providers(store);
-                            }
+                            schedule_session_restore_retry(store, active_sgen, restore_origin);
                         }
                         _ => {
                             finish_session_restore_flight(store, active_sgen);
@@ -2860,7 +2900,7 @@ compact_items! {
                 {
                     let base_url = store.api_base_url.get_untracked();
                     spawn_app(async move {
-                        let res = api_request_typed_with_headers::<WebRefreshResponse>(
+                        let mut res = api_request_typed_with_headers::<WebRefreshResponse>(
                             &base_url,
                             "POST",
                             "/v1/auth/web-refresh",
@@ -2869,6 +2909,28 @@ compact_items! {
                             None,
                         )
                         .await;
+                        if matches!(&res, Err(err) if err.status == 409 && err.code == "refresh_recently_rotated")
+                            && current_session_generation() == sgen
+                            && crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                                == expected_origin
+                        {
+                            timer(Duration::from_millis(450)).await;
+                            if current_session_generation() == sgen
+                                && crate::state::normalize_api_origin(
+                                    &store.api_base_url.get_untracked(),
+                                ) == expected_origin
+                            {
+                                res = api_request_typed_with_headers::<WebRefreshResponse>(
+                                    &base_url,
+                                    "POST",
+                                    "/v1/auth/web-refresh",
+                                    None,
+                                    &[("X-OarChat-Web", "1")],
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
                         if current_session_generation() != sgen
                             || crate::state::normalize_api_origin(
                                 &store.api_base_url.get_untracked(),
@@ -3482,6 +3544,14 @@ compact_items! {
         store.pending_granted_channel_hints.with(|hints| {
             hints.retain(|cid, _| !new_ids.contains(cid));
         });
+        if store
+            .external_channel_unread_counts
+            .with_untracked(|ext| new_ids.iter().any(|cid| ext.contains_key(cid)))
+        {
+            store.external_channel_unread_counts.update(|ext| {
+                ext.retain(|cid, _| !new_ids.contains(cid));
+            });
+        }
         for (cid, cleared_seq) in channels_newly_cleared {
             store.prune_cleared_channel_messages_local(cid, cleared_seq);
         }
@@ -3716,31 +3786,59 @@ compact_items! {
         if !store.is_live_connected_untracked() {
             return;
         }
-        crate::live_api_ext::retry_mobile_push_device_sync_if_needed(store);
-        store.clear_media_negative_cache();
-        replay_pending_live_media_resolutions(store);
-        store.bump_media_retry_epoch();
-        crate::notebook_api::flush_pending_offline_saves(store);
-        let ws_id = store.active_workspace_id.get_untracked();
-        if ws_id.is_nil() {
+        let run_sync = move || {
+            if !store.is_live_connected_untracked() {
+                return;
+            }
+            crate::live_api_ext::retry_mobile_push_device_sync_if_needed(store);
+            store.clear_media_negative_cache();
+            replay_pending_live_media_resolutions(store);
+            store.bump_media_retry_epoch();
+            crate::notebook_api::flush_pending_offline_saves(store);
+            let ws_id = store.active_workspace_id.get_untracked();
+            if ws_id.is_nil() {
+                return;
+            }
+            let now_ms = Utc::now().timestamp_millis();
+            let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {
+                if now_ms.saturating_sub(*last) >= 15_000 {
+                    *last = now_ms;
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_refresh_members {
+                refresh_workspace_members_and_presence(store, ws_id);
+        crate::integrations_api::load_scheduled_messages(store);
+        crate::integrations_api::load_custom_slash_commands(store);
+                if store.ws_connected.get_untracked() {
+                    refresh_workspace_channels_only(store);
+                    fetch_threads(store);
+                }
+            }
+        };
+        // If the access token expired (or is within 2 minutes of expiry) while backgrounded,
+        // refresh once up front before firing parallel foreground API calls.
+        let needs_proactive_refresh = store
+            .access_token
+            .get_untracked()
+            .as_deref()
+            .is_some_and(|tok| jwt_access_token_needs_refresh(tok, 120));
+        if needs_proactive_refresh {
+            let sgen = current_session_generation();
+            spawn_app(async move {
+                match crate::live_api_ext::refresh_session_single_flight(store).await {
+                    Ok(_) if current_session_generation() == sgen => run_sync(),
+                    Err((401, _)) if current_session_generation() == sgen => {
+                        handle_auth_refresh_401(store);
+                    }
+                    _ => {}
+                }
+            });
             return;
         }
-        let now_ms = Utc::now().timestamp_millis();
-        let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {
-            if now_ms.saturating_sub(*last) >= 15_000 {
-                *last = now_ms;
-                true
-            } else {
-                false
-            }
-        });
-        if should_refresh_members {
-            refresh_workspace_members_and_presence(store, ws_id);
-            if store.ws_connected.get_untracked() {
-                refresh_workspace_channels_only(store);
-                fetch_threads(store);
-            }
-        }
+        run_sync();
     }
 
     pub fn hydrate_active_workspace(store: ClientStore) {
@@ -3817,6 +3915,8 @@ compact_items! {
             }
         });
         refresh_workspace_members_and_presence(store, ws_id);
+        crate::integrations_api::load_scheduled_messages(store);
+        crate::integrations_api::load_custom_slash_commands(store);
         let init_mentions_seq = store.mentions_fetch_seq.get_untracked();
         spawn_app(async move {
             let fetch_unfiltered_mentions = !store.mentions_unread_only.get_untracked();
@@ -4224,6 +4324,10 @@ compact_items! {
                 if is_ws_admin {
                     crate::support_api::hydrate_support_config(store);
                 }
+            }
+            SettingsSection::Developer => {
+                crate::integrations_api::load_workspace_bots(store);
+                crate::integrations_api::load_custom_slash_commands(store);
             }
             SettingsSection::DataExport => {
                 crate::live_api_ext::fetch_workspace_exports(store);
@@ -5334,9 +5438,153 @@ compact_items! {
         });
     }
 
-    fn hydrate_meeting_cards_from_dtos(store: ClientStore, dtos: &[MessageDto]) {
+    /// Extracts a `StructuredCardDto` from `body["card"]`, or synthesizes a `kv_summary` card
+    /// from legacy `body["blocks"]` (Slack attachments / GitHub / GitLab / Linear / Sentry)
+    /// so all persisted and live webhook messages render consistently as structured cards.
+    pub(crate) fn extract_structured_card_from_body(
+        body: &serde_json::Value,
+    ) -> Option<oarchat_protocol::StructuredCardDto> {
+        if let Some(val) = body.get("card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::StructuredCardDto>(val.clone())
+        {
+            card.url = card
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| crate::stream_cards::is_safe_http_card_url(u))
+                .map(ToString::to_string);
+            return Some(card);
+        }
+        let blocks = body.get("blocks").and_then(|v| v.as_array())?;
+        if blocks.is_empty() {
+            return None;
+        }
+        let mut title = String::new();
+        let mut subtitle = None::<String>;
+        let mut badge = None::<String>;
+        let mut tone = None::<String>;
+        let mut url = None::<String>;
+        let mut fields = Vec::new();
+        for b in blocks {
+            let Some(obj) = b.as_object() else { continue };
+            let btype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(btype, "card" | "callout") {
+                continue;
+            }
+            if title.is_empty()
+                && let Some(t) = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                title = t.chars().take(120).collect();
+            }
+            if badge.is_none()
+                && let Some(st) = obj
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                badge = Some(st.chars().take(32).collect());
+                if tone.is_none() {
+                    tone = match st.to_ascii_lowercase().as_str() {
+                        s if s.contains("error") || s.contains("fail") || s.contains("danger") => {
+                            Some("danger".to_string())
+                        }
+                        s if s.contains("warn") => Some("warning".to_string()),
+                        s if s.contains("success") || s.contains("merged") || s.contains("good") => {
+                            Some("success".to_string())
+                        }
+                        _ => Some("accent".to_string()),
+                    };
+                }
+            }
+            if tone.is_none()
+                && let Some(tn) = obj
+                    .get("tone")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                tone = Some(tn.to_ascii_lowercase());
+            }
+            if url.is_none()
+                && let Some(u) = obj
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| crate::stream_cards::is_safe_http_card_url(s))
+            {
+                url = Some(u.to_string());
+            }
+            if subtitle.is_none()
+                && let Some(txt) = obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                subtitle = Some(txt.chars().take(240).collect());
+            }
+            if let Some(arr) = obj.get("fields").and_then(|v| v.as_array()) {
+                for f in arr {
+                    if fields.len() >= 8 {
+                        break;
+                    }
+                    let lbl = f
+                        .get("label")
+                        .or_else(|| f.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let val = f
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !lbl.is_empty() || !val.is_empty() {
+                        fields.push(oarchat_protocol::CardFieldDto {
+                            label: if lbl.is_empty() {
+                                "Info".to_string()
+                            } else {
+                                lbl.chars().take(64).collect()
+                            },
+                            value: if val.is_empty() {
+                                "-".to_string()
+                            } else {
+                                val.chars().take(240).collect()
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        if title.is_empty() {
+            let sub = subtitle.take()?;
+            title = sub.chars().take(120).collect();
+        }
+        Some(oarchat_protocol::StructuredCardDto {
+            template: oarchat_protocol::CARD_TEMPLATE_KV_SUMMARY.to_string(),
+            tone: tone.or_else(|| Some("neutral".to_string())),
+            title,
+            subtitle,
+            badge,
+            url,
+            fields,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn hydrate_meeting_cards_from_dtos(store: ClientStore, dtos: &[MessageDto]) {
         let mut parsed: Vec<(Uuid, Uuid, oarchat_protocol::models::MeetingCardDto)> = Vec::new();
         let mut parsed_nb: Vec<(Uuid, Uuid, oarchat_protocol::notebook::NotebookCardDto)> = Vec::new();
+        let mut parsed_sc: Vec<(Uuid, Uuid, oarchat_protocol::StructuredCardDto)> = Vec::new();
+        let mut parsed_em: Vec<(Uuid, Uuid, oarchat_protocol::EmailMessageMetaDto)> = Vec::new();
+        let mut parsed_internal: Vec<(Uuid, Uuid)> = Vec::new();
+        let mut parsed_icons: Vec<(Uuid, Uuid, String)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -5349,6 +5597,23 @@ compact_items! {
                     serde_json::from_value::<oarchat_protocol::notebook::NotebookCardDto>(val.clone())
             {
                 parsed_nb.push((dto.id, dto.client_msg_id, card));
+            }
+            if let Some(card) = extract_structured_card_from_body(&dto.body) {
+                parsed_sc.push((dto.id, dto.client_msg_id, card));
+            }
+            if let Some(val) = dto.body.get("email_meta")
+                && let Ok(meta) =
+                    serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(val.clone())
+            {
+                parsed_em.push((dto.id, dto.client_msg_id, meta));
+            }
+            if dto.body.get("internal_only").and_then(|v| v.as_bool()) == Some(true)
+                || dto.body.get("only_visible_to_user_id").is_some()
+            {
+                parsed_internal.push((dto.id, dto.client_msg_id));
+            }
+            if let Some(em) = dto.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                parsed_icons.push((dto.id, dto.client_msg_id, em.to_string()));
             }
         }
         if !parsed.is_empty() {
@@ -5368,6 +5633,46 @@ compact_items! {
                         m.insert(cid, card.clone());
                     }
                     m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_sc.is_empty() {
+            store.structured_cards.update(|m| {
+                for (id, cid, card) in parsed_sc {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_em.is_empty() {
+            store.email_metas.update(|m| {
+                for (id, cid, meta) in parsed_em {
+                    if !cid.is_nil() {
+                        m.insert(cid, meta.clone());
+                    }
+                    m.insert(id, meta);
+                }
+            });
+        }
+        if !parsed_internal.is_empty() {
+            store.internal_only_msg_ids.update(|s| {
+                for (id, cid) in parsed_internal {
+                    if !cid.is_nil() {
+                        s.insert(cid);
+                    }
+                    s.insert(id);
+                }
+            });
+        }
+        if !parsed_icons.is_empty() {
+            store.message_icon_emojis.update(|m| {
+                for (id, cid, em) in parsed_icons {
+                    if !cid.is_nil() {
+                        m.insert(cid, em.clone());
+                    }
+                    m.insert(id, em);
                 }
             });
         }
@@ -5407,6 +5712,7 @@ compact_items! {
                 blocks: None, mention_user_ids: mention_user_ids.clone(),
                 mention_all: crate::composer::contains_broadcast_mention(&body_text),
                 reply_to_message_id, client_msg_id: Some(optimistic_id), meeting: None, notebook_card: None,
+                card: None, internal_only: false,
             };
             match authed_request_typed::<MessageDto>(store, "POST", &path, to_val(&req)).await {
                 Ok(dto) => {
@@ -7015,7 +7321,14 @@ compact_items! {
         store.toast_ok("toastChannelCreated");
         true
     }
-    pub fn create_live_channel(store: ClientStore, name: String, topic: String, kind: String, target_category_id: Option<Uuid>) {
+    pub fn create_live_channel(
+        store: ClientStore,
+        name: String,
+        topic: String,
+        kind: String,
+        target_category_id: Option<Uuid>,
+        member_ids: Vec<Uuid>,
+    ) {
         if !store.is_live_connected() { return; }
         let (ws_id, wgen, me_id, req_seq) = (
             store.active_workspace_id.get_untracked(),
@@ -7025,7 +7338,12 @@ compact_items! {
         );
         if ws_id.is_nil() { return; }
         store.mark_latest_channel_nav_req(req_seq);
-        let req = CreateChannelRequest { name, topic: (!topic.trim().is_empty()).then_some(topic), kind: Some(kind) };
+        let req = CreateChannelRequest {
+            name,
+            topic: (!topic.trim().is_empty()).then_some(topic),
+            kind: Some(kind),
+            member_ids,
+        };
         spawn_authed_typed_ok::<ChannelDto>(store, "POST", format!("/v1/workspaces/{ws_id}/channels"), to_val(&req), move |ch_dto| {
             apply_created_live_channel(store, ws_id, wgen, ch_dto, me_id, target_category_id, req_seq);
         });
@@ -7825,16 +8143,23 @@ compact_items! {
     }
 
     enum WsAttemptPrep { Abort, Backoff, Ready(String, String) }
-    async fn ws_prepare_attempt(store: ClientStore, generation: u64, is_retry: &mut bool) -> WsAttemptPrep {
+    async fn ws_prepare_attempt(store: ClientStore, generation: u64, needs_refresh: &mut bool) -> WsAttemptPrep {
         if store.ws_generation.get() != generation
             || store.access_token.get().is_none()
             || !store.session_identity_verified.get_untracked()
         {
             return WsAttemptPrep::Abort;
         }
-        if *is_retry {
+        let token_near_expiry = store
+            .access_token
+            .get_untracked()
+            .as_deref()
+            .is_some_and(|t| jwt_access_token_needs_refresh(t, 120));
+        if *needs_refresh || token_near_expiry {
             match crate::live_api_ext::refresh_session_single_flight(store).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    *needs_refresh = false;
+                }
                 Err((401, _)) => {
                     if store.ws_generation.get() == generation {
                         handle_auth_refresh_401(store);
@@ -7846,7 +8171,6 @@ compact_items! {
                 } else { WsAttemptPrep::Backoff },
             }
         }
-        *is_retry = true;
         if store.ws_generation.get() != generation { return WsAttemptPrep::Abort; }
         let Some(token) = store.access_token.get() else { return WsAttemptPrep::Abort };
         let ws_base = ws_base_from_http(&store.api_base_url.get());
@@ -7869,6 +8193,8 @@ compact_items! {
             let ws_id = store.active_workspace_id.get_untracked();
             if !ws_id.is_nil() {
                 refresh_workspace_members_and_presence(store, ws_id);
+        crate::integrations_api::load_scheduled_messages(store);
+        crate::integrations_api::load_custom_slash_commands(store);
                 fetch_threads(store);
                 fetch_mentions(store, None);
                 crate::notebook_api::catch_up_notebook_after_reconnect(store, ws_id);
@@ -7912,32 +8238,41 @@ compact_items! {
             if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}")) {
                 req.headers_mut().insert("Authorization", hv);
             }
-            if let Ok((mut stream, _)) = tokio_tungstenite::connect_async(req).await {
-                if tx.send(WsIncoming::Connected).await.is_err() { return; }
-                let mut hb = tokio::time::interval(Duration::from_secs(25));
-                let mut last_rx = std::time::Instant::now();
-                loop {
-                    tokio::select! {
-                        _ = hb.tick() => {
-                            if last_rx.elapsed() > Duration::from_secs(65) { break; }
-                            let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap_or_else(|_| r#"{"type":"ping"}"#.into());
-                            if stream.send(WsMsg::Text(ping.into())).await.is_err() { break; }
-                        }
-                        out = out_rx.recv() => match out {
-                            Some(m) => { if stream.send(WsMsg::Text(m.into())).await.is_err() { break; } }
-                            None => break,
-                        },
-                        frame = stream.next() => match frame {
-                            Some(Ok(WsMsg::Text(txt))) => {
-                                last_rx = std::time::Instant::now();
-                                if let Ok(ev) = serde_json::from_str::<WsServerEvent>(&txt) && tx.send(WsIncoming::Event(ev)).await.is_err() { return; }
+            match tokio_tungstenite::connect_async(req).await {
+                Ok((mut stream, _)) => {
+                    if tx.send(WsIncoming::Connected).await.is_err() { return; }
+                    let mut hb = tokio::time::interval(Duration::from_secs(25));
+                    let mut last_rx = std::time::Instant::now();
+                    loop {
+                        tokio::select! {
+                            _ = hb.tick() => {
+                                if last_rx.elapsed() > Duration::from_secs(65) { break; }
+                                let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap_or_else(|_| r#"{"type":"ping"}"#.into());
+                                if stream.send(WsMsg::Text(ping.into())).await.is_err() { break; }
                             }
-                            Some(Ok(WsMsg::Pong(_))) => last_rx = std::time::Instant::now(),
-                            Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
+                            out = out_rx.recv() => match out {
+                                Some(m) => { if stream.send(WsMsg::Text(m.into())).await.is_err() { break; } }
+                                None => break,
+                            },
+                            frame = stream.next() => match frame {
+                                Some(Ok(WsMsg::Text(txt))) => {
+                                    last_rx = std::time::Instant::now();
+                                    if let Ok(ev) = serde_json::from_str::<WsServerEvent>(&txt) && tx.send(WsIncoming::Event(ev)).await.is_err() { return; }
+                                }
+                                Some(Ok(WsMsg::Pong(_))) => last_rx = std::time::Instant::now(),
+                                Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => break,
+                                _ => {}
+                            }
                         }
                     }
                 }
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                    if resp.status().as_u16() == 401 =>
+                {
+                    let _ = tx.send(WsIncoming::AuthRejected).await;
+                    return;
+                }
+                Err(_) => {}
             }
             let _ = tx.send(WsIncoming::Disconnected).await;
         });
@@ -7952,9 +8287,9 @@ compact_items! {
         });
         #[cfg(not(target_arch = "wasm32"))]
         spawn_app(async move {
-            let (mut backoff_secs, mut connected_once, mut is_retry, mut consec_exp) = (1u64, false, false, 0u32);
+            let (mut backoff_secs, mut connected_once, mut needs_refresh, mut consec_exp, mut consec_unopened) = (1u64, false, false, 0u32, 0u32);
             loop {
-                let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut is_retry).await {
+                let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut needs_refresh).await {
                     WsAttemptPrep::Abort => {
                         clear_ws_outbound_tx_if_gen(generation);
                         if store.ws_generation.get_untracked() == generation {
@@ -7990,13 +8325,38 @@ compact_items! {
                         return;
                     }
                     match msg {
-                        WsIncoming::Connected => { connected_at = Some(std::time::Instant::now()); ws_on_connected(store, &mut connected_once); }
+                        WsIncoming::Connected => {
+                            consec_unopened = 0;
+                            connected_at = Some(std::time::Instant::now());
+                            ws_on_connected(store, &mut connected_once);
+                        }
+                        WsIncoming::AuthRejected => {
+                            batch(|| {
+                                store.ws_connected.set(false);
+                                store.ws_connecting.set(true);
+                            });
+                            clear_ws_outbound_tx_if_gen(generation);
+                            needs_refresh = true;
+                            consec_exp = consec_exp.saturating_add(1);
+                            immediate_refresh = consec_exp == 1;
+                            break;
+                        }
                         WsIncoming::Disconnected => {
                             batch(|| {
                                 store.ws_connected.set(false);
                                 store.ws_connecting.set(true);
                             });
-                            if connected_at.is_some_and(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(10)) { backoff_secs = 1; consec_exp = 0; }
+                            if connected_at.is_some_and(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(10)) {
+                                backoff_secs = 1;
+                                consec_exp = 0;
+                                consec_unopened = 0;
+                            } else if connected_at.is_none() {
+                                consec_unopened = consec_unopened.saturating_add(1);
+                                if consec_unopened >= 3 {
+                                    consec_unopened = 0;
+                                    needs_refresh = true;
+                                }
+                            }
                             break;
                         }
                         WsIncoming::Event(WsServerEvent::SessionRevoked { ref reason, .. }) if reason == "session_expired" => {
@@ -8005,6 +8365,7 @@ compact_items! {
                                 store.ws_connecting.set(true);
                             });
                             clear_ws_outbound_tx_if_gen(generation);
+                            needs_refresh = true;
                             if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) { consec_exp = 0; backoff_secs = 1; }
                             consec_exp = consec_exp.saturating_add(1);
                             immediate_refresh = consec_exp == 1;
@@ -8063,9 +8424,9 @@ compact_items! {
                 }
             }
             spawn_app(async move {
-                let (mut backoff_secs, mut connected_once, mut is_retry, mut consec_exp) = (1u64, false, false, 0u32);
+                let (mut backoff_secs, mut connected_once, mut needs_refresh, mut consec_exp, mut consec_unopened) = (1u64, false, false, 0u32, 0u32);
                 loop {
-                    let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut is_retry).await {
+                    let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut needs_refresh).await {
                         WsAttemptPrep::Abort => {
                             if store.ws_generation.get_untracked() == generation {
                                 store.ws_connecting.set(false);
@@ -8137,13 +8498,27 @@ compact_items! {
                             return;
                         }
                         match msg {
-                            WebWsMsg::Connected => { connected_at_ms = Some(js_sys::Date::now()); ws_on_connected(store, &mut connected_once); }
+                            WebWsMsg::Connected => {
+                                consec_unopened = 0;
+                                connected_at_ms = Some(js_sys::Date::now());
+                                ws_on_connected(store, &mut connected_once);
+                            }
                             WebWsMsg::Disconnected => {
                                 batch(|| {
                                     store.ws_connected.set(false);
                                     store.ws_connecting.set(true);
                                 });
-                                if connected_at_ms.is_some_and(|t| js_sys::Date::now() - t >= 10_000.0) { backoff_secs = 1; consec_exp = 0; }
+                                if connected_at_ms.is_some_and(|t| js_sys::Date::now() - t >= 10_000.0) {
+                                    backoff_secs = 1;
+                                    consec_exp = 0;
+                                    consec_unopened = 0;
+                                } else if connected_at_ms.is_none() {
+                                    consec_unopened = consec_unopened.saturating_add(1);
+                                    if consec_unopened >= 2 {
+                                        consec_unopened = 0;
+                                        needs_refresh = true;
+                                    }
+                                }
                                 break;
                             }
                             WebWsMsg::RawText(first_txt) => {
@@ -8183,6 +8558,7 @@ compact_items! {
                                         store.ws_connecting.set(true);
                                     });
                                     let _ = ws.close();
+                                    needs_refresh = true;
                                     if connected_at_ms.is_some_and(|t| js_sys::Date::now() - t >= 10_000.0) { consec_exp = 0; backoff_secs = 1; }
                                     consec_exp = consec_exp.saturating_add(1);
                                     immediate_refresh = consec_exp == 1;
@@ -8274,7 +8650,7 @@ compact_items! {
         out
     }
     #[cfg(not(target_arch = "wasm32"))]
-    enum WsIncoming { Connected, Disconnected, Event(WsServerEvent) }
+    enum WsIncoming { Connected, AuthRejected, Disconnected, Event(WsServerEvent) }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -9,14 +9,17 @@ pub mod billing_view;
 pub mod composer;
 pub mod composer_editor;
 pub mod desktop_updater;
+pub mod developer_view;
 pub mod emoji_picker;
 pub mod files_view;
+pub mod integrations_api;
 pub mod later_view;
 pub mod link_preview;
 pub mod live_api;
 pub mod live_api_ext;
 pub mod local_cache;
 pub mod media;
+pub mod media_staging;
 pub mod members_view;
 pub mod mention_picker;
 pub mod mentions_view;
@@ -28,8 +31,10 @@ pub mod notebook_view;
 pub mod panels;
 pub mod pinned_view;
 pub mod saved_view;
+pub mod schedules_view;
 pub mod settings;
 pub mod state;
+pub mod stream_cards;
 pub mod support_api;
 pub mod support_state;
 pub mod support_view;
@@ -1041,6 +1046,9 @@ mod tests {
 
     #[test]
     fn audit_round2_ws_url_tail_reconcile_401_guard_and_sidebar_merge_regressions() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 1. P2 #6: `ws_base_from_http` must never panic on non-ASCII UTF-8 URLs and must handle mixed case.
         assert_eq!(live_api::ws_base_from_http("http://é"), "ws://é");
         assert_eq!(
@@ -1467,7 +1475,7 @@ mod tests {
         app.press("id:composer-emoji-btn")
             .or_else(|_| {
                 app.press("id:rail-open-settings")?;
-                app.press("id:settings-esc-close")?;
+                app.press("id:settings-back-workspace")?;
                 app.press("id:composer-emoji-btn")
             })
             .expect("open emoji picker");
@@ -1660,7 +1668,8 @@ mod tests {
             .expect("cancel revoke SIEM dialog");
 
         // 4. Close settings -> Desktop channel header more menu -> Export channel dialog
-        app.press("id:settings-esc-close").expect("close settings");
+        app.press("id:settings-back-workspace")
+            .expect("close settings");
         app.press("id:header-btn-ch-settings")
             .expect("open channel more menu");
         app.wait_for("id:header-more-export-channel")
@@ -9541,8 +9550,13 @@ mod tests {
             .expect("Follow system choice card switched to English");
         app.wait_for("Back to workspace")
             .expect("desktop back button updates reactively on locale switch");
-        app.wait_for("ESC Close")
-            .expect("desktop ESC pill updates reactively on locale switch");
+        assert!(
+            app.screen()
+                .layout("id:settings-esc-close")
+                .unwrap()
+                .is_none(),
+            "desktop Settings must not render floating top-right ESC Close button"
+        );
         app.wait_for("Interface language")
             .expect("Language card header switched to English");
         app.wait_for("Choose the interface language. Changes apply immediately.")
@@ -15041,15 +15055,17 @@ mod tests {
             .collect();
         let (m1_id, m2_id, m3_id) = (id_parts[0], id_parts[1], id_parts[2]);
 
-        // Header icon + title + count pill (3) + OarChatFilterChip ("仅未读") + close button
+        // Header icon + title + count pill (3) + OarChatFilterChip ("仅未读"), no top-right X close button
         app.wait_for("id:mentions-page-header")
             .expect("desktop mentions page header rendered");
         app.wait_for("id:mentions-header-count")
             .expect("count pill rendered");
         app.wait_for("id:mentions-unread-only-toggle")
             .expect("unread only filter chip rendered");
-        app.wait_for("id:rail-pane-close")
-            .expect("desktop close button rendered");
+        assert!(
+            app.screen().layout("id:rail-pane-close").unwrap().is_none(),
+            "desktop Mentions header must NOT render top-right close button"
+        );
 
         // Channel labels (#channel & DM peer), relative day timestamps, Markdown-stripped preview, attachment-only fallback
         app.wait_for("#前端开发").expect("channel label rendered");
@@ -15925,13 +15941,15 @@ mod tests {
         let lp: Vec<&str> = lprobe.strip_prefix("lids:").unwrap().split('|').collect();
         let (l1_id, l2_id, l3_id) = (lp[0], lp[1], lp[2]);
 
-        // Header + count + close + channel labels + saved_at relative days + Markdown strip + attachment fallback
+        // Header + count + channel labels + saved_at relative days + Markdown strip + attachment fallback
         app.wait_for("id:later-page-header")
             .expect("desktop later header rendered");
         app.wait_for("id:later-header-count")
             .expect("count pill rendered");
-        app.wait_for("id:rail-pane-close")
-            .expect("desktop close button rendered");
+        assert!(
+            app.screen().layout("id:rail-pane-close").unwrap().is_none(),
+            "desktop Later header must NOT render top-right close button"
+        );
         app.wait_for("稍后处理").expect("later title rendered");
         app.wait_for("#前端开发").expect("channel label rendered");
         app.wait_for("#产品设计")
@@ -17649,8 +17667,8 @@ mod tests {
             app.screen()
                 .layout("id:files-close-button")
                 .unwrap()
-                .is_some(),
-            "desktop Files header must render close button"
+                .is_none(),
+            "desktop Files header must NOT render top-right close button"
         );
 
         let texts = app.screen().texts();
@@ -18506,8 +18524,8 @@ mod tests {
             "desktop Saved header must NOT render mobile back button"
         );
         assert!(
-            app.screen().layout("id:rail-pane-close").unwrap().is_some(),
-            "desktop Saved header must render close button"
+            app.screen().layout("id:rail-pane-close").unwrap().is_none(),
+            "desktop Saved header must NOT render top-right close button"
         );
 
         let texts = app.screen().texts();
@@ -36177,6 +36195,9 @@ mod tests {
 
     #[test]
     fn web_boot_restore_401_preserves_deep_link_and_ws_updates_meeting_cards() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::state::{
             ActiveOverlay as AO, AuthStage, ChannelItem, ChatMessageItem, ClientStore,
         };
@@ -41551,6 +41572,87 @@ mod tests {
             assert_eq!(store.desktop_badge_count(), 0);
             assert_eq!(store.total_unread(), 0);
             assert!(!store.mark_all_conversations_read());
+
+            // 7. Cross-workspace / unloaded channel WS messages update `desktop_badge_count`
+            //    according to notification level, deduplicate by id/seq, reconcile on delete & read,
+            //    and never double-count once loaded into `store.channels`.
+            let ext_dm = uuid::Uuid::new_v4();
+            let ext_muted = uuid::Uuid::new_v4();
+            let ext_mentions = uuid::Uuid::new_v4();
+            store.record_channel_notify_level(ext_dm, "inherit".into(), true);
+            store.record_channel_notify_level(ext_muted, "none".into(), false);
+            store.record_channel_notify_level(ext_mentions, "mentions".into(), false);
+
+            let ext_msg_1 = uuid::Uuid::new_v4();
+            let mk_ext_msg = |cid: uuid::Uuid, mid: uuid::Uuid, seq: i64| {
+                oarchat_protocol::WsServerEvent::MessageCreated {
+                    channel_id: cid,
+                    message: Box::new(oarchat_protocol::MessageDto {
+                        id: mid,
+                        channel_id: cid,
+                        parent_id: None,
+                        sender_id: other_sender,
+                        sender_name: "林一".into(),
+                        webhook: false,
+                        seq,
+                        body: serde_json::json!({ "text": "跨工作区新消息" }),
+                        client_msg_id: uuid::Uuid::new_v4(),
+                        created_at: chrono::Utc::now(),
+                        edited_at: None,
+                        reactions: Vec::new(),
+                        mentions: Vec::new(),
+                        reply_count: 0,
+                        rank: None,
+                        pinned: false,
+                        saved: false,
+                    }),
+                    parent_reply_count: None,
+                    direct_mentions: Vec::new(),
+                }
+            };
+            store.apply_ws_event(mk_ext_msg(ext_dm, ext_msg_1, 10));
+            assert_eq!(
+                store.desktop_badge_count(),
+                1,
+                "unloaded/cross-workspace DM message must increment desktop_badge_count"
+            );
+            // Duplicate seq/id must not double-count.
+            store.apply_ws_event(mk_ext_msg(ext_dm, ext_msg_1, 10));
+            assert_eq!(store.desktop_badge_count(), 1);
+            // Muted & non-mention mentions-only external channels must not inflate badge.
+            store.apply_ws_event(mk_ext_msg(ext_muted, uuid::Uuid::new_v4(), 1));
+            store.apply_ws_event(mk_ext_msg(ext_mentions, uuid::Uuid::new_v4(), 1));
+            assert_eq!(store.desktop_badge_count(), 1);
+            // Second external DM message increments to 2; deleting it decrements back to 1.
+            let ext_msg_2 = uuid::Uuid::new_v4();
+            store.apply_ws_event(mk_ext_msg(ext_dm, ext_msg_2, 11));
+            assert_eq!(store.desktop_badge_count(), 2);
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: ext_dm,
+                message_id: ext_msg_2,
+                parent_id: None,
+                parent_reply_count: None,
+            });
+            assert_eq!(store.desktop_badge_count(), 1);
+            // Loading the channel into `store.channels` supersedes the external count without double-counting.
+            store.channels.update(|chs| {
+                let mut loaded = crate::state::ChannelItem::new_basic(ext_dm, "林一", "", "direct");
+                loaded.unread_count = 1;
+                chs.push(loaded);
+            });
+            assert_eq!(
+                store.desktop_badge_count(),
+                1,
+                "active-workspace channel must supersede external unread count without double-counting"
+            );
+            store.channels.update(|chs| chs.retain(|c| c.id != ext_dm));
+            // External ChannelRead clears remaining external badge cleanly.
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::ChannelRead {
+                channel_id: ext_dm,
+                user_id: other_sender,
+                last_read_seq: 11,
+            });
+            assert_eq!(store.desktop_badge_count(), 0);
 
             view().child(text("desktop-badge-ok"))
         }
@@ -49904,7 +50006,906 @@ mod tests {
         napp.press("id:nb-m-toc-item-1")
             .expect("H15: tapping TOC heading in read mode must trigger reveal cleanly");
     }
+
+    #[test]
+    fn mobile_pinch_to_zoom_and_pan_work_across_image_lightbox_notebook_and_avatar_crop() {
+        use oarchat_core::NoteImageItem;
+
+        #[component]
+        fn MobilePinchSurfacesFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(844.0);
+
+            let open_chat_lb = oarchat_ui::ui_pressable("test-pinch-open-chat-lb", move || {
+                store.lightbox_zoom.set(Default::default());
+                store.lightbox_rotation_deg.set(0);
+                store.overlay.set(Some(ActiveOverlay::ImageLightbox {
+                    file_id: None,
+                    title: "photo.jpg".into(),
+                    url: Some(SharedString::from("preset:preset_01")),
+                    size_bytes: 1024,
+                    width: Some(1200),
+                    height: Some(900),
+                    gallery: Vec::new(),
+                    index: 0,
+                    origin: None,
+                }));
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let open_nb_lb = oarchat_ui::ui_pressable("test-pinch-open-nb-lb", move || {
+                let item = NoteImageItem {
+                    id: "img-1".into(),
+                    blob_id: uuid::Uuid::new_v4(),
+                    thumb_blob_id: None,
+                    dek_b64: String::new(),
+                    nonce_b64: String::new(),
+                    thumb_nonce_b64: None,
+                    mime: "image/png".into(),
+                    width: 800,
+                    height: 600,
+                    size_bytes: 2048,
+                    caption: "encrypted.png".into(),
+                    local_preview_b64: Some(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".into(),
+                    ),
+                    owner_note_id: None,
+                };
+                crate::notebook_api::open_notebook_image_lightbox(store, &[item], 0);
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let open_avatar_crop = oarchat_ui::ui_pressable("test-pinch-open-avatar", move || {
+                let bytes = include_bytes!("../../oarchat-ui/assets/ui/avatar-su.jpg").to_vec();
+                let dims = crate::media::probe_image_dimensions(&bytes)
+                    .map(|(w, h)| (w as u32, h as u32))
+                    .unwrap_or((800, 800));
+                store.avatar_crop_bytes.set(Some((
+                    "avatar.jpg".into(),
+                    "image/jpeg".into(),
+                    bytes,
+                )));
+                store.avatar_crop_dims.set(Some(dims));
+                store.set_avatar_crop_preview_uri(Some(SharedString::from(
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+                )));
+                store.avatar_crop_zoom.set(1.0);
+                store.avatar_crop_pan_x.set(0.0);
+                store.avatar_crop_pan_y.set(0.0);
+                store.avatar_crop_rotation_turns.set(0);
+                store.overlay.set(Some(ActiveOverlay::AvatarCrop));
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let probe = text(move || {
+                let ov = match store.overlay.get() {
+                    Some(ActiveOverlay::ImageLightbox { .. }) => "chat-lb",
+                    Some(ActiveOverlay::NotebookImageLightbox { .. }) => "nb-lb",
+                    Some(ActiveOverlay::AvatarCrop) => "avatar-crop",
+                    _ => "none",
+                };
+                format!(
+                    "pinch-probe ov={ov} lb={:.2} avz={:.2} avx={:.2} avy={:.2}",
+                    store.lightbox_zoom.get().scale,
+                    store.avatar_crop_zoom.get(),
+                    store.avatar_crop_pan_x.get(),
+                    store.avatar_crop_pan_y.get(),
+                )
+            });
+
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(open_chat_lb)
+                        .child(open_nb_lb)
+                        .child(open_avatar_crop)
+                        .child(probe),
+                )
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobilePinchSurfacesFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobilePinchSurfacesFixture");
+        app.wait_for("id:test-pinch-open-chat-lb")
+            .expect("probe controls mounted");
+
+        let node_id_of = |app: &Headless, tid: &str| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(tid))
+                .map(|n| n.id)
+                .unwrap_or_else(|| panic!("expected test_id `{tid}` to be mounted"))
+        };
+        let dispatch_pinch = |app: &mut Headless, tid: &str, scale: f64| {
+            let id = node_id_of(app, tid);
+            app.engine().control().dispatch_event(
+                id,
+                nsh_core::EventKind::PinchStart,
+                nsh_core::EventPayload::Map(vec![
+                    ("scale", nsh_core::PayloadValue::Number(1.0)),
+                    ("velocity", nsh_core::PayloadValue::Number(0.0)),
+                ]),
+            );
+            app.engine().control().dispatch_event(
+                id,
+                nsh_core::EventKind::PinchEnd,
+                nsh_core::EventPayload::Map(vec![
+                    ("scale", nsh_core::PayloadValue::Number(scale)),
+                    ("velocity", nsh_core::PayloadValue::Number(0.0)),
+                ]),
+            );
+            app.settle();
+        };
+
+        // 1. Mobile Chat Image Lightbox: touchscreen pinch zooms in, clamps max/min cleanly,
+        //    and uneven finger-lift right after pinch does not accidentally dismiss the overlay.
+        app.press("id:test-pinch-open-chat-lb")
+            .expect("open mobile chat image lightbox");
+        app.wait_for("id:image-preview-canvas")
+            .expect("mobile image lightbox canvas mounted");
+        dispatch_pinch(&mut app, "image-preview-canvas", 2.4);
+        app.wait_for("pinch-probe ov=chat-lb lb=2.40 avz=1.00 avx=0.00 avy=0.00")
+            .expect("mobile image lightbox must scale to 2.40x on touchscreen pinch");
+        dispatch_pinch(&mut app, "image-preview-canvas", 4.0);
+        app.wait_for("pinch-probe ov=chat-lb lb=5.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("mobile image lightbox pinch must clamp at 5.00x max");
+        dispatch_pinch(&mut app, "image-preview-canvas", 0.1);
+        app.wait_for("pinch-probe ov=chat-lb lb=1.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("mobile image lightbox pinch-out must clamp cleanly back to 1.00x");
+        app.press("id:image-preview-canvas")
+            .expect("tap immediately after pinch end");
+        app.settle();
+        app.wait_for("pinch-probe ov=chat-lb lb=1.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("post-pinch finger lift must not accidentally dismiss lightbox");
+        app.press_key("Escape").expect("dismiss chat lightbox");
+        app.wait_for("pinch-probe ov=none lb=1.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("chat lightbox dismissed");
+
+        // 2. Mobile Encrypted Notebook Image Lightbox: touchscreen pinch zooms 100% -> 240% -> 100%.
+        app.press("id:test-pinch-open-nb-lb")
+            .expect("open notebook E2EE image lightbox");
+        app.wait_for("id:nb-lb-stage")
+            .expect("notebook lightbox stage mounted");
+        dispatch_pinch(&mut app, "nb-lb-stage", 2.4);
+        app.wait_for("240%")
+            .expect("notebook lightbox readout must reflect 240% touchscreen pinch zoom");
+        dispatch_pinch(&mut app, "nb-lb-stage", 0.2);
+        app.wait_for("100%")
+            .expect("notebook lightbox pinch-out must snap back to 100%");
+        app.press("id:nb-lb-close")
+            .expect("close notebook lightbox");
+        app.wait_for("pinch-probe ov=none lb=1.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("notebook lightbox dismissed");
+
+        // 3. Mobile Avatar Cropper: touchscreen pinch zooms 1.00x -> 2.25x, clamped to [1.0, 4.0].
+        app.press("id:test-pinch-open-avatar")
+            .expect("open mobile avatar cropper");
+        app.wait_for("id:avatar-crop-stage")
+            .expect("avatar crop stage mounted");
+        dispatch_pinch(&mut app, "avatar-crop-stage", 2.25);
+        app.wait_for("pinch-probe ov=avatar-crop lb=1.00 avz=2.25 avx=0.00 avy=0.00")
+            .expect("avatar crop stage must zoom to 2.25x on touchscreen pinch");
+        dispatch_pinch(&mut app, "avatar-crop-stage", 5.0);
+        app.wait_for("pinch-probe ov=avatar-crop lb=1.00 avz=4.00 avx=0.00 avy=0.00")
+            .expect("avatar crop pinch must clamp at 4.00x max");
+        dispatch_pinch(&mut app, "avatar-crop-stage", 0.1);
+        app.wait_for("pinch-probe ov=avatar-crop lb=1.00 avz=1.00 avx=0.00 avy=0.00")
+            .expect("avatar crop pinch-out must clamp at 1.00x min");
+    }
+
+    #[test]
+    fn mobile_update_and_session_refresh_idempotency_prevent_spurious_logout() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use base64::Engine as _;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // 1. JWT exp helper distinguishes fresh, near-expiry, expired, and non-JWT tokens.
+        let make_jwt = |exp: i64| {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"sub":"u1","exp":{exp}}}"#).as_bytes());
+            format!("{hdr}.{pay}.sig")
+        };
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            !crate::live_api::jwt_access_token_needs_refresh(&make_jwt(now + 3600), 120),
+            "fresh 60-minute JWT must not trigger unnecessary refresh on WS reconnect"
+        );
+        assert!(
+            crate::live_api::jwt_access_token_needs_refresh(&make_jwt(now + 60), 120),
+            "JWT within 120s leeway must proactively refresh"
+        );
+        assert!(
+            crate::live_api::jwt_access_token_needs_refresh(&make_jwt(now - 30), 120),
+            "expired JWT must trigger refresh"
+        );
+        assert!(
+            !crate::live_api::jwt_access_token_needs_refresh("synthetic-test-token", 120),
+            "non-JWT test tokens must not force spurious refresh"
+        );
+
+        // 2. Android nsh.json must explicitly set allowBackup=false so Android Auto Backup
+        //    never restores orphaned SharedPreferences ciphertext without AndroidKeyStore key.
+        let nsh_json: serde_json::Value =
+            serde_json::from_str(include_str!("../../../oarchat/nsh.json"))
+                .expect("valid nsh.json");
+        assert_eq!(
+            nsh_json["android"]["allowBackup"],
+            serde_json::Value::Bool(false),
+            "apps/oarchat/nsh.json must set android.allowBackup = false"
+        );
+
+        // 3. Spin up a local mock /v1/auth/refresh server:
+        //    - Request 1 returns HTTP 503 (simulated dropped/transient network failure after rotation)
+        //    - Request 2 returns HTTP 409 refresh_recently_rotated
+        //    - Request 3 returns HTTP 200 with rotated token
+        //    Verify all 3 requests carry the EXACT SAME persisted `attempt_id` so the backend's
+        //    24h encrypted idempotency cache replays the rotated token instead of revoking session.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock refresh server");
+        let port = listener.local_addr().expect("local addr").port();
+        let seen_attempts: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_attempts);
+        let srv_handle = std::thread::spawn(move || {
+            for (req_idx, stream) in listener.incoming().take(3).enumerate() {
+                let mut stream = stream.expect("accept conn");
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl: usize = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body_str = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| String::from_utf8_lossy(&buf[p + 4..]).into_owned())
+                    .unwrap_or_default();
+                let body_json: serde_json::Value =
+                    serde_json::from_str(&body_str).unwrap_or_default();
+                let rt = body_json["refresh_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let att = body_json["attempt_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                seen_srv.lock().unwrap().push((rt, att));
+
+                let (status_line, resp_body) = match req_idx {
+                    0 => (
+                        "HTTP/1.1 503 Service Unavailable",
+                        r#"{"code":"service_unavailable","message":"transient"}"#.to_string(),
+                    ),
+                    1 => (
+                        "HTTP/1.1 409 Conflict",
+                        r#"{"code":"refresh_recently_rotated","message":"rotating"}"#.to_string(),
+                    ),
+                    _ => {
+                        let exp = chrono::Utc::now() + chrono::Duration::hours(1);
+                        let rexp = chrono::Utc::now() + chrono::Duration::days(30);
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "token": "at_rotated_2",
+                                "refresh_token": "rt_rotated_2",
+                                "session_id": uuid::Uuid::new_v4(),
+                                "expires_at": exp,
+                                "refresh_expires_at": rexp,
+                            })
+                            .to_string(),
+                        )
+                    }
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        static MOCK_REFRESH_ORIGIN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        *MOCK_REFRESH_ORIGIN.lock().unwrap() = format!("http://127.0.0.1:{port}");
+
+        #[component]
+        fn RefreshIdempotencyAndPrewarmFixture() -> impl IntoElement {
+            let store = ClientStore::build_base(None, true);
+            let origin = MOCK_REFRESH_ORIGIN.lock().unwrap().clone();
+            store.api_base_url.set(origin);
+            store.refresh_token.set(Some("rt_initial_1".into()));
+
+            // Verify persisted attempt_id stability across calls, non-raw storage, and clearing.
+            crate::local_cache::clear_refresh_attempt_id();
+            let a1 = crate::local_cache::get_or_create_refresh_attempt_id("rt_initial_1");
+            let a2 = crate::local_cache::get_or_create_refresh_attempt_id("rt_initial_1");
+            assert_eq!(
+                a1, a2,
+                "same refresh_token must reuse exact persisted attempt_id"
+            );
+            let raw_stored =
+                nsh_core::storage::Storage::get_item("oarchat.auth.pending_refresh_attempt.v1")
+                    .expect("pending attempt stored");
+            assert!(
+                !raw_stored.contains("rt_initial_1"),
+                "raw refresh_token must NEVER be stored in plaintext Storage"
+            );
+
+            // Verify pre-warm / background lifecycle does NOT burn retry budget or kick to SignIn.
+            let prewarm_check = signal(String::new());
+            let refresh_check = signal(String::new());
+
+            let run_prewarm = oarchat_ui::ui_pressable("test-check-prewarm", move || {
+                let sgen = crate::local_cache::current_session_generation();
+                let exp = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+                let plan = crate::live_api::plan_session_restore_retry(store, sgen, &exp);
+                prewarm_check.set(format!(
+                    "prewarm={plan:?} stage={:?}",
+                    store.auth_stage.get_untracked()
+                ));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            let run_refresh = oarchat_ui::ui_pressable("test-run-refresh", move || {
+                nsh_core::prelude::spawn(async move {
+                    // Attempt 1 hits 503 (transient); Attempt 2 hits 409 then auto-retries into 200!
+                    let r1 = crate::live_api_ext::refresh_session_single_flight(store).await;
+                    let r2 = crate::live_api_ext::refresh_session_single_flight(store).await;
+                    let cleared = nsh_core::storage::Storage::get_item(
+                        "oarchat.auth.pending_refresh_attempt.v1",
+                    )
+                    .is_none();
+                    refresh_check.set(format!(
+                        "r1={} r2={} rt={} cleared={cleared}",
+                        r1.is_err(),
+                        r2.as_deref().unwrap_or("err"),
+                        store.refresh_token.get_untracked().unwrap_or_default(),
+                    ));
+                });
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            view()
+                .flex_col()
+                .child(run_prewarm)
+                .child(run_refresh)
+                .child(text(move || prewarm_check.get()))
+                .child(text(move || refresh_check.get()))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RefreshIdempotencyAndPrewarmFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.environment.lifecycle = nsh_core::platform::Lifecycle::Background;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start RefreshIdempotencyAndPrewarmFixture");
+        app.wait_for("id:test-check-prewarm")
+            .expect("fixture mounted");
+
+        // While backgrounded (iOS pre-warming), plan_session_restore_retry MUST return Ignored
+        // and stay on Restoring without burning the splash retry count.
+        app.press("id:test-check-prewarm")
+            .expect("check background prewarm retry plan");
+        app.wait_for("prewarm=Ignored stage=Restoring")
+            .expect("background prewarm must NOT burn retry budget or exit to SignIn");
+
+        // Switch to foreground Active and run refresh across 503 -> 409 -> 200.
+        app.set_environment("active", |env| {
+            env.lifecycle = nsh_core::platform::Lifecycle::Active;
+        })
+        .expect("switch to Active");
+        app.press("id:test-run-refresh")
+            .expect("trigger idempotent refresh flow");
+        app.wait_for("r1=true r2=at_rotated_2 rt=rt_rotated_2 cleared=true")
+            .expect("503 -> 409 -> 200 refresh must reuse attempt_id and persist rotated token");
+
+        srv_handle.join().expect("mock server thread finished");
+        let recorded = seen_attempts.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "expected 3 refresh HTTP attempts (503, 409, 200)"
+        );
+        assert_eq!(recorded[0].0, "rt_initial_1");
+        assert_eq!(recorded[1].0, "rt_initial_1");
+        assert_eq!(recorded[2].0, "rt_initial_1");
+        assert!(
+            !recorded[0].1.is_empty()
+                && recorded[0].1 == recorded[1].1
+                && recorded[1].1 == recorded[2].1,
+            "all retries for the same refresh_token MUST send the exact same persisted attempt_id: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_native_media_picker_camera_and_staging_sheet_end_to_end() {
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        #[component]
+        fn MobileMediaStagingFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_dark"));
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-tok".into()));
+            store.current_user_id.set(Some(uuid::Uuid::new_v4()));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                reduce_motion: false,
+                ..oarchat_ui::ViewportProfile::default()
+            });
+
+            let seed_staging = move || {
+                let target = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(
+                    store,
+                    ComposerScope::Main,
+                )
+                .expect("capture main target");
+                let items = vec![
+                    oarchat_nshm::NativePickedMedia::Read {
+                        name: "sunset.jpg".into(),
+                        mime: "image/jpeg".into(),
+                        bytes: vec![
+                            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
+                        ],
+                    },
+                    oarchat_nshm::NativePickedMedia::Read {
+                        name: "demo_clip.mp4".into(),
+                        mime: "video/mp4".into(),
+                        bytes: vec![0u8; 4096],
+                    },
+                ];
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    100 * 1024 * 1024,
+                    None,
+                    items,
+                );
+            };
+
+            view()
+                .size_full()
+                .relative()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-plus", move || {
+                                store
+                                    .overlay
+                                    .set(Some(ActiveOverlay::MobileComposerPlusTray));
+                            })
+                            .child(text("plus")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-staging", seed_staging)
+                                .child(text("stage")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-cam-mode", move || {
+                                store.overlay.set(Some(ActiveOverlay::MobileCameraModeSheet(
+                                    ComposerScope::Main,
+                                )));
+                            })
+                            .child(text("cam-mode")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-cam-perm", move || {
+                                store
+                                    .overlay
+                                    .set(Some(ActiveOverlay::CameraPermissionDenied {
+                                        is_ios: true,
+                                        scope: ComposerScope::Main,
+                                    }));
+                            })
+                            .child(text("cam-perm")),
+                        )
+                        .child(
+                            text(move || {
+                                let orig = store
+                                    .media_staging
+                                    .with(|o| o.as_ref().map(|s| s.original_quality));
+                                let cnt = store
+                                    .media_staging
+                                    .with(|o| o.as_ref().map(|s| s.items.len()).unwrap_or(0));
+                                format!("staging_cnt={cnt} orig={orig:?}")
+                            })
+                            .test_id("test-staging-state"),
+                        ),
+                )
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileMediaStagingFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileMediaStagingFixture");
+        app.wait_for("id:test-open-plus").expect("fixture mounted");
+
+        // 1. Upgraded Mobile `+` Sheet exposes 3 primary tiles: Media, Camera, Files
+        app.press("id:test-open-plus").expect("open plus tray");
+        app.wait_for("id:mobile-plus-tray-sheet")
+            .expect("plus sheet mounted");
+        app.wait_for("id:mobile-plus-media-tile")
+            .expect("media tile visible");
+        app.wait_for("id:mobile-plus-camera-tile")
+            .expect("camera tile visible");
+        app.wait_for("id:mobile-plus-files-tile")
+            .expect("files tile visible");
+        app.press("id:mobile-plus-tray-backdrop")
+            .expect("dismiss plus tray via backdrop");
+        app.wait_for("id:test-open-cam-mode")
+            .expect("back to fixture controls");
+
+        // 2. Android Camera Mode Sheet renders Photo + Video rows
+        app.press("id:test-open-cam-mode")
+            .expect("open camera mode sheet");
+        app.wait_for("id:mobile-camera-mode-sheet")
+            .expect("camera mode sheet mounted");
+        app.wait_for("id:mobile-camera-photo-row")
+            .expect("take photo row visible");
+        app.wait_for("id:mobile-camera-video-row")
+            .expect("record video row visible");
+        app.press("id:mobile-camera-mode-backdrop")
+            .expect("dismiss camera mode sheet");
+
+        // 3. Centered Camera Permission Denied Dialog renders primary + secondary actions
+        app.press("id:test-open-cam-perm")
+            .expect("open camera perm dialog");
+        app.wait_for("id:camera-permission-dialog")
+            .expect("camera permission dialog visible");
+        app.wait_for("id:camera-permission-primary-btn")
+            .expect("open settings primary button visible");
+        app.press("id:camera-permission-dismiss-btn")
+            .expect("dismiss camera perm dialog");
+
+        // 4. Pre-Send Media Staging Sheet: navigate items, type caption without remounting input,
+        //    toggle Original quality without remounting input, remove 1 item, close.
+        app.press("id:test-open-staging")
+            .expect("seed 2 staged media items");
+        app.wait_for("id:media-staging-overlay")
+            .expect("staging overlay mounted");
+        app.wait_for("1 / 2").expect("shows 1 / 2 counter");
+        app.wait_for("id:media-staging-film-0")
+            .expect("first filmstrip tile visible");
+        app.wait_for("id:media-staging-film-1")
+            .expect("second filmstrip tile visible");
+        app.wait_for("staging_cnt=2 orig=Some(false)")
+            .expect("defaults to Standard compression mode");
+
+        let caption_node_before = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("caption input mounted");
+        app.type_text("id:media-staging-caption-input", "hello world")
+            .expect("type caption into staging input");
+        app.settle();
+        let caption_node_after_type = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("caption input still mounted after typing");
+        assert_eq!(
+            caption_node_before, caption_node_after_type,
+            "typing a caption must NEVER remount media-staging-caption-input"
+        );
+
+        app.press("id:media-staging-next-btn")
+            .expect("advance to video item");
+        app.wait_for("2 / 2").expect("counter updates to 2 / 2");
+
+        app.press("id:media-staging-original-toggle")
+            .expect("toggle Original quality");
+        let orig_toggle_layout = app
+            .screen()
+            .layout("id:media-staging-original-toggle")
+            .expect("original toggle layout query")
+            .expect("original toggle layout present")
+            .bounds;
+        assert!(
+            orig_toggle_layout.size.height.0 >= 44.0,
+            "Original quality toggle must meet >= 44pt mobile touch target (got {})",
+            orig_toggle_layout.size.height.0
+        );
+        app.wait_for("staging_cnt=2 orig=Some(true)")
+            .expect("Original quality enabled");
+        let caption_node_after_toggle = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("caption input still mounted after quality toggle");
+        assert_eq!(
+            caption_node_before, caption_node_after_toggle,
+            "toggling Original quality must NEVER remount media-staging-caption-input"
+        );
+
+        app.press("id:media-staging-remove-btn")
+            .expect("remove active item");
+        app.wait_for("1 / 1").expect("counter shrinks to 1 / 1");
+        app.wait_for("staging_cnt=1 orig=Some(true)")
+            .expect("one staged item remains");
+
+        app.press("id:media-staging-close-btn")
+            .expect("close staging overlay");
+        app.wait_for("staging_cnt=0 orig=None")
+            .expect("closing staging clears state cleanly");
+    }
+
+    #[test]
+    fn audit_p0_p1_p2_picker_event_ordering_attempt_key_and_320px_plus_sheet() {
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let _lock = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        #[component]
+        fn AuditFixRegressionFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_dark"));
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-tok".into()));
+            store.current_user_id.set(Some(uuid::Uuid::new_v4()));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: false,
+                ..oarchat_ui::ViewportProfile::default()
+            });
+            let status = signal(String::from("idle"));
+
+            let run_checks = move || {
+                let target = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(
+                    store,
+                    ComposerScope::Main,
+                )
+                .expect("capture main target");
+
+                // 1. Progress(1.0) -> Done(item) via unified channel clears preparing and preserves item
+                let sid1 = uuid::Uuid::new_v4();
+                let keep_going = crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    sid1,
+                    false,
+                    crate::media_staging::NativePickerEvent::Progress(
+                        oarchat_nshm::NativeMediaProgress {
+                            completed: 1,
+                            total: 1,
+                            current_name: "p1.jpg".into(),
+                            fraction: 1.0,
+                        },
+                    ),
+                );
+                assert!(keep_going);
+                assert!(
+                    store
+                        .media_staging
+                        .with_untracked(|o| { o.as_ref().is_some_and(|s| s.preparing.is_some()) })
+                );
+                // While preparing, commit_media_staging_send MUST refuse early submission.
+                crate::media_staging::commit_media_staging_send(store);
+                assert!(
+                    store
+                        .media_staging
+                        .with_untracked(|o| { o.as_ref().is_some_and(|s| !s.sending) })
+                );
+                let more = crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    sid1,
+                    false,
+                    crate::media_staging::NativePickerEvent::Done(Some(vec![
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name: "p1.jpg".into(),
+                            mime: "image/jpeg".into(),
+                            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                        },
+                    ])),
+                );
+                assert!(!more, "Done must terminate single-channel consumer loop");
+                let (cnt1, prep1) = store.media_staging.with_untracked(|o| {
+                    let s = o.as_ref().expect("staging open");
+                    (s.items.len(), s.preparing.is_some())
+                });
+                assert_eq!((cnt1, prep1), (1, false));
+                crate::media_staging::dismiss_media_staging_and_cleanup(store);
+
+                // 2. User cancels while Progress is shown -> late Done MUST NOT reopen staging
+                let sid2 = uuid::Uuid::new_v4();
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    sid2,
+                    false,
+                    crate::media_staging::NativePickerEvent::Progress(
+                        oarchat_nshm::NativeMediaProgress {
+                            completed: 0,
+                            total: 1,
+                            current_name: "icloud.mov".into(),
+                            fraction: 0.3,
+                        },
+                    ),
+                );
+                crate::media_staging::dismiss_media_staging_and_cleanup(store);
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    sid2,
+                    false,
+                    crate::media_staging::NativePickerEvent::Done(Some(vec![
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name: "icloud.mov".into(),
+                            mime: "video/mp4".into(),
+                            bytes: vec![1, 2, 3, 4],
+                        },
+                    ])),
+                );
+                assert!(
+                    store.media_staging.with_untracked(Option::is_none),
+                    "cancelled picker Done must not reopen MediaStaging"
+                );
+
+                // 3. Delayed dirty-credential save of rt_2 MUST NOT clear in-flight attempt_id for rt_2,
+                //    but MUST clear obsolete attempt_id for rt_1.
+                crate::local_cache::clear_refresh_attempt_id();
+                let a1 = crate::local_cache::get_or_create_refresh_attempt_id("rt_1");
+                crate::local_cache::clear_refresh_attempt_id_for_committed_token("rt_2");
+                let a1_after = crate::local_cache::get_or_create_refresh_attempt_id("rt_1");
+                assert_ne!(
+                    a1, a1_after,
+                    "saving rt_2 must clear obsolete rt_1 attempt_id"
+                );
+
+                let a2 = crate::local_cache::get_or_create_refresh_attempt_id("rt_2");
+                crate::local_cache::clear_refresh_attempt_id_for_committed_token("rt_2");
+                let a2_kept = crate::local_cache::get_or_create_refresh_attempt_id("rt_2");
+                assert_eq!(
+                    a2, a2_kept,
+                    "delayed retry saving rt_2 must preserve active in-flight attempt_id for rt_2"
+                );
+                crate::local_cache::clear_refresh_attempt_id();
+
+                status.set("all_ok".into());
+            };
+
+            view()
+                .size_full()
+                .relative()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            oarchat_ui::ui_pressable("test-run-audit", run_checks)
+                                .child(text("run")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-plus-320", move || {
+                                store
+                                    .overlay
+                                    .set(Some(ActiveOverlay::MobileComposerPlusTray));
+                            })
+                            .child(text("plus320")),
+                        )
+                        .child(text(move || status.get())),
+                )
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AuditFixRegressionFixture>());
+        cfg.viewport = Size::new(Points(320.0), Points(680.0));
+        let mut app = Headless::start(cfg).expect("start AuditFixRegressionFixture");
+        app.wait_for("id:test-run-audit").expect("fixture mounted");
+        app.press("id:test-run-audit").expect("run logic checks");
+        app.wait_for("all_ok").expect("all P0/P1 invariants passed");
+
+        // Verify 320px + 130% text scale uses 2 + 1 layout so tiles have ample width
+        app.press("id:test-open-plus-320")
+            .expect("open 320px plus sheet");
+        app.wait_for("id:mobile-plus-media-tile")
+            .expect("media tile visible");
+        app.wait_for("id:mobile-plus-camera-tile")
+            .expect("camera tile visible");
+        app.wait_for("id:mobile-plus-files-tile")
+            .expect("files row visible");
+        let media_b = app
+            .screen()
+            .layout("id:mobile-plus-media-tile")
+            .expect("media layout query")
+            .expect("media layout present")
+            .bounds;
+        let cam_b = app
+            .screen()
+            .layout("id:mobile-plus-camera-tile")
+            .expect("camera layout query")
+            .expect("camera layout present")
+            .bounds;
+        let files_b = app
+            .screen()
+            .layout("id:mobile-plus-files-tile")
+            .expect("files layout query")
+            .expect("files layout present")
+            .bounds;
+        assert!(
+            media_b.size.width.0 >= 120.0 && cam_b.size.width.0 >= 120.0,
+            "narrow 320px + 130% scale must give media/camera tiles >= 120pt width (got {}, {})",
+            media_b.size.width.0,
+            cam_b.size.width.0
+        );
+        assert!(
+            files_b.origin.y.0 > media_b.origin.y.0 && files_b.size.width.0 >= 250.0,
+            "narrow 320px + 130% scale must place Files as full-width row below Media/Camera (media={media_b:?}, files={files_b:?})"
+        );
+    }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integrations_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod notebook_tests;

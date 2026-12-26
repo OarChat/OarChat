@@ -33,16 +33,31 @@ impl ZoomViewportState {
     }
     pub fn zoom_by(&mut self, f: f32, vw: f32, vh: f32) {
         if f.is_finite() && f > 0.0 {
+            let (lo, _) = self.bounds();
+            self.set_scale(fin_pos(self.scale, lo) * f, vw, vh);
+        }
+    }
+    pub fn set_scale(&mut self, next_scale: f32, vw: f32, vh: f32) {
+        if next_scale.is_finite() && next_scale > 0.0 {
             let (lo, hi) = self.bounds();
-            self.scale = (fin_pos(self.scale, lo) * f).clamp(lo, hi);
+            self.scale = next_scale.clamp(lo, hi);
             self.clamp_pan(vw, vh);
+        }
+    }
+    pub fn apply_pinch_scale(&mut self, start_scale: f32, gesture_scale: f32, vw: f32, vh: f32) {
+        if start_scale.is_finite()
+            && start_scale > 0.0
+            && gesture_scale.is_finite()
+            && gesture_scale > 0.0
+        {
+            self.set_scale(start_scale * gesture_scale, vw, vh);
         }
     }
     pub fn pan_by(&mut self, dx: f32, dy: f32, vw: f32, vh: f32) {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        if !self.scale.is_finite() || self.scale <= self.bounds().0 + f32::EPSILON {
+        if !self.scale.is_finite() || self.scale <= self.bounds().0.max(1.0) + f32::EPSILON {
             (self.offset_x, self.offset_y) = (0.0, 0.0);
         } else {
             (self.offset_x, self.offset_y) = (
@@ -54,15 +69,36 @@ impl ZoomViewportState {
     }
     pub fn toggle_double_tap(&mut self, vw: f32, vh: f32) {
         let (lo, hi) = self.bounds();
-        if self.scale.is_finite() && self.scale > lo + 0.05 {
-            self.reset();
+        let rest = lo.max(1.0).min(hi);
+        if self.scale.is_finite() && self.scale > rest + 0.05 {
+            self.scale = rest;
+            (self.offset_x, self.offset_y) = (0.0, 0.0);
         } else {
             self.scale = 2.5_f32.clamp(lo, hi);
             self.clamp_pan(vw, vh);
         }
     }
+    pub fn toggle_double_tap_at(&mut self, tap_x: f32, tap_y: f32, vw: f32, vh: f32) {
+        let (lo, hi) = self.bounds();
+        let rest = lo.max(1.0).min(hi);
+        if self.scale.is_finite() && self.scale > rest + 0.05 {
+            self.scale = rest;
+            (self.offset_x, self.offset_y) = (0.0, 0.0);
+            return;
+        }
+        let target = 2.5_f32.clamp(lo, hi);
+        self.scale = target;
+        if tap_x.is_finite() && tap_y.is_finite() && vw > 1.0 && vh > 1.0 {
+            self.offset_x = (vw * 0.5 - tap_x) * target;
+            self.offset_y = (vh * 0.5 - tap_y) * target;
+        } else {
+            (self.offset_x, self.offset_y) = (0.0, 0.0);
+        }
+        self.clamp_pan(vw, vh);
+    }
     pub fn reset(&mut self) {
-        (self.scale, self.offset_x, self.offset_y) = (self.bounds().0, 0.0, 0.0);
+        let (lo, hi) = self.bounds();
+        (self.scale, self.offset_x, self.offset_y) = (lo.max(1.0).min(hi), 0.0, 0.0);
     }
     fn clamp_pan(&mut self, vw: f32, vh: f32) {
         let ((lo, hi), vw, vh) = (self.bounds(), fin_pos(vw, 0.0), fin_pos(vh, 0.0));
@@ -113,6 +149,31 @@ mod tests {
         z.zoom_by(2.0, 400.0, 300.0);
         assert_eq!(z.scale, 2.0);
         z.pan_by(f32::NAN, f32::INFINITY, 400.0, 300.0);
+        assert_eq!((z.offset_x, z.offset_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn pinch_scale_and_focal_double_tap_clamp_deterministically() {
+        let mut z = ZoomViewportState::default();
+        z.apply_pinch_scale(1.0, 2.4, 400.0, 300.0);
+        assert!((z.scale - 2.4).abs() < 1e-4);
+        // Overshoot above max clamps to 5.0; below min clamps to 1.0 and zeroes pan.
+        z.apply_pinch_scale(2.4, 4.0, 400.0, 300.0);
+        assert_eq!(z.scale, 5.0);
+        z.pan_by(100.0, -50.0, 400.0, 300.0);
+        assert_ne!((z.offset_x, z.offset_y), (0.0, 0.0));
+        z.apply_pinch_scale(5.0, 0.1, 400.0, 300.0);
+        assert_eq!(z.scale, 1.0);
+        assert_eq!((z.offset_x, z.offset_y), (0.0, 0.0));
+
+        // Double-tap near right edge shifts offset negatively (clamped to -mx = -300).
+        z.toggle_double_tap_at(400.0, 150.0, 400.0, 300.0);
+        assert_eq!(z.scale, 2.5);
+        assert_eq!(z.offset_x, -300.0);
+        assert_eq!(z.offset_y, 0.0);
+        // Second double-tap restores 1.0 centered.
+        z.toggle_double_tap_at(400.0, 150.0, 400.0, 300.0);
+        assert_eq!(z.scale, 1.0);
         assert_eq!((z.offset_x, z.offset_y), (0.0, 0.0));
     }
 }

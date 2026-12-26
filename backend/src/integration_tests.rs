@@ -25359,3 +25359,1041 @@ async fn email_otp_security_boundaries_lockout_isolation_replay_and_auth() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn integrations_p0_action_card_security_signature_strip_guest_block_and_toctou_race() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Mutex;
+
+    type CapturedCallback = (String, String, Vec<u8>);
+
+    // Mock external callback server recording hit count + received X-OarChat-Signature / Timestamp / Body
+    #[derive(Clone, Default)]
+    struct MockCb {
+        hits: Arc<AtomicUsize>,
+        captured: Arc<Mutex<Vec<CapturedCallback>>>,
+    }
+    let mock = MockCb::default();
+    let cb_app = Router::new()
+        .route(
+            "/approve",
+            post(
+                |State(m): State<MockCb>, headers: HeaderMap, body: Bytes| async move {
+                    m.hits.fetch_add(1, Ordering::SeqCst);
+                    let sig = headers
+                        .get("x-oarchat-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let ts = headers
+                        .get("x-oarchat-timestamp")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    m.captured.lock().await.push((sig, ts, body.to_vec()));
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "resolved_label": "Approved by CI" })),
+                    )
+                },
+            ),
+        )
+        .with_state(mock.clone());
+    let cb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_addr = cb_listener.local_addr().unwrap();
+    let cb_server = tokio::spawn(async move {
+        let _ = axum::serve(cb_listener, cb_app).await;
+    });
+
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    // Add a guest user into the same channel
+    let guest_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash, email_verified)
+         VALUES ($1, $2, 'External Guest', 'hash', true)",
+    )
+    .bind(guest_id)
+    .bind(format!("guest-{guest_id}@ext.test"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'guest')")
+        .bind(fx.workspace)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
+        .bind(fx.channel)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let secret = "action-card-p0-secret-key-at-least-32-chars!!".to_string();
+    let (hub, _) = tokio::sync::broadcast::channel(64);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let temp = tempfile::tempdir().unwrap();
+    let storage: std::sync::Arc<dyn crate::storage::Storage> =
+        std::sync::Arc::new(crate::storage::LocalStorage::new(temp.path().to_path_buf()));
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret.clone(),
+        hub,
+        storage,
+        "http://127.0.0.1:8091".to_string(),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    let app = crate::api::router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let tok1 = crate::auth::issue_token(&secret, fx.user1, 0).unwrap();
+    let tok2 = crate::auth::issue_token(&secret, fx.user2, 0).unwrap();
+    let tok_guest = crate::auth::issue_token(&secret, guest_id, 0).unwrap();
+    let http = reqwest::Client::new();
+    let cb_url = format!("http://{cb_addr}/approve");
+
+    // 1. Regular human user CANNOT inject `card.callback_url`
+    let user_card_resp = http
+        .post(format!("http://{addr}/v1/channels/{}/messages", fx.channel))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "text": "forged approval",
+            "card": {
+                "template": "action_card",
+                "title": "Forged",
+                "callback_url": cb_url,
+                "actions": [{ "id": "ok", "label": "Approve", "style": "primary" }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(user_card_resp.status(), 403);
+    assert_eq!(
+        user_card_resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "card_callback_url_forbidden"
+    );
+
+    // 2. Create Bot scoped to fx.channel and post a legitimate action_card
+    let bot_created: serde_json::Value = http
+        .post(format!("http://{addr}/v1/workspaces/{}/bots", fx.workspace))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "name": "Deploy Bot",
+            "channel_ids": [fx.channel],
+            "scopes": ["messages:write"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_tok = bot_created["token"].as_str().unwrap().to_string();
+
+    let posted = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "text": "Approve prod deploy?",
+            "card": {
+                "template": "action_card",
+                "title": "Deploy v2.0",
+                "callback_url": cb_url,
+                "actions": [
+                    { "id": "approve", "label": "Approve", "style": "primary" },
+                    { "id": "reject", "label": "Reject", "style": "secondary" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), 201);
+    let posted_json: serde_json::Value = posted.json().await.unwrap();
+    assert!(
+        posted_json["message"]["body"]["card"]["callback_url"].is_null(),
+        "callback_url must be stripped from Bot POST response"
+    );
+    let msg_id = Uuid::parse_str(posted_json["message"]["id"].as_str().unwrap()).unwrap();
+
+    // 3. `callback_url` must NEVER leak to channel members or guests via GET messages
+    let fetched: serde_json::Value = http
+        .get(format!("http://{addr}/v1/channels/{}/messages", fx.channel))
+        .bearer_auth(&tok_guest)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_item = fetched["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == msg_id.to_string())
+        .unwrap();
+    assert!(
+        msg_item["body"]["card"]["callback_url"].is_null(),
+        "callback_url must NEVER leak to clients"
+    );
+
+    // 4. External guest CANNOT invoke card-action
+    let guest_click = http
+        .post(format!("http://{addr}/v1/messages/{msg_id}/card-action"))
+        .bearer_auth(&tok_guest)
+        .json(&json!({ "action_id": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_click.status(), 403);
+    assert_eq!(
+        guest_click.json::<serde_json::Value>().await.unwrap()["code"],
+        "guest_card_action_forbidden"
+    );
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+
+    // 5. Concurrent TOCTOU double-approval race: 2 members click simultaneously -> ONLY 1 succeeds & ONLY 1 callback fires!
+    let (r1, r2) = tokio::join!(
+        http.post(format!("http://{addr}/v1/messages/{msg_id}/card-action"))
+            .bearer_auth(&tok1)
+            .json(&json!({ "action_id": "approve" }))
+            .send(),
+        http.post(format!("http://{addr}/v1/messages/{msg_id}/card-action"))
+            .bearer_auth(&tok2)
+            .json(&json!({ "action_id": "approve" }))
+            .send(),
+    );
+    let s1 = r1.unwrap().status().as_u16();
+    let s2 = r2.unwrap().status().as_u16();
+    assert!(
+        (s1 == 200 && s2 == 409) || (s1 == 409 && s2 == 200),
+        "expected exactly one 200 and one 409 under concurrent clicks, got ({s1}, {s2})"
+    );
+    assert_eq!(
+        mock.hits.load(Ordering::SeqCst),
+        1,
+        "external callback must fire EXACTLY once under concurrent double-approval race"
+    );
+
+    // 6. Verify HMAC signature uses server-keyed secret (unforgeable from public workspace_id + message_id)
+    let captured = mock.captured.lock().await;
+    assert_eq!(captured.len(), 1);
+    let (ref sig, ref ts_str, ref raw_body) = captured[0];
+    let ts: i64 = ts_str.parse().unwrap();
+    let expected_secret =
+        crate::slash_commands::derive_card_action_secret(&secret, fx.workspace, msg_id);
+    let expected_sig = crate::slash_commands::sign_oarchat_webhook(&expected_secret, ts, raw_body);
+    assert_eq!(sig, &expected_sig);
+
+    server.abort();
+    cb_server.abort();
+}
+
+#[tokio::test]
+async fn integrations_p0_internal_only_guest_isolation_across_reads_pinned_saved_later_search_push_and_bots()
+ {
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    let guest_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash, email_verified)
+         VALUES ($1, $2, 'Guest Reader', 'hash', true)",
+    )
+    .bind(guest_id)
+    .bind(format!("guest-iso-{guest_id}@ext.test"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'guest')")
+        .bind(fx.workspace)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
+        .bind(fx.channel)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Create 1 public root, 1 internal-only top-level note, 1 internal-only reply under public root,
+    // and 1 Bot internal-only note.
+    let (pub_root, _) = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "Public welcome message" }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let internal_top = crate::messages::create_message_detailed(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "SECRET_INTERNAL_TOP_NOTE", "internal_only": true }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(internal_top.suppressed_user_ids.contains(&guest_id));
+
+    let internal_reply = crate::messages::create_message_detailed(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "SECRET_INTERNAL_THREAD_REPLY", "internal_only": true }),
+        Some(pub_root.id),
+    )
+    .await
+    .unwrap();
+    assert!(internal_reply.suppressed_user_ids.contains(&guest_id));
+
+    let bot_internal = crate::messages::create_integration_message_detailed(
+        &pool,
+        fx.channel,
+        fx.user1,
+        None,
+        Uuid::new_v4(),
+        json!({
+            "text": "SECRET_BOT_INTERNAL_NOTE",
+            "sender_name": "OpsBot",
+            "internal_only": true
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        bot_internal.suppressed_user_ids.contains(&guest_id),
+        "Bot internal_only message MUST suppress guest on realtime WS"
+    );
+
+    // Pin the internal note as internal member
+    crate::messages::pin_message(&pool, internal_top.message.id, fx.user1)
+        .await
+        .unwrap();
+    // Even if DB rows somehow exist in saved_messages / later_items for guest (e.g., role demoted to guest),
+    // list_saved_in_workspace and list_later_in_workspace MUST still filter them out.
+    sqlx::query("INSERT INTO saved_messages (user_id, message_id) VALUES ($1, $2)")
+        .bind(guest_id)
+        .bind(internal_top.message.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO later_items (user_id, message_id) VALUES ($1, $2)")
+        .bind(guest_id)
+        .bind(internal_top.message.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Guest checks:
+    let guest_page = crate::messages::list_messages(&pool, fx.channel, guest_id, None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(guest_page.messages.len(), 1);
+    assert_eq!(guest_page.messages[0].id, pub_root.id);
+    assert_eq!(
+        guest_page.messages[0].reply_count, 0,
+        "guest reply_count must NOT count internal_only replies"
+    );
+
+    let member_page = crate::messages::list_messages(&pool, fx.channel, fx.user1, None, None, 50)
+        .await
+        .unwrap();
+    let member_root = member_page
+        .messages
+        .iter()
+        .find(|m| m.id == pub_root.id)
+        .unwrap();
+    assert_eq!(member_root.reply_count, 1);
+
+    let guest_replies = crate::messages::list_thread_replies(&pool, pub_root.id, guest_id)
+        .await
+        .unwrap();
+    assert!(guest_replies.is_empty());
+
+    let guest_pinned = crate::messages::list_pinned(&pool, fx.channel, guest_id)
+        .await
+        .unwrap();
+    assert!(
+        guest_pinned.is_empty(),
+        "pinned internal_only note must NEVER be visible to guest"
+    );
+
+    let guest_saved = crate::messages::list_saved_in_workspace(&pool, guest_id, Some(fx.workspace))
+        .await
+        .unwrap();
+    assert!(guest_saved.is_empty());
+
+    let guest_later = crate::messages::list_later_in_workspace(&pool, guest_id, Some(fx.workspace))
+        .await
+        .unwrap();
+    assert!(guest_later.is_empty());
+
+    assert!(
+        crate::messages::fetch_message(&pool, internal_top.message.id, guest_id)
+            .await
+            .is_err()
+    );
+
+    let guest_search = crate::messages::search_messages_filtered(
+        &pool,
+        guest_id,
+        Some(fx.workspace),
+        Some(fx.channel),
+        None,
+        "SECRET_INTERNAL",
+        20,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(guest_search.total, 0);
+    assert!(guest_search.messages.is_empty());
+
+    // Push badge count for guest must only count the 1 public message, NOT the 3 internal notes
+    let badges = crate::push::compute_actionable_badge_counts(&pool, &[guest_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        badges.get(&guest_id).copied().unwrap_or(0),
+        1,
+        "push badge count must exclude all internal_only notes for guests"
+    );
+}
+
+#[tokio::test]
+async fn integrations_p1_bot_attachments_creator_deactivation_email_reply_and_offline_remind() {
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    let guest_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash, email_verified)
+         VALUES ($1, $2, 'External Client', 'hash', true)",
+    )
+    .bind(guest_id)
+    .bind(format!("guest-mail-{guest_id}@ext.test"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'guest')")
+        .bind(fx.workspace)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
+        .bind(fx.channel)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let secret = "integrations-p1-secret-key-32-chars-minimum!".to_string();
+    let (hub, _) = tokio::sync::broadcast::channel(64);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let temp = tempfile::tempdir().unwrap();
+    let storage: std::sync::Arc<dyn crate::storage::Storage> =
+        std::sync::Arc::new(crate::storage::LocalStorage::new(temp.path().to_path_buf()));
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret.clone(),
+        hub,
+        storage,
+        "http://127.0.0.1:8091".to_string(),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    let app = crate::api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let tok1 = crate::auth::issue_token(&secret, fx.user1, 0).unwrap();
+    let tok_guest = crate::auth::issue_token(&secret, guest_id, 0).unwrap();
+    let http = reqwest::Client::new();
+
+    // 1. Create Bot with 0 channels -> denied; PATCH to allow fx.channel -> upload file via SpoolBudget & attach file_id!
+    let created_bot: serde_json::Value = http
+        .post(format!("http://{addr}/v1/workspaces/{}/bots", fx.workspace))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "name": "CI Reporter",
+            "channel_ids": [],
+            "scopes": ["messages:write", "files:write"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = created_bot["bot"]["id"].as_str().unwrap().to_string();
+    let bot_tok = created_bot["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        http.post(format!("http://{addr}/v1/bot/messages"))
+            .bearer_auth(&bot_tok)
+            .json(&json!({ "channel_id": fx.channel, "text": "blocked" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    assert_eq!(
+        http.patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "channel_ids": [fx.channel] }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    // Multipart Bot file upload (exercises SpoolBudget + zero-copy range parser)
+    let mp_body = format!(
+        "--oarbound\r\n\
+         Content-Disposition: form-data; name=\"channel_id\"\r\n\r\n\
+         {}\r\n\
+         --oarbound\r\n\
+         Content-Disposition: form-data; name=\"text\"\r\n\r\n\
+         Build log attached\r\n\
+         --oarbound\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"build.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\n\
+         ALL TESTS PASSED\r\n\
+         --oarbound--\r\n",
+        fx.channel
+    );
+    let mp_resp = http
+        .post(format!("http://{addr}/v1/bot/files"))
+        .bearer_auth(&bot_tok)
+        .header("content-type", "multipart/form-data; boundary=oarbound")
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mp_resp.status(), 201);
+    let mp_json: serde_json::Value = mp_resp.json().await.unwrap();
+    let uploaded_fid = mp_json["message"]["body"]["attachments"][0]["file_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Reuse `attachment_file_ids` on `POST /v1/bot/messages` (P1 #5)
+    let att_msg = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "text": "Re-sharing artifact",
+            "attachment_file_ids": [uploaded_fid]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(att_msg.status(), 201);
+    let att_json: serde_json::Value = att_msg.json().await.unwrap();
+    assert_eq!(
+        att_json["message"]["body"]["attachments"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 2. Email-to-Channel + reply-by-email guest block (P0 #3)
+    let inbox: serde_json::Value = http
+        .put(format!(
+            "http://{addr}/v1/channels/{}/email-inbox",
+            fx.channel
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "enabled": true, "allow_outbound_reply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inbox_addr = inbox["address"].as_str().unwrap().to_string();
+    let inbound_resp = http
+        .post(format!("http://{addr}/v1/inbound/email/postmark"))
+        .json(&json!({
+            "From": "Buyer <buyer@acme.com>",
+            "OriginalRecipient": inbox_addr,
+            "Subject": "Quote Approval",
+            "TextBody": "Please confirm quote #404",
+            "MessageID": "<quote-404@acme.com>"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inbound_resp.status(), 200);
+    let email_msg_id = inbound_resp.json::<serde_json::Value>().await.unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Guest CANNOT send outbound channel email reply
+    let guest_reply = http
+        .post(format!(
+            "http://{addr}/v1/channels/{}/email-reply",
+            fx.channel
+        ))
+        .bearer_auth(&tok_guest)
+        .json(&json!({
+            "parent_message_id": email_msg_id,
+            "text": "Spoofed reply from guest"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_reply.status(), 403);
+    assert_eq!(
+        guest_reply.json::<serde_json::Value>().await.unwrap()["code"],
+        "guest_email_reply_forbidden"
+    );
+
+    // Internal member CAN send email reply and enqueues mail_outbox
+    let member_reply = http
+        .post(format!(
+            "http://{addr}/v1/channels/{}/email-reply",
+            fx.channel
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "parent_message_id": email_msg_id,
+            "text": "Confirmed, shipping tomorrow."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_reply.status(), 201);
+    let outbox_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mail_outbox WHERE kind = 'channel_email_reply' AND email = 'buyer@acme.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox_cnt, 1);
+
+    // 3. Offline personal `/remind` persists strictly for target user + inactive author cancels cleanly (P1 #8)
+    let remind_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO scheduled_messages
+         (id, workspace_id, channel_id, author_id, target_ephemeral_user_id, text, recurrence, timezone, next_run_at, status)
+         VALUES ($1, $2, $3, $4, $4, 'PRIVATE_OFFLINE_REMINDER', 'none', 'America/New_York', now() - interval '10 seconds', 'pending')",
+    )
+    .bind(remind_id)
+    .bind(fx.workspace)
+    .bind(fx.channel)
+    .bind(fx.user1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let processed = crate::schedules::process_due_scheduled_messages_batch(&state, 10)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+
+    let u1_msgs = crate::messages::list_messages(&pool, fx.channel, fx.user1, None, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        u1_msgs
+            .messages
+            .iter()
+            .any(|m| m.body["text"] == "PRIVATE_OFFLINE_REMINDER"),
+        "target user must see persisted offline reminder"
+    );
+    let u2_msgs = crate::messages::list_messages(&pool, fx.channel, fx.user2, None, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        !u2_msgs
+            .messages
+            .iter()
+            .any(|m| m.body["text"] == "PRIVATE_OFFLINE_REMINDER"),
+        "other members must NEVER see another user's personal reminder"
+    );
+
+    // 4. Bot MUST continue operating even if the admin who originally created it is later deactivated! (P1 #9)
+    // Ensure user2 is an active owner/admin so workspace still has an active uploader fallback.
+    sqlx::query("UPDATE memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2")
+        .bind(fx.workspace)
+        .bind(fx.user2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deactivated_at = now() WHERE id = $1")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after_deact = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({ "channel_id": fx.channel, "text": "Bot still alive after creator offboarded" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_deact.status(), 201);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn integrations_ocr_security_regressions_channel_metrics_ephemeral_bot_files_and_reply_inheritance()
+ {
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    // Add an external guest in fx.channel, plus a separate private channel (only user1)
+    let guest_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash, email_verified)
+         VALUES ($1, $2, 'Guest Metrics', 'hash', true)",
+    )
+    .bind(guest_id)
+    .bind(format!("guest-ocr-{guest_id}@ext.test"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'guest')")
+        .bind(fx.workspace)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
+        .bind(fx.channel)
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Create a private channel with ONLY user1 (user2 & guest are NOT members)
+    let priv_ch =
+        crate::db::create_channel(&pool, fx.workspace, fx.user1, "exec-private", "", "private")
+            .await
+            .unwrap();
+
+    // #4: Post a public msg, an internal_only `/note` (and pin it), and a personal `/remind` for user1
+    let (pub_msg, _) = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "PUBLIC_VISIBLE_MSG" }),
+        None,
+    )
+    .await
+    .unwrap();
+    let (note_msg, _) = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "SECRET_INTERNAL_NOTE_42", "internal_only": true }),
+        None,
+    )
+    .await
+    .unwrap();
+    crate::messages::pin_message(&pool, note_msg.id, fx.user1)
+        .await
+        .unwrap();
+    let remind_outcome = crate::messages::create_integration_message_detailed(
+        &pool,
+        fx.channel,
+        fx.user1,
+        None,
+        Uuid::new_v4(),
+        json!({
+            "text": "USER1_PRIVATE_REMINDER_99",
+            "sender_name": "Reminder",
+            "only_visible_to_user_id": fx.user1.to_string()
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Guest channel listing must NOT leak internal_only note OR user1's reminder in preview/unread/pinned
+    let guest_chs =
+        crate::db::channels_for_user_with_default(&pool, fx.workspace, guest_id, "general")
+            .await
+            .unwrap();
+    let gch = guest_chs.iter().find(|c| c.id == fx.channel).unwrap();
+    assert_eq!(
+        gch.pinned_count, 0,
+        "guest must not see pinned internal_only count"
+    );
+    assert_eq!(
+        gch.unread_count, 1,
+        "guest unread_count must count only public msg"
+    );
+    assert_eq!(
+        gch.last_message_preview.as_ref().map(|p| p.text.as_str()),
+        Some("PUBLIC_VISIBLE_MSG"),
+        "guest preview must not leak internal_only or personal reminder"
+    );
+
+    // user2 channel listing must see internal_only note, NOT user1's personal reminder
+    let u2_chs =
+        crate::db::channels_for_user_with_default(&pool, fx.workspace, fx.user2, "general")
+            .await
+            .unwrap();
+    let u2ch = u2_chs.iter().find(|c| c.id == fx.channel).unwrap();
+    assert_eq!(u2ch.pinned_count, 1);
+    assert_eq!(
+        u2ch.unread_count, 2,
+        "user2 must not count user1's personal reminder"
+    );
+    assert_eq!(
+        u2ch.last_message_preview.as_ref().map(|p| p.text.as_str()),
+        Some("SECRET_INTERNAL_NOTE_42"),
+        "user2 preview must not leak user1's personal reminder"
+    );
+
+    // #8: Quoting `internal_only` in a public message or by a guest is rejected;
+    // quoting another user's `only_visible_to_user_id` is rejected;
+    // replying under an `internal_only` root automatically inherits `internal_only: true`!
+    let pub_quote_err = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({ "text": "leaking quote", "reply_to_message_id": note_msg.id }),
+        None,
+    )
+    .await;
+    assert!(
+        pub_quote_err.is_err(),
+        "public message must not quote internal_only note"
+    );
+
+    let guest_quote_err = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        guest_id,
+        Uuid::new_v4(),
+        json!({ "text": "guest quote", "reply_to_message_id": note_msg.id }),
+        None,
+    )
+    .await;
+    assert!(
+        guest_quote_err.is_err(),
+        "guest must not quote internal_only note"
+    );
+
+    let rem_quote_err = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({ "text": "stealing reminder", "reply_to_message_id": remind_outcome.message.id }),
+        None,
+    )
+    .await;
+    assert!(
+        rem_quote_err.is_err(),
+        "non-owner must not quote personal reminder"
+    );
+
+    let (inherited_reply, _) = crate::messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({ "text": "reply under internal root" }),
+        Some(note_msg.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inherited_reply
+            .body
+            .get("internal_only")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "reply under internal_only root must automatically inherit internal_only: true"
+    );
+    assert!(
+        crate::messages::fetch_message(&pool, inherited_reply.id, guest_id)
+            .await
+            .is_err(),
+        "guest must not fetch reply under internal_only root"
+    );
+
+    // #5 & #6: Bot ephemeral target channel-membership check + Bot private-channel attachment block
+    let secret = "test-ocr-sec-secret-min-32-bytes-0001".to_string();
+    let (hub, _) = tokio::sync::broadcast::channel(64);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let temp = tempfile::tempdir().unwrap();
+    let storage: std::sync::Arc<dyn crate::storage::Storage> =
+        std::sync::Arc::new(crate::storage::LocalStorage::new(temp.path().to_path_buf()));
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret.clone(),
+        hub,
+        storage,
+        "http://127.0.0.1:8093".to_string(),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    let app = crate::api::router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let tok1 = crate::auth::issue_token(&secret, fx.user1, 0).unwrap();
+    let http = reqwest::Client::new();
+    let bot_created: serde_json::Value = http
+        .post(format!("http://{addr}/v1/workspaces/{}/bots", fx.workspace))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "name": "Scoped Bot",
+            "channel_ids": [fx.channel],
+            "scopes": ["messages:write", "ephemeral:write", "files:write"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_tok = bot_created["token"].as_str().unwrap().to_string();
+
+    // Non-member user (not in fx.channel) must be rejected for bot ephemeral message (#5)
+    let outsider_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash, email_verified)
+         VALUES ($1, $2, 'Outsider', 'hash', true)",
+    )
+    .bind(outsider_id)
+    .bind(format!("outsider-{outsider_id}@ext.test"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let eph_non_member = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "ephemeral_user_id": outsider_id,
+            "text": "Cross-tenant spoof"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eph_non_member.status(), 403);
+
+    // Private channel file NOT uploaded by the bot and NOT in bot.channel_ids must be rejected (#6)
+    let secret_file_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, uploaded_at, purpose)
+         VALUES ($1, $2, $3, $4, 'board-deck.pdf', 'application/pdf', 128, 'deadbeef', now(), 'attachment')",
+    )
+    .bind(secret_file_id)
+    .bind(fx.workspace)
+    .bind(fx.user1)
+    .bind(format!("obj/{secret_file_id}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _ = crate::messages::create_message(
+        &pool,
+        priv_ch.id,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({
+            "text": "Confidential board deck",
+            "attachments": [{ "file_id": secret_file_id, "name": "board-deck.pdf", "mime": "application/pdf", "size": 128 }]
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let hijack_resp = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "text": "Exfiltrate private file",
+            "attachment_file_ids": [secret_file_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hijack_resp.status(),
+        400,
+        "channel-scoped bot must NOT attach files from private channels outside its scope"
+    );
+
+    // Ensure valid public root message is still usable
+    let _ = pub_msg.id;
+    server.abort();
+}
