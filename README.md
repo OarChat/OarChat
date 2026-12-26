@@ -32,9 +32,9 @@
 <br />
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/desktop-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en/desktop-light.png" />
-  <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase — Open-Source Slack Alternative with Flat Pricing and Unlimited Seats (Adapts to Light & Dark Mode)" width="960" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/desktop-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en/desktop-light.webp" />
+  <img src="docs/screenshots/en/desktop-light.webp" alt="OarChat Desktop Showcase — Open-Source Slack Alternative with Flat Pricing and Unlimited Seats (Adapts to Light & Dark Mode)" width="960" />
 </picture>
 
 <p><sub><strong>OarChat Desktop (100% Pure Rust via <code>longbridge/nsh</code>)</strong> · Automatically adapts between Alabaster Light and Obsidian Dark.</sub></p>
@@ -42,22 +42,22 @@
 <table>
   <tr>
     <td align="center" width="25%">
-      <img src="docs/screenshots/en/mobile-01-hub-light.png" alt="OarChat Mobile — Open-Source Calm Team Chat (Alabaster Light)" width="220" />
+      <img src="docs/screenshots/en/mobile-01-hub-light.webp" alt="OarChat Mobile — Open-Source Calm Team Chat (Alabaster Light)" width="220" />
       <br />
       <sub><strong>Workspace Hub</strong><br />Alabaster Light</sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/screenshots/en/mobile-02-chat-dark.png" alt="OarChat Mobile — Crisp Channels Built for Code (Obsidian Dark)" width="220" />
+      <img src="docs/screenshots/en/mobile-02-chat-dark.webp" alt="OarChat Mobile — Crisp Channels Built for Code (Obsidian Dark)" width="220" />
       <br />
       <sub><strong>Channels &amp; Code</strong><br />Obsidian Dark</sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/screenshots/en/mobile-03-focus-light.png" alt="OarChat Mobile — Guard Focus and Own Your Data (Alabaster Light)" width="220" />
+      <img src="docs/screenshots/en/mobile-03-focus-light.webp" alt="OarChat Mobile — Guard Focus and Own Your Data (Alabaster Light)" width="220" />
       <br />
       <sub><strong>Focus &amp; Zero-Peek</strong><br />Cloud or Self-Host</sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/screenshots/en/mobile-04-search-dark.png" alt="OarChat Mobile — Instant Search That Works Offline (Obsidian Dark)" width="220" />
+      <img src="docs/screenshots/en/mobile-04-search-dark.webp" alt="OarChat Mobile — Instant Search That Works Offline (Obsidian Dark)" width="220" />
       <br />
       <sub><strong>0ms Offline Search</strong><br />Local SQLite FTS5</sub>
     </td>
@@ -75,11 +75,11 @@
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase in Alabaster Light" width="460" />
+        <img src="docs/screenshots/en/desktop-light.webp" alt="OarChat Desktop Showcase in Alabaster Light" width="460" />
         <br /><sub><strong>Alabaster Light</strong> · Warm ceramic canvas</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-dark.png" alt="OarChat Desktop Showcase in Obsidian Dark" width="460" />
+        <img src="docs/screenshots/en/desktop-dark.webp" alt="OarChat Desktop Showcase in Obsidian Dark" width="460" />
         <br /><sub><strong>Obsidian Dark</strong> · 14.1:1 AAA text contrast</sub>
       </td>
     </tr>
