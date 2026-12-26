@@ -109,7 +109,7 @@ pub fn router(state: AppState) -> Router {
         "/ops/v1/config/{domain}" => put(update_domain_config), "/ops/v1/config/{domain}/rollback" => post(rollback_domain_config),
         "/ops/v1/config/mail/test-send" => post(test_send_mail), "/ops/v1/config/auth/rotate-jwt" => post(rotate_jwt_key),
         "/ops/v1/config/auth/retire-prev-jwt" => post(retire_prev_jwt_key), "/ops/v1/config/storage/probe" => post(probe_storage),
-        "/ops/v1/config/billing/probe" => post(probe_billing), "/ops/v1/config/push/test" => post(test_push_apns),
+        "/ops/v1/config/billing/probe" => post(probe_billing), "/ops/v1/config/push/test" => post(test_push_apns), "/ops/v1/config/push/test-fcm" => post(test_push_fcm),
         "/ops/v1/mail-outbox" => get(list_mail_outbox), "/ops/v1/mail-outbox/retry-all" => post(retry_all_mail_outbox),
         "/ops/v1/mail-outbox/{id}/retry" => post(retry_mail_item), "/ops/v1/workspaces" => get(list_workspaces),
         "/ops/v1/workspaces/suspend-approvals" => get(list_suspend_approvals),
@@ -925,7 +925,7 @@ ops_ep! { ops_overview(st, _auth, GET, Some("overview_read")) -> Json<Value> {
     let ws_counts = sql_q!("SELECT count(*)::bigint AS total, count(*) FILTER (WHERE suspended_at IS NOT NULL)::bigint AS suspended, (SELECT count(*)::bigint FROM workspace_quotas WHERE plan_tier IN ('team', 'business', 'pro', 'enterprise', 'official')) AS paid FROM workspaces").fetch_one(&st.db).await?;
     let user_counts = sql_q!("SELECT count(*)::bigint AS total, count(*) FILTER (WHERE email_reset_blocked AND deactivated_at IS NULL)::bigint AS locked, count(*) FILTER (WHERE deactivated_at IS NOT NULL)::bigint AS deactivated FROM users").fetch_one(&st.db).await?;
     let mail_counts = sql_q!("SELECT count(*) FILTER (WHERE sent_at IS NULL AND abandoned_at IS NULL AND attempts = 0)::bigint AS pending, count(*) FILTER (WHERE sent_at IS NULL AND abandoned_at IS NULL AND attempts > 0)::bigint AS retrying, count(*) FILTER (WHERE abandoned_at IS NOT NULL)::bigint AS abandoned, count(*) FILTER (WHERE sent_at > now() - interval '24 hours')::bigint AS sent_24h FROM mail_outbox").fetch_one(&st.db).await?;
-    let storage_counts = sql_q!("SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes))::bigint AS bytes, ((SELECT count(*)::bigint FROM files WHERE uploaded_at IS NOT NULL) + (SELECT count(*)::bigint FROM notebook_blobs WHERE uploaded_at IS NOT NULL))::bigint AS committed, (SELECT count(*)::bigint FROM (SELECT id AS file_id FROM files WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) UNION SELECT id AS file_id FROM notebook_blobs WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) UNION SELECT file_id FROM storage_gc_job_items WHERE deleted_at IS NULL) gc_pending) AS stale_leases").fetch_one(&st.db).await?;
+    let storage_counts = sql_q!("SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes))::bigint AS bytes, ((SELECT count(*)::bigint FROM files WHERE uploaded_at IS NOT NULL) + (SELECT count(*)::bigint FROM notebook_blobs WHERE uploaded_at IS NOT NULL))::bigint AS committed, (SELECT count(*)::bigint FROM (SELECT id AS file_id FROM files WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) UNION SELECT id AS file_id FROM notebook_blobs WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) UNION SELECT file_id FROM storage_gc_job_items WHERE deleted_at IS NULL) gc_pending) AS stale_leases").fetch_one(&st.db).await?;
     let messages_24h: i64 = sql_s!("SELECT count(*)::bigint FROM messages WHERE created_at > now() - interval '24 hours'").fetch_one(&st.db).await?;
     let operators_active: i64 = sql_s!("SELECT count(*)::bigint FROM admin_operators WHERE deactivated_at IS NULL").fetch_one(&st.db).await?;
 
@@ -946,6 +946,7 @@ ops_ep! { ops_overview(st, _auth, GET, Some("overview_read")) -> Json<Value> {
         "slow_ack_threshold_ms": snap.ops_self.slow_ack_threshold_ms, "billing_enabled": snap.billing.enabled && snap.waffo_client.is_some(),
         "billing_provider": snap.billing.provider, "billing_environment": snap.billing.environment, "billing_store_id": snap.billing.store_id,
         "apns_ready": snap.push.apns_enabled && snap.apns_client.is_some(), "apns_env": snap.push.apns_env,
+        "fcm_ready": snap.push.fcm_enabled && snap.fcm_client.is_some(), "fcm_project_id": snap.push.fcm_project_id,
     };
     Ok(Json(jmap! {
         "ws_connections_active": st.metrics.active_ws_connections(), "messages_24h": messages_24h,
@@ -982,6 +983,7 @@ ops_ep! { get_all_configs(st, _auth, GET, Some("cfg_read")) -> Json<Value> {
     let active_storage = st.active_storage();
     let snap = st.runtime.load();
     let push_device_count: i64 = sql_s!("SELECT count(*)::bigint FROM push_devices WHERE provider = 'apns'").fetch_one(&st.db).await.unwrap_or(0);
+    let fcm_device_count: i64 = sql_s!("SELECT count(*)::bigint FROM push_devices WHERE provider = 'fcm'").fetch_one(&st.db).await.unwrap_or(0);
     let (push_pending, push_sent_24h, push_abandoned_24h) = sql_q!(
         "SELECT count(*) FILTER (WHERE sent_at IS NULL AND abandoned_at IS NULL)::bigint AS pending, count(*) FILTER (WHERE sent_at > now() - interval '24 hours')::bigint AS sent_24h, count(*) FILTER (WHERE abandoned_at > now() - interval '24 hours')::bigint AS abandoned_24h FROM push_outbox"
     ).fetch_optional(&st.db).await.ok().flatten().map(|r| (r.get::<i64, _>("pending"), r.get::<i64, _>("sent_24h"), r.get::<i64, _>("abandoned_24h"))).unwrap_or((0, 0, 0));
@@ -990,6 +992,8 @@ ops_ep! { get_all_configs(st, _auth, GET, Some("cfg_read")) -> Json<Value> {
     let push_status = jmap! {
         "apns_ready": snap.push.apns_enabled && snap.apns_client.is_some(), "apns_env": snap.push.apns_env,
         "apns_bundle_id": snap.push.apns_bundle_id, "ios_devices": push_device_count,
+        "fcm_ready": snap.push.fcm_enabled && snap.fcm_client.is_some(), "fcm_project_id": snap.push.fcm_project_id,
+        "android_fcm_devices": fcm_device_count,
         "pending": push_pending, "sent_24h": push_sent_24h, "abandoned_24h": push_abandoned_24h,
     };
     Ok(Json(jmap! { "domains": domains, "revisions": revisions, "active_storage": active_storage_json, "push_status": push_status }))
@@ -1710,6 +1714,139 @@ ops_ep! { test_push_apns(st, auth, POST, Some("cfg"); body: Option<Json<TestPush
     Ok(Json(jmap! { "ok": true, "mode": "credentials_only", "env_mode": env_mode.as_str(), "bundle_id": bundle_id, "elapsed_ms": started.elapsed().as_millis() as u64 }))
 } }
 
+fn resolve_fcm_probe_secrets(
+    active: &crate::dynamic_config::PushDomainConfig,
+    candidate: &crate::dynamic_config::PushDomainConfig,
+    persisted: &Map<String, Value>,
+    incoming: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let project_changed = !candidate.fcm_project_id.trim().is_empty()
+        && candidate.fcm_project_id.trim() != active.fcm_project_id.trim();
+    let mut out = Map::new();
+    if !project_changed && let Some(v) = persisted.get("fcm_service_account_json") {
+        out.insert("fcm_service_account_json".to_string(), v.clone());
+    }
+    if let Some(inc) = incoming {
+        merge_unmasked_secrets(&mut out, inc);
+    }
+    out
+}
+
+ops_ep! { test_push_fcm(st, auth, POST, Some("cfg"); body: Option<Json<TestPushApnsRequest>>) -> Json<Value> {
+    let snap = st.runtime.load();
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    check_apns_probe_trust_permission(&auth.operator.role, req.config_public.as_ref(), req.secrets.as_ref())?;
+    // Security: align with `test_push_apns` — gate raw `device_token` targeting behind
+    // `cfg_trust` and user `email` lookup/push behind `user_read` or `user` BEFORE any
+    // OAuth probe, DB lookup, or FCM send.
+    let perms = role_permissions(&auth.operator.role);
+    let raw_token = req.device_token.trim().to_string();
+    if !raw_token.is_empty() && !perms.contains(&"cfg_trust") {
+        return Err(ApiError::forbidden(
+            "cfg_trust_required",
+            "向指定设备 Token 发送 FCM 测试推送仅限 owner 超级管理员执行",
+        ));
+    }
+    let email_raw = req.email.trim();
+    if !email_raw.is_empty() && !perms.contains(&"user_read") && !perms.contains(&"user") {
+        return Err(ApiError::forbidden(
+            "user_permission_required",
+            "按用户邮箱查询设备并发送 FCM 测试推送需要用户管理权限（user_read / user）",
+        ));
+    }
+    let candidate_cfg = match req.config_public {
+        Some(pub_val) => serde_json::from_value::<crate::dynamic_config::PushDomainConfig>(pub_val).map_err(|e| bad_req("invalid_push_config", e.to_string()))?,
+        None => snap.push.clone(),
+    };
+    let persisted_secrets = load_merged_domain_secrets(&st, "push", None).await?;
+    let merged_secrets = resolve_fcm_probe_secrets(
+        &snap.push,
+        &candidate_cfg,
+        &persisted_secrets,
+        req.secrets.as_ref(),
+    );
+    let sa_json = merged_secrets
+        .get("fcm_service_account_json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if sa_json.is_empty() {
+        return Err(bad_req("fcm_config_incomplete", "测试 Google FCM 需要配置 Firebase Service Account JSON 私钥凭据"));
+    }
+    let project_override = (!candidate_cfg.fcm_project_id.trim().is_empty())
+        .then_some(candidate_cfg.fcm_project_id.trim());
+    let client = crate::push::FcmClient::from_service_account_json_for_env(
+        sa_json,
+        project_override,
+        &st.app_env,
+    )
+    .map_err(|m| bad_req("invalid_fcm_service_account", m))?;
+
+    let started = Instant::now();
+    client
+        .probe_oauth_token()
+        .await
+        .map_err(|m| bad_req("fcm_oauth_probe_failed", format!("FCM OAuth2 凭据校验失败：{m}")))?;
+
+    let fcm_test_payload = |en: bool| {
+        let (title, text) = if en {
+            ("OarChat Push Test", "Offline Google FCM push notifications are working on your Android device.")
+        } else {
+            ("OarChat FCM 测试通知", "恭喜！你的 Android 设备已成功连通 OarChat Google FCM 离线推送。")
+        };
+        json!({ "aps": { "alert": { "title": title, "body": text } } })
+    };
+
+    if !raw_token.is_empty() {
+        let probe_id = Uuid::new_v4();
+        let res = client.send_alert(&raw_token, &fcm_test_payload(false), probe_id, probe_id, probe_id).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        return match res {
+            crate::push::ApnsDeliveryResult::Delivered { apns_id } => {
+                op_audit!(&st.db, &auth, "OPS-FCM-TEST", "config.push.test_fcm", "fcm_probe", client.project_id(), "执行 Google FCM 指定设备 Token 测试推送成功", jmap! { "project_id": client.project_id(), "elapsed_ms": elapsed_ms });
+                Ok(Json(jmap! { "ok": true, "mode": "device_token", "sent": 1, "failed": 0, "message_name": apns_id, "project_id": client.project_id(), "elapsed_ms": elapsed_ms }))
+            }
+            other => Err(bad_req("fcm_probe_failed", format!("FCM 投递失败：{other:?}"))),
+        };
+    }
+
+    if !email_raw.is_empty() {
+        let target_email = normalize_email(email_raw).ok_or_else(|| bad_req("invalid_email", "请输入有效的用户邮箱"))?;
+        let user_id: Uuid = sql_s!("SELECT id FROM users WHERE lower(email) = $1", &target_email).fetch_optional(&st.db).await?
+            .ok_or_else(|| bad_req("user_not_found", format!("未找到邮箱为 {target_email} 的用户")))?;
+        let devices = crate::push::list_user_fcm_devices(&st.db, user_id, &crate::auth::valid_jwt_kids(&snap)).await?;
+        if devices.is_empty() {
+            return Err(bad_req("no_android_fcm_devices", format!("用户 {target_email} 尚未注册任何 Android FCM 设备，请先在 Android 客户端登录并允许通知权限")));
+        }
+        let (mut sent, mut failed, mut details) = (0usize, 0usize, Vec::new());
+        let probe_id = Uuid::new_v4();
+        for dev in devices {
+            let res = client.send_alert(&dev.token, &fcm_test_payload(dev.locale == "en"), probe_id, probe_id, probe_id).await;
+            match res {
+                crate::push::ApnsDeliveryResult::Delivered { apns_id } => {
+                    sent += 1;
+                    details.push(jmap! { "device_id": dev.id, "device_name": dev.device_name, "status": "delivered", "message_name": apns_id });
+                }
+                crate::push::ApnsDeliveryResult::InvalidToken { status, reason } => {
+                    failed += 1;
+                    details.push(jmap! { "device_id": dev.id, "device_name": dev.device_name, "status": "invalid_token", "error": format!("FCM {status}: {reason}") });
+                }
+                other => {
+                    failed += 1;
+                    details.push(jmap! { "device_id": dev.id, "device_name": dev.device_name, "status": "failed", "error": format!("{other:?}") });
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        op_audit!(&st.db, &auth, "OPS-FCM-TEST", "config.push.test_fcm", "fcm_probe", &target_email, "向指定用户已注册 Android 设备发送 Google FCM 测试推送", jmap! { "project_id": client.project_id(), "sent": sent, "failed": failed, "elapsed_ms": elapsed_ms });
+        return Ok(Json(jmap! { "ok": sent > 0 && failed == 0, "mode": "user_devices", "email": target_email, "project_id": client.project_id(), "sent": sent, "failed": failed, "results": details, "elapsed_ms": elapsed_ms }));
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    op_audit!(&st.db, &auth, "OPS-FCM-TEST", "config.push.test_fcm", "fcm_probe", client.project_id(), "校验 Google FCM OAuth2 服务账号凭据成功", jmap! { "project_id": client.project_id(), "client_email": client.client_email(), "elapsed_ms": elapsed_ms });
+    Ok(Json(jmap! { "ok": true, "mode": "credentials_only", "project_id": client.project_id(), "client_email": client.client_email(), "elapsed_ms": elapsed_ms }))
+} }
+
 async fn mutate_auth_jwt_keys<F>(state: &AppState, auth: &AuthenticatedOperator, mutate: F) -> ApiJson
 where
     F: FnOnce(&mut crate::dynamic_config::AuthDomainConfig, &mut Map<String, Value>, i64) -> (String, &'static str, &'static str, String, &'static str, Value, Value),
@@ -2052,7 +2189,7 @@ ops_ep! { list_workspaces(st, _auth, GET, Some("ws_read")) -> Json<Value> {
     let snap = st.runtime.load();
     let (plans, default_msg_per_min, pack_gb) = (snap.plans.clone(), snap.ratelimit.msg_per_user_min as i32, snap.billing.extra_storage_pack_gb.clamp(1, 10_000));
     let rows = sql_q!(
-        "SELECT w.id, w.name, w.slug, w.created_at, w.suspended_at, w.suspended_reason, (SELECT u.email FROM memberships m_o JOIN users u ON u.id = m_o.user_id WHERE m_o.workspace_id = w.id AND m_o.role = 'owner' ORDER BY m_o.joined_at ASC LIMIT 1) AS owner_email, (SELECT count(*)::bigint FROM memberships m_a WHERE m_a.workspace_id = w.id AND m_a.deactivated_at IS NULL) AS active_members, (SELECT count(*)::bigint FROM memberships m_d WHERE m_d.workspace_id = w.id AND m_d.deactivated_at IS NOT NULL) AS deactivated_members, (SELECT count(*)::bigint FROM channels c_pub WHERE c_pub.workspace_id = w.id AND c_pub.kind = 'public') AS pub_channels, (SELECT count(*)::bigint FROM channels c_priv WHERE c_priv.workspace_id = w.id AND c_priv.kind = 'private') AS priv_channels, (SELECT count(*)::bigint FROM channels c_dm WHERE c_dm.workspace_id = w.id AND c_dm.kind = 'direct') AS dm_channels, (SELECT count(*)::bigint FROM messages msg JOIN channels c_m ON c_m.id = msg.channel_id WHERE c_m.workspace_id = w.id AND msg.created_at > now() - interval '30 days') AS msg_30d, ((SELECT COALESCE(SUM(f.size), 0)::bigint FROM files f WHERE f.workspace_id = w.id AND f.uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(nb.size_bytes), 0)::bigint FROM notebook_blobs nb WHERE nb.workspace_id = w.id AND nb.uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(nn.content_size_bytes), 0)::bigint FROM notebook_notes nn WHERE nn.workspace_id = w.id))::bigint AS storage_bytes, (SELECT count(*)::bigint FROM incoming_webhooks wh WHERE wh.workspace_id = w.id AND wh.revoked_at IS NULL AND wh.quota_suspended_at IS NULL) AS active_webhooks, (SELECT count(*)::bigint FROM workspace_invites wi WHERE wi.workspace_id = w.id AND wi.revoked_at IS NULL AND wi.expires_at > now()) AS active_invites, wq.plan_tier, wq.seat_limit, wq.storage_quota_bytes, wq.max_upload_bytes, wq.webhook_limit, wq.msg_per_min_override, COALESCE(wq.extra_storage_packs, 0) AS extra_storage_packs, COALESCE(wq.founding_lock, false) AS founding_lock, COALESCE(wq.lifecycle_status, 'active') AS lifecycle_status, wq.trial_ends_at, wq.grace_ends_at, wq.frozen_at, wq.cleanup_warned_at, wq.storage_cleaned_at, wq.sponsored_reason, wq.sponsored_at FROM workspaces w LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id ORDER BY w.created_at DESC LIMIT 200"
+        "SELECT w.id, w.name, w.slug, w.created_at, w.suspended_at, w.suspended_reason, (SELECT u.email FROM memberships m_o JOIN users u ON u.id = m_o.user_id WHERE m_o.workspace_id = w.id AND m_o.role = 'owner' ORDER BY m_o.joined_at ASC LIMIT 1) AS owner_email, (SELECT count(*)::bigint FROM memberships m_a WHERE m_a.workspace_id = w.id AND m_a.deactivated_at IS NULL) AS active_members, (SELECT count(*)::bigint FROM memberships m_d WHERE m_d.workspace_id = w.id AND m_d.deactivated_at IS NOT NULL) AS deactivated_members, (SELECT count(*)::bigint FROM channels c_pub WHERE c_pub.workspace_id = w.id AND c_pub.kind = 'public') AS pub_channels, (SELECT count(*)::bigint FROM channels c_priv WHERE c_priv.workspace_id = w.id AND c_priv.kind = 'private') AS priv_channels, (SELECT count(*)::bigint FROM channels c_dm WHERE c_dm.workspace_id = w.id AND c_dm.kind = 'direct') AS dm_channels, (SELECT count(*)::bigint FROM messages msg JOIN channels c_m ON c_m.id = msg.channel_id WHERE c_m.workspace_id = w.id AND msg.created_at > now() - interval '30 days') AS msg_30d, ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(f.size) AS obj_size FROM files f WHERE f.workspace_id = w.id AND f.uploaded_at IS NOT NULL GROUP BY f.object_key, COALESCE(f.storage_backend, ''), COALESCE(f.storage_endpoint, ''), COALESCE(f.storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(nb.size_bytes), 0)::bigint FROM notebook_blobs nb WHERE nb.workspace_id = w.id AND nb.uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(nn.content_size_bytes), 0)::bigint FROM notebook_notes nn WHERE nn.workspace_id = w.id))::bigint AS storage_bytes, (SELECT count(*)::bigint FROM incoming_webhooks wh WHERE wh.workspace_id = w.id AND wh.revoked_at IS NULL AND wh.quota_suspended_at IS NULL) AS active_webhooks, (SELECT count(*)::bigint FROM workspace_invites wi WHERE wi.workspace_id = w.id AND wi.revoked_at IS NULL AND wi.expires_at > now()) AS active_invites, wq.plan_tier, wq.seat_limit, wq.storage_quota_bytes, wq.max_upload_bytes, wq.webhook_limit, wq.msg_per_min_override, COALESCE(wq.extra_storage_packs, 0) AS extra_storage_packs, COALESCE(wq.founding_lock, false) AS founding_lock, COALESCE(wq.lifecycle_status, 'active') AS lifecycle_status, wq.trial_ends_at, wq.grace_ends_at, wq.frozen_at, wq.cleanup_warned_at, wq.storage_cleaned_at, wq.sponsored_reason, wq.sponsored_at FROM workspaces w LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id ORDER BY w.created_at DESC LIMIT 200"
     ).fetch_all(&st.db).await?;
 
     let items: Vec<Value> = rows.into_iter().map(|r| {
@@ -3145,15 +3282,26 @@ ops_ep! { run_storage_gc(st, auth, POST, Some("security")) -> Json<Value> {
             }
         }));
 
-        let del_res = match st.resolve_storage_for_location(&item.location).await {
-            Ok(storage) => match storage.delete(&item.object_key).await {
-                Ok(()) => {
-                    let _ = storage.delete(&files::thumbnail_object_key(&item.object_key)).await;
-                    Ok(())
-                }
-                Err(err) => Err(err.to_string()),
+        let del_res = match files::is_object_key_referenced_excluding_reclaimed_file(
+            &st.db,
+            &item.object_key,
+            &item.location,
+            item.file_id,
+        )
+        .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => match st.resolve_storage_for_location(&item.location).await {
+                Ok(storage) => match storage.delete(&item.object_key).await {
+                    Ok(()) => {
+                        let _ = storage.delete(&files::thumbnail_object_key(&item.object_key)).await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.message()),
             },
-            Err(err) => Err(err.message()),
+            Err(err) => Err(err.to_string()),
         };
         drop(_claim_hb);
 
@@ -4059,6 +4207,49 @@ mod tests {
         assert_eq!(
             res_key_with_inc.get("apns_p8_key").and_then(Value::as_str),
             Some("CANDIDATE_P8")
+        );
+    }
+
+    #[test]
+    fn fcm_probe_secret_resolution_drops_persisted_secret_on_project_change() {
+        use super::resolve_fcm_probe_secrets;
+        use crate::dynamic_config::PushDomainConfig;
+        use serde_json::{Map, Value};
+
+        let active = PushDomainConfig {
+            fcm_project_id: "oarchat-prod".into(),
+            ..Default::default()
+        };
+        let mut persisted = Map::new();
+        persisted.insert(
+            "fcm_service_account_json".into(),
+            Value::String("{\"project_id\":\"oarchat-prod\"}".into()),
+        );
+
+        let same = resolve_fcm_probe_secrets(&active, &active, &persisted, None);
+        assert_eq!(
+            same.get("fcm_service_account_json").and_then(Value::as_str),
+            Some("{\"project_id\":\"oarchat-prod\"}")
+        );
+
+        let diff_proj = PushDomainConfig {
+            fcm_project_id: "attacker-proj".into(),
+            ..Default::default()
+        };
+        let dropped = resolve_fcm_probe_secrets(&active, &diff_proj, &persisted, None);
+        assert!(dropped.get("fcm_service_account_json").is_none());
+
+        let mut incoming = Map::new();
+        incoming.insert(
+            "fcm_service_account_json".into(),
+            Value::String("{\"project_id\":\"attacker-proj\"}".into()),
+        );
+        let with_inc = resolve_fcm_probe_secrets(&active, &diff_proj, &persisted, Some(&incoming));
+        assert_eq!(
+            with_inc
+                .get("fcm_service_account_json")
+                .and_then(Value::as_str),
+            Some("{\"project_id\":\"attacker-proj\"}")
         );
     }
 

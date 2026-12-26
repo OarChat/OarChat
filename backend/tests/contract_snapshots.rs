@@ -169,6 +169,11 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
             user_id: user1,
             last_read_seq: 7,
         },
+        WsServerEvent::ThreadRead {
+            root_message_id: msg_id,
+            user_id: user1,
+            last_read_seq: 9,
+        },
         WsServerEvent::ChannelRevoked {
             channel_id: channel,
             user_id: user1,
@@ -496,6 +501,11 @@ fn http_rest_dto_contracts_match_snapshot() {
         direct_upload_url: None,
         direct_upload_lease: None,
         direct_upload_headers: None,
+        instant_reused: false,
+        width: None,
+        height: None,
+        thumbhash: None,
+        has_thumbnail: false,
     };
     let direct_lease = Uuid::parse_str("77777777-7777-4777-8777-777777777777").unwrap();
     let presign_direct = PresignFileResponse {
@@ -513,6 +523,11 @@ fn http_rest_dto_contracts_match_snapshot() {
                 "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string(),
             ),
         ])),
+        instant_reused: false,
+        width: None,
+        height: None,
+        thumbhash: None,
+        has_thumbnail: false,
     };
     let complete_file_upload_request = CompleteFileUploadRequest {
         lease: direct_lease,

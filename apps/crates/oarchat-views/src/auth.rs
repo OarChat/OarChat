@@ -11,9 +11,10 @@ use nsh_core::prelude::*;
 use nsh_core::{AutoCapitalize, AutoFill, KeyboardType, PointerEvents};
 use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant, TideAdaptivePalette as P, TideIcon, ViewportProfile, google_brand_mark,
-    oarchat_brand_mark, oarchat_button, oarchat_input, oarchat_tooltip, tide_icon, ui_col,
-    ui_pressable, ui_row, ui_txt,
+    OarChatButtonVariant, OarChatDialogBannerTone, OarChatScrollExt, TideAdaptivePalette as P,
+    TideIcon, ViewportProfile, google_brand_mark, oarchat_brand_mark, oarchat_button,
+    oarchat_dialog_banner, oarchat_input, oarchat_tooltip, tide_icon, ui_col, ui_pressable, ui_row,
+    ui_txt,
 };
 
 #[derive(Clone, Copy)]
@@ -49,6 +50,24 @@ fn dot(sz: f32, bg: AdaptiveColor) -> View {
 }
 fn toast(st: ClientStore, key: &'static str, tone: OpsToastTone) {
     st.show_toast(st.t(key).to_string(), tone);
+}
+
+pub(crate) fn clear_auth_error_banner(st: ClientStore) {
+    if st.auth_status_banner_is_error.get_untracked() {
+        batch(|| {
+            st.auth_status_banner.set(None);
+            st.auth_status_banner_is_error.set(false);
+            st.auth_status_banner_go_signin.set(false);
+        });
+    }
+}
+
+pub(crate) fn set_auth_error_banner(st: ClientStore, msg: impl Into<String>, go_signin: bool) {
+    batch(|| {
+        st.auth_status_banner.set(Some(msg.into()));
+        st.auth_status_banner_is_error.set(true);
+        st.auth_status_banner_go_signin.set(go_signin);
+    });
 }
 
 /// 0 = Empty, 1 = Weak, 2 = Fair, 3 = Strong
@@ -94,6 +113,7 @@ pub(crate) fn email_otp_tiles(
     code_sig: Signal<String>,
     vp: ViewportProfile,
     disabled: impl IntoReactive<bool> + Copy + 'static,
+    on_edit: impl Fn() + 'static,
     on_submit: impl Fn() + 'static,
 ) -> View {
     let foc = signal(false);
@@ -145,6 +165,7 @@ pub(crate) fn email_otp_tiles(
     let i = i.on_change(move |s: &str| {
         let d: String = s.chars().filter(char::is_ascii_digit).take(6).collect();
         code_sig.set(d);
+        on_edit();
     });
     let i = i.on_submit(move |_: &str| on_submit());
     view().relative().w_full().h(px(th)).child(row).child(i)
@@ -179,7 +200,11 @@ fn raw_field_with_ime(
     } else {
         i.on_submit(move |_: &str| sub())
     };
-    let i = i.on_change(move |s: &str| val.set(s.to_string()));
+    let st = ctx.st;
+    let i = i.on_change(move |s: &str| {
+        val.set(s.to_string());
+        clear_auth_error_banner(st);
+    });
     let r = ui_row(8.0).w_full().h(px(ctx.fh)).px(px(13.0));
     let r = r.rounded(px(ctx.fr)).bg(P::surface()).border_1();
     let r = r.border_color(bc).transition();
@@ -223,17 +248,19 @@ fn email_field(ctx: AuthCtx, lbl_k: &'static str, sub: impl Fn() + 'static) -> V
         if st.sso_discover_result.with_untracked(Option::is_some) {
             st.sso_discover_result.set(None);
         }
-        if st.auth_status_banner_is_error.get_untracked() {
-            batch(|| {
-                st.auth_status_banner.set(None);
-                st.auth_status_banner_is_error.set(false);
-                st.auth_status_banner_go_signin.set(false);
-            });
-        }
+        clear_auth_error_banner(st);
     });
     let r = ui_row(8.0).w_full().h(px(ctx.fh)).px(px(13.0));
     let r = r.rounded(px(ctx.fr)).bg(P::surface()).border_1();
-    let r = r.border_color(P::line_strong()).transition();
+    let r = r
+        .border_color(move || {
+            if st.auth_status_banner_is_error.get() {
+                P::danger_border()
+            } else {
+                P::line_strong()
+            }
+        })
+        .transition();
     let r = r.hover(|s| s.border_color(P::ink4()));
     let f = r.focus_within(|s| s.border_color(P::accent())).child(i);
     field_group(ctx.st.t(lbl_k), None, f)
@@ -266,7 +293,14 @@ fn main_pwd_field(ctx: AuthCtx, is_new: bool, sub: impl Fn() + 'static) -> View 
         af: [AutoFill::Password, AutoFill::NewPassword][is_new as usize],
         cap: AutoCapitalize::None,
     };
-    raw_field(o, move || !vis.get(), P::line_strong(), Some(eye), ctx, sub)
+    let bc = move || {
+        if st.auth_status_banner_is_error.get() {
+            P::danger_border()
+        } else {
+            P::line_strong()
+        }
+    };
+    raw_field(o, move || !vis.get(), bc, Some(eye), ctx, sub)
 }
 
 fn field_group(lbl: &'static str, right: Option<View>, field: View) -> View {
@@ -349,12 +383,19 @@ fn status_banner(st: ClientStore, touch: bool) -> impl IntoElement {
         move || st.auth_status_banner.get().is_some(),
         move || {
             let is_err = move || st.auth_status_banner_is_error.get();
+            let ic = view().flex_shrink_0().pt(px(1.5)).child(dynamic(move || {
+                if is_err() {
+                    tide_icon(TideIcon::AlertCircle, 15.0, P::red_text())
+                } else {
+                    tide_icon(TideIcon::Info, 15.0, P::accent())
+                }
+            }));
             let t = text(move || st.auth_status_banner.get().unwrap_or_default());
             let t = t.text_size(px(T::CAPTION)).line_height(px(18.0));
             let t = t
                 .flex_1()
                 .min_w(px(0.0))
-                .text_color(move || if is_err() { P::red() } else { P::accent() });
+                .text_color(move || if is_err() { P::red_text() } else { P::accent() });
             let go_signin = when(
                 move || {
                     st.auth_status_banner_go_signin.get()
@@ -387,20 +428,28 @@ fn status_banner(st: ClientStore, touch: bool) -> impl IntoElement {
                     b.child(tsb(st.t("nshAuthGoSignInNow"), T::CAPTION, P::accent()))
                 },
             );
+            let lead = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(ic)
+                .child(t);
             let row = ui_row(8.0)
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(t)
+                .child(lead)
                 .child(go_signin);
             let b = view()
                 .test_id("auth-status-banner")
-                .mt(px(14.0))
+                .mb(px(10.0))
                 .w_full()
-                .px(px(12.0))
-                .py(px(9.0));
+                .px(px(11.0))
+                .py(px(8.0));
             let b = b
-                .rounded(px(R::MD))
+                .rounded(px(R::SM))
                 .bg(move || {
                     if is_err() {
                         P::red_soft()
@@ -506,21 +555,11 @@ fn render_magic_link_landing(
         }));
         ui_col(10.0)
             .w_full()
-            .child(
-                view()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(R::MD))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::red())
-                    .child(
-                        text(st.t("magicLinkExpiredBanner"))
-                            .text_size(px(13.0))
-                            .line_height(px(19.0))
-                            .text_color(P::red()),
-                    ),
-            )
+            .child(oarchat_dialog_banner(
+                "magic-link-expired-banner",
+                st.t("magicLinkExpiredBanner"),
+                OarChatDialogBannerTone::Error,
+            ))
             .child(resend_input)
             .child(resend_btn)
     } else {
@@ -780,23 +819,20 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
         let sb = view().w_full().mb(px(14.0)).items_center();
         v = v.child(sb.justify_center().child(step_bars(1)));
     }
-    let v = v
-        .child(hdr)
-        .child(status_banner(st, ctx.touch))
-        .child(sandbox_card)
-        .child(g)
-        .child(sso_btn);
+    let v = v.child(hdr).child(sandbox_card).child(g).child(sso_btn);
     let v = v.child(div).child(form);
     v.child(sw)
 }
 
 fn otp_tiles(ctx: AuthCtx, on_submit: impl Fn() + 'static) -> View {
+    let st = ctx.st;
     email_otp_tiles(
         "auth-otp-tile",
         "auth-register-code-input",
-        ctx.st.auth_register_code,
+        st.auth_register_code,
         ctx.vp,
-        move || ctx.st.auth_loading.get(),
+        move || st.auth_loading.get(),
+        move || clear_auth_error_banner(st),
         on_submit,
     )
 }
@@ -807,12 +843,12 @@ fn do_sign_in(st: ClientStore) {
     }
     let (em, pw) = (st.auth_email.get(), st.auth_password.get());
     if em.trim().is_empty() {
-        toast(st, "nshAuthNeedEmail", OpsToastTone::Warning);
+        set_auth_error_banner(st, st.tr("nshAuthNeedEmail"), false);
     } else if !live_api::is_valid_lookup_email(em.trim()) {
-        toast(st, "nshAuthNeedValidEmail", OpsToastTone::Warning);
+        set_auth_error_banner(st, st.tr("nshAuthNeedValidEmail"), false);
     } else if st.live_mode.get() {
         if pw.is_empty() {
-            toast(st, "nshAuthNeedPassword", OpsToastTone::Warning);
+            set_auth_error_banner(st, st.tr("nshAuthNeedPassword"), false);
         } else {
             live_api::submit_live_auth(st, false, em, pw, String::new(), None);
         }
@@ -821,6 +857,9 @@ fn do_sign_in(st: ClientStore) {
             st.auth_loading.set(false);
             st.auth_register_sending_code.set(false);
             st.magic_link_busy.set(false);
+            st.auth_status_banner.set(None);
+            st.auth_status_banner_is_error.set(false);
+            st.auth_status_banner_go_signin.set(false);
             st.auth_stage.set(AuthStage::Authenticated);
         });
         toast(st, "nshAuthWelcomeBack", OpsToastTone::Success);
@@ -849,7 +888,7 @@ fn do_reg_step2(st: ClientStore) {
         None
     };
     if let Some(k) = err {
-        toast(st, k, OpsToastTone::Warning);
+        set_auth_error_banner(st, st.tr(k), false);
     } else if st.live_mode.get() {
         live_api::submit_live_auth(st, true, em, pw, nm, Some(code));
     } else {
@@ -862,6 +901,9 @@ fn do_reg_step2(st: ClientStore) {
             st.auth_loading.set(false);
             st.auth_register_sending_code.set(false);
             st.magic_link_busy.set(false);
+            st.auth_status_banner.set(None);
+            st.auth_status_banner_is_error.set(false);
+            st.auth_status_banner_go_signin.set(false);
             st.auth_stage.set(AuthStage::Authenticated);
         });
         live_api::start_register_code_countdown(st, 0);
@@ -887,7 +929,15 @@ fn render_sign_in(ctx: AuthCtx) -> View {
     let pw_in = main_pwd_field(ctx, false, move || do_sign_in(st));
     let pw = field_group(st.t("nshAuthPasswordLabel"), Some(fg), pw_in);
     let cta = primary_cta(ctx, 0, move || do_sign_in(st));
-    let form = ui_col(14.0).w_full().child(em).child(pw).child(cta);
+    let action_block = ui_col(0.0)
+        .w_full()
+        .child(status_banner(st, ctx.touch))
+        .child(cta);
+    let form = ui_col(14.0)
+        .w_full()
+        .child(em)
+        .child(pw)
+        .child(action_block);
     oauth_auth_shell(ctx, false, form)
 }
 
@@ -895,10 +945,11 @@ fn render_reg_step1(ctx: AuthCtx) -> View {
     let st = ctx.st;
     let send = move || live_api::send_register_email_code(st, st.auth_email.get());
     let em = email_field(ctx, "nshAuthWorkEmail", send);
-    let form = ui_col(14.0)
+    let action_block = ui_col(0.0)
         .w_full()
-        .child(em)
+        .child(status_banner(st, ctx.touch))
         .child(primary_cta(ctx, 1, send));
+    let form = ui_col(14.0).w_full().child(em).child(action_block);
     oauth_auth_shell(ctx, true, form)
 }
 
@@ -1054,8 +1105,12 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     let cf = field_group(st.t("nshAuthConfirmPasswordLabel"), Some(cf_h), cf_in);
 
     let cta = primary_cta(ctx, 2, submit_step2);
+    let action_block = ui_col(0.0)
+        .w_full()
+        .child(status_banner(st, ctx.touch))
+        .child(cta);
     let form = ui_col(13.0).mt(px(14.0)).w_full().child(otp).child(nm);
-    let form = form.child(pw).child(cf).child(cta);
+    let form = form.child(pw).child(cf).child(action_block);
 
     let top = ui_row(0.0).w_full().mb(px(12.0)).justify_between();
     let top = top.child(back).child(step_bars(2));
@@ -1067,7 +1122,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
         .line_height(px(19.0))
         .text_color(P::ink3());
     let v = view().w_full().flex_col().child(top).child(t);
-    let v = v.child(s).child(pill).child(status_banner(st, ctx.touch));
+    let v = v.child(s).child(pill);
     v.child(form)
 }
 
@@ -1266,6 +1321,7 @@ pub fn auth_screen(store: ClientStore) -> View {
             .test_id("auth-scroll")
             .size_full()
             .bounces(false)
+            .oarchat_vertical_scroll(true)
             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(inn.justify_center().child(stg));
         root.child(mk_wash()).child(sc).child(drag)
@@ -1331,6 +1387,7 @@ pub fn auth_screen(store: ClientStore) -> View {
                     .min_h(px(0.0))
                     .w_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                     .child(inn.child(stg));
                 let page_wrap = view()

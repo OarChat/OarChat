@@ -43,6 +43,8 @@ dto! {
         drain_mode: bool, maintenance_banner: String, billing_enabled: bool,
         billing_environment: String, apns_ready: bool,
         apns_env: String,
+        fcm_ready: bool,
+        fcm_project_id: String,
         google_enabled: bool, apple_enabled: bool,
         slow_ack_threshold_ms: u64,
     }

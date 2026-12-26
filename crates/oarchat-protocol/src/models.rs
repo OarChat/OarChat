@@ -102,6 +102,9 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] uploader_avatar_file_id: Option<Uuid>, #[serde(skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")] channel_kind: Option<String>, channel_name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] message_id: Option<Uuid>, #[serde(skip_serializing_if = "Option::is_none")] parent_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] height: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] thumbhash: Option<String>,
     }
     struct ChannelCategoryDto { id: Uuid, name: String, kind: String, name_is_default: bool, sort_order: i32, channel_ids: Vec<Uuid> }
     struct RegisterPushDeviceRequest {
@@ -301,6 +304,7 @@ dto! {
     struct PresignFileRequest {
         name: String, mime: String, size: i64, #[serde(skip_serializing_if = "Option::is_none")] workspace_id: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")] checksum: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] purpose: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] allow_instant_reuse: bool,
     }
     struct ThreadReadCursorDto [PartialEq, Eq] { root_message_id: Uuid, last_read_seq: i64 }
     struct ThreadReadReceiptDto [PartialEq, Eq] { root_message_id: Uuid, user_id: Uuid, last_read_seq: i64 }
@@ -308,10 +312,19 @@ dto! {
     struct PresignFileResponse [PartialEq] {
         file_id: Uuid, upload_url: String, expires_at: DateTime<Utc>, #[serde(default, skip_serializing_if = "Option::is_none")] direct_upload_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] direct_upload_lease: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] direct_upload_headers: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] instant_reused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] height: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] thumbhash: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] has_thumbnail: bool,
     }
     struct CompleteFileUploadRequest [PartialEq] { lease: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<i32>, #[serde(default, skip_serializing_if = "Option::is_none")] height: Option<i32> }
     struct CompleteFileUploadResponse [PartialEq] {
         ok: bool, file_id: Uuid, size: i64, checksum: String, #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] height: Option<i32>, #[serde(default, skip_serializing_if = "Option::is_none")] thumbhash: Option<String>,
+    }
+    struct UploadFileThumbnailResponse [PartialEq] {
+        ok: bool, file_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")] height: Option<i32>, #[serde(default, skip_serializing_if = "Option::is_none")] thumbhash: Option<String>,
     }
     struct FileDownloadUrlResponse [PartialEq] {
@@ -419,6 +432,7 @@ ws_server_events! {
     "message.deleted" => MessageDeleted { channel_id: Uuid, message_id: Uuid, parent_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] parent_reply_count: Option<i64> },
     "reaction.updated" => ReactionUpdated { channel_id: Uuid, message_id: Uuid, reactions: Vec<ReactionDto>, user_id: Uuid, emoji: String, active: bool },
     "channel.read" => ChannelRead { channel_id: Uuid, user_id: Uuid, last_read_seq: i64 },
+    "thread.read" => ThreadRead { root_message_id: Uuid, user_id: Uuid, last_read_seq: i64 },
     "channel.revoked" => ChannelRevoked { channel_id: Uuid, user_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
     "channel.granted" => ChannelGranted { #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] workspace_id: Option<Uuid>, target_user_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_kind: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] notify_level: Option<String> },
     "workspace.revoked" => WorkspaceRevoked { workspace_id: Uuid, target_user_id: Uuid },

@@ -94,14 +94,14 @@ WizardKeepAspectRatio=yes
 WizardImageStretch=yes
 WizardResizable=no
 
-; Express flow: skip 1998 Start Menu folder & redundant Ready screens, auto-detect system language.
+; Express flow: skip 1998 Start Menu folder & redundant Ready screens, English-only UI.
 DisableWelcomePage=no
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
-ShowLanguageDialog=auto
+ShowLanguageDialog=no
 
 ; Graceful running-instance closure (Restart Manager).
 CloseApplications=yes
@@ -122,13 +122,10 @@ SignedUninstaller=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [Messages]
 english.WelcomeLabel1=Install OarChat {#AppVersion}
 english.WelcomeLabel2=Quiet, native team chat built in 100% Pure Rust (~55 MB RAM).%n%nInstalls for your account with zero administrator prompt, registers oarchat:// links, and enables automatic delta updates.
-chinesesimplified.WelcomeLabel1=安装 OarChat {#AppVersion}
-chinesesimplified.WelcomeLabel2=安静、极速的 100% 纯 Rust 原生团队协作客户端（约 55 MB 内存）。%n%n默认安装到当前用户目录，无需管理员弹窗，自动注册 oarchat:// 协议与增量静默更新。
 
 [CustomMessages]
 english.TaskDesktopIcon=Create a desktop shortcut
@@ -136,11 +133,6 @@ english.TaskAutoStart=Launch OarChat on Windows sign-in
 english.TaskGroupShortcuts=Shortcuts & startup
 english.LaunchAfterInstall=Launch OarChat now
 english.UninstallRemoveDataPrompt=Do you also want to remove your local OarChat cache and preferences (%LOCALAPPDATA%\OarChat)?%n%nYour cloud or self-hosted workspace messages will NOT be affected.
-chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
-chinesesimplified.TaskAutoStart=登录 Windows 时自动启动 OarChat
-chinesesimplified.TaskGroupShortcuts=快捷方式与启动项
-chinesesimplified.LaunchAfterInstall=完成后立即启动 OarChat
-chinesesimplified.UninstallRemoveDataPrompt=是否同时删除本地 OarChat 离线缓存与偏好设置（%LOCALAPPDATA%\OarChat）？%n%n云端及自托管服务器上的聊天记录不会受到任何影响。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:TaskGroupShortcuts}"

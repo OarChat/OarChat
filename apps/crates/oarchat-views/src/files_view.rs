@@ -23,11 +23,12 @@ use nsh_core::prelude::*;
 use oarchat_theme::{TideFontFamilies, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuHeader, ContextMenuRow, ContextMenuSpec,
-    K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as BVar, SheetHeader, SheetQuickTile, SheetRow,
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet, enter_popover,
-    fade_backdrop, oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_button,
-    oarchat_confirm_dialog, oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse, tide_icon,
-    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT, OarChatButtonVariant as BVar,
+    OarChatScrollExt, SheetHeader, SheetQuickTile, SheetRow, TideAdaptivePalette as P,
+    TideIcon as I, ViewportProfile, enter_modal_sheet, enter_popover, fade_backdrop,
+    oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
+    oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -193,6 +194,17 @@ pub(crate) struct FileChannelOption {
     pub id: Uuid,
     pub label: String,
     pub is_direct: bool,
+    pub is_private: bool,
+}
+
+fn file_channel_icon(is_direct: bool, is_private: bool) -> I {
+    if is_direct {
+        I::Chat
+    } else if is_private {
+        I::Lock
+    } else {
+        I::Hash
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -210,16 +222,18 @@ pub(crate) fn available_file_channels(
     items: &[WorkspaceFileItem],
     active_channel_filter: Option<Uuid>,
 ) -> Vec<FileChannelOption> {
-    let mut seen: HashMap<Uuid, (String, bool)> = HashMap::new();
+    let mut seen: HashMap<Uuid, (String, bool, bool)> = HashMap::new();
+    let ranks = store.channel_sort_ranks();
     store.channels.with(|chs| {
         for ch in chs {
-            let is_dm = ch.kind == "dm";
+            let is_dm = ch.is_direct();
+            let is_priv = ch.kind == "private";
             let label = if is_dm {
                 ch.name.clone()
             } else {
                 format!("#{}", ch.name)
             };
-            seen.insert(ch.id, (label, is_dm));
+            seen.insert(ch.id, (label, is_dm, is_priv));
         }
     });
     for f in items {
@@ -227,29 +241,52 @@ pub(crate) fn available_file_channels(
             continue;
         };
         let label = format_file_channel_label(store, f);
-        let is_dm = f.channel_kind.as_deref() == Some("dm")
-            || (!label.is_empty() && !label.starts_with('#'));
+        let prev = seen.get(&cid).map(|(_, d, p)| (*d, *p));
+        let is_dm = prev.map_or_else(
+            || {
+                matches!(f.channel_kind.as_deref(), Some("dm" | "direct"))
+                    || (!label.is_empty() && !label.starts_with('#'))
+            },
+            |(d, _)| d,
+        );
+        let is_priv = prev.map_or_else(|| f.channel_kind.as_deref() == Some("private"), |(_, p)| p);
         if !label.is_empty() {
-            seen.insert(cid, (label, is_dm));
+            seen.insert(cid, (label, is_dm, is_priv));
         } else {
-            seen.entry(cid).or_insert_with(|| (cid.to_string(), is_dm));
+            seen.entry(cid)
+                .or_insert_with(|| (cid.to_string(), is_dm, is_priv));
         }
     }
     if let Some(active_id) = active_channel_filter
         && !seen.contains_key(&active_id)
     {
         let fallback = store.tr("filesCurrentChannelFallback");
-        seen.insert(active_id, (fallback, false));
+        seen.insert(active_id, (fallback, false, false));
     }
     let mut out: Vec<FileChannelOption> = seen
         .into_iter()
-        .map(|(id, (label, is_direct))| FileChannelOption {
+        .map(|(id, (label, is_direct, is_private))| FileChannelOption {
             id,
             label,
             is_direct,
+            is_private,
         })
         .collect();
-    out.sort_by_key(|a| a.label.to_lowercase());
+    out.sort_by(|a, b| {
+        let ra = ranks
+            .get(&a.id)
+            .copied()
+            .unwrap_or((u8::from(a.is_direct), usize::MAX));
+        let rb = ranks
+            .get(&b.id)
+            .copied()
+            .unwrap_or((u8::from(b.is_direct), usize::MAX));
+        ra.cmp(&rb).then_with(|| {
+            strip_leading_hash(&a.label)
+                .to_lowercase()
+                .cmp(&strip_leading_hash(&b.label).to_lowercase())
+        })
+    });
     out
 }
 
@@ -692,12 +729,18 @@ fn desktop_channel_menu_overlay(
             ui_row(8.0)
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(tide_icon(
                     ic,
                     14.0,
                     if selected { P::accent() } else { P::ink3() },
                 ))
-                .child(tm(label, 13.0, if selected { P::accent() } else { P::ink() }).truncate()),
+                .child(
+                    tm(label, 13.0, if selected { P::accent() } else { P::ink() })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
         )
         .child(when(
             move || selected,
@@ -707,22 +750,62 @@ fn desktop_channel_menu_overlay(
 
     col = col.child(mk_row(
         "files-channel-opt-all",
-        I::Hash,
+        I::Sliders,
         store.tr("threadsAllChannels"),
         active_cid.is_none(),
         None,
     ));
-    for ch in channels {
-        let sel = active_cid == Some(ch.id);
-        let ic = if ch.is_direct { I::Threads } else { I::Hash };
-        let clean = strip_leading_hash(&ch.label).to_string();
-        col = col.child(mk_row(
-            &format!("files-channel-opt-{}", ch.id),
-            ic,
-            clean,
-            sel,
-            Some(ch.id),
+    let (reg_chs, dm_chs): (Vec<FileChannelOption>, Vec<FileChannelOption>) =
+        channels.into_iter().partition(|c| !c.is_direct);
+    let mk_sec_hdr = |id: &str, title: String| {
+        ui_col(0.0)
+            .w_full()
+            .child(view().w_full().px(px(6.0)).pt(px(3.0)).child(ui_divider()))
+            .child(
+                view()
+                    .test_id(id)
+                    .w_full()
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .child(tsb(title, 11.0, P::ink3()).line_height(px(15.0))),
+            )
+    };
+    if !reg_chs.is_empty() {
+        col = col.child(mk_sec_hdr(
+            "files-channel-sec-channels",
+            store.tr("sectionChannels"),
         ));
+        for ch in reg_chs {
+            let sel = active_cid == Some(ch.id);
+            let ic = file_channel_icon(false, ch.is_private);
+            let clean = strip_leading_hash(&ch.label).to_string();
+            col = col.child(mk_row(
+                &format!("files-channel-opt-{}", ch.id),
+                ic,
+                clean,
+                sel,
+                Some(ch.id),
+            ));
+        }
+    }
+    if !dm_chs.is_empty() {
+        col = col.child(mk_sec_hdr(
+            "files-channel-sec-dms",
+            store.tr("directMessages"),
+        ));
+        for ch in dm_chs {
+            let sel = active_cid == Some(ch.id);
+            let ic = file_channel_icon(true, false);
+            let clean = strip_leading_hash(&ch.label).to_string();
+            col = col.child(mk_row(
+                &format!("files-channel-opt-{}", ch.id),
+                ic,
+                clean,
+                sel,
+                Some(ch.id),
+            ));
+        }
     }
 
     let menu = enter_popover(
@@ -737,7 +820,14 @@ fn desktop_channel_menu_overlay(
             .border_color(P::menu_border())
             .shadow_lg()
             .on_press(|_: &()| {})
-            .child(scroll().w_full().max_h(px(290.0)).bounces(false).child(col)),
+            .child(
+                scroll()
+                    .w_full()
+                    .max_h(px(290.0))
+                    .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .child(col),
+            ),
         store.viewport.get_untracked().reduce_motion,
     );
 
@@ -795,12 +885,18 @@ fn desktop_sort_menu_overlay(
                 ui_row(8.0)
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .child(tide_icon(
                         I::ArrowUpDown,
                         13.5,
                         if sel { P::accent() } else { P::ink3() },
                     ))
-                    .child(tm(lbl, 13.0, if sel { P::accent() } else { P::ink() }).truncate()),
+                    .child(
+                        tm(lbl, 13.0, if sel { P::accent() } else { P::ink() })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate(),
+                    ),
             )
             .child(when(
                 move || sel,
@@ -940,21 +1036,22 @@ fn render_files_toolbar(
                 });
                 SharedString::from(found.unwrap_or_else(|| store.tr("filesCurrentChannelFallback")))
             };
-            let is_dm = move || {
-                let Some(cid) = store.files_channel_filter.get() else {
-                    return false;
-                };
+            let ch_kind = move || -> Option<(bool, bool)> {
+                let cid = store.files_channel_filter.get()?;
                 view_data.with(|d| {
                     d.channels
                         .iter()
                         .find(|c| c.id == cid)
-                        .is_some_and(|c| c.is_direct)
+                        .map(|c| (c.is_direct, c.is_private))
                 })
             };
             let ch_icon = dynamic(move || {
                 let act = store.files_channel_filter.get().is_some();
+                let ic = ch_kind().map_or(I::Hash, |(is_dm, is_priv)| {
+                    file_channel_icon(is_dm, is_priv)
+                });
                 tide_icon(
-                    if is_dm() { I::Threads } else { I::Hash },
+                    ic,
                     if touch { 14.0 } else { 13.0 },
                     if act { P::accent() } else { P::ink3() },
                 )
@@ -1137,7 +1234,14 @@ fn render_files_toolbar(
         view()
             .w_full()
             .pt(px(if compact { 6.0 } else { 8.0 }))
-            .child(scroll().horizontal().bounces(false).w_full().child(row))
+            .child(
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .w_full()
+                    .child(row),
+            )
     });
 
     let mut bar = ui_col(0.0)
@@ -1171,7 +1275,7 @@ fn render_files_toolbar(
     bar
 }
 
-fn render_file_thumbnail_square(
+pub(crate) fn render_file_thumbnail_square(
     store: ClientStore,
     file: &WorkspaceFileItem,
     badge: &FileBadgeStyle,
@@ -1179,33 +1283,58 @@ fn render_file_thumbnail_square(
 ) -> View {
     let fid = file.id;
     let is_raster = att::is_raster_image_attachment(&file.name, &file.mime);
-    if is_raster {
+    let is_video = !is_raster && att::is_video_attachment(&file.name, &file.mime);
+    if is_raster || is_video {
+        let req_mime = if is_video {
+            att::effective_video_mime(&file.name, &file.mime).to_string()
+        } else {
+            file.mime.clone()
+        };
         if store.is_live_connected_untracked() {
-            live_api::resolve_file_media_url(store, fid, "thumbnail", &file.mime);
+            live_api::resolve_file_media_url(store, fid, "thumbnail", &req_mime);
         }
         let m_src = computed(move || {
-            store
-                .resolved_file_urls
-                .watch((fid, MediaVariant::Original))
-                .or_else(|| {
-                    store
-                        .resolved_file_urls
-                        .watch((fid, MediaVariant::Thumbnail))
-                })
+            let resolved = if is_video {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Thumbnail))
+            } else {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Original))
+                    .or_else(|| {
+                        store
+                            .resolved_file_urls
+                            .watch((fid, MediaVariant::Thumbnail))
+                    })
+            };
+            resolved
                 .map(ImageSrc::from)
                 .or_else(|| store.thumbhash_srcs.watch(fid))
         });
         let has_src = computed(move || m_src.with(Option::is_some));
-        let bg = badge.bg;
-        let fg = badge.fg;
-        let ic = badge.icon;
-        let border = badge.border;
-        return view()
+        let bg = if is_video {
+            P::video_poster_bg()
+        } else {
+            badge.bg
+        };
+        let fg = if is_video {
+            P::lightbox_ink()
+        } else {
+            badge.fg
+        };
+        let ic = if is_video { I::Play } else { badge.icon };
+        let border = if is_video { P::line() } else { badge.border };
+        let play_circle_sz = (size * 0.5).clamp(16.0, 22.0);
+        let play_ic_sz = (play_circle_sz * 0.5).clamp(8.5, 11.0);
+        let mut tile = view()
+            .relative()
             .flex_shrink_0()
             .w(px(size))
             .h(px(size))
             .rounded(px(8.0))
             .overflow_hidden()
+            .bg(bg)
             .border_1()
             .border_color(border)
             .child(dynamic(move || {
@@ -1217,10 +1346,41 @@ fn render_file_thumbnail_square(
                         .into_element()
                 } else {
                     center_v(view().w(px(size)).h(px(size)).bg(bg))
-                        .child(tide_icon(ic, 17.0, fg))
+                        .child(tide_icon(ic, (size * 0.44).clamp(12.0, 17.0), fg))
                         .into_element()
                 }
             }));
+        if is_video {
+            tile = tile.child(when(
+                move || has_src.get(),
+                move || {
+                    center_v(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .pointer_events(PointerEvents::None),
+                    )
+                    .child(
+                        center_v(
+                            view()
+                                .w(px(play_circle_sz))
+                                .h(px(play_circle_sz))
+                                .rounded(px(R::FULL))
+                                .bg(P::media_play_circle_bg())
+                                .border_1()
+                                .border_color(P::media_play_circle_border())
+                                .pl(px(1.0)),
+                        )
+                        .child(tide_icon(
+                            I::Play,
+                            play_ic_sz,
+                            P::lightbox_ink(),
+                        )),
+                    )
+                },
+            ));
+        }
+        return tile;
     }
 
     let inner = if badge.is_code_glyph {
@@ -1250,19 +1410,32 @@ fn render_grid_banner(
 ) -> View {
     let fid = file.id;
     let is_raster = att::is_raster_image_attachment(&file.name, &file.mime);
-    if is_raster {
+    let is_video = !is_raster && att::is_video_attachment(&file.name, &file.mime);
+    if is_raster || is_video {
+        let req_mime = if is_video {
+            att::effective_video_mime(&file.name, &file.mime).to_string()
+        } else {
+            file.mime.clone()
+        };
         if store.is_live_connected_untracked() {
-            live_api::resolve_file_media_url(store, fid, "thumbnail", &file.mime);
+            live_api::resolve_file_media_url(store, fid, "thumbnail", &req_mime);
         }
         let m_src = computed(move || {
-            store
-                .resolved_file_urls
-                .watch((fid, MediaVariant::Original))
-                .or_else(|| {
-                    store
-                        .resolved_file_urls
-                        .watch((fid, MediaVariant::Thumbnail))
-                })
+            let resolved = if is_video {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Thumbnail))
+            } else {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Original))
+                    .or_else(|| {
+                        store
+                            .resolved_file_urls
+                            .watch((fid, MediaVariant::Thumbnail))
+                    })
+            };
+            resolved
                 .map(ImageSrc::from)
                 .or_else(|| store.thumbhash_srcs.watch(fid))
         });
@@ -1272,6 +1445,85 @@ fn render_grid_banner(
         let ic = badge.icon;
         let short_lbl = badge.short_label.clone();
         let border = badge.border;
+        if is_video {
+            let fmt_lbl = short_lbl.clone();
+            return view()
+                .relative()
+                .size_full()
+                .bg(P::video_poster_bg())
+                .child(dynamic(move || {
+                    if has_src.get() {
+                        image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                            .size_full()
+                            .object_fit(ResizeMode::Cover)
+                            .into_element()
+                    } else {
+                        view()
+                            .size_full()
+                            .bg(P::video_poster_bg())
+                            .child(
+                                view()
+                                    .size_full()
+                                    .bg_radial()
+                                    .gradient_from(P::video_poster_fallback_glow())
+                                    .gradient_to(P::transparent()),
+                            )
+                            .into_element()
+                    }
+                }))
+                .child(
+                    view()
+                        .pointer_events(PointerEvents::None)
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .h(px(34.0))
+                        .bg_linear_to_t()
+                        .gradient_from(P::media_scrim_bottom())
+                        .gradient_to(P::transparent()),
+                )
+                .child(
+                    center_v(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .pointer_events(PointerEvents::None),
+                    )
+                    .child(
+                        center_v(
+                            view()
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::media_play_circle_bg())
+                                .backdrop_blur(px(10.0))
+                                .border_1()
+                                .border_color(P::media_play_circle_border())
+                                .pl(px(2.0)),
+                        )
+                        .child(tide_icon(I::Play, 15.0, P::lightbox_ink())),
+                    ),
+                )
+                .child(
+                    view()
+                        .pointer_events(PointerEvents::None)
+                        .absolute()
+                        .left(px(7.0))
+                        .bottom(px(7.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(P::media_badge_bg())
+                        .backdrop_blur(px(8.0))
+                        .border_1()
+                        .border_color(P::lightbox_border())
+                        .child(
+                            tsb(fmt_lbl, 9.5, P::lightbox_ink_soft())
+                                .font_family(TideFontFamilies::MONO),
+                        ),
+                );
+        }
         return view().size_full().child(dynamic(move || {
             if has_src.get() {
                 image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
@@ -1362,8 +1614,6 @@ fn desktop_file_context_menu(
         ));
     }
 
-    let (fn_f, fm_f, fs_f) = (file.name.clone(), file.mime.clone(), file.size_bytes);
-    let (fn_s, fm_s) = (file.name.clone(), file.mime.clone());
     let (fn_o, fm_o) = (file.name.clone(), file.mime.clone());
     let (fn_d, fm_d) = (file.name.clone(), file.mime.clone());
     let name_cp = file.name.clone();
@@ -1372,34 +1622,7 @@ fn desktop_file_context_menu(
     } else {
         live_api_ext::is_safe_system_open_file(&file.name, &file.mime)
     };
-    let mut g2 = vec![
-        ContextMenuRow::action(
-            format!("files-ctx-forward-{fid}"),
-            I::ArrowUpRight,
-            store.tr("mediaForwardAction"),
-            move || {
-                close();
-                store.overlay.set(Some(Ov::ForwardAttachment {
-                    file_id: fid,
-                    name: fn_f.clone(),
-                    mime: fm_f.clone(),
-                    size_bytes: fs_f,
-                    width: None,
-                    height: None,
-                    thumbhash: None,
-                }));
-            },
-        ),
-        ContextMenuRow::action(
-            format!("files-ctx-share-{fid}"),
-            I::Share,
-            store.tr("mediaSystemShareAction"),
-            move || {
-                close();
-                live_api_ext::share_file_native(store, fid, Some(fn_s.clone()), Some(fm_s.clone()));
-            },
-        ),
-    ];
+    let mut g2 = Vec::with_capacity(3);
     if allow_open_ext {
         g2.push(ContextMenuRow::action(
             format!("files-ctx-open-ext-{fid}"),
@@ -2320,6 +2543,7 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(render_files_skeleton(
                         view_mode == FilesViewMode::Grid,
                         compact,
@@ -2392,12 +2616,14 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(err_box)
                     .into_element()
             } else if data.total_items == 0 && !filtered {
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(render_files_empty_state(
                         store,
                         "files-empty-all",
@@ -2412,6 +2638,7 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(
                         ui_col(0.0)
                             .w_full()
@@ -2508,7 +2735,9 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 })
                 .estimated_item_size(px(if compact { 64.0 } else { 60.0 }))
                 .bounces(false)
+                .oarchat_vertical_scroll(true)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                 .on_scroll(move |ev: &ScrollEvent| {
                     hover_gate.on_scroll_offset(ev.offset.y.0);
                 })
@@ -2547,9 +2776,12 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 }
                 grid_col = grid_col.child(render_load_more_footer(store, touch));
                 scroll()
+                    .key("files-grid-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                     .on_scroll(move |ev: &ScrollEvent| {
                         hover_gate.on_scroll_offset(ev.offset.y.0);
                     })
@@ -2753,14 +2985,20 @@ pub fn overlay_file_action_sheet(store: ClientStore, file_id: Uuid) -> View {
             store.tr("mediaForwardShortLabel"),
             false,
             move || {
+                let (_, _, _, rw, rh, rth) = store.resolve_known_file_meta(
+                    file_id,
+                    Some(f_name_f.as_str()),
+                    Some(f_mime_f.as_str()),
+                );
+                let dims = store.resolved_media_dimensions.get_untracked(&file_id);
                 store.overlay.set(Some(Ov::ForwardAttachment {
                     file_id,
                     name: f_name_f.clone(),
                     mime: f_mime_f.clone(),
                     size_bytes: f_sz_f,
-                    width: None,
-                    height: None,
-                    thumbhash: None,
+                    width: rw.or(dims.map(|(w, _)| w)),
+                    height: rh.or(dims.map(|(_, h)| h)),
+                    thumbhash: rth,
                 }));
             },
         ),
@@ -2931,7 +3169,7 @@ pub fn overlay_files_channel_picker_sheet(store: ClientStore) -> View {
 
     let mut list_col = ui_col(0.0).w_full().child(sheet_action_row(
         "files-channel-sheet-all",
-        I::Hash,
+        I::Sliders,
         store.tr("threadsAllChannels"),
         false,
         false,
@@ -2942,24 +3180,70 @@ pub fn overlay_files_channel_picker_sheet(store: ClientStore) -> View {
             apply_scope_filter(store, None, mine);
         },
     ));
-    for ch in channels {
-        let sel = active_cid == Some(ch.id);
-        let ic = if ch.is_direct { I::Threads } else { I::Hash };
-        let clean = strip_leading_hash(&ch.label).to_string();
-        let cid = ch.id;
-        list_col = list_col.child(sheet_action_row(
-            &format!("files-channel-sheet-{cid}"),
-            ic,
-            clean,
-            false,
-            false,
-            sel,
-            move || {
-                store.overlay.set(None);
-                let mine = store.files_only_mine.get_untracked();
-                apply_scope_filter(store, Some(cid), mine);
-            },
+    let (reg_chs, dm_chs): (Vec<FileChannelOption>, Vec<FileChannelOption>) =
+        channels.into_iter().partition(|c| !c.is_direct);
+    let mk_sheet_hdr = |id: &str, title: String| {
+        view()
+            .test_id(id)
+            .w_full()
+            .px(px(16.0))
+            .pt(px(10.0))
+            .pb(px(6.0))
+            .bg(P::sheet_bg())
+            .border_t_1()
+            .border_b_1()
+            .border_color(P::line())
+            .child(tsb(title, 12.0, P::ink3()).line_height(px(16.0)))
+    };
+    if !reg_chs.is_empty() {
+        list_col = list_col.child(mk_sheet_hdr(
+            "files-channel-sheet-sec-channels",
+            store.tr("sectionChannels"),
         ));
+        for ch in reg_chs {
+            let sel = active_cid == Some(ch.id);
+            let ic = file_channel_icon(false, ch.is_private);
+            let clean = strip_leading_hash(&ch.label).to_string();
+            let cid = ch.id;
+            list_col = list_col.child(sheet_action_row(
+                &format!("files-channel-sheet-{cid}"),
+                ic,
+                clean,
+                false,
+                false,
+                sel,
+                move || {
+                    store.overlay.set(None);
+                    let mine = store.files_only_mine.get_untracked();
+                    apply_scope_filter(store, Some(cid), mine);
+                },
+            ));
+        }
+    }
+    if !dm_chs.is_empty() {
+        list_col = list_col.child(mk_sheet_hdr(
+            "files-channel-sheet-sec-dms",
+            store.tr("directMessages"),
+        ));
+        for ch in dm_chs {
+            let sel = active_cid == Some(ch.id);
+            let ic = file_channel_icon(true, false);
+            let clean = strip_leading_hash(&ch.label).to_string();
+            let cid = ch.id;
+            list_col = list_col.child(sheet_action_row(
+                &format!("files-channel-sheet-{cid}"),
+                ic,
+                clean,
+                false,
+                false,
+                sel,
+                move || {
+                    store.overlay.set(None);
+                    let mine = store.files_only_mine.get_untracked();
+                    apply_scope_filter(store, Some(cid), mine);
+                },
+            ));
+        }
     }
 
     let content = ui_col(0.0).w_full().child(hdr).child(
@@ -2967,6 +3251,7 @@ pub fn overlay_files_channel_picker_sheet(store: ClientStore) -> View {
             .w_full()
             .max_h(px(360.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .child(list_col),
     );
     render_sheet_shell(store, "files-channel-picker-sheet", content)

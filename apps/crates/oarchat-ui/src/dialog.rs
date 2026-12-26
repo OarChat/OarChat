@@ -6,6 +6,7 @@ use crate::controls::{
 };
 use crate::icons::{TideIcon, oarchat_brand_mark, tide_icon};
 use crate::motion::{enter_dialog, fade_backdrop};
+use crate::scroll::OarChatScrollExt;
 use crate::sheet_menu::{BottomSheetSpec, SheetHeader, SheetRow, oarchat_bottom_sheet_panel};
 use crate::viewport_profile::{FoldGeometry, ViewportProfile};
 use nsh_core::geometry::relative;
@@ -16,6 +17,7 @@ use oarchat_theme::{TideRadius as R, TideTypography as T};
 pub enum OarChatDialogIconTone {
     Neutral,
     Accent,
+    Warning,
     Destructive,
     BrandMark,
 }
@@ -260,6 +262,9 @@ pub fn oarchat_rich_dialog_reactive(
                 OarChatDialogIconTone::Accent => {
                     (P::accent_soft(), P::accent_border(), P::accent())
                 }
+                OarChatDialogIconTone::Warning => {
+                    (P::amber_soft(), P::amber_border(), P::amber_text())
+                }
                 OarChatDialogIconTone::Destructive => {
                     (P::red_soft(), P::danger_border(), P::red_text())
                 }
@@ -381,6 +386,7 @@ pub fn oarchat_rich_dialog_reactive(
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                 .child(
                     view()
@@ -398,6 +404,7 @@ pub fn oarchat_rich_dialog_reactive(
             .flex_shrink(1.0)
             .min_h(px(0.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(body_inner);
         card.child(hdr).child(body_scroll).child(footer)
@@ -587,6 +594,7 @@ fn oarchat_dialog_inner(
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                 .child(
                     ui_col(16.0)
@@ -603,6 +611,7 @@ fn oarchat_dialog_inner(
             .flex_shrink(1.0)
             .min_h(px(0.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(view().w_full().child(body));
         c.gap(px(16.0))
@@ -774,6 +783,8 @@ pub fn oarchat_modal_sheet(
         let row = SheetRow {
             id: rid,
             icon: None,
+            icon_color: None,
+            indent_px: 0.0,
             badge_tone: None,
             label: a.label.clone(),
             subtitle: None,

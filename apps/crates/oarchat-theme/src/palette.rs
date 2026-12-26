@@ -64,7 +64,9 @@ def_colors!(
     LIGHTBOX_BORDER: 0x24FFFFFF, LIGHTBOX_BORDER_STRONG: 0x47FFFFFF, LIGHTBOX_INK: 0xFFF5F4F0,
     LIGHTBOX_INK_SOFT: 0xE6F5F4F0, LIGHTBOX_INK_MUTED: 0xB3F5F4F0, LIGHTBOX_INK_DISABLED: 0x52F5F4F0,
     VIDEO_STAGE_BG: 0xFF0B0D10, VIDEO_DECK_BG: 0xCC181B20, VIDEO_ERROR_CARD_BG: 0xFF16191E,
-    VIDEO_POSTER_BG: 0xFF181E27, MEDIA_BADGE_BG: 0xBF141413, MEDIA_PLAY_CIRCLE_BG: 0x94121418,
+    VIDEO_POSTER_BG: 0xFF181E27, VIDEO_POSTER_FALLBACK_GLOW: 0x2E3B6E9C,
+    MEDIA_BADGE_BG: 0xBF141413, MEDIA_SCRIM_TOP: 0x990B0D11, MEDIA_SCRIM_BOTTOM: 0x850B0D11,
+    MEDIA_PLAY_CIRCLE_BG: 0x9E121418, MEDIA_PLAY_CIRCLE_HOVER_BG: 0xCC121418,
     MEDIA_PLAY_CIRCLE_BORDER: 0x78FFFFFF, LIGHT_BRAND_SURFACE_DEEP: 0xFF214869,
     DARK_BRAND_SURFACE_DEEP: 0xFF2E5880, LIGHT_CODE_SURFACE: 0xFFFAF9F6, DARK_CODE_SURFACE: 0xFF12141A,
     LIGHT_DIFF_ADD_BG: 0xFFECFDF3, DARK_DIFF_ADD_BG: 0x2416A34A,
@@ -173,8 +175,14 @@ pal_methods!(
         lightbox_ink_soft(self) => TideColors::LIGHTBOX_INK_SOFT, lightbox_ink_muted(self) => TideColors::LIGHTBOX_INK_MUTED,
         lightbox_ink_disabled(self) => TideColors::LIGHTBOX_INK_DISABLED, video_stage_bg(self) => TideColors::VIDEO_STAGE_BG,
         video_deck_bg(self) => TideColors::VIDEO_DECK_BG, video_error_card_bg(self) => TideColors::VIDEO_ERROR_CARD_BG,
-        video_poster_bg(self) => TideColors::VIDEO_POSTER_BG, media_badge_bg(self) => TideColors::MEDIA_BADGE_BG,
-        media_play_circle_bg(self) => TideColors::MEDIA_PLAY_CIRCLE_BG, media_play_circle_border(self) => TideColors::MEDIA_PLAY_CIRCLE_BORDER,
+        video_poster_bg(self) => TideColors::VIDEO_POSTER_BG,
+        video_poster_fallback_glow(self) => TideColors::VIDEO_POSTER_FALLBACK_GLOW,
+        media_badge_bg(self) => TideColors::MEDIA_BADGE_BG,
+        media_scrim_top(self) => TideColors::MEDIA_SCRIM_TOP,
+        media_scrim_bottom(self) => TideColors::MEDIA_SCRIM_BOTTOM,
+        media_play_circle_bg(self) => TideColors::MEDIA_PLAY_CIRCLE_BG,
+        media_play_circle_hover_bg(self) => TideColors::MEDIA_PLAY_CIRCLE_HOVER_BG,
+        media_play_circle_border(self) => TideColors::MEDIA_PLAY_CIRCLE_BORDER,
         on_brand(self) => TideColors::WHITE, avatar_hover_scrim(self) => Rgba8::rgba(0, 0, 0, 122),
         focus_border(self) => self.accent, selection_border(self) => self.accent, unselected_card_bg(self) => self.sheet_bg,
         on_ink(self) => [TideColors::WHITE, TideColors::DARK_ON_INK][self.is_dark as usize],
@@ -329,6 +337,30 @@ mod tests {
             dark.diff_hunk_text()
                 .contrast_ratio(dark.diff_hunk_bg().over(dark.code_surface()))
                 >= 4.5
+        );
+
+        // Video cover overlay legibility over pure-white bright frames (WCAG AA+/AAA)
+        assert!(
+            light
+                .lightbox_ink()
+                .contrast_ratio(light.media_scrim_top().over(TideColors::WHITE))
+                >= 4.5,
+            "video cover top scrim must preserve >= 4.5:1 contrast over bright white frames"
+        );
+        assert!(
+            light
+                .lightbox_ink_soft()
+                .contrast_ratio(light.media_badge_bg().over(TideColors::WHITE))
+                >= 6.0,
+            "standalone media frosted badge must preserve >= 6.0:1 contrast over pure white"
+        );
+        assert!(
+            light.lightbox_ink_soft().contrast_ratio(
+                light
+                    .media_badge_bg()
+                    .over(light.media_scrim_bottom().over(TideColors::WHITE))
+            ) >= 10.0,
+            "video metadata frosted pill over bottom scrim must preserve >= 10.0:1 AAA contrast over pure white"
         );
     }
 }

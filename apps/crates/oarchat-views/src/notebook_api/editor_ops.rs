@@ -949,14 +949,45 @@ pub fn apply_live_markdown_transform(
 /// Opens the native file picker to import a local `.md` / `.markdown` / `.txt`
 /// file directly into a new End-to-End Encrypted Notebook note.
 pub fn pick_and_import_markdown_file(store: ClientStore) {
+    use crate::state::{
+        MAX_NOTEBOOK_MD_IMPORT_BYTES, RejectedUploadFile, UploadQuotaBlockReason as QReason,
+        UploadQuotaSource as QSource,
+    };
     let nb = store.notebook;
     if !nb.is_unlocked_untracked() {
         store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
         return;
     }
+    if store.live_mode.get_untracked()
+        && let Some(q) = store.workspace_storage_quota_snapshot_untracked()
+    {
+        if q.is_frozen {
+            store.present_upload_quota_blocked(
+                QSource::NotebookMarkdown,
+                QReason::WorkspaceFrozen,
+                Vec::new(),
+                0,
+                MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                None,
+            );
+            return;
+        }
+        if q.quota_bytes > 0 && q.remaining_bytes == 0 {
+            store.present_upload_quota_blocked(
+                QSource::NotebookMarkdown,
+                QReason::WorkspaceStorageExceeded,
+                Vec::new(),
+                0,
+                MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                None,
+            );
+            return;
+        }
+    }
     let sgen = store.session_generation.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
-    let req = nsh_core::picker::FilePickRequest::new(false, 1).max_size(4 * 1024 * 1024);
+    let req =
+        nsh_core::picker::FilePickRequest::new(false, 1).max_size(MAX_NOTEBOOK_MD_IMPORT_BYTES);
     let fut = nsh_core::prelude::pick_files(req);
     spawn_app(async move {
         let picked = fut.await;
@@ -967,12 +998,62 @@ pub fn pick_and_import_markdown_file(store: ClientStore) {
             return;
         }
         for f in picked {
+            if f.status == nsh_core::picker::PickedStatus::TooLarge {
+                store.present_upload_quota_blocked(
+                    QSource::NotebookMarkdown,
+                    QReason::SingleFileLimitExceeded,
+                    vec![RejectedUploadFile {
+                        name: f.name,
+                        size_bytes: (f.len > 0).then_some(f.len),
+                        reason: QReason::SingleFileLimitExceeded,
+                    }],
+                    0,
+                    MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                    (f.len > 0).then_some(f.len),
+                );
+                break;
+            }
             if f.status == nsh_core::picker::PickedStatus::Read
                 && !f.data.bytes().is_empty()
                 && is_markdown_import_file(&f.name, &f.mime)
                 && !f.data.bytes().contains(&0)
             {
                 let raw_bytes = f.data.bytes().to_vec();
+                let sz = raw_bytes.len() as u64;
+                if sz > MAX_NOTEBOOK_MD_IMPORT_BYTES {
+                    store.present_upload_quota_blocked(
+                        QSource::NotebookMarkdown,
+                        QReason::SingleFileLimitExceeded,
+                        vec![RejectedUploadFile {
+                            name: f.name,
+                            size_bytes: Some(sz),
+                            reason: QReason::SingleFileLimitExceeded,
+                        }],
+                        0,
+                        MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                        Some(sz),
+                    );
+                    break;
+                }
+                if store.live_mode.get_untracked()
+                    && let Some(q) = store.workspace_storage_quota_snapshot_untracked()
+                    && q.quota_bytes > 0
+                    && sz > q.remaining_bytes
+                {
+                    store.present_upload_quota_blocked(
+                        QSource::NotebookMarkdown,
+                        QReason::WorkspaceStorageExceeded,
+                        vec![RejectedUploadFile {
+                            name: f.name,
+                            size_bytes: Some(sz),
+                            reason: QReason::WorkspaceStorageExceeded,
+                        }],
+                        0,
+                        MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                        Some(sz),
+                    );
+                    break;
+                }
                 let name = f.name;
                 let text =
                     run_cpu_task(move || String::from_utf8_lossy(&raw_bytes).into_owned()).await;

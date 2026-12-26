@@ -218,6 +218,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                 if is_compact_panel { 16.0 } else { T::SUBHEAD },
                 P::ink(),
             )
+            .flex_1()
             .line_height(px(if is_compact_panel { 20.0 } else { 18.0 }))
             .min_w(px(0.0))
             .truncate(),
@@ -320,17 +321,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                         tc(store.t("notebookCardLockedSub"), T::CAPTION, P::ink3())
                             .line_height(px(19.0))
                             .text_center(),
-                    )
-                    .child(dynamic(move || {
-                        let Some(err) = nb.error_text.get() else {
-                            return view();
-                        };
-                        oarchat_dialog_banner(
-                            "nb-rnb-unlock-err",
-                            err,
-                            OarChatDialogBannerTone::Error,
-                        )
-                    }));
+                    );
                 if bio_available {
                     col = col.child(dynamic(move || {
                         let busy = nb.busy.get();
@@ -362,8 +353,19 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                 .justify_center()
                 .hover(|s| s.opacity(0.75))
                 .child(tm(store.t("notebookForgotBtn"), T::MICRO, P::accent()));
-                col = col
-                    .child(view().w_full().child(nb_password_field(
+                let err_banner = dynamic(move || {
+                    let Some(err) = nb.error_text.get() else {
+                        return view();
+                    };
+                    view().w_full().pt(px(8.0)).child(oarchat_dialog_banner(
+                        "nb-rnb-unlock-err",
+                        err,
+                        OarChatDialogBannerTone::Error,
+                    ))
+                });
+                let pw_group = ui_col(0.0)
+                    .w_full()
+                    .child(nb_password_field(
                         "nb-rnb-unlock-pw",
                         "nb-rnb-unlock-pw-eye",
                         store,
@@ -377,7 +379,10 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                                 notebook_api::submit_vault_unlock_password(store);
                             }
                         },
-                    )))
+                    ))
+                    .child(err_banner);
+                col = col
+                    .child(pw_group)
                     .child(view().w_full().child(dynamic(move || {
                         let busy = nb.busy.get();
                         oarchat_action_button(
@@ -406,7 +411,9 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     .min_h(px(0.0))
                     .w_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                    .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                     .child(
                         view()
                             .w_full()
@@ -600,6 +607,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                         .w_full()
                         .horizontal()
                         .bounces(false)
+                        .oarchat_horizontal_scroll()
                         .scrollbar(ScrollbarSetting::Hidden)
                         .child(strip),
                 )
@@ -906,9 +914,11 @@ pub(super) fn render_notebook_card_view(
             .child(tide_icon(I::ChevronRight, 12.0, P::ink3()))
     };
 
-    let mut content_col = ui_col(3.0).flex_1().min_w(px(0.0)).child(
+    let mut content_col = ui_col(3.0).flex_1().min_w(px(0.0)).overflow_hidden().child(
         ui_row(6.0)
             .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .items_center()
             .child(
                 tb(
@@ -916,6 +926,8 @@ pub(super) fn render_notebook_card_view(
                     if touch { 15.0 } else { T::SUBHEAD },
                     if disabled { P::ink3() } else { P::ink() },
                 )
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .line_height(px(if touch { 21.0 } else { 20.0 }))
                 .truncate(),
             )

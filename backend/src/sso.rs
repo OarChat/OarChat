@@ -3076,11 +3076,32 @@ fn der_read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
 
 /// Parses an X.509 PEM certificate (or raw SPKI PEM) and extracts the RSA or EC P-256 public key bytes.
 pub fn parse_x509_spki_from_pem(pem: &str) -> Result<X509PublicKey, &'static str> {
-    let body: String = pem
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+    // Strip standard PEM armor markers (`-----BEGIN ...-----` / `-----END ...-----`) even when
+    // pasted into single-line or whitespace-collapsed inputs, then discard all ASCII whitespace.
+    let mut stripped = String::with_capacity(pem.len());
+    let mut rest = pem;
+    while let Some(start) = rest.find("-----") {
+        stripped.push_str(&rest[..start]);
+        let after_start = &rest[start + 5..];
+        if let Some(end_rel) = after_start.find("-----") {
+            rest = &after_start[end_rel + 5..];
+        } else {
+            // Unterminated armor line: skip until newline if present, else stop.
+            if let Some(nl) = after_start.find('\n') {
+                rest = &after_start[nl + 1..];
+            } else {
+                rest = "";
+            }
+        }
+    }
+    stripped.push_str(rest);
+    let body: String = stripped
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
         .collect();
+    if body.is_empty() {
+        return Err("empty PEM certificate body");
+    }
     let der = B64_STD
         .decode(&body)
         .map_err(|_| "invalid base64 in PEM certificate")?;
@@ -5179,6 +5200,46 @@ mod tests {
             .unwrap_err()
             .code(),
             "saml_xml_invalid"
+        );
+    }
+
+    #[test]
+    fn parse_x509_spki_from_pem_accepts_multiline_single_line_and_space_collapsed_pem() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let multiline_pem = build_test_ec_p256_x509_pem(kp.public_key().as_ref());
+        let expected = parse_x509_spki_from_pem(&multiline_pem).expect("multiline PEM parses");
+
+        // Single-line PEM with newlines stripped (e.g., pasted from single-line input)
+        let single_line_pem: String = multiline_pem.lines().collect();
+        let parsed_single =
+            parse_x509_spki_from_pem(&single_line_pem).expect("single-line PEM parses");
+        assert!(matches!(
+            (&expected, &parsed_single),
+            (
+                X509PublicKey::EcP256Uncompressed(a),
+                X509PublicKey::EcP256Uncompressed(b)
+            ) if a == b
+        ));
+
+        // Space-collapsed PEM (newlines replaced with spaces)
+        let space_collapsed_pem = multiline_pem.lines().collect::<Vec<_>>().join(" ");
+        let parsed_spaces =
+            parse_x509_spki_from_pem(&space_collapsed_pem).expect("space-collapsed PEM parses");
+        assert!(matches!(
+            (&expected, &parsed_spaces),
+            (
+                X509PublicKey::EcP256Uncompressed(a),
+                X509PublicKey::EcP256Uncompressed(b)
+            ) if a == b
+        ));
+
+        // Empty / header-only PEM must fail cleanly
+        assert!(
+            parse_x509_spki_from_pem("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----")
+                .is_err()
         );
     }
 }

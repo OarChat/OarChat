@@ -19,9 +19,9 @@ use oarchat_i18n::formatters::{
 };
 use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R};
 use oarchat_ui::{
-    OarChatButtonVariant as BVar, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
-    enter_modal_sheet, enter_popover, fade_backdrop, oarchat_action_button, oarchat_tooltip,
-    skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    OarChatButtonVariant as BVar, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
+    ViewportProfile, enter_modal_sheet, enter_popover, fade_backdrop, oarchat_action_button,
+    oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -931,6 +931,7 @@ fn anchored_filter_menu(
                     .w_full()
                     .max_h(px(290.0))
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .child(body),
             ),
         reduce_motion,
@@ -1973,6 +1974,7 @@ pub(crate) fn overlay_audit_filter_sheet(store: ClientStore, vp: ViewportProfile
             .w_full()
             .max_h(px(220.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .rounded(px(R::MD))
             .bg(P::surface())
             .border_1()
@@ -2010,6 +2012,7 @@ pub(crate) fn overlay_audit_filter_sheet(store: ClientStore, vp: ViewportProfile
         .flex_shrink(1.0)
         .min_h(px(0.0))
         .bounces(false)
+        .oarchat_vertical_scroll(false)
         .child(
             ui_col(12.0)
                 .w_full()
@@ -2176,6 +2179,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                         scroll()
                             .horizontal()
                             .bounces(false)
+                            .oarchat_horizontal_scroll()
                             .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                             .child(row),
                     )
@@ -3163,6 +3167,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                         })
                         .estimated_item_size(px(58.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .w_full()
                         .h(px(540.0));
                         card = card.child(lst);

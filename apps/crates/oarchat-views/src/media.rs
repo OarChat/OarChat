@@ -1390,6 +1390,258 @@ mod web_avatar {
         (!out.is_empty()).then_some(out)
     }
 
+    async fn canvas_to_jpeg_bytes(
+        canvas: &web_sys::HtmlCanvasElement,
+        quality: f64,
+    ) -> Option<Vec<u8>> {
+        let blob_promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let resolve_fn = resolve;
+            let reject_fn = reject.clone();
+            let cb = Closure::once_into_js(move |blob_val: JsValue| {
+                if blob_val.is_null() || blob_val.is_undefined() {
+                    let _ =
+                        reject_fn.call1(&JsValue::NULL, &JsValue::from_str("toBlob returned null"));
+                } else {
+                    let _ = resolve_fn.call1(&JsValue::NULL, &blob_val);
+                }
+            });
+            if canvas
+                .to_blob_with_type_and_encoder_options(
+                    cb.unchecked_ref::<js_sys::Function>(),
+                    "image/jpeg",
+                    &JsValue::from_f64(quality),
+                )
+                .is_err()
+            {
+                let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("toBlob failed"));
+            }
+        });
+        let blob = await_js_promise(blob_promise)
+            .await
+            .ok()?
+            .dyn_into::<web_sys::Blob>()
+            .ok()?;
+        let ab = await_js_promise(blob.array_buffer()).await.ok()?;
+        let out = js_sys::Uint8Array::new(&ab).to_vec();
+        (!out.is_empty()).then_some(out)
+    }
+
+    async fn wait_video_event(
+        video: &web_sys::HtmlVideoElement,
+        ok_event: &str,
+        timeout_ms: i32,
+        trigger: impl FnOnce(),
+    ) -> bool {
+        let win = match web_sys::window() {
+            Some(w) => w,
+            None => return false,
+        };
+        let mut ok_cb_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut err_cb_slot: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut to_cb_slot: Option<Closure<dyn FnMut()>> = None;
+        let mut timer_id_slot: Option<i32> = None;
+
+        let promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let done = Rc::new(RefCell::new(false));
+            let res_ok = resolve;
+            let done_ok = Rc::clone(&done);
+            let on_ok = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                if !*done_ok.borrow() {
+                    *done_ok.borrow_mut() = true;
+                    let _ = res_ok.call0(&JsValue::NULL);
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+
+            let rej_err = reject.clone();
+            let done_err = Rc::clone(&done);
+            let on_err = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                if !*done_err.borrow() {
+                    *done_err.borrow_mut() = true;
+                    let _ = rej_err.call1(&JsValue::NULL, &JsValue::from_str("video_error"));
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+
+            let rej_to = reject;
+            let done_to = Rc::clone(&done);
+            let on_to = Closure::wrap(Box::new(move || {
+                if !*done_to.borrow() {
+                    *done_to.borrow_mut() = true;
+                    let _ = rej_to.call1(&JsValue::NULL, &JsValue::from_str("video_timeout"));
+                }
+            }) as Box<dyn FnMut()>);
+
+            let _ =
+                video.add_event_listener_with_callback(ok_event, on_ok.as_ref().unchecked_ref());
+            let _ =
+                video.add_event_listener_with_callback("error", on_err.as_ref().unchecked_ref());
+            timer_id_slot = win
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    on_to.as_ref().unchecked_ref(),
+                    timeout_ms,
+                )
+                .ok();
+            ok_cb_slot = Some(on_ok);
+            err_cb_slot = Some(on_err);
+            to_cb_slot = Some(on_to);
+        });
+
+        struct EventCleanupGuard {
+            win: web_sys::Window,
+            video: web_sys::HtmlVideoElement,
+            ok_event: String,
+            ok_cb: Option<Closure<dyn FnMut(web_sys::Event)>>,
+            err_cb: Option<Closure<dyn FnMut(web_sys::Event)>>,
+            _to_cb: Option<Closure<dyn FnMut()>>,
+            timer_id: Option<i32>,
+        }
+        impl Drop for EventCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(tid) = self.timer_id.take() {
+                    self.win.clear_timeout_with_handle(tid);
+                }
+                if let Some(cb) = self.ok_cb.take() {
+                    let _ = self.video.remove_event_listener_with_callback(
+                        &self.ok_event,
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+                if let Some(cb) = self.err_cb.take() {
+                    let _ = self
+                        .video
+                        .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+                }
+            }
+        }
+        let _cleanup = EventCleanupGuard {
+            win,
+            video: video.clone(),
+            ok_event: ok_event.to_string(),
+            ok_cb: ok_cb_slot,
+            err_cb: err_cb_slot,
+            _to_cb: to_cb_slot,
+            timer_id: timer_id_slot,
+        };
+        trigger();
+        await_js_promise(promise).await.is_ok()
+    }
+
+    pub(super) async fn extract_video_poster_from_url_web(
+        url: &str,
+        set_cors_anonymous: bool,
+        max_dim: u32,
+    ) -> Option<super::VideoPosterResult> {
+        let win = web_sys::window()?;
+        let doc = win.document()?;
+        let video = doc
+            .create_element("video")
+            .ok()?
+            .dyn_into::<web_sys::HtmlVideoElement>()
+            .ok()?;
+
+        struct VideoCleanupGuard(web_sys::HtmlVideoElement);
+        impl Drop for VideoCleanupGuard {
+            fn drop(&mut self) {
+                self.0.set_src("");
+                let _ = self.0.remove_attribute("src");
+                self.0.load();
+            }
+        }
+        let guard = VideoCleanupGuard(video);
+        let v = &guard.0;
+        v.set_muted(true);
+        let _ = v.set_attribute("playsinline", "");
+        let _ = v.set_attribute("webkit-playsinline", "");
+        let is_blob = url.starts_with("blob:");
+        v.set_preload(if is_blob { "auto" } else { "metadata" });
+        if set_cors_anonymous {
+            v.set_cross_origin(Some("anonymous"));
+        }
+
+        // Wait for `loadedmetadata` first (Safari/iOS WebKit & Firefox under `preload="metadata"`
+        // do not fire `loadeddata` until a seek or play request decodes a frame).
+        let meta_ok = wait_video_event(v, "loadedmetadata", 5000, || {
+            v.set_src(url);
+            v.load();
+        })
+        .await;
+        if !meta_ok {
+            return None;
+        }
+        let (vw, vh) = (v.video_width(), v.video_height());
+        if vw == 0 || vh == 0 {
+            return None;
+        }
+        let dur = v.duration();
+        let target_t = if dur.is_finite() && dur > 0.4 {
+            (dur * 0.12).clamp(0.25, 1.0).min((dur - 0.1).max(0.001))
+        } else {
+            0.001
+        };
+        // Register `seeked` listener BEFORE calling `set_current_time` so fast local/cached
+        // seeks never fire before the listener is attached.
+        if target_t > 0.0 || v.ready_state() < 2 {
+            let seek_ok = wait_video_event(v, "seeked", 3500, || {
+                v.set_current_time(target_t);
+            })
+            .await;
+            if !seek_ok && v.ready_state() < 2 {
+                let _ = wait_video_event(v, "loadeddata", 2500, || {}).await;
+            }
+        }
+        // Require `HAVE_CURRENT_DATA` (`readyState >= 2`) before painting to canvas so we
+        // never export an all-black un-decoded frame.
+        if v.ready_state() < 2 {
+            return None;
+        }
+
+        let (tw, th) = compute_retina_thumbnail_dims(vw, vh, max_dim.clamp(128, 1280));
+        let canvas = doc
+            .create_element("canvas")
+            .ok()?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .ok()?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx = canvas
+            .get_context("2d")
+            .ok()??
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .ok()?;
+        ctx.draw_image_with_html_video_element_and_dw_and_dh(
+            v,
+            0.0,
+            0.0,
+            f64::from(tw),
+            f64::from(th),
+        )
+        .ok()?;
+        let bytes = canvas_to_jpeg_bytes(&canvas, 0.82).await?;
+        Some(super::VideoPosterResult {
+            bytes,
+            mime: "image/jpeg",
+            width: tw,
+            height: th,
+        })
+    }
+
+    pub(super) async fn extract_video_poster_from_bytes_web(
+        bytes: &[u8],
+        mime: &str,
+        max_dim: u32,
+    ) -> Option<super::VideoPosterResult> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let eff_mime = if mime.trim().to_ascii_lowercase().starts_with("video/") {
+            mime
+        } else {
+            "video/mp4"
+        };
+        let blob = make_blob(bytes, eff_mime)?;
+        let url = ObjectUrlGuard(web_sys::Url::create_object_url_with_blob(&blob).ok()?);
+        extract_video_poster_from_url_web(&url.0, false, max_dim).await
+    }
+
     pub(super) async fn crop_avatar_to_png_web_canvas(
         bytes: &[u8],
         zoom: f32,
@@ -1838,6 +2090,136 @@ mod web_avatar {
             (orig_png.clone(), ow, oh)
         };
         Some((orig_png, ow, oh, thumb_png, actual_tw, actual_th))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoPosterResult {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finalize_native_video_poster(
+    raw: oarchat_nshm::ExtractedVideoPoster,
+    max_dim: u32,
+) -> Option<VideoPosterResult> {
+    match raw {
+        oarchat_nshm::ExtractedVideoPoster::Encoded {
+            bytes,
+            mime,
+            width,
+            height,
+        } => {
+            if bytes.is_empty() || width == 0 || height == 0 {
+                return None;
+            }
+            Some(VideoPosterResult {
+                bytes,
+                mime,
+                width,
+                height,
+            })
+        }
+        oarchat_nshm::ExtractedVideoPoster::Rgba {
+            rgba,
+            width,
+            height,
+        } => {
+            let (tw, th) = compute_retina_thumbnail_dims(width, height, max_dim.clamp(128, 1280));
+            let scaled = if tw < width || th < height {
+                downscale_rgba_area(&rgba, width, height, tw, th)
+            } else {
+                rgba
+            };
+            let png_bytes = encode_png(tw, th, &scaled, (tw as usize) * (th as usize) * 2)?;
+            Some(VideoPosterResult {
+                bytes: png_bytes,
+                mime: "image/png",
+                width: tw,
+                height: th,
+            })
+        }
+    }
+}
+
+/// Extracts an oriented, non-black cover frame from in-memory video bytes off the UI thread.
+pub async fn extract_video_poster_from_bytes_async(
+    bytes: std::sync::Arc<Vec<u8>>,
+    filename: String,
+    mime: String,
+    max_dim: u32,
+) -> Option<VideoPosterResult> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = mime;
+        nsh_core::prelude::blocking(move || {
+            let raw = oarchat_nshm::extract_video_poster_from_bytes(&bytes, &filename, max_dim)?;
+            finalize_native_video_poster(raw, max_dim)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = filename;
+        web_avatar::extract_video_poster_from_bytes_web(&bytes, &mime, max_dim).await
+    }
+}
+
+/// Extracts an oriented, non-black cover frame from a local video file on disk off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn extract_video_poster_from_path_async(
+    path: std::path::PathBuf,
+    max_dim: u32,
+) -> Option<VideoPosterResult> {
+    nsh_core::prelude::blocking(move || {
+        let raw = oarchat_nshm::extract_video_poster_from_path(&path, max_dim)?;
+        finalize_native_video_poster(raw, max_dim)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Extracts an oriented, non-black cover frame from a remote HTTP/HTTPS video URL via
+/// platform-native HTTP Range requests (never downloading the full video file).
+pub async fn extract_video_poster_from_url_async(
+    url: String,
+    bearer_token: Option<String>,
+    max_dim: u32,
+) -> Option<VideoPosterResult> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(move || {
+            let raw = oarchat_nshm::extract_video_poster_from_url(
+                &url,
+                bearer_token.as_deref(),
+                max_dim,
+            )?;
+            finalize_native_video_poster(raw, max_dim)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if bearer_token.is_some() {
+            // HTML `<video>` cannot attach custom `Authorization` headers; only presigned
+            // direct URLs can be probed directly in the browser.
+            return None;
+        }
+        web_avatar::extract_video_poster_from_url_web(&url, true, max_dim).await
     }
 }
 

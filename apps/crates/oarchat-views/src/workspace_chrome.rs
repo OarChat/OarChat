@@ -21,12 +21,13 @@ use nsh_core::prelude::*;
 use nsh_core::{AuxClickButton, CanDrop, DragEvent, DragValue, Haptic, PointerEvents};
 use oarchat_theme::{OpsToastTone, TideMotion as M, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    BottomSheetSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as BVar, SheetBadgeTone,
-    SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
-    WindowControlsSide, enter_modal_sheet, enter_popover, fade_backdrop, mobile_avatar_stack_views,
-    oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
-    oarchat_tooltip, tide_avatar, tide_avatar_status_recoverable, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    BottomSheetSpec, K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT,
+    OarChatButtonVariant as BVar, OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetRow,
+    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, WindowControlsSide,
+    bottom_scrollbar_inset, enter_modal_sheet, enter_popover, fade_backdrop,
+    mobile_avatar_stack_views, oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button,
+    oarchat_confirm_dialog, oarchat_tooltip, tide_avatar, tide_avatar_status_recoverable,
+    tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1404,6 +1405,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
             .w_full()
             .max_h(px(176.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .child(ws_col);
         view()
             .w_full()
@@ -1516,6 +1518,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
             px(avail.clamp(220.0, 560.0))
         })
         .bounces(false)
+        .oarchat_vertical_scroll(false)
         .child(
             view()
                 .w_full()
@@ -1599,24 +1602,29 @@ fn sidebar_row_shell(
     })
 }
 
-fn sidebar_emph_name(nm: String, emph: Memo<bool>) -> View {
-    flex_min0(view()).child(dynamic(move || {
-        let e = emph.get() as usize;
-        let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][e];
-        ui_txt(nm.clone(), 13.0, fw, [P::ink2(), P::ink()][e]).truncate()
-    }))
-}
-
 fn ch_sel_unread(store: ClientStore, cid: uuid::Uuid) -> (Memo<bool>, Memo<u32>, Memo<bool>) {
     let sel =
         computed(move || store.rail_view.get() == RV::Home && store.active_channel_id.get() == cid);
     let u_cnt = computed(move || {
-        if store.focus_mode.get().active || sel.get() {
+        if store.focus_mode.get().active {
             0u32
         } else {
-            store
+            let unread = store
                 .channel_unread_map_memo
-                .with(|m| m.get(&cid).map_or(0, |&(u, _)| u))
+                .with(|m| m.get(&cid).map_or(0, |&(u, m)| u.max(m)));
+            // Only hide unread indicators on the selected channel while the user is
+            // actively viewing the bottom of that conversation; if scrolled up,
+            // in Settings, or unfocused, keep the sidebar unread cue visible.
+            if sel.get()
+                && !store.settings_open.get()
+                && store.desktop_window_focused.get()
+                && !store.show_scroll_to_bottom.get()
+                && store.channel_has_newer_gap.get() != Some(cid)
+            {
+                0u32
+            } else {
+                unread
+            }
         }
     });
     (sel, u_cnt, computed(move || sel.get() || u_cnt.get() > 0))
@@ -1746,7 +1754,16 @@ fn render_sidebar_ch_row(
     row_h: f32,
 ) -> View {
     let cid = ch.id;
-    let (sel, u_cnt, emph) = ch_sel_unread(store, cid);
+    let (sel, u_cnt, _emph) = ch_sel_unread(store, cid);
+    let is_muted = computed(move || {
+        store.channels.with(|cs| {
+            cs.iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| matches!(c.notify_level.as_str(), "none" | "mute" | "muted"))
+        })
+    });
+    let show_unread_dot = computed(move || u_cnt.get() > 0 && !is_muted.get());
+    let emph_eff = computed(move || sel.get() || show_unread_dot.get());
     let ic = [I::Hash, I::Lock][(ch.kind == "private") as usize];
     let r = sidebar_row_shell(store, format!("sidebar-ch-{}", ch.name), sel, cid, row_h);
     let r = r.on_aux_click(move |ev: &AuxClickEvent| {
@@ -1756,11 +1773,24 @@ fn render_sidebar_ch_row(
     });
     let r = attach_channel_row_dnd(r, store, (cid, cat_id, ri), ic, ch.name.clone());
     let lead = shrink_el(tide_icon(ic, 15.0, move || {
-        [P::ink3(), P::ink()][emph.get() as usize]
+        if is_muted.get() && !sel.get() {
+            P::ink4()
+        } else {
+            [P::ink3(), P::ink()][emph_eff.get() as usize]
+        }
     }));
-    let left = flex_min0(ui_row(8.0))
-        .child(lead)
-        .child(sidebar_emph_name(ch.name.clone(), emph));
+    let ch_nm = ch.name.clone();
+    let nm_el = flex_min0(view()).child(dynamic(move || {
+        let e = emph_eff.get();
+        let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][e as usize];
+        let col = if is_muted.get() && !sel.get() {
+            P::ink4()
+        } else {
+            [P::ink2(), P::ink()][e as usize]
+        };
+        ui_txt(ch_nm.clone(), 13.0, fw, col).truncate()
+    }));
+    let left = flex_min0(ui_row(8.0)).child(lead).child(nm_el);
     let mk_dot = || {
         let d = view().flex_shrink_0().w(px(6.0)).h(px(6.0));
         d.rounded(px(R::FULL)).bg(P::brand_surface())
@@ -1769,7 +1799,11 @@ fn render_sidebar_ch_row(
         .flex_shrink_0()
         .items_center()
         .child(render_channel_attachment_badge(store, cid, true))
-        .child(when(move || u_cnt.get() > 0, mk_dot));
+        .child(when(
+            move || is_muted.get(),
+            move || shrink_el(tide_icon(I::BellOff, 12.0, P::ink4())),
+        ))
+        .child(when(move || show_unread_dot.get(), mk_dot));
     r.child(left).child(trailing)
 }
 
@@ -1813,7 +1847,7 @@ fn render_sidebar_dm_row(
             let Some(c) = chs.iter().find(|c| c.id == cid) else {
                 return (false, SidebarPeerLookup::NoParticipantMetadata);
             };
-            let muted = c.notify_level == "none" || c.notify_level == "muted";
+            let muted = matches!(c.notify_level.as_str(), "none" | "mute" | "muted");
             let res = match classify_dm_peer(c, me_id, &me_name) {
                 DmPeerLookup::GroupDm => SidebarPeerLookup::GroupDm,
                 DmPeerLookup::Resolved(p) => SidebarPeerLookup::Resolved(
@@ -1900,8 +1934,8 @@ fn render_sidebar_dm_row(
         reactive_avatar(store, &nm_av, raw.as_deref(), av_sz, true, uid)
     }));
     let nm_el = flex_min0(view()).child(dynamic(move || {
-        let e = emph.get();
         let muted = peer_memo.with(|(_, _, _, m)| *m);
+        let e = sel.get() || (!muted && emph.get());
         let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][e as usize];
         let col = if muted && !sel.get() {
             P::ink4()
@@ -2375,8 +2409,13 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
     let body = view().w_full().pl(px(lpad)).pr(px(rpad)).pt(px(2.0));
     let body = body.pb(px(12.0)).flex_col();
     let body = body.child(channel_list);
-    let sc = scroll().flex_1().bounces(false);
-    let sc = sc.fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)));
+    let sc = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .bounces(false)
+        .oarchat_vertical_scroll(false)
+        .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT));
 
     let root = match mode {
         SidebarMode::Drawer => view()
@@ -3333,6 +3372,38 @@ fn mobile_floating_dock_clearance(store: ClientStore) -> f32 {
     }
 }
 
+/// Bottom scrollbar inset for mobile root tab views so the native vertical scroll
+/// indicator terminates cleanly above the floating Liquid Glass 4-Tab Capsule Dock.
+pub(crate) fn mobile_floating_dock_scrollbar_inset(store: ClientStore) -> f32 {
+    if keyboard_height().0 > 0.5
+        || store.viewport_flags_memo.get().duo_vertical_bar != oarchat_ui::VerticalBarSide::None
+    {
+        0.0
+    } else {
+        56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 8.0
+    }
+}
+
+/// Wires active-tab re-tap smooth scroll-to-top for a mobile root tab scroll view.
+pub(crate) fn bind_mobile_tab_scroll_top(store: ClientStore, tab_idx: u8, scroll_ref: ElementRef) {
+    let last_seq: Stored<u64> = stored(store.mobile_tab_scroll_top_req.get_untracked().1);
+    effect(move || {
+        let (target_tab, seq) = store.mobile_tab_scroll_top_req.get();
+        let changed = last_seq.with(|prev| {
+            if *prev == seq {
+                false
+            } else {
+                *prev = seq;
+                true
+            }
+        });
+        if changed && seq > 0 && target_tab == tab_idx {
+            let anim = !store.viewport.get_untracked().reduce_motion;
+            scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), anim);
+        }
+    });
+}
+
 pub fn mobile_home_hub_view(store: ClientStore) -> View {
     let quick_card = |id: &str, ic: I, lk: &'static str, dst: RV| {
         let b = ui_pressable(id, move || {
@@ -3520,8 +3591,19 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         .pb(move || px(mobile_floating_dock_clearance(store)))
         .child(quick)
         .child(channel_cards);
-    let sc = scroll().flex_1().min_h(px(0.0)).w_full().bounces(false);
-    let sc = sc.fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)));
+    let home_scroll_ref = element_ref();
+    bind_mobile_tab_scroll_top(store, 0, home_scroll_ref);
+    let sc = scroll()
+        .element_ref(&home_scroll_ref)
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .bounces(false)
+        .oarchat_vertical_scroll(true)
+        .scrollbar_inset(move || {
+            bottom_scrollbar_inset(mobile_floating_dock_scrollbar_inset(store))
+        })
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT));
     view()
         .size_full()
         .bg(P::canvas())
@@ -3838,6 +3920,7 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
         .w_full()
         .max_h(px(460.0))
         .bounces(false)
+        .oarchat_vertical_scroll(false)
         .child(sc_body);
     let body = view().flex_col().w_full().child(header).child(sc);
     let tids = ("mobile-ws-switcher-sheet", "mobile-ws-sheet-backdrop");
@@ -4441,8 +4524,9 @@ fn render_mobile_dm_row(
     let dm_name = dm.name.clone();
     let muted = row_data.muted;
     let focus_active = store.focus_mode.get().active;
-    let show_u = !focus_active && !muted && dm.unread_count > 0;
-    let show_muted_dot = !focus_active && muted && dm.unread_count > 0;
+    let dm_unread = dm.unread_count.max(dm.mention_count);
+    let show_u = !focus_active && !muted && dm_unread > 0;
+    let show_muted_dot = !focus_active && muted && dm_unread > 0;
     let me_id = store.current_user_id.get_untracked();
     let me_name = store.current_user_name.get_untracked();
     let peer_lookup = classify_dm_peer(&dm, me_id, &me_name);
@@ -4630,7 +4714,7 @@ fn render_mobile_dm_row(
     };
 
     let trailing_badge = if show_u {
-        Some(shrink_el(oarchat_badge(dm.unread_count.to_string(), false)))
+        Some(shrink_el(oarchat_badge(dm_unread.to_string(), false)))
     } else if show_muted_dot {
         Some(
             view()
@@ -4854,6 +4938,7 @@ fn render_mobile_dms_quick_people(
                     .w_full()
                     .horizontal()
                     .bounces(false)
+                    .oarchat_horizontal_scroll()
                     .scrollbar(ScrollbarSetting::Hidden)
                     .child(strip),
             ),
@@ -4995,8 +5080,9 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                let muted = ch.notify_level == "none" || ch.notify_level == "muted";
-                let has_unread = !focus_active && !muted && ch.unread_count > 0;
+                let muted = matches!(ch.notify_level.as_str(), "none" | "mute" | "muted");
+                let has_unread =
+                    !focus_active && !muted && ch.unread_count.max(ch.mention_count) > 0;
                 (
                     orig_idx,
                     MobileDmRowData {
@@ -5014,6 +5100,9 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
         let rows: Vec<MobileDmRowData> = projected.into_iter().map(|(_, d)| d).collect();
         Arc::new(rows)
     });
+
+    let dms_scroll_ref = element_ref();
+    bind_mobile_tab_scroll_top(store, 1, dms_scroll_ref);
 
     let body = dynamic(move || {
         if store.mobile_messages_segment.get() == MMSeg::Mentions {
@@ -5151,9 +5240,14 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
                 .child(quick);
             scroll()
                 .key("mobile-dms-list")
+                .element_ref(&dms_scroll_ref)
                 .size_full()
                 .bounces(false)
-                .scrollbar(ScrollbarSetting::Hidden)
+                .oarchat_vertical_scroll(true)
+                .scrollbar_inset(move || {
+                    bottom_scrollbar_inset(mobile_floating_dock_scrollbar_inset(store))
+                })
+                .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                 .child(stack)
                 .into_element()
         };
@@ -5347,7 +5441,34 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
     // broken avatar URL does not reset `prof_av_retried` and trigger an infinite refetch loop.
     let focus_active = computed(move || store.focus_mode.get().active);
     let prof_av_retried = stored(None::<(uuid::Uuid, u64)>);
-    let body = dynamic(move || {
+    let profile_scroll_ref = element_ref();
+    bind_mobile_tab_scroll_top(store, 3, profile_scroll_ref);
+    let header_row = ui_row(8.0)
+        .w_full()
+        .min_h(move || {
+            px(if store.viewport_chrome_memo.get().safe_top > 0.0 {
+                K_MOBILE_TOP_BAR_HEIGHT
+            } else {
+                34.0
+            })
+        })
+        .child(tb(move || store.tr("mobileProfileTitle"), T::DISPLAY, P::ink()).truncate());
+    let header = view()
+        .test_id("mobile-profile-header")
+        .flex_shrink_0()
+        .w_full()
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
+        .pt(move || {
+            let t = store.viewport_chrome_memo.get().safe_top;
+            px(if t > 0.0 { t + 6.0 } else { 12.0 })
+        })
+        .pb(px(6.0))
+        .child(header_row);
+    // Keep the outer `scroll()` container mounted OUTSIDE `dynamic(...)` so
+    // reactive status, focus-mode, avatar, or connectivity updates never tear
+    // down the scroll view and snap the user back to offset 0.
+    let list_body = dynamic(move || {
         let _loc = store.locale.get();
         let nm = store.current_user_name.get();
         let email = store.current_user_email.get();
@@ -5379,28 +5500,6 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
         } else {
             store.tr("mobileProfileNotifyMentionsDms")
         };
-
-        let header_row = ui_row(8.0)
-            .w_full()
-            .min_h(move || {
-                px(if store.viewport_chrome_memo.get().safe_top > 0.0 {
-                    K_MOBILE_TOP_BAR_HEIGHT
-                } else {
-                    34.0
-                })
-            })
-            .child(tb(store.tr("mobileProfileTitle"), T::DISPLAY, P::ink()).truncate());
-        let header = view()
-            .test_id("mobile-profile-header")
-            .w_full()
-            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
-            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
-            .pt(move || {
-                let t = store.viewport_chrome_memo.get().safe_top;
-                px(if t > 0.0 { t + 6.0 } else { 12.0 })
-            })
-            .pb(px(6.0))
-            .child(header_row);
 
         // 1. Tappable Profile Card -> Account Settings
         let nm_av = nm.clone();
@@ -5722,7 +5821,7 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
                 },
             ));
 
-        let list = ui_col(12.0)
+        ui_col(12.0)
             .w_full()
             .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
             .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
@@ -5732,26 +5831,30 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
             .child(status_card)
             .child(focus_card)
             .child(settings_card)
-            .child(logout_card);
-
-        view()
-            .test_id("mobile-profile-tab")
-            .size_full()
-            .bg(P::canvas())
-            .flex_col()
-            .child(header)
-            .child(
-                view().flex_1().min_h(px(0.0)).w_full().child(
-                    scroll()
-                        .test_id("mobile-profile-scroll")
-                        .size_full()
-                        .bounces(false)
-                        .child(list),
-                ),
-            )
+            .child(logout_card)
     });
 
-    view().size_full().child(body)
+    view()
+        .test_id("mobile-profile-tab")
+        .size_full()
+        .bg(P::canvas())
+        .flex_col()
+        .child(header)
+        .child(
+            view().flex_1().min_h(px(0.0)).w_full().child(
+                scroll()
+                    .test_id("mobile-profile-scroll")
+                    .element_ref(&profile_scroll_ref)
+                    .size_full()
+                    .bounces(false)
+                    .oarchat_vertical_scroll(true)
+                    .scrollbar_inset(move || {
+                        bottom_scrollbar_inset(mobile_floating_dock_scrollbar_inset(store))
+                    })
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
+                    .child(list_body),
+            ),
+        )
 }
 
 /// Mobile Focus Mode duration bottom sheet (`ActiveOverlay::MobileFocusSheet`).

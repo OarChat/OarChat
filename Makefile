@@ -1,4 +1,4 @@
-.PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
+.PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android package-android-play test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
 
 NSH_CLI_VERSION ?= 0.11.0
 
@@ -67,7 +67,10 @@ package-ios: nsh-version-check
 	nsh package apps/oarchat --target ios --id com.oarchat.app
 
 package-android: nsh-version-check
-	nsh package apps/oarchat --target android --id com.omachat.omachat_app
+	bash scripts/android/package_android.sh --format apk --id com.omachat.omachat_app
+
+package-android-play: nsh-version-check
+	bash scripts/android/package_android.sh --format aab --id com.omachat.omachat_app
 
 test-backend:
 	cargo test -p oarchat-server --features require-ops-dist

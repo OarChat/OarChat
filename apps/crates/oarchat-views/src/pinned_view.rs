@@ -33,10 +33,11 @@ use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_chat_time;
 use oarchat_theme::{TideMotion as M, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
-    PopoverAnimGuard, SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I,
-    oarchat_bottom_sheet_overlay, oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse,
-    tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
+    BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_COMPACT_VERTICAL_FADE_PT,
+    K_MOBILE_TOP_BAR_HEIGHT, OarChatScrollExt, PopoverAnimGuard, SheetHeader, SheetRow,
+    TideAdaptivePalette as P, TideIcon as I, oarchat_bottom_sheet_overlay,
+    oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_pressable,
+    ui_row, ui_txt, vertical_feed_fade,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -123,27 +124,51 @@ pub(crate) fn render_att_thumb(
     rad: f32,
 ) -> View {
     let is_img = att::is_raster_image_attachment(&item.name, &item.mime);
-    if is_img {
+    let is_vid = !is_img && att::is_video_attachment(&item.name, &item.mime);
+    if is_img || is_vid {
         let fid = item.id;
+        let req_mime = if is_vid {
+            att::effective_video_mime(&item.name, &item.mime).to_string()
+        } else {
+            item.mime.clone()
+        };
+        if store.is_live_connected_untracked() {
+            crate::live_api::resolve_file_media_url(store, fid, "thumbnail", &req_mime);
+        }
         let m_src = computed(move || {
-            store
-                .resolved_file_urls
-                .watch((fid, MediaVariant::Original))
-                .or_else(|| {
-                    store
-                        .resolved_file_urls
-                        .watch((fid, MediaVariant::Thumbnail))
-                })
+            let resolved = if is_vid {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Thumbnail))
+            } else {
+                store
+                    .resolved_file_urls
+                    .watch((fid, MediaVariant::Original))
+                    .or_else(|| {
+                        store
+                            .resolved_file_urls
+                            .watch((fid, MediaVariant::Thumbnail))
+                    })
+            };
+            resolved
                 .map(ImageSrc::from)
                 .or_else(|| store.thumbhash_srcs.watch(fid))
         });
         let has_src = computed(move || m_src.with(Option::is_some));
-        return view()
+        let bg = if is_vid {
+            P::video_poster_bg()
+        } else {
+            P::brand_surface()
+        };
+        let play_circle_sz = (sz * 0.52).clamp(13.0, 22.0);
+        let play_ic_sz = (play_circle_sz * 0.52).clamp(7.0, 11.0);
+        let mut tile = view()
+            .relative()
             .flex_shrink_0()
             .w(px(sz))
             .h(px(sz))
             .rounded(px(rad))
-            .bg(P::brand_surface())
+            .bg(bg)
             .overflow_hidden()
             .child(dynamic(move || {
                 if has_src.get() {
@@ -154,13 +179,48 @@ pub(crate) fn render_att_thumb(
                 } else {
                     center_v(view().size_full())
                         .child(tide_icon(
-                            I::Image,
-                            (sz * 0.48).clamp(12.0, 20.0),
-                            P::on_brand(),
+                            if is_vid { I::Play } else { I::Image },
+                            (sz * 0.46).clamp(10.0, 19.0),
+                            if is_vid {
+                                P::lightbox_ink()
+                            } else {
+                                P::on_brand()
+                            },
                         ))
                         .into_element()
                 }
             }));
+        if is_vid {
+            tile = tile.child(when(
+                move || has_src.get(),
+                move || {
+                    center_v(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .pointer_events(PointerEvents::None),
+                    )
+                    .child(
+                        center_v(
+                            view()
+                                .w(px(play_circle_sz))
+                                .h(px(play_circle_sz))
+                                .rounded(px(R::FULL))
+                                .bg(P::media_play_circle_bg())
+                                .border_1()
+                                .border_color(P::media_play_circle_border())
+                                .pl(px(1.0)),
+                        )
+                        .child(tide_icon(
+                            I::Play,
+                            play_ic_sz,
+                            P::lightbox_ink(),
+                        )),
+                    )
+                },
+            ));
+        }
+        return tile;
     }
     let st = att::file_badge_style(&item.name, &item.mime);
     center_v(
@@ -186,7 +246,13 @@ fn render_attachment_only_strip(
         return view();
     };
     let is_img = att::is_raster_image_attachment(&first.name, &first.mime);
-    let thumb = render_att_thumb(store, first, if is_img { 44.0 } else { 38.0 }, 7.0);
+    let is_vid = !is_img && att::is_video_attachment(&first.name, &first.mime);
+    let thumb = render_att_thumb(
+        store,
+        first,
+        if is_img || is_vid { 44.0 } else { 38.0 },
+        7.0,
+    );
     let title_str = if first.name.trim().is_empty() {
         store.tr("attachmentOnly")
     } else {
@@ -1055,6 +1121,12 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                 for a in m.attachments.iter().take(2) {
                     if att::is_raster_image_attachment(&a.name, &a.mime) {
                         media.push((a.id, "thumbnail", a.mime.clone()));
+                    } else if att::is_video_attachment(&a.name, &a.mime) {
+                        media.push((
+                            a.id,
+                            "thumbnail",
+                            att::effective_video_mime(&a.name, &a.mime).to_string(),
+                        ));
                     }
                     if let Some(ref th) = a.thumbhash
                         && !th.is_empty()
@@ -1216,6 +1288,7 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                 return scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(compact)
                     .scrollbar(if compact {
                         ScrollbarSetting::Hidden
                     } else {
@@ -1255,7 +1328,9 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                     .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                     .estimated_item_size(px(128.0))
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .scrollbar(false)
+                    .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                     .size_full();
                     return view()
                         .test_id("pinned-mobile-list")
@@ -1274,9 +1349,12 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                     stack = stack.child(render_mobile_pinned_card(store, item.clone(), text_scale));
                 }
                 return scroll()
+                    .key("pinned-mobile-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .scrollbar(ScrollbarSetting::Hidden)
+                    .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                     .child(stack)
                     .into_element();
             }
@@ -1304,6 +1382,8 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                 .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                 .estimated_item_size(px(116.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                 .on_scroll(move |ev: &ScrollEvent| {
                     hover_gate.on_scroll_offset(ev.offset.y.0);
                 })
@@ -1331,8 +1411,11 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                     ));
                 }
                 scroll()
+                    .key("pinned-desktop-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                     .on_scroll(move |ev: &ScrollEvent| {
                         hover_gate.on_scroll_offset(ev.offset.y.0);
                     })

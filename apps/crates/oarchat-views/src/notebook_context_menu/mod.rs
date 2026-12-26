@@ -24,7 +24,7 @@ use oarchat_core::{NOTEBOOK_FOLDER_MAX_DEPTH, NoteBlock, NoteImageItem, Notebook
 use oarchat_theme::{TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuHeader, ContextMenuRow, ContextMenuSpec,
-    SheetBadgeTone, SheetHeader, SheetQuickTile, SheetRow, SheetSurfaceTone,
+    OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetQuickTile, SheetRow, SheetSurfaceTone,
     TideAdaptivePalette as P, TideIcon as I, format_shortcut_badge, oarchat_bottom_sheet_overlay,
     oarchat_context_menu_card, oarchat_sheet_inset_card, oarchat_tooltip, tide_icon, ui_col,
     ui_pressable, ui_row, ui_txt,

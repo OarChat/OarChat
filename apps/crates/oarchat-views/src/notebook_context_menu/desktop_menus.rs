@@ -552,6 +552,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                 .w_full()
                 .max_h(px(220.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .child(list_body),
         );
 
@@ -902,7 +903,8 @@ pub(super) fn build_desktop_new_note_spec(
 
 /// Anchored Quiet Precision v5.0 desktop folder picker opened right beneath
 /// the Editor Topbar folder breadcrumb (zero dimmed scrim, outside-click and
-/// Escape dismissal, inline `+ New Folder & Move Here…`).
+/// Escape dismissal, live-reactive folder colors, true nested indentation,
+/// tabular note counts, and inline `+ New Folder & Move Here…`).
 pub(crate) fn render_desktop_note_folder_picker_popover(
     store: ClientStore,
     note_id: Uuid,
@@ -911,65 +913,73 @@ pub(crate) fn render_desktop_note_folder_picker_popover(
     let nb = store.notebook;
     let vp = store.viewport.get_untracked();
     let close = move || nb.folder_picker_popover_open.set(false);
-    let current_folder = nb.find_any_note(note_id).and_then(|n| n.folder_id);
-    let folders = nb.folders.get_untracked();
+    let card = dynamic(move || {
+        let _ = nb.struct_rev.get();
+        let _ = nb.notes_len_memo.get();
+        let folders = nb.folders.get();
+        let counts = nb.folder_counts_memo.get();
+        let current_folder = nb.find_any_note(note_id).and_then(|n| n.folder_id);
+        let ordered = NotebookClientState::ordered_folders_with_depth(&folders);
 
-    let ordered = NotebookClientState::ordered_folders_with_depth(&folders);
-
-    let mut rows = vec![
-        ContextMenuRow::action(
-            "nb-fp-unfiled",
-            I::Inbox,
-            store.tr("notebookFolderMoveRemove"),
-            move || {
-                close();
-                notebook_api::move_note_to_folder(store, note_id, None);
-            },
-        )
-        .with_selected(current_folder.is_none()),
-    ];
-
-    for (f, depth) in ordered {
-        let fid = f.id;
-        let prefix = if depth == 0 {
-            String::new()
-        } else {
-            format!("{}\u{2514} ", "  ".repeat(depth))
-        };
-        rows.push(
+        let mut rows = vec![
             ContextMenuRow::action(
+                "nb-fp-unfiled",
+                I::Inbox,
+                store.tr("notebookFolderMoveRemove"),
+                move || {
+                    close();
+                    notebook_api::move_note_to_folder(store, note_id, None);
+                },
+            )
+            .with_selected(current_folder.is_none()),
+        ];
+
+        for (f, depth) in ordered {
+            let fid = f.id;
+            let fcol = folder_color_adaptive(f.payload.color);
+            let cnt = counts.get(&fid).copied().unwrap_or(0);
+            let mut row = ContextMenuRow::action(
                 format!("nb-fp-folder-{fid}"),
                 I::Folder,
-                format!("{prefix}{}", f.payload.name),
+                f.payload.name,
                 move || {
                     close();
                     notebook_api::move_note_to_folder(store, note_id, Some(fid));
                 },
             )
-            .with_selected(current_folder == Some(fid)),
-        );
-    }
+            .with_icon_color(fcol)
+            .with_indent((depth as f32) * 14.0)
+            .with_selected(current_folder == Some(fid));
+            if cnt > 0 {
+                row = row.with_trailing(cnt.to_string());
+            }
+            rows.push(row);
+        }
 
-    let spec = ContextMenuSpec::new("nb-ed-folder-popover", 248.0)
-        .header(ContextMenuHeader {
-            thumb: None,
-            icon: Some((I::Folder, SheetBadgeTone::Accent)),
-            title: store.tr("notebookFolderMoveTitle"),
-            subtitle: Some(store.tr("notebookE2eePill")),
-        })
-        .group(ContextMenuGroup::unnamed(rows))
-        .group(ContextMenuGroup::unnamed(vec![ContextMenuRow::action(
-            "nb-fp-create-new",
-            I::Plus,
-            store.tr("notebookFolderMoveNewBtn"),
-            move || {
-                close();
-                open_folder_editor_overlay(store, None, None, Some(note_id));
-            },
-        )]))
-        .bounded_height();
+        let spec = ContextMenuSpec::new("nb-ed-folder-popover", 264.0)
+            .header(ContextMenuHeader {
+                thumb: None,
+                icon: Some((I::Folder, SheetBadgeTone::Accent)),
+                title: store.tr("notebookFolderMoveTitle"),
+                subtitle: Some(store.tr("notebookE2eePill")),
+            })
+            .group(ContextMenuGroup::unnamed(rows))
+            .group(ContextMenuGroup::unnamed(vec![
+                ContextMenuRow::action(
+                    "nb-fp-create-new",
+                    I::Plus,
+                    store.tr("notebookFolderMoveNewBtn"),
+                    move || {
+                        close();
+                        open_folder_editor_overlay(store, None, None, Some(note_id));
+                    },
+                )
+                .with_icon_color(P::accent()),
+            ]))
+            .bounded_height();
 
-    let card = oarchat_context_menu_card(spec, vp.reduce_motion, false);
+        oarchat_context_menu_card(spec, vp.reduce_motion, false)
+    });
     overlay()
         .anchor(anchor)
         .placement(Placement::Bottom)

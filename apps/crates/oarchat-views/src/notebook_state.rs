@@ -297,6 +297,7 @@ pub struct NotebookClientState {
     pub single_lock_pw_input: Signal<String>,
     pub single_lock_error: Signal<Option<String>>,
     pub toc_popover_open: Signal<bool>,
+    pub mode_popover_open: Signal<bool>,
     pub more_popover_open: Signal<bool>,
     pub new_note_popover_open: Signal<bool>,
     pub slash_popover_open: Signal<bool>,
@@ -767,6 +768,7 @@ impl NotebookClientState {
             single_lock_pw_input: signal(String::new()),
             single_lock_error: signal(None),
             toc_popover_open: signal(false),
+            mode_popover_open: signal(false),
             more_popover_open: signal(false),
             new_note_popover_open: signal(false),
             slash_popover_open: signal(false),
@@ -1397,6 +1399,7 @@ impl NotebookClientState {
     pub fn close_popovers(self) {
         batch(|| {
             self.toc_popover_open.set(false);
+            self.mode_popover_open.set(false);
             self.more_popover_open.set(false);
             self.new_note_popover_open.set(false);
             self.slash_popover_open.set(false);
@@ -1410,6 +1413,7 @@ impl NotebookClientState {
 
     pub fn has_open_popover_or_menu(self) -> bool {
         self.toc_popover_open.get()
+            || self.mode_popover_open.get()
             || self.more_popover_open.get()
             || self.new_note_popover_open.get()
             || self.slash_popover_open.get()
@@ -1420,6 +1424,7 @@ impl NotebookClientState {
 
     pub fn has_open_popover_or_menu_untracked(self) -> bool {
         self.toc_popover_open.get_untracked()
+            || self.mode_popover_open.get_untracked()
             || self.more_popover_open.get_untracked()
             || self.new_note_popover_open.get_untracked()
             || self.slash_popover_open.get_untracked()
@@ -1484,6 +1489,7 @@ impl NotebookClientState {
     pub fn open_tag_editor(self, note_id: Uuid) {
         batch(|| {
             self.toc_popover_open.set(false);
+            self.mode_popover_open.set(false);
             self.more_popover_open.set(false);
             self.new_note_popover_open.set(false);
             self.slash_popover_open.set(false);
@@ -1807,6 +1813,7 @@ impl NotebookClientState {
         );
         batch(|| {
             self.toc_popover_open.set(false);
+            self.mode_popover_open.set(false);
             self.more_popover_open.set(false);
             self.new_note_popover_open.set(false);
             self.slash_popover_open.set(false);

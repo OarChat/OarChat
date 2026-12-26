@@ -21,14 +21,14 @@ use oarchat_ui::{
 };
 use oarchat_views::{
     ActiveOverlay as AO, ClientStore, MobileTab, NotebookClientState, NotebookEditorMode,
-    NotebookFolderId, NotebookVaultStage, RailView, RightPanel, ThemePreference,
+    NotebookFolderId, NotebookVaultStage, RailView, RightPanel, SettingsSection, ThemePreference,
     attachments::is_audio_attachment, channel_notify_menu_overlay, command_palette_overlay,
     mobile_channel_chat_page_view, mobile_dms_list_view, mobile_home_hub_view,
     mobile_profile_tab_view, mobile_settings_detail_view, mobile_settings_index_view,
-    mobile_threads_list_view, mobile_workspace_switcher_sheet, notebook_context_menu_host_view,
-    notebook_mobile_detail_screen, notebook_mobile_folder_screen, notebook_mobile_folders_screen,
-    notebook_mobile_reorder_screen, notebook_mobile_root_screen, rail_workspace_view,
-    right_inspector_panel, wire_settings_hydration,
+    mobile_threads_list_view, mobile_workspace_subview, mobile_workspace_switcher_sheet,
+    notebook_context_menu_host_view, notebook_mobile_detail_screen, notebook_mobile_folder_screen,
+    notebook_mobile_folders_screen, notebook_mobile_reorder_screen, notebook_mobile_root_screen,
+    rail_workspace_view, right_inspector_panel, wire_settings_hydration,
 };
 
 macro_rules! st {
@@ -149,6 +149,7 @@ enum MobileRoute {
     ChatInspector,
     SettingsIndex,
     SettingsDetail,
+    WorkspaceSubView,
     Search,
 }
 
@@ -189,7 +190,19 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     let badge_id = format!("{id}-badge");
     let on_tap = move || {
         dismiss_keyboard();
-        if store.mobile_tab.get_untracked() != tab {
+        let on_hub_root = !store.mobile_chat_open.get_untracked()
+            && store.right_panel.get_untracked() == RightPanel::None
+            && store.rail_view.get_untracked() == RailView::Home
+            && !store.settings_open.get_untracked()
+            && !store.command_palette_open.get_untracked();
+        let same_tab = store.mobile_tab.get_untracked() == tab;
+        if same_tab && on_hub_root {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            store.workspace_menu_open.set(false);
+            store.trigger_mobile_tab_scroll_to_top(tab);
+            return;
+        }
+        if !same_tab {
             store.trigger_haptic(nsh_core::Haptic::Selection);
         }
         batch(|| {
@@ -639,7 +652,19 @@ fn render_duo_outer_vertical_bar(
                 );
                 let item = ui_pressable(id, move || {
                     dismiss_keyboard();
-                    if store.mobile_tab.get_untracked() != tab {
+                    let on_hub_root = !store.mobile_chat_open.get_untracked()
+                        && store.right_panel.get_untracked() == RightPanel::None
+                        && store.rail_view.get_untracked() == RailView::Home
+                        && !store.settings_open.get_untracked()
+                        && !store.command_palette_open.get_untracked();
+                    let same_tab = store.mobile_tab.get_untracked() == tab;
+                    if same_tab && on_hub_root {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        store.workspace_menu_open.set(false);
+                        store.trigger_mobile_tab_scroll_to_top(tab);
+                        return;
+                    }
+                    if !same_tab {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
                     }
                     batch(|| {
@@ -768,6 +793,11 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                     r.push(MobileRoute::SettingsIndex);
                 }
                 r.push(MobileRoute::SettingsDetail);
+                if store.settings_section.get() == SettingsSection::Workspace
+                    && store.workspace_subview.get().is_some()
+                {
+                    r.push(MobileRoute::WorkspaceSubView);
+                }
             } else {
                 r.push(MobileRoute::SettingsIndex);
             }
@@ -960,6 +990,22 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         store.back_from_mobile_settings_detail();
                     })
                     .child(mobile_settings_detail_view(store).key("mobile-screen-settings-detail")),
+                MobileRoute::WorkspaceSubView => {
+                    let can_pop_ws =
+                        move || can_pop() && !store.sso_busy.get() && !store.scim_busy.get();
+                    screen()
+                        .header_visible(false)
+                        .status_bar(media_status_bar)
+                        .animation(anim)
+                        .pop_on_swipe(can_pop_ws)
+                        .pop_on_back(can_pop_ws)
+                        .on_dismiss(move |_: &()| {
+                            store.force_dismiss_workspace_subview();
+                        })
+                        .child(
+                            mobile_workspace_subview(store).key("mobile-screen-workspace-subview"),
+                        )
+                }
                 MobileRoute::Search => screen()
                     .header_visible(false)
                     .status_bar(media_status_bar)

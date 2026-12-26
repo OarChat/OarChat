@@ -2253,10 +2253,31 @@ pub async fn delete_message_with_files(
         let mut lock_ids = candidate_file_ids.clone();
         lock_ids.sort_unstable();
         lock_ids.dedup();
-        sqlx::query("SELECT id FROM files WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE")
-            .bind(&lock_ids)
-            .fetch_all(&mut *tx)
-            .await?;
+        let locked_candidates = sqlx::query(
+            "SELECT id, object_key, storage_backend, storage_endpoint, storage_bucket FROM files WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+        )
+        .bind(&lock_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut obj_locks: Vec<(String, String, crate::files::FileStorageLocation)> =
+            locked_candidates
+                .iter()
+                .map(|r| {
+                    let key: String = r.get("object_key");
+                    let loc = crate::files::FileStorageLocation {
+                        backend: r.get("storage_backend"),
+                        endpoint: r.get("storage_endpoint"),
+                        bucket: r.get("storage_bucket"),
+                    };
+                    let sort_key = crate::files::storage_object_ref_lock_key(&key, &loc);
+                    (sort_key, key, loc)
+                })
+                .collect();
+        obj_locks.sort_by(|a, b| a.0.cmp(&b.0));
+        obj_locks.dedup_by(|a, b| a.0 == b.0);
+        for (_, key, loc) in &obj_locks {
+            crate::files::lock_storage_object_ref_tx(&mut tx, key, loc).await?;
+        }
 
         // Reclaim any candidate `purpose = 'attachment'` file in this workspace
         // once zero live messages and zero user avatars reference it, even when
@@ -2306,11 +2327,18 @@ pub async fn delete_message_with_files(
             .collect()
     };
 
-    // Object stores are not transactional. Record every removed object (and
+    // Object stores are not transactional. Record every unreferenced object (and
     // its thumbnail) in the storage-deletion outbox in the same transaction so
-    // a transient S3/R2 failure is retried instead of leaking the object.
+    // a transient S3/R2 failure is retried without ever deleting a deduplicated
+    // object still referenced by another `files` row.
+    let mut enqueued_obj_keys = std::collections::HashSet::new();
     for file in &deleted_files {
-        crate::files::enqueue_deleted_storage_object(&mut tx, file).await?;
+        let dedup_key =
+            crate::files::storage_object_ref_lock_key(&file.object_key, &file.storage_location);
+        if enqueued_obj_keys.insert(dedup_key) {
+            let _ =
+                crate::files::enqueue_deleted_storage_object_if_unreferenced(&mut tx, file).await?;
+        }
     }
 
     let parent_reply_count = if let Some(pid) = parent_id {
@@ -2745,14 +2773,14 @@ pub async fn list_mentions_in_workspace(
     unread_only: bool,
     workspace_id: Option<Uuid>,
 ) -> ApiResult<Vec<MentionDto>> {
+    let unread_expr = "m.seq > GREATEST(cm.last_read_seq, cm.cleared_before_seq, CASE WHEN m.parent_id IS NOT NULL THEN COALESCE(tr.last_read_seq, 0) ELSE 0 END)";
     let unread_filter = if unread_only {
-        "AND m.seq > cm.last_read_seq"
+        format!("AND {unread_expr}")
     } else {
-        ""
+        String::new()
     };
     let display_name = channel_display_name_sql("c", "$1");
-    let extra_select =
-        format!("{display_name} AS channel_name, (m.seq > cm.last_read_seq) AS unread");
+    let extra_select = format!("{display_name} AS channel_name, ({unread_expr}) AS unread");
     let select = message_select_with_extra(&extra_select);
     let sql = format!(
         "{select}
@@ -2762,6 +2790,7 @@ pub async fn list_mentions_in_workspace(
          JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.user_id = $1
          JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = cm.user_id
           AND wm.deactivated_at IS NULL
+         LEFT JOIN thread_reads tr ON tr.user_id = $1 AND tr.root_message_id = m.parent_id
          WHERE mn.user_id = $1
            AND ($2::uuid IS NULL OR c.workspace_id = $2)
            AND m.deleted_at IS NULL
@@ -3320,7 +3349,7 @@ pub async fn mark_thread_read(
 /// flight remain unread. When `include_unlisted` is also true, older unread
 /// threads beyond the 100-item listing cap are marked up to replies created at
 /// or before `unlisted_before`.
-pub async fn mark_all_threads_read(
+pub async fn mark_all_threads_read_detailed(
     pool: &PgPool,
     user_id: Uuid,
     workspace_id: Option<Uuid>,
@@ -3328,14 +3357,17 @@ pub async fn mark_all_threads_read(
     cursors: Option<&[ThreadReadCursorDto]>,
     include_unlisted: bool,
     unlisted_before: Option<DateTime<Utc>>,
-) -> ApiResult<MarkAllThreadsReadResponse> {
+) -> ApiResult<(MarkAllThreadsReadResponse, Vec<ThreadReadCursorDto>)> {
     if let Some(ids) = root_message_ids
         && ids.is_empty()
     {
-        return Ok(MarkAllThreadsReadResponse {
-            marked_count: 0,
-            cursors: Vec::new(),
-        });
+        return Ok((
+            MarkAllThreadsReadResponse {
+                marked_count: 0,
+                cursors: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     let mut cursor_map: HashMap<Uuid, i64> = HashMap::new();
     if let Some(list) = cursors {
@@ -3354,10 +3386,13 @@ pub async fn mark_all_threads_read(
         None => true,
     };
     if cursor_map.is_empty() && !effective_include_unlisted {
-        return Ok(MarkAllThreadsReadResponse {
-            marked_count: 0,
-            cursors: Vec::new(),
-        });
+        return Ok((
+            MarkAllThreadsReadResponse {
+                marked_count: 0,
+                cursors: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     let (cursor_ids, cursor_seqs): (Vec<Uuid>, Vec<i64>) = cursor_map.into_iter().unzip();
     let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
@@ -3449,19 +3484,47 @@ pub async fn mark_all_threads_read(
     .await?;
     let mut marked_count = 0_i64;
     let mut persisted_cursors = Vec::with_capacity(rows.len());
+    let mut newly_marked_cursors = Vec::new();
     for (root_message_id, last_read_seq, newly_marked) in rows {
-        if newly_marked {
-            marked_count += 1;
-        }
-        persisted_cursors.push(ThreadReadCursorDto {
+        let cursor = ThreadReadCursorDto {
             root_message_id,
             last_read_seq,
-        });
+        };
+        if newly_marked {
+            marked_count += 1;
+            newly_marked_cursors.push(cursor.clone());
+        }
+        persisted_cursors.push(cursor);
     }
-    Ok(MarkAllThreadsReadResponse {
-        marked_count,
-        cursors: persisted_cursors,
-    })
+    Ok((
+        MarkAllThreadsReadResponse {
+            marked_count,
+            cursors: persisted_cursors,
+        },
+        newly_marked_cursors,
+    ))
+}
+
+pub async fn mark_all_threads_read(
+    pool: &PgPool,
+    user_id: Uuid,
+    workspace_id: Option<Uuid>,
+    root_message_ids: Option<&[Uuid]>,
+    cursors: Option<&[ThreadReadCursorDto]>,
+    include_unlisted: bool,
+    unlisted_before: Option<DateTime<Utc>>,
+) -> ApiResult<MarkAllThreadsReadResponse> {
+    mark_all_threads_read_detailed(
+        pool,
+        user_id,
+        workspace_id,
+        root_message_ids,
+        cursors,
+        include_unlisted,
+        unlisted_before,
+    )
+    .await
+    .map(|(resp, _)| resp)
 }
 
 pub async fn fetch_message(

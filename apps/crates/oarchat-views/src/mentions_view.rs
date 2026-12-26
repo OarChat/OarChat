@@ -27,10 +27,11 @@ use oarchat_markdown::{InlineNode, MarkdownBlock, ParsedMessageContent};
 use oarchat_theme::{TideMotion as M, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
-    OarChatButtonVariant as BVar, PopoverAnimGuard, SheetHeader, SheetRow,
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, oarchat_bottom_sheet_overlay,
-    oarchat_button, oarchat_confirm_dialog, oarchat_context_menu_card, oarchat_tooltip,
-    skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    K_VERTICAL_FEED_FADE_PT, OarChatButtonVariant as BVar, OarChatScrollExt, PopoverAnimGuard,
+    SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
+    bottom_scrollbar_inset, oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
+    oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -783,6 +784,7 @@ fn collect_visible_mentions(
     let mut ch_counts: Vec<(Uuid, String, usize)> = Vec::new();
     let mut seen_ch: HashSet<Uuid> = HashSet::new();
 
+    let ch_ranks = store.channel_sort_ranks();
     for msg in &all {
         if seen_ch.insert(msg.channel_id) {
             let meta = store.mention_meta_for(msg.id);
@@ -798,6 +800,22 @@ fn collect_visible_mentions(
             ch_counts.push((msg.channel_id, lbl, cnt));
         }
     }
+    ch_counts.sort_by(|(id_a, lbl_a, _), (id_b, lbl_b, _)| {
+        let ra = ch_ranks
+            .get(id_a)
+            .copied()
+            .unwrap_or((u8::from(!lbl_a.starts_with('#')), usize::MAX));
+        let rb = ch_ranks
+            .get(id_b)
+            .copied()
+            .unwrap_or((u8::from(!lbl_b.starts_with('#')), usize::MAX));
+        ra.cmp(&rb).then_with(|| {
+            lbl_a
+                .trim_start_matches('#')
+                .to_lowercase()
+                .cmp(&lbl_b.trim_start_matches('#').to_lowercase())
+        })
+    });
 
     for msg in all {
         let is_unread = store.mention_is_unread(&msg);
@@ -817,9 +835,13 @@ fn collect_visible_mentions(
     }
 }
 
-fn render_mention_attachment_chip(store: ClientStore, msg: &ChatMessageItem) -> Option<View> {
+pub(crate) fn render_triage_attachment_chip(
+    store: ClientStore,
+    msg: &ChatMessageItem,
+    test_id_prefix: &str,
+) -> Option<View> {
     let first = msg.attachments.first()?;
-    let thumb = render_att_thumb(store, first, 18.0, 4.0);
+    let thumb = render_att_thumb(store, first, 20.0, 4.0);
     let name = if first.name.trim().is_empty() {
         store.tr("attachmentOnly")
     } else {
@@ -832,7 +854,7 @@ fn render_mention_attachment_chip(store: ClientStore, msg: &ChatMessageItem) -> 
         name
     };
     let mut chip = ui_row(6.0)
-        .test_id(&format!("mention-att-chip-{}", msg.id))
+        .test_id(&format!("{test_id_prefix}-{}", msg.id))
         .max_w(px(280.0))
         .h(px(28.0))
         .pl(px(5.0))
@@ -853,6 +875,10 @@ fn render_mention_attachment_chip(store: ClientStore, msg: &ChatMessageItem) -> 
         chip = chip.child(tsb(extra, 10.5, P::ink3()).flex_shrink_0().tabular_nums());
     }
     Some(chip)
+}
+
+fn render_mention_attachment_chip(store: ClientStore, msg: &ChatMessageItem) -> Option<View> {
+    render_triage_attachment_chip(store, msg, "mention-att-chip")
 }
 
 fn render_mention_body(
@@ -1918,6 +1944,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                     .w_full()
                     .horizontal()
                     .bounces(false)
+                    .oarchat_horizontal_scroll()
                     .scrollbar(ScrollbarSetting::Hidden)
                     .child(strip),
             )
@@ -1942,6 +1969,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                 return scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(triage_loading_skeleton_with_id(
                         compact,
                         "mentions-loading-skeleton",
@@ -1996,9 +2024,11 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                     stack = stack.child(render_mobile_mention_card(store, item.clone(), now));
                 }
                 return scroll()
+                    .key("mentions-compact-scroll")
                     .size_full()
                     .bounces(false)
-                    .scrollbar(ScrollbarSetting::Hidden)
+                    .oarchat_vertical_scroll(true)
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                     .child(stack)
                     .into_element();
             }
@@ -2032,6 +2062,8 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                 .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                 .estimated_item_size(px(108.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(true)
+                .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                 .on_scroll(move |ev: &ScrollEvent| {
                     hover_gate.on_scroll_offset(ev.offset.y.0);
                 })
@@ -2071,8 +2103,11 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                     .items_center()
                     .child(measure);
                 scroll()
+                    .key("mentions-desktop-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                     .on_scroll(move |ev: &ScrollEvent| {
                         hover_gate.on_scroll_offset(ev.offset.y.0);
                     })
@@ -2171,6 +2206,9 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
             .child(mark_all_btn)
     });
 
+    let mentions_scroll_ref = element_ref();
+    crate::workspace_chrome::bind_mobile_tab_scroll_top(store, 1, mentions_scroll_ref);
+
     let body = view()
         .flex_1()
         .min_h(px(0.0))
@@ -2182,7 +2220,12 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
                 return scroll()
                     .size_full()
                     .bounces(false)
-                    .scrollbar(ScrollbarSetting::Hidden)
+                    .oarchat_vertical_scroll(true)
+                    .scrollbar_inset(move || {
+                        bottom_scrollbar_inset(
+                            crate::workspace_chrome::mobile_floating_dock_scrollbar_inset(store),
+                        )
+                    })
                     .child(triage_loading_skeleton_with_id(
                         true,
                         "mentions-loading-skeleton",
@@ -2227,9 +2270,17 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
                 stack = stack.child(render_mobile_mention_card(store, item.clone(), now));
             }
             scroll()
+                .key("mobile-mentions-scroll")
+                .element_ref(&mentions_scroll_ref)
                 .size_full()
                 .bounces(false)
-                .scrollbar(ScrollbarSetting::Hidden)
+                .oarchat_vertical_scroll(true)
+                .scrollbar_inset(move || {
+                    bottom_scrollbar_inset(
+                        crate::workspace_chrome::mobile_floating_dock_scrollbar_inset(store),
+                    )
+                })
+                .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                 .child(stack)
                 .into_element()
         }));

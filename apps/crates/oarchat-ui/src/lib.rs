@@ -8,6 +8,7 @@ pub mod icons;
 #[cfg(feature = "shader")]
 pub mod liquid_glass;
 pub mod motion;
+pub mod scroll;
 pub mod settings_row;
 pub mod sheet_menu;
 pub mod toast;
@@ -45,6 +46,10 @@ pub use motion::{
     enter_dialog, enter_floating_pill, enter_hover_bar, enter_left_drawer, enter_lightbox_content,
     enter_modal_sheet, enter_popover, enter_right_drawer, enter_surface_fade, enter_toast,
     fade_backdrop, motion_reduced, skeleton_pulse, spring_control, spring_sheet,
+};
+pub use scroll::{
+    K_COMPACT_VERTICAL_FADE_PT, K_DESKTOP_WHEEL_LINE_HEIGHT, K_VERTICAL_FEED_FADE_PT,
+    OarChatScrollExt, bottom_scrollbar_inset, vertical_feed_fade,
 };
 pub use settings_row::{settings_row, settings_section};
 pub use sheet_menu::{

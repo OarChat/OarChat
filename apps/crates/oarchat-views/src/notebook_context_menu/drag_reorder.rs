@@ -707,6 +707,7 @@ pub(crate) fn render_mobile_reorder_canvas(
                 .size_full()
                 .bg(P::canvas())
                 .bounces(false)
+                .oarchat_vertical_scroll(true)
                 .child(list),
         )
 }

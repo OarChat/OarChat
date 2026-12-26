@@ -18,8 +18,8 @@ use nsh_core::geometry::relative;
 use nsh_core::prelude::*;
 use oarchat_theme::TideRadius as R;
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet, enter_popover,
-    fade_backdrop, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet,
+    enter_popover, fade_backdrop, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -852,6 +852,7 @@ pub fn desktop_mention_popover_surface(
                 .w_full()
                 .max_h(px(268.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                 .child(col),
         )
@@ -956,7 +957,13 @@ pub fn mobile_inline_mention_strip(
             .border_b_1()
             .border_color(P::line())
             .justify_between()
-            .child(ui_txt(status_txt, 11.5, FontWeight::MEDIUM, P::ink3()).truncate())
+            .overflow_hidden()
+            .child(
+                ui_txt(status_txt, 11.5, FontWeight::MEDIUM, P::ink3())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate(),
+            )
             .child(expand_btn);
 
         let mut rows = ui_col(2.0).w_full().p(px(5.0));
@@ -1056,6 +1063,7 @@ pub fn mobile_inline_mention_strip(
                     .w_full()
                     .max_h(px(212.0))
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .child(rows),
             )
     }));
@@ -1292,53 +1300,57 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
         },
         move || {
             view().w_full().px(px(14.0)).pb(px(4.0)).child(
-                scroll().horizontal().bounces(false).child(dynamic(move || {
-                    let keys = store.mention_picker_selected_ids.get();
-                    let all_lbl = store.tr("mentionAllLabel");
-                    let mut row = ui_row(6.0);
-                    for key in keys {
-                        let lbl = if key == MENTION_ALL_KEY {
-                            all_lbl.clone()
-                        } else {
-                            store.members.with_untracked(|ms| {
-                                ms.iter()
-                                    .find(|m| m.id.to_string() == key)
-                                    .map_or_else(|| key.clone(), |m| m.display_name.clone())
-                            })
-                        };
-                        let k_rm = key.clone();
-                        let chip = view()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(R::FULL))
-                            .bg(P::accent_soft())
-                            .border_1()
-                            .border_color(P::accent_border())
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(ui_txt(
-                                format!("@{lbl}"),
-                                12.5,
-                                FontWeight::SEMIBOLD,
-                                P::accent(),
-                            ))
-                            .child(tide_icon(I::Close, 12.0, P::accent()));
-                        row = row.child(
-                            ui_pressable(&format!("mention-chip-rm-{key}"), move || {
-                                store.mention_picker_selected_ids.update(|v| {
-                                    v.retain(|x| x != &k_rm);
-                                });
-                            })
-                            .min_h(px(44.0))
-                            .min_w(px(44.0))
-                            .items_center()
-                            .justify_center()
-                            .child(chip),
-                        );
-                    }
-                    row
-                })),
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .child(dynamic(move || {
+                        let keys = store.mention_picker_selected_ids.get();
+                        let all_lbl = store.tr("mentionAllLabel");
+                        let mut row = ui_row(6.0);
+                        for key in keys {
+                            let lbl = if key == MENTION_ALL_KEY {
+                                all_lbl.clone()
+                            } else {
+                                store.members.with_untracked(|ms| {
+                                    ms.iter()
+                                        .find(|m| m.id.to_string() == key)
+                                        .map_or_else(|| key.clone(), |m| m.display_name.clone())
+                                })
+                            };
+                            let k_rm = key.clone();
+                            let chip = view()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::accent_soft())
+                                .border_1()
+                                .border_color(P::accent_border())
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(ui_txt(
+                                    format!("@{lbl}"),
+                                    12.5,
+                                    FontWeight::SEMIBOLD,
+                                    P::accent(),
+                                ))
+                                .child(tide_icon(I::Close, 12.0, P::accent()));
+                            row = row.child(
+                                ui_pressable(&format!("mention-chip-rm-{key}"), move || {
+                                    store.mention_picker_selected_ids.update(|v| {
+                                        v.retain(|x| x != &k_rm);
+                                    });
+                                })
+                                .min_h(px(44.0))
+                                .min_w(px(44.0))
+                                .items_center()
+                                .justify_center()
+                                .child(chip),
+                            );
+                        }
+                        row
+                    })),
             )
         },
     );
@@ -1640,6 +1652,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                     .child(stack_col),
             )

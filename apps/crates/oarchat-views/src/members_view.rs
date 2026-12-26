@@ -17,10 +17,10 @@ use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_theme::{TideFontFamilies as F, TideRadius as R};
 use oarchat_ui::{
     BottomSheetSpec, OarChatButtonVariant as BVar, OarChatDialogBannerTone as BTone,
-    PopoverAnimGuard, SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, enter_popover, oarchat_action_button, oarchat_bottom_sheet_overlay,
-    oarchat_dialog_banner, oarchat_icon_badge, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col,
-    ui_divider, ui_pressable, ui_row, ui_txt,
+    OarChatScrollExt, PopoverAnimGuard, SheetHeader, SheetRow, TideAdaptivePalette as P,
+    TideIcon as I, ViewportProfile, enter_popover, oarchat_action_button,
+    oarchat_bottom_sheet_overlay, oarchat_dialog_banner, oarchat_icon_badge, oarchat_tooltip,
+    skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -118,12 +118,19 @@ fn copy_clip(store: ClientStore, val: String, ok_key: &'static str) {
 }
 
 pub(crate) fn format_invite_code_spaced(code: &str) -> String {
-    let clean = code.trim().to_ascii_uppercase();
-    if clean.len() == 8 && clean.is_ascii() {
-        format!("{} {}", &clean[..4], &clean[4..])
-    } else {
-        clean
+    let trimmed = code.trim();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if stripped.is_ascii() {
+        if stripped.len() == 8 {
+            return format!("{}-{}", &stripped[..4], &stripped[4..]);
+        }
+        return stripped;
     }
+    trimmed.to_ascii_uppercase()
 }
 
 fn build_share_text(store: ClientStore, ws_name: &str, code: &str, url: &str) -> String {
@@ -759,8 +766,11 @@ fn build_quick_invite_section(
         .px(px(2.0))
         .flex_row()
         .items_center()
+        .overflow_hidden()
         .child(
             tb(code_val, 13.5, P::ink())
+                .flex_1()
+                .min_w(px(0.0))
                 .font_family(F::MONO)
                 .tabular_nums()
                 .truncate(),
@@ -999,6 +1009,8 @@ fn build_member_row(
                 if narrow_card { 15.0 } else { 14.0 },
                 P::ink(),
             )
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .line_height(px(20.0))
             .truncate(),
         );
@@ -1538,6 +1550,7 @@ fn build_members_section(
             })
             .estimated_item_size(px(64.0))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .w_full()
             .h(px(520.0));
             return view().w_full().child(lst);
@@ -1908,6 +1921,8 @@ fn build_invites_section(
                 if touch_sized { 14.0 } else { 13.5 },
                 P::ink(),
             )
+            .flex_1()
+            .min_w(px(0.0))
             .truncate(),
         );
     if !narrow && !active_links.is_empty() {

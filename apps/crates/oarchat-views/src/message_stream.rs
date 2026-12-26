@@ -19,11 +19,12 @@ use oarchat_theme::{
     TideRadius as R, TideTypography as T,
 };
 use oarchat_ui::{
-    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, OarChatButtonVariant as V,
-    TideAdaptivePalette as P, TideIcon as I, adaptive, enter_bar_up, enter_floating_pill,
-    enter_hover_bar, enter_surface_fade, motion_reduced, oarchat_button, oarchat_context_menu_card,
-    oarchat_tooltip, skeleton_pulse, spring_control, tide_avatar_shared, tide_icon, to_nsh_color,
-    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_VERTICAL_FEED_FADE_PT,
+    OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, adaptive,
+    enter_bar_up, enter_floating_pill, enter_hover_bar, enter_surface_fade, motion_reduced,
+    oarchat_button, oarchat_context_menu_card, oarchat_tooltip, skeleton_pulse, spring_control,
+    tide_avatar_shared, tide_icon, to_nsh_color, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    vertical_feed_fade,
 };
 use std::{
     collections::HashSet,
@@ -595,6 +596,8 @@ fn render_meeting_card_view(
         )
         .child(
             text(host)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(T::CAPTION))
                 .line_height(px(17.0))
                 .text_color(P::ink3())
@@ -1013,6 +1016,56 @@ impl ChatBottomFollowState {
     pub(crate) fn on_drag_start(&mut self) {
         self.user_dragging = true;
         self.cancel_stick();
+    }
+
+    /// Cancels bottom-stick immediately when the user wheels or pages upward,
+    /// because discrete mouse wheels never fire `on_scroll_drag_start` and
+    /// concurrent async row measurements during channel entry must never yank
+    /// the stream back down against user intent.
+    pub(crate) fn on_user_wheel_up(&mut self) {
+        self.user_scrolled_up = true;
+        self.cancel_stick();
+    }
+
+    /// Computes the clamped target scroll Y offset for a desktop `PageUp`
+    /// (`direction < 0`) or `PageDown` (`direction > 0`) jump (~80% viewport),
+    /// yielding bottom-stick immediately on upward page jumps.
+    pub(crate) fn target_offset_for_page_scroll(
+        &mut self,
+        scope: Uuid,
+        direction: i8,
+    ) -> Option<f32> {
+        if self.scope != scope || direction == 0 {
+            return None;
+        }
+        let vp_h = if self.last_viewport_h > 1.0 {
+            self.last_viewport_h
+        } else {
+            self.last_layout_h
+        };
+        if !vp_h.is_finite() || vp_h <= 1.0 {
+            return None;
+        }
+        let max_y = (self.last_content_h - vp_h).max(0.0);
+        if max_y <= 1.0 {
+            return None;
+        }
+        let base_y = if self.has_scroll_sample {
+            self.last_offset_y
+        } else if self.opened_non_bottom {
+            0.0
+        } else {
+            max_y
+        };
+        let step = (vp_h * 0.80).clamp(180.0, 720.0);
+        let next = (base_y + direction.signum() as f32 * step).clamp(0.0, max_y);
+        if (next - base_y).abs() <= 0.5 {
+            return None;
+        }
+        if direction < 0 {
+            self.on_user_wheel_up();
+        }
+        Some(next)
     }
 
     pub(crate) fn on_drag_end(&mut self) {
@@ -1465,6 +1518,74 @@ pub(crate) fn render_scroll_to_bottom_fab(
             .child(body)
     };
     enter_floating_pill(control, store.viewport.get_untracked().reduce_motion)
+}
+
+/// Quiet Precision v5.0 scroll-activated floating date capsule (Telegram / Slack
+/// pattern): gently reveals the topmost visible day while actively scrolling
+/// through multi-day history and auto-fades out once scrolling settles.
+/// Completely unmounted at rest so static surfaces remain visually serene.
+fn render_floating_date_pill(
+    store: ClientStore,
+    visible: Signal<bool>,
+    label: Signal<Option<String>>,
+) -> impl IntoElement {
+    let is_dark = computed(move || match store.theme.get() {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => dark(),
+    });
+    let (lg_l, lg_d) = (
+        LiquidGlassSpec::palette(false),
+        LiquidGlassSpec::palette(true),
+    );
+    let glass_top = adaptive(lg_l.top_tint, lg_d.top_tint);
+    let glass_bot = adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
+    let glass_border = adaptive(
+        TideElevation::floating_bar_border_color(false),
+        TideElevation::floating_bar_border_color(true),
+    );
+    when(
+        move || visible.get() && label.with(|l| l.as_deref().is_some_and(|s| !s.is_empty())),
+        move || {
+            let rm = store.viewport.get_untracked().reduce_motion;
+            let pill = dynamic(move || {
+                let shadows = floating_fab_shadows(is_dark.get());
+                view()
+                    .test_id("message-stream-floating-date-pill")
+                    .px(px(11.0))
+                    .py(px(4.0))
+                    .rounded(px(R::FULL))
+                    .backdrop_blur(px(14.0))
+                    .backdrop_material(BackdropMaterial::Thin)
+                    .bg_linear_to_b()
+                    .gradient_from(glass_top)
+                    .gradient_to(glass_bot)
+                    .border_1()
+                    .border_color(glass_border)
+                    .shadow(shadows)
+                    .child(
+                        ui_txt(
+                            move || label.get().unwrap_or_default(),
+                            T::MICRO,
+                            FontWeight::MEDIUM,
+                            P::ink2(),
+                        )
+                        .line_height(px(14.0))
+                        .tabular_nums(),
+                    )
+            });
+            view()
+                .absolute()
+                .top(px(10.0))
+                .left_0()
+                .right_0()
+                .z_index(7)
+                .flex_row()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(enter_floating_pill(view().child(pill), rm))
+        },
+    )
 }
 
 pub(crate) fn schedule_stick_expiry(
@@ -2510,6 +2631,11 @@ ms_fns! {
         );
         let positioned_open: Stored<Option<(Uuid, u64)>> = stored(None);
         let last_top_visible_msg: Stored<Option<(Uuid, Uuid)>> = stored(None);
+        let floating_date_label: Signal<Option<String>> = signal(None);
+        let floating_date_visible: Signal<bool> = signal(false);
+        let floating_date_gen: Stored<u64> = stored(0);
+        let floating_date_timer_running: Stored<bool> = stored(false);
+        let top_row_has_inline_date: Stored<bool> = stored(true);
         let sched_keys: Stored<ScheduledMsgKeys> = stored((Uuid::nil(), false, false, FifoSet::new(1024)));
 
         // Resolve initial scroll target synchronously before frame 1 so both Desktop channel
@@ -2738,7 +2864,16 @@ ms_fns! {
                             av_fids.push(av_fid);
                         }
                         for att in &m.attachments {
-                            if att.mime.starts_with("image/") { media.push((att.id, "thumbnail", att.mime.clone())); }
+                            if crate::attachments::is_raster_image_attachment(&att.name, &att.mime) {
+                                media.push((att.id, "thumbnail", att.mime.clone()));
+                            } else if crate::attachments::is_video_attachment(&att.name, &att.mime) {
+                                media.push((
+                                    att.id,
+                                    "thumbnail",
+                                    crate::attachments::effective_video_mime(&att.name, &att.mime)
+                                        .to_string(),
+                                ));
+                            }
                             if let Some(ref th) = att.thumbhash && !th.is_empty() { ths.push((att.id, th.clone())); }
                         }
                     }
@@ -2890,6 +3025,33 @@ ms_fns! {
                 });
                 list_ref.scroll_to_end(anim);
                 schedule_stick_expiry(stream_owner, follow_state, stick_gen, anim);
+            }
+        });
+
+        let last_page_scroll_seq: Stored<u64> =
+            stored(store.channel_page_scroll_req.get_untracked().1);
+        effect(move || {
+            let (dir, seq) = store.channel_page_scroll_req.get();
+            let changed = last_page_scroll_seq.with(|prev| {
+                if *prev == seq {
+                    false
+                } else {
+                    *prev = seq;
+                    true
+                }
+            });
+            if changed
+                && seq > 0
+                && store.active_channel_id.get_untracked() == cid
+                && !cid.is_nil()
+            {
+                entry_index_target.replace(None);
+                if let Some(target_y) =
+                    follow_state.with(|st| st.target_offset_for_page_scroll(cid, dir))
+                {
+                    let anim = !store.viewport.get_untracked().reduce_motion;
+                    list_ref.scroll_to_offset(px(target_y), anim);
+                }
             }
         });
 
@@ -3133,7 +3295,7 @@ ms_fns! {
                     }))
             },
         )
-        .test_id("message-stream-list").element_ref(&list_ref).flex_1().size_full().bounces(false)
+        .test_id("message-stream-list").element_ref(&list_ref).flex_1().min_h(px(0.0)).size_full().bounces(false).oarchat_vertical_scroll(true)
         .on_layout(move |bounds: &Bounds<Points>| {
             if !list_mounted.get_untracked() {
                 list_mounted.set(true);
@@ -3175,14 +3337,23 @@ ms_fns! {
         .content_padding_bottom(px(8.0))
         .alignment(nsh_core::ListAlignment::Bottom)
         .key_at(move |i| store.active_channel_messages_memo.with(|v| v.get(i).map(|m| m.stable_key()).unwrap_or_default()))
-        .estimated_item_size(px(64.0)).follow_end(px(180.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
+        .estimated_item_size(px(64.0))
+        .follow_end(px(64.0))
+        .follow_end_animated(move || !store.reduce_motion_memo.get())
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
         .on_viewable_items_change(move |v: &ViewableItems| {
             if cid.is_nil() || store.active_channel_id.get_untracked() != cid { return; }
             let Some((first_idx, _)) = v.viewable else { return; };
-            let top_id = store
-                .active_channel_messages_memo
-                .with_untracked(|items| items.get(first_idx).map(|m| m.id));
-            if let Some(mid) = top_id {
+            let top_info = store.active_channel_messages_memo.with_untracked(|items| {
+                let m = items.get(first_idx)?;
+                let has_inline = first_idx == 0 || items[first_idx - 1].date_group != m.date_group;
+                Some((m.id, store.format_date_group(m.created_at), has_inline))
+            });
+            if let Some((mid, date_lbl, has_inline)) = top_info {
+                top_row_has_inline_date.replace(has_inline);
+                if floating_date_label.with_untracked(|cur| cur.as_deref() != Some(date_lbl.as_str())) {
+                    floating_date_label.set(Some(date_lbl));
+                }
                 last_top_visible_msg.replace(Some((cid, mid)));
                 let (sticking, last_dist) =
                     follow_state.with(|st| (st.stick_active && st.scope == cid, st.last_dist));
@@ -3224,7 +3395,17 @@ ms_fns! {
                                 avs.push(av_fid);
                             }
                             for a in &m.attachments {
-                                if a.mime.starts_with("image/") { pf.push((a.id, "thumbnail", a.mime.clone(), a.thumbhash.clone())); }
+                                if crate::attachments::is_raster_image_attachment(&a.name, &a.mime) {
+                                    pf.push((a.id, "thumbnail", a.mime.clone(), a.thumbhash.clone()));
+                                } else if crate::attachments::is_video_attachment(&a.name, &a.mime) {
+                                    pf.push((
+                                        a.id,
+                                        "thumbnail",
+                                        crate::attachments::effective_video_mime(&a.name, &a.mime)
+                                            .to_string(),
+                                        a.thumbhash.clone(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3237,8 +3418,11 @@ ms_fns! {
                 if let Some(th) = th && !th.is_empty() { crate::live_api::decode_thumbhash_async(store, id, th); }
             }
         })
-        .on_wheel(move |_: &WheelEvent| {
+        .on_wheel(move |ev: &WheelEvent| {
             entry_index_target.replace(None);
+            if ev.delta.xy().1 < -0.01 {
+                follow_state.with(ChatBottomFollowState::on_user_wheel_up);
+            }
         })
         .on_scroll_drag_start(move |_: &Point<Points>| {
             entry_index_target.replace(None);
@@ -3298,6 +3482,7 @@ ms_fns! {
                 follow_state.with(|st| st.on_scroll_with_direction(cid, ev));
             let has_gap = !cid.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(cid);
             let up = dist > 180.0 || has_gap;
+            let mut returned_to_bottom = false;
             if !suppress_up_ui {
                 if moved_up {
                     entry_index_target.replace(None);
@@ -3305,6 +3490,9 @@ ms_fns! {
                 let prev_up = store.show_scroll_to_bottom.get_untracked();
                 if prev_up != up && (settled || !up) {
                     store.show_scroll_to_bottom.set(up);
+                    if prev_up && !up {
+                        returned_to_bottom = true;
+                    }
                 }
                 if settled && !cid.is_nil() {
                     if let Some((tc, mid)) = last_top_visible_msg.get()
@@ -3331,13 +3519,69 @@ ms_fns! {
                 if dist <= 120.0 && !cid.is_nil() {
                     if store.show_scroll_to_bottom.get_untracked() {
                         store.show_scroll_to_bottom.set(false);
+                        returned_to_bottom = true;
                     }
                     if store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid)) {
                         store.save_channel_scroll_anchor(cid, None);
                     }
                 }
             }
-            if dist <= 48.0 && store.unread_below_count.get_untracked() > 0 { store.unread_below_count.set(0); }
+            if dist <= 48.0 && !has_gap {
+                if store.unread_below_count.get_untracked() > 0 {
+                    store.unread_below_count.set(0);
+                    returned_to_bottom = true;
+                }
+                if !cid.is_nil() && store.needs_channel_read_sync(cid) {
+                    returned_to_bottom = true;
+                }
+            }
+            if returned_to_bottom && !has_gap {
+                store.mark_active_channel_read_if_visible();
+            }
+            let can_show_date_pill = settled
+                && !suppress_up_ui
+                && hover_gate.is_scrolling()
+                && ev.content_size.height.0 > ev.size.height.0 + 64.0
+                && ev.offset.y.0 > 24.0
+                && (!top_row_has_inline_date.get() || ev.offset.y.0 > 48.0);
+            if can_show_date_pill {
+                if !floating_date_visible.get_untracked() {
+                    floating_date_visible.set(true);
+                }
+                floating_date_gen.with(|n| *n = n.wrapping_add(1));
+                let should_spawn = floating_date_timer_running.with(|running| {
+                    if *running {
+                        false
+                    } else {
+                        *running = true;
+                        true
+                    }
+                });
+                if should_spawn {
+                    stream_owner.run(|| {
+                        drop(nsh_core::prelude::spawn(async move {
+                            loop {
+                                let Some(g_before) = floating_date_gen.try_with(|n| *n) else {
+                                    return;
+                                };
+                                nsh_core::prelude::timer(std::time::Duration::from_millis(950)).await;
+                                let settled_idle = floating_date_gen.try_with(|n| *n == g_before);
+                                match settled_idle {
+                                    Some(true) => {
+                                        let _ = floating_date_timer_running.try_with(|r| *r = false);
+                                        let _ = floating_date_visible.try_set(false);
+                                        return;
+                                    }
+                                    Some(false) => continue,
+                                    None => return,
+                                }
+                            }
+                        }));
+                    });
+                }
+            } else if ev.offset.y.0 <= 12.0 && floating_date_visible.get_untracked() {
+                floating_date_visible.set(false);
+            }
             if settled
                 && follow_state.with(|st| {
                     st.should_auto_load_older(
@@ -3370,7 +3614,16 @@ ms_fns! {
             Some(InitialScrollTarget::ExplicitJump(None)) => vfeed,
             Some(InitialScrollTarget::Bottom) | None => vfeed.initial_scroll_at_end(),
         };
-        view().size_full().flex_col().child(vfeed)
+        view()
+            .relative()
+            .size_full()
+            .flex_col()
+            .child(vfeed)
+            .child(render_floating_date_pill(
+                store,
+                floating_date_visible,
+                floating_date_label,
+            ))
     };
     pub fn message_stream(store: ClientStore) -> View => {
         let profile = store.viewport.get_untracked();
@@ -3433,6 +3686,7 @@ ms_fns! {
                 shared_scroll_snap.replace(None);
                 let cid = store.active_channel_id.get_untracked();
                 let had_gap = !cid.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(cid);
+                let live = store.is_live_connected_untracked();
                 batch(|| {
                     store.save_channel_scroll_anchor(cid, None);
                     store.unread_below_count.set(0);
@@ -3442,14 +3696,18 @@ ms_fns! {
                     store.scroll_to_message_request.set(None);
                     store.jump_context_loading.set(None);
                     store.invalidate_jump_context_requests();
-                    if had_gap {
+                    if had_gap && live {
                         store.channel_has_newer_gap.set(None);
                     }
                     store.scroll_to_bottom_animate.set(!had_gap);
                     store.scroll_to_bottom_seq.set(store.scroll_to_bottom_seq.get_untracked().wrapping_add(1));
                 });
-                if had_gap && store.is_live_connected_untracked() {
-                    crate::live_api::fetch_channel_messages(store, cid, None);
+                if had_gap {
+                    if live {
+                        crate::live_api::fetch_channel_messages(store, cid, None);
+                    }
+                } else if !cid.is_nil() {
+                    crate::live_api_ext::mark_channel_read_live(store, cid);
                 }
             };
             render_scroll_to_bottom_fab(
@@ -5280,7 +5538,7 @@ ms_fns! {
         let last_i = tbl.rows.len().saturating_sub(1);
         for (ri, r) in tbl.rows.iter().enumerate() { grid = grid.child(mk_row(r, false, ri == last_i)); }
         let mut card = view().test_id("md-table-card").w_full().rounded(px(R::MD)).bg(P::surface()).border_1().border_color(P::line())
-            .overflow_hidden().flex_col().child(scroll().horizontal().bounces(false).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(grid));
+            .overflow_hidden().flex_col().child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(grid));
         let (t_md, t_csv) = (tbl.clone(), tbl.clone());
         let btn_h = [24.0, 44.0][compact as usize];
         let copy_md_btn = ui_pressable("table-copy-md", move || {
@@ -5598,7 +5856,7 @@ ms_fns! {
             .on_mouse_leave(move |_: &MouseEvent| {
                 if let Some(g) = hover_gate { g.leave_card(hov); } else { hov.set(false); }
             })
-            .child(scroll().horizontal().bounces(false).w_full().child(
+            .child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().w_full().child(
                 view().min_w(relative(1.0)).px(px(18.0)).py(px(12.0)).items_center().justify_center().child(formula)
             ))
             .child(copy_btn)
@@ -5649,7 +5907,7 @@ ms_fns! {
             view().w_full().py(px(6.0)).child(rows)
         } else {
             let padded = view().min_w(relative(1.0)).py(px(6.0)).child(rows);
-            view().w_full().child(scroll().horizontal().bounces(false).w_full().child(padded))
+            view().w_full().child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().w_full().child(padded))
         }
     };
     #[allow(clippy::too_many_arguments)]

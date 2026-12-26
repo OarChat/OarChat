@@ -28,14 +28,18 @@ use oarchat_core::{
     detect_live_markdown_block_trigger, notebook_crypto,
 };
 use oarchat_protocol::notebook::NotebookCardDto;
-use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
+use oarchat_theme::{
+    BoxShadowSpec, LiquidGlassSpec, OpsToastTone, TideRadius as R, TideTypography as T,
+};
 use oarchat_ui::{
-    BottomSheetSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant, OarChatDialogBannerTone,
-    OarChatDialogIconTone, SheetBadgeTone, SheetHeader, SheetRow, TideAdaptivePalette as P,
-    TideIcon as I, oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_button,
-    oarchat_confirm_dialog, oarchat_dialog_banner, oarchat_dialog_field, oarchat_input,
+    BottomSheetSpec, ContextMenuGroup, ContextMenuHeader, ContextMenuRow, ContextMenuSpec,
+    K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT,
+    OarChatButtonVariant, OarChatDialogBannerTone, OarChatDialogIconTone, OarChatScrollExt,
+    SheetBadgeTone, SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I,
+    oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
+    oarchat_context_menu_card, oarchat_dialog_banner, oarchat_dialog_field, oarchat_input,
     oarchat_rich_dialog, oarchat_switch, oarchat_tooltip, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use uuid::Uuid;
 
@@ -327,6 +331,7 @@ pub(super) fn close_or_back_header_mobile(
         .child(back)
         .child(
             tb(title, 16.0, P::ink())
+                .flex_1()
                 .line_height(px(20.0))
                 .min_w(px(0.0))
                 .truncate(),

@@ -932,7 +932,7 @@ async_fn_defs! {
         let webhook_limit = eff_quota.webhook_limit;
 
         let active_members: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM memberships WHERE workspace_id = $1 AND deactivated_at IS NULL", workspace_id }?;
-        let storage_used_bytes: i64 = sc_one! { pool, "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", workspace_id }?;
+        let storage_used_bytes: i64 = sc_one! { pool, "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", workspace_id }?;
         let active_webhooks: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM incoming_webhooks WHERE workspace_id = $1 AND revoked_at IS NULL AND quota_suspended_at IS NULL", workspace_id }?;
         let active_env = norm_env(&billing.environment);
 
@@ -2513,9 +2513,13 @@ async_fn_defs! {
             let file_ids: Vec<Uuid> = file_rows.iter().map(|r| r.get("id")).collect();
             if !file_ids.is_empty() {
                 q_exec! { &mut *tx, "UPDATE users SET avatar_file_id = NULL WHERE avatar_file_id = ANY($1::uuid[])", &file_ids }?;
+                let mut enqueued_keys = std::collections::HashSet::new();
                 for r in &file_rows {
                     let stored = crate::files::file_from_row(r);
-                    crate::files::enqueue_deleted_storage_object(&mut tx, &stored).await?;
+                    let dedup_key = crate::files::storage_object_ref_lock_key(&stored.object_key, &stored.storage_location);
+                    if enqueued_keys.insert(dedup_key) {
+                        crate::files::enqueue_deleted_storage_object(&mut tx, &stored).await?;
+                    }
                 }
                 q_exec! { &mut *tx, "DELETE FROM files WHERE workspace_id = $1", ws_id }?;
             }

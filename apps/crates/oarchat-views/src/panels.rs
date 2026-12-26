@@ -6,7 +6,7 @@ use crate::state::{
     ActiveOverlay, AttachmentItem, ChannelCategoryItem, ChannelItem, ChannelParticipantItem,
     ChatMessageItem, ClientStore, ComposerEditorAction, ComposerScope, FifoSet, MediaVariant,
     MemberItem, MembersFilter, MobileTab, RailView, RightPanel, SearchCategory, SettingsSection,
-    WebhookItem, WorkspaceFileItem, WorkspaceInviteItem, reactive_avatar, reactive_user_avatar,
+    WebhookItem, WorkspaceFileItem, reactive_avatar, reactive_user_avatar,
 };
 use crate::{
     account_dialogs as acct, attachments as att, composer as cmp_mod, emoji_picker as epk,
@@ -25,14 +25,16 @@ use oarchat_theme::{
 };
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuHeader, ContextMenuQuickBtn, ContextMenuRow,
-    ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as V, SheetBadgeTone,
-    SheetHeader, SheetQuickTile, SheetRow, SheetSurfaceTone, TextSignal, TideAdaptivePalette as P,
-    TideIcon as Ic, ViewportProfile, WindowControlsSide, enter_command_palette, enter_dialog,
+    ContextMenuSpec, K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT,
+    OarChatButtonVariant as V, OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetQuickTile,
+    SheetRow, SheetSurfaceTone, TextSignal, TideAdaptivePalette as P, TideIcon as Ic,
+    ViewportProfile, WindowControlsSide, enter_command_palette, enter_dialog,
     enter_lightbox_content, enter_modal_sheet, enter_surface_fade, fade_backdrop, oarchat_badge,
     oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
     oarchat_context_menu_card, oarchat_dialog, oarchat_dialog_dismissible, oarchat_filter_chip,
     oarchat_input, oarchat_sheet_inset_card, oarchat_switch_visual, oarchat_tooltip,
     skeleton_pulse, tide_icon as ico, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    vertical_feed_fade,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -71,7 +73,6 @@ type Len = Length;
 type FW = FontWeight;
 type WFile = WorkspaceFileItem;
 type Psi = ParsedSearchInput;
-type M<T> = Memo<T>;
 const BTN: AccessibilityRole = AccessibilityRole::Button;
 trait El: IntoElement {}
 impl<T: IntoElement> El for T {}
@@ -456,7 +457,10 @@ fn adaptive_list_or_col<Item: Clone + 'static>(
                 .map_or_else(view, |it| view().w_full().pb(px(gap)).child(rf(it)))
         })
     });
-    let lst = lst.estimated_item_size(px(est_h)).bounces(false);
+    let lst = lst
+        .estimated_item_size(px(est_h))
+        .bounces(false)
+        .oarchat_vertical_scroll(false);
     let lst = lst.key_at(move |i: usize| k_it.get(i).map(&key_fn).unwrap_or_else(|| i.to_string()));
     view().w_full().child(lst.w_full().h(px(list_h)))
 }
@@ -624,13 +628,13 @@ fn ws_file_card(s: S, f: WFile, touch: bool, compact_panel: bool) -> View {
         (q0, T::CAPTION)
     };
     let f_op = f;
+    let z0 = crate::files_view::render_file_thumbnail_square(s, &f_op, &badge, 36.0);
     let open_cb = move || crate::files_view::open_file_preview(s, &f_op);
     let q1 = [T::BODY_DESKTOP, T::SUBHEAD][compact_panel as usize];
     let fn_el = att::extension_preserving_filename(&name, q1);
     let u0 = txt(meta_s, meta_sz, P::ink3()).truncate().tabular_nums();
     let info = grow_col(2.0).c2(fn_el, u0);
     let ob = ui_pressable("", open_cb).flex_1().min_w(px(0.0)).row_c();
-    let z0 = att::file_emblem_box(&badge, touch, true);
     let ob = ob.gap(px([10.0, 9.0][compact_panel as usize])).child(z0);
     let ob = ob.child(info);
     let dl_id = format!(
@@ -675,6 +679,7 @@ fn memo_vlist<T: Clone + PartialEq + 'static>(
     )
     .key_at(move |i| m.with(|v| v.get(i).map_or_else(Uuid::nil, id_fn)))
     .bounces(false)
+    .oarchat_vertical_scroll(false)
 }
 /// Full-island view rendered when the user selects Mentions / Threads / Files /
 /// Saved / Later from the 56pt Left Rail or Sidebar triage rows.
@@ -1532,6 +1537,8 @@ fn thread_reply_composer(s: S) -> View {
             )
             .child(
                 ui_txt(s.t("nshComposerEditing"), 12.0, SB, P::accent())
+                    .flex_1()
+                    .min_w(px(0.0))
                     .truncate()
                     .line_height(px(16.0)),
             );
@@ -1616,6 +1623,7 @@ fn thread_reply_composer(s: S) -> View {
                 let sc = scroll()
                     .horizontal()
                     .bounces(false)
+                    .oarchat_horizontal_scroll()
                     .w_full()
                     .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .child(row);
@@ -1759,6 +1767,7 @@ fn thread_reply_composer(s: S) -> View {
                 scroll()
                     .horizontal()
                     .bounces(false)
+                    .oarchat_horizontal_scroll()
                     .flex_1()
                     .min_w(px(0.0))
                     .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
@@ -2311,8 +2320,15 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                     cached_urls.extend(entry.preview_urls.iter().cloned());
                 }
                 for a in &m.attachments {
-                    if att::is_image_attachment(&a.name, &a.mime) {
+                    if att::is_raster_image_attachment(&a.name, &a.mime) {
                         live_api::resolve_file_media_url(s, a.id, "thumbnail", &a.mime);
+                    } else if att::is_video_attachment(&a.name, &a.mime) {
+                        live_api::resolve_file_media_url(
+                            s,
+                            a.id,
+                            "thumbnail",
+                            att::effective_video_mime(&a.name, &a.mime),
+                        );
                     }
                     if let Some(ref th) = a.thumbhash
                         && !th.is_empty()
@@ -2692,18 +2708,35 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
     let mut feed = feed
         .test_id("thread-message-list")
         .element_ref(&thread_list_ref)
-        .on_layout(move |_: &Bounds<Points>| {
+        .on_layout(move |bounds: &Bounds<Points>| {
             if !thread_list_mounted.get_untracked() {
                 thread_list_mounted.set(true);
+            }
+            let rid = s
+                .active_thread_root_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::nil);
+            if !rid.is_nil()
+                && thread_follow.with(|st| st.on_viewport_resize(rid, bounds.size.height.0))
+            {
+                thread_list_ref.scroll_to_end(false);
             }
         })
         .flex_1()
         .min_h(px(0.0))
         .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll_reactive(move || s.viewport_flags_memo.get().is_compact_shell)
         .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
         .estimated_item_size(px(72.0))
-        .follow_end(px(180.0))
+        .follow_end(px(64.0))
+        .follow_end_animated(move || !s.reduce_motion_memo.get())
+        .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
+        .on_wheel(move |ev: &WheelEvent| {
+            if ev.delta.xy().1 < -0.01 {
+                thread_follow.with(ms::ChatBottomFollowState::on_user_wheel_up);
+            }
+        })
         .on_scroll_drag_start(move |_: &Point<Points>| {
             thread_follow.with(ms::ChatBottomFollowState::on_drag_start);
         })
@@ -2736,15 +2769,30 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                 .unwrap_or_else(Uuid::nil);
             let (dist, suppress_up_ui) = thread_follow.with(|st| st.on_scroll(rid, ev));
             let up = dist > 180.0;
+            let mut returned_to_bottom = false;
             if !suppress_up_ui {
-                if s.thread_show_scroll_to_bottom.get_untracked() != up {
+                let prev_up = s.thread_show_scroll_to_bottom.get_untracked();
+                if prev_up != up {
                     s.thread_show_scroll_to_bottom.set(up);
+                    if prev_up && !up {
+                        returned_to_bottom = true;
+                    }
                 }
             } else if dist <= 120.0 && s.thread_show_scroll_to_bottom.get_untracked() {
                 s.thread_show_scroll_to_bottom.set(false);
+                returned_to_bottom = true;
             }
-            if dist <= 48.0 && s.thread_unread_below_count.get_untracked() > 0 {
-                s.thread_unread_below_count.set(0);
+            if dist <= 48.0 {
+                if s.thread_unread_below_count.get_untracked() > 0 {
+                    s.thread_unread_below_count.set(0);
+                    returned_to_bottom = true;
+                }
+                if !rid.is_nil() && s.needs_thread_read_sync(rid) {
+                    returned_to_bottom = true;
+                }
+            }
+            if returned_to_bottom && !rid.is_nil() && s.needs_thread_read_sync(rid) {
+                crate::live_api_ext::mark_thread_read(s, rid);
             }
         });
     feed = if let Some(idx) = mount_jump_idx {
@@ -2778,6 +2826,9 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                             .wrapping_add(1),
                     );
                 });
+                if let Some(rid) = s.active_thread_root_id.get_untracked() {
+                    crate::live_api_ext::mark_thread_read(s, rid);
+                }
             };
             ms::render_scroll_to_bottom_fab(
                 s,
@@ -3059,6 +3110,7 @@ fn inspector_list_panel<T: Clone + PartialEq + 'static>(
                 .key("insp-empty")
                 .size_full()
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .child(empty_rail_state(ic, s.t(etk), s.t(esk)))
                 .into_element();
         }
@@ -3910,14 +3962,7 @@ fn dm_shared_media_section(s: S, cid: Uuid, touch: bool, narrow: bool) -> View {
         let make_tile = |idx: usize, f: WFile| {
             let badge = att::file_badge_style(&f.name, &f.mime);
             let sz_fmt = att::format_file_size(f.size_bytes);
-            let emblem = view()
-                .flex_shrink_0()
-                .wh(30.0, 30.0)
-                .rounded(px(R::SM))
-                .bg(badge.bg)
-                .bdr(badge.border)
-                .center()
-                .child(ico(badge.icon, 14.0, badge.fg));
+            let emblem = crate::files_view::render_file_thumbnail_square(s, &f, &badge, 34.0);
             let fn_el = ui_txt(f.name.clone(), T::CAPTION, SB, P::ink()).truncate();
             let meta_el = txt(
                 format!("{} \u{00B7} {sz_fmt}", badge.short_label),
@@ -4349,6 +4394,7 @@ fn channel_settings_panel(s: S) -> View {
             scroll()
                 .size_full()
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .child(view().w_full().child(body)),
         );
 
@@ -4945,6 +4991,7 @@ fn channel_settings_dialog_view(s: S, cid: Uuid, p: VP) -> View {
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                 .child(view().w_full().flex_col().c2(hdr, seg).c2(z6, ft)),
         )
@@ -4955,6 +5002,7 @@ fn channel_settings_dialog_view(s: S, cid: Uuid, p: VP) -> View {
             .min_h(px(0.0))
             .max_h(px([460.0, 380.0][compact as usize]))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(z6);
         card.c2(hdr, seg).c2(body, ft)
@@ -5093,6 +5141,8 @@ fn parse_search_input(raw: &str, f_ch: UId, f_s: UId, chs: &[Ch], ms: &[Mb]) -> 
                     continue;
                 }
                 if hits.len() > 1 {
+                    let mut hits = hits;
+                    hits.sort_by_key(ChannelItem::is_direct);
                     amb = hits;
                     amb_tok = Some(tok.to_string());
                     amb_tgt = Some(nm.to_string());
@@ -5278,21 +5328,22 @@ fn build_palette_data_unfiltered(s: S) -> PaletteData {
         });
     }
     if !ql.is_empty() {
-        s.channels.with(|cs| {
-            for c in cs
-                .iter()
-                .filter(|c| {
-                    c.name.to_lowercase().contains(&ql) || c.topic.to_lowercase().contains(&ql)
-                })
-                .take(6)
-            {
-                all.push(PE::Channel(c.clone()));
-            }
-        });
+        let (reg_chs, dm_chs) = s.ordered_channels_and_dms();
+        for c in reg_chs
+            .into_iter()
+            .chain(dm_chs)
+            .filter(|c| ClientStore::channel_matches_query(c, &ql))
+            .take(6)
+        {
+            all.push(PE::Channel(c));
+        }
         s.members.with(|ms| {
             for m in ms
                 .iter()
-                .filter(|m| m.display_name.to_lowercase().contains(&ql))
+                .filter(|m| {
+                    m.display_name.to_lowercase().contains(&ql)
+                        || oarchat_i18n::pinyin::match_pinyin(&m.display_name, &ql).is_some()
+                })
                 .take(6)
             {
                 all.push(PE::Member(m.clone()));
@@ -5498,9 +5549,26 @@ fn highlighted_text(content: &str, query: &str, sz: f32, fw: FW, col: Col, singl
 }
 fn ch_kind_icon(k: &str) -> Ic {
     match k {
-        "dm" => Ic::Chat,
+        "dm" | "direct" => Ic::Chat,
         "private" => Ic::Lock,
         _ => Ic::Hash,
+    }
+}
+fn picker_menu_section_header(id: &str, title: String, top_divider: bool) -> View {
+    let hdr = view()
+        .test_id(id)
+        .w_full()
+        .px(px(10.0))
+        .pt(px(if top_divider { 7.0 } else { 6.0 }))
+        .pb(px(3.0))
+        .child(ui_txt(title, 11.0, SB, P::ink3()).line_height(px(15.0)));
+    if top_divider {
+        ui_col(0.0)
+            .w_full()
+            .child(view().w_full().px(px(6.0)).pt(px(3.0)).child(ui_divider()))
+            .child(hdr)
+    } else {
+        hdr
     }
 }
 fn palette_menu_row(tid: &str, rh: f32, ic: Ic, lbl: String, sel: bool, cb: impl Act) -> View {
@@ -5573,7 +5641,12 @@ fn palette_filter_dropdown(
     let q5 = move || {
         let z5 = rows_fn([34.0, 44.0][t], fsig.get());
         let mw = (s.viewport.get_untracked().width - 24.0).clamp(180.0, 240.0);
-        let z4 = scroll().w_full().max_h(px(280.0)).bounces(false).child(z5);
+        let z4 = scroll()
+            .w_full()
+            .max_h(px(280.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(false)
+            .child(z5);
         let card = boxed(12.0, P::menu_surface(), P::menu_border());
         let card = card.test_id(menu_id).w(px(mw)).shadow_md().p(px(5.0));
         let card = card.overflow_hidden().child(z4);
@@ -5659,7 +5732,22 @@ fn pal_feed_item(
             ))
         }
         PE::Channel(c) | PE::ChannelScope { channel: c, .. } => {
-            icon_tile(28.0, 7.0, ch_kind_icon(&c.kind), 15.0, P::ink2(), false)
+            if c.is_group_direct() {
+                icon_tile(28.0, 7.0, Ic::Users, 15.0, P::ink2(), false)
+            } else if c.is_direct() {
+                let (pid, av) = s.dm_peer_avatar_info(c);
+                let nm = non_empty_or(&c.name, s.t("directMessages"));
+                view().flex_shrink_0().child(reactive_avatar(
+                    s,
+                    &nm,
+                    av.as_deref(),
+                    28.0,
+                    true,
+                    pid,
+                ))
+            } else {
+                icon_tile(28.0, 7.0, ch_kind_icon(&c.kind), 15.0, P::ink2(), false)
+            }
         }
         PE::Member(m) => {
             let lbl = [m.display_name.as_str(), "O"][m.display_name.is_empty() as usize];
@@ -5922,22 +6010,25 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         ));
     }
     let total = entries.len();
-    let (mut feed, mut last_k) = (Vec::with_capacity(total + 4), None);
+    let (mut feed, mut last_sec) = (Vec::with_capacity(total + 5), None);
     for (idx, e) in entries.iter().enumerate() {
         let k = e.kind();
-        if last_k != Some(k) {
-            let t = match k {
-                PK::ChannelScope => s.tr_args(
+        let is_dm_entry = matches!(e, PE::Channel(c) if c.is_direct());
+        let sec = (k, is_dm_entry);
+        if last_sec != Some(sec) {
+            let t = match (k, is_dm_entry) {
+                (PK::ChannelScope, _) => s.tr_args(
                     "paletteAmbiguousChannels",
                     &[("target", p.ambiguous_in_target.as_deref().unwrap_or(""))],
                 ),
-                PK::Settings => s.tr("settingsTitle"),
-                PK::Message => s.tr("sectionMessages"),
-                PK::Channel => s.tr("sectionChannels"),
-                PK::Member => s.tr("sectionMembers"),
+                (PK::Settings, _) => s.tr("settingsTitle"),
+                (PK::Message, _) => s.tr("sectionMessages"),
+                (PK::Channel, false) => s.tr("sectionChannels"),
+                (PK::Channel, true) => s.tr("directMessages"),
+                (PK::Member, _) => s.tr("sectionMembers"),
             };
             feed.push(PF::Header(t));
-            last_k = Some(k);
+            last_sec = Some(sec);
         }
         feed.push(PF::Row(idx, Box::new(e.clone())));
     }
@@ -5954,7 +6045,10 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
                 })
             })
         });
-        let virt = virt.estimated_item_size(px(56.0)).bounces(false);
+        let virt = virt
+            .estimated_item_size(px(56.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(mob);
         let virt = virt.key_at(move |i: usize| match ik.get(i) {
             Some(PF::Header(h)) => format!("hdr:{h}"),
             Some(PF::Row(ix, e)) => match e.as_ref() {
@@ -5990,13 +6084,16 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         if mob {
             mob_box().child(
                 scroll()
+                    .key("palette-mobile-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                     .child(col),
             )
         } else {
             let u8 = scroll()
+                .key("palette-desktop-scroll")
                 .w_full()
                 .max_h(move || {
                     let wh = window().height.0;
@@ -6004,6 +6101,7 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
                     px(avail.clamp(160.0, 390.0))
                 })
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .child(col);
             view().w_full().flex_shrink(1.0).min_h(px(0.0)).child(u8)
         }
@@ -6034,6 +6132,7 @@ fn palette_desktop_footer(s: S) -> View {
     let left_scroll = scroll()
         .horizontal()
         .bounces(false)
+        .oarchat_horizontal_scroll()
         .flex_1()
         .min_w(px(0.0))
         .child(left);
@@ -6146,15 +6245,29 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     let q5 = move |sel: Option<Uuid>| {
         let ch = sel.and_then(|id| {
             s.channels.with(|cs| {
-                cs.iter()
-                    .find(|c| c.id == id)
-                    .map(|c| (c.kind.clone(), c.name.clone()))
+                cs.iter().find(|c| c.id == id).map(|c| {
+                    (
+                        c.kind.clone(),
+                        c.is_direct(),
+                        c.is_group_direct(),
+                        c.name.clone(),
+                    )
+                })
             })
         });
-        let ic = [Ic::Hash, Ic::Chat][ch.as_ref().is_some_and(|(k, _)| k == "dm") as usize];
+        let ic = ch.as_ref().map_or(
+            Ic::Hash,
+            |(k, _, is_gdm, _)| {
+                if *is_gdm { Ic::Users } else { ch_kind_icon(k) }
+            },
+        );
         let lbl = match ch {
-            Some((_, n)) if !n.trim().is_empty() => n,
-            Some(_) => s.tr("channelFallback"),
+            Some((_, _, _, n)) if !n.trim().is_empty() => n,
+            Some((_, is_dm, _, _)) => s.tr(if is_dm {
+                "directMessages"
+            } else {
+                "channelFallback"
+            }),
             None if sel.is_some() => s.tr("channelFallback"),
             None => s.tr("searchFilterAllChannels"),
         };
@@ -6162,20 +6275,29 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     };
     let q4 = move |rh: f32, sel: Option<Uuid>| {
         let (qh, qm) = (s.tr("searchFilterAllChannels"), "palette-filter-ch-all");
-        let (cs, qn) = (s.channels.get(), sel.is_none());
+        let ((reg_chs, dm_chs), qn) = (s.ordered_channels_and_dms(), sel.is_none());
         let qg = move || {
             s.command_channel_filter.set(None);
             apply_palette_filter(s, Some(fmenu), false);
         };
         let all_r = palette_menu_row(qm, rh, Ic::Sliders, qh, qn, qg);
         let mut col = ui_col(2.0).w_full().child(all_r);
-        for ch in cs
-            .iter()
-            .filter(|c| c.kind != "dm")
-            .chain(cs.iter().filter(|c| c.kind == "dm"))
-        {
+        let push_ch_row = |col: View, ch: Ch| {
             let (cid, nm) = (ch.id, ch.name.clone());
-            let (qp, qq) = (format!("palette-filter-ch-{nm}"), ch_kind_icon(&ch.kind));
+            let disp = non_empty_or(
+                &nm,
+                s.t(if ch.is_direct() {
+                    "directMessages"
+                } else {
+                    "channelFallback"
+                }),
+            );
+            let ic = if ch.is_group_direct() {
+                Ic::Users
+            } else {
+                ch_kind_icon(&ch.kind)
+            };
+            let qp = format!("palette-filter-ch-{nm}");
             let qr = sel == Some(cid);
             let qo = move || {
                 let raw = s.command_query.get_untracked();
@@ -6185,8 +6307,28 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
                 s.command_channel_filter.set(Some(cid));
                 apply_palette_filter(s, Some(fmenu), true);
             };
-            let u4 = palette_menu_row(&qp, rh, qq, nm, qr, qo);
-            col = col.child(u4);
+            col.child(palette_menu_row(&qp, rh, ic, disp, qr, qo))
+        };
+        let has_reg = !reg_chs.is_empty();
+        if has_reg {
+            col = col.child(picker_menu_section_header(
+                "palette-filter-sec-channels",
+                s.tr("sectionChannels"),
+                true,
+            ));
+            for ch in reg_chs {
+                col = push_ch_row(col, ch);
+            }
+        }
+        if !dm_chs.is_empty() {
+            col = col.child(picker_menu_section_header(
+                "palette-filter-sec-dms",
+                s.tr("directMessages"),
+                true,
+            ));
+            for ch in dm_chs {
+                col = push_ch_row(col, ch);
+            }
         }
         col
     };
@@ -6369,12 +6511,22 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     let fitems = ql.c2(ch_chip, snd_chip);
     let fbar = if mob {
         let z9 = view().pad_xy(12.0, 3.0).child(fitems);
-        let z8 = scroll().horizontal().bounces(false).w_full().child(z9);
+        let z8 = scroll()
+            .horizontal()
+            .bounces(false)
+            .oarchat_horizontal_scroll()
+            .w_full()
+            .child(z9);
         let ua = view().w_full().bg(P::surface()).border_b_1();
         ua.border_color(P::line()).child(z8)
     } else {
         let z9 = ui_row(0.0).pad_xy(12.0, 7.0).child(fitems);
-        let z8 = scroll().horizontal().bounces(false).w_full().child(z9);
+        let z8 = scroll()
+            .horizontal()
+            .bounces(false)
+            .oarchat_horizontal_scroll()
+            .w_full()
+            .child(z9);
         view()
             .w_full()
             .flex_shrink_0()
@@ -6737,8 +6889,6 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
     let fmt_r = fmt_r.c2(col1(f2), col1(f3));
     let u2 = view().wh(36.0, 4.0).rounded(px(999.0)).bg(P::line_strong());
     let hdl = view().w_full().items_center().child(u2);
-    let limit_lbl =
-        crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
     let max_s = crate::state::MAX_ATTACHMENTS_PER_MSG.to_string();
     let title_row = ui_row(8.0)
         .w_full()
@@ -6750,14 +6900,20 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
         )
         .child(
             ui_txt(
-                s.tr_args(
-                    "composerDropChipLimit",
-                    &[("limit", &limit_lbl), ("max", &max_s)],
-                ),
+                move || {
+                    let limit_lbl = crate::billing_view::format_upload_limit_label(
+                        s.effective_max_upload_bytes() as i64,
+                    );
+                    SharedString::from(s.tr_args(
+                        "composerDropChipLimit",
+                        &[("limit", &limit_lbl), ("max", &max_s)],
+                    ))
+                },
                 11.5,
                 MED,
                 P::ink3(),
             )
+            .test_id("mobile-plus-limit-label")
             .flex_shrink_0()
             .tabular_nums(),
         );
@@ -8500,8 +8656,6 @@ fn overlay_image_lightbox(
     let stage_ctx_pos: Signal<Option<Point<Points>>> = signal(None);
     let stage_ref = element_ref();
     let more_menu_ov = {
-        let fwd_m = do_forward.clone();
-        let sh_m = do_share.clone();
         let cp_m = do_copy_image.clone();
         let sv_m = do_save.clone();
         let ext_m = do_open_ext.clone();
@@ -8509,34 +8663,10 @@ fn overlay_image_lightbox(
         when(
             move || more_menu_open.get(),
             move || {
-                let mut qbar = Vec::with_capacity(4);
-                if gallery_len > 0 || fid.is_some() {
-                    let f = fwd_m.clone();
-                    qbar.push(ContextMenuQuickBtn {
-                        id: "lightbox-more-forward".to_string(),
-                        icon: Ic::ArrowUpRight,
-                        label: s.tr("mediaForwardShortLabel"),
-                        on_press: Box::new(move || {
-                            more_menu_open.set(false);
-                            f();
-                        }),
-                    });
-                }
-                {
-                    let sh = sh_m.clone();
-                    qbar.push(ContextMenuQuickBtn {
-                        id: "lightbox-more-share".to_string(),
-                        icon: Ic::Share,
-                        label: s.tr("mediaShareAction"),
-                        on_press: Box::new(move || {
-                            more_menu_open.set(false);
-                            sh();
-                        }),
-                    });
-                }
-                {
-                    let cp = cp_m.clone();
-                    qbar.push(ContextMenuQuickBtn {
+                let cp = cp_m.clone();
+                let sv = sv_m.clone();
+                let qbar = vec![
+                    ContextMenuQuickBtn {
                         id: "lightbox-more-copy".to_string(),
                         icon: Ic::Copy,
                         label: s.tr("sheetQuickCopy"),
@@ -8544,11 +8674,8 @@ fn overlay_image_lightbox(
                             more_menu_open.set(false);
                             cp();
                         }),
-                    });
-                }
-                {
-                    let sv = sv_m.clone();
-                    qbar.push(ContextMenuQuickBtn {
+                    },
+                    ContextMenuQuickBtn {
                         id: "lightbox-more-save".to_string(),
                         icon: Ic::Download,
                         label: s.tr("mediaSaveShortLabel"),
@@ -8556,8 +8683,8 @@ fn overlay_image_lightbox(
                             more_menu_open.set(false);
                             sv();
                         }),
-                    });
-                }
+                    },
+                ];
 
                 let ext_cb = ext_m.clone();
                 let mut g1 = vec![
@@ -8744,8 +8871,6 @@ fn overlay_image_lightbox(
     let stage_ctx_ov = {
         let cp_c = do_copy_image.clone();
         let sv_c = do_save.clone();
-        let fwd_c = do_forward.clone();
-        let sh_c = do_share.clone();
         let ext_c = do_open_ext.clone();
         let jp_c = do_jump_origin.clone();
         when(
@@ -8753,9 +8878,8 @@ fn overlay_image_lightbox(
             move || {
                 let cp = cp_c.clone();
                 let sv = sv_c.clone();
-                let sh = sh_c.clone();
                 let ext_cb = ext_c.clone();
-                let mut g1 = vec![
+                let g1 = vec![
                     ContextMenuRow::action(
                         "lightbox-ctx-copy",
                         Ic::Copy,
@@ -8777,27 +8901,6 @@ fn overlay_image_lightbox(
                     )
                     .with_shortcut("\u{2318}S"),
                 ];
-                if gallery_len > 0 || fid.is_some() {
-                    let f = fwd_c.clone();
-                    g1.push(ContextMenuRow::action(
-                        "lightbox-ctx-forward",
-                        Ic::ArrowUpRight,
-                        s.tr("mediaForwardShortLabel"),
-                        move || {
-                            stage_ctx_open.set(false);
-                            f();
-                        },
-                    ));
-                }
-                g1.push(ContextMenuRow::action(
-                    "lightbox-ctx-share",
-                    Ic::Share,
-                    s.tr("mediaShareAction"),
-                    move || {
-                        stage_ctx_open.set(false);
-                        sh();
-                    },
-                ));
                 let mut g2 = vec![
                     ContextMenuRow::action(
                         "lightbox-ctx-rotate",
@@ -9024,22 +9127,6 @@ fn overlay_image_lightbox(
         ))
         .child(preview_dock_divider())
         .child(preview_dock_btn(
-            "lightbox-forward",
-            Ic::ArrowUpRight,
-            show_labels.then(|| s.tr("mediaForwardShortLabel")),
-            move || SS::from(s.tr("mediaForwardAction")),
-            move || gallery_len > 0 || fid.is_some(),
-            do_forward,
-        ))
-        .child(preview_dock_btn(
-            "lightbox-share",
-            Ic::Share,
-            show_labels.then(|| s.tr("mediaShareAction")),
-            move || SS::from(s.tr("mediaSystemShareAction")),
-            || true,
-            do_share,
-        ))
-        .child(preview_dock_btn(
             "lightbox-open-external",
             Ic::ExternalLink,
             None,
@@ -9182,10 +9269,15 @@ fn overlay_image_lightbox(
                     let row_kv = |k: String, v: String| {
                         ui_row(8.0)
                             .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .justify_between()
                             .child(txt(k, 11.5, P::lightbox_ink_muted()).flex_shrink_0())
                             .child(
                                 ui_txt(v, 11.5, MED, P::lightbox_ink())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_right()
                                     .tabular_nums()
                                     .truncate(),
                             )
@@ -9285,6 +9377,7 @@ fn overlay_image_lightbox(
                             .w_full()
                             .min_h(px(0.0))
                             .bounces(false)
+                            .oarchat_vertical_scroll(false)
                             .child(content),
                     )
             },
@@ -9655,39 +9748,15 @@ fn file_preview_ov(
                 .child(view().w(px(4.0)).flex_shrink_0());
         }
         if fid.is_some() {
-            let (fw_d, sh_d, dl_d, ex_d) = (
-                fwd_cb.clone(),
-                share_cb.clone(),
-                dl_cb.clone(),
-                ext_cb.clone(),
-            );
-            hdr = hdr
-                .child(file_modal_tool_btn(
-                    "file-preview-forward",
-                    Ic::ArrowUpRight,
-                    move || SS::from(s.tr("mediaForwardAction")),
-                    || false,
-                    false,
-                    fw_d,
-                ))
-                .child(view().w(px(4.0)).flex_shrink_0())
-                .child(file_modal_tool_btn(
-                    "file-preview-share",
-                    Ic::Share,
-                    move || SS::from(s.tr("mediaSystemShareAction")),
-                    || false,
-                    false,
-                    sh_d,
-                ))
-                .child(view().w(px(4.0)).flex_shrink_0())
-                .child(file_modal_tool_btn(
-                    "file-preview-download",
-                    Ic::Download,
-                    move || SS::from(s.tr("downloadFile")),
-                    || false,
-                    false,
-                    dl_d,
-                ));
+            let (dl_d, ex_d) = (dl_cb.clone(), ext_cb.clone());
+            hdr = hdr.child(file_modal_tool_btn(
+                "file-preview-download",
+                Ic::Download,
+                move || SS::from(s.tr("downloadFile")),
+                || false,
+                false,
+                dl_d,
+            ));
             if allow_open_ext {
                 hdr = hdr
                     .child(view().w(px(4.0)).flex_shrink_0())
@@ -9943,7 +10012,13 @@ fn file_preview_ov(
             .bg(P::subtle())
             .border_b_1()
             .border_color(P::line())
-            .child(scroll().horizontal().bounces(false).child(strip))
+            .child(
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .child(strip),
+            )
     } else {
         view()
     };
@@ -10023,19 +10098,21 @@ fn file_preview_ov(
                 row =
                     row.child(cx.btn("file-preview-download-cta", "download", V::Primary, dl_cta));
             }
-            let mut row = row
-                .child(cx.btn(
-                    "file-preview-share-cta",
-                    "mediaShareAction",
-                    V::Secondary,
-                    sh_cta,
-                ))
-                .child(cx.btn(
-                    "file-preview-forward-cta",
-                    "mediaForwardShortLabel",
-                    V::Ghost,
-                    fw_cta,
-                ));
+            if full_bleed_mobile {
+                row = row
+                    .child(cx.btn(
+                        "file-preview-share-cta",
+                        "mediaShareAction",
+                        V::Secondary,
+                        sh_cta,
+                    ))
+                    .child(cx.btn(
+                        "file-preview-forward-cta",
+                        "mediaForwardShortLabel",
+                        V::Ghost,
+                        fw_cta,
+                    ));
+            }
             if has_origin {
                 row = row.child(cx.btn(
                     "file-preview-jump-origin-cta",
@@ -10211,6 +10288,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .child(
                             view()
                                 .w_full()
@@ -10264,6 +10342,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(view().w_full().py(px(10.0)).child(rows_col))
                         .into_element(),
@@ -10291,6 +10370,7 @@ fn file_preview_ov(
                         .horizontal()
                         .w_full()
                         .bounces(false)
+                        .oarchat_horizontal_scroll()
                         .child(
                             view()
                                 .p(px([14.0, 10.0][full_bleed_mobile as usize]))
@@ -10305,6 +10385,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(inner)
                         .into_element(),
@@ -10325,6 +10406,7 @@ fn file_preview_ov(
                         .horizontal()
                         .w_full()
                         .bounces(false)
+                        .oarchat_horizontal_scroll()
                         .child(
                             view()
                                 .p(px([16.0, 12.0][full_bleed_mobile as usize]))
@@ -10339,6 +10421,7 @@ fn file_preview_ov(
                         .w_full()
                         .min_h(px(0.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .bg(P::code_surface())
                         .child(inner)
                         .into_element(),
@@ -10479,12 +10562,23 @@ fn overlay_video_player(
     let mob_drag_y = signal(0.0f32);
     s.video_mobile_sheet_open.set(false);
 
+    // Never fall back to `MV::Thumbnail` for video/audio playback: a WebP/JPEG poster
+    // stored at `(id, MV::Thumbnail)` must never be passed into `<video src=...>`.
     let src_m = computed(move || {
-        watch_resolved_url(s, fid)
+        fid.and_then(|id| s.resolved_file_urls.watch((id, MV::Original)))
             .filter(|x| !x.is_empty())
             .or_else(|| u_vid.clone())
             .unwrap_or_default()
     });
+    if !aud
+        && let Some(id) = fid
+        && s.is_live_connected_untracked()
+        && s.resolved_file_urls
+            .get_untracked(&(id, MV::Thumbnail))
+            .is_none()
+    {
+        live_api::resolve_file_media_url(s, id, "thumbnail", "video/mp4");
+    }
     let poster_m = computed(move || {
         fid.and_then(|id| {
             s.resolved_file_urls
@@ -10493,6 +10587,15 @@ fn overlay_video_player(
                 .map(|u| u.to_string())
         })
         .unwrap_or_default()
+    });
+    let poster_img_m = computed(move || {
+        fid.and_then(|id| {
+            s.resolved_file_urls
+                .watch((id, MV::Thumbnail))
+                .filter(|u| is_valid_resolved_image_uri(u))
+                .map(ImageSrc::from)
+                .or_else(|| s.thumbhash_srcs.watch(id))
+        })
     });
     let close_cb = move || {
         s.video_mobile_sheet_open.set(false);
@@ -10559,7 +10662,11 @@ fn overlay_video_player(
             if let Some(id) = fid {
                 ext::open_file_with_system_app(s, id, Some(t_ext.clone()), None);
             } else {
-                let resolved = resolve_file_url_untracked(s, fid, &u_e);
+                let resolved = fid
+                    .and_then(|id| s.resolved_file_urls.get_untracked(&(id, MV::Original)))
+                    .map(|x| x.to_string())
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| u_e.as_ref().map(|x| x.to_string()).unwrap_or_default());
                 if !resolved.is_empty() && oarchat_markdown::is_safe_link_url(&resolved) {
                     open_safe_url(s, &resolved);
                 }
@@ -10729,20 +10836,27 @@ fn overlay_video_player(
                         jump_cb,
                     ));
                 }
-                right_actions
-                    .child(cx.btn(
-                        "audio-forward-btn",
-                        "mediaForwardShortLabel",
-                        V::Secondary,
-                        fwd_cb,
-                    ))
-                    .child(cx.btn(
-                        "audio-share-btn",
-                        "mediaShareAction",
-                        V::Secondary,
-                        share_cb,
-                    ))
-                    .child(cx.btn("audio-save-btn", "mediaSaveShortLabel", V::Secondary, dl_cb))
+                if p.is_touch {
+                    right_actions = right_actions
+                        .child(cx.btn(
+                            "audio-forward-btn",
+                            "mediaForwardShortLabel",
+                            V::Secondary,
+                            fwd_cb,
+                        ))
+                        .child(cx.btn(
+                            "audio-share-btn",
+                            "mediaShareAction",
+                            V::Secondary,
+                            share_cb,
+                        ));
+                }
+                right_actions.child(cx.btn(
+                    "audio-save-btn",
+                    "mediaSaveShortLabel",
+                    V::Secondary,
+                    dl_cb,
+                ))
             });
         let ft = cx.pair_cb(
             ("video-open-external", "nshOpenExternalPlayer", V::Secondary),
@@ -10802,7 +10916,7 @@ fn overlay_video_player(
                 .w_full()
                 .h_full();
             let post = poster_m.get();
-            if !post.is_empty() {
+            if !post.is_empty() && !post.starts_with("data:") {
                 v = v.poster(post);
             }
             view()
@@ -10823,6 +10937,90 @@ fn overlay_video_player(
                 .bg(P::video_stage_bg())
                 .overflow_hidden()
                 .child(v)
+        } else if err_msg.is_none()
+            && let Some(poster_src) = poster_img_m.get()
+        {
+            let mut card = view()
+                .key("vid-fallback")
+                .test_id("vid-poster-buffering")
+                .relative()
+                .w_full()
+                .h_full()
+                .max_w(move || {
+                    px(if is_mobile {
+                        s.viewport.get().width.max(320.0)
+                    } else {
+                        960.0
+                    })
+                })
+                .rounded(px([12.0, 0.0][is_mobile as usize]))
+                .bg(P::video_stage_bg())
+                .overflow_hidden()
+                .child(
+                    image(poster_src)
+                        .w_full()
+                        .h_full()
+                        .object_fit(ResizeMode::Contain),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(P::backdrop())
+                        .flex_col()
+                        .center()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::media_badge_bg())
+                                .backdrop_blur(px(12.0))
+                                .border_1()
+                                .border_color(P::lightbox_border())
+                                .row_c()
+                                .gap(px(8.0))
+                                .child(ico(Ic::Play, 14.0, P::lightbox_ink()))
+                                .child(
+                                    ui_txt(s.tr("videoLoadingLabel"), 12.5, MED, P::lightbox_ink())
+                                        .truncate(),
+                                ),
+                        ),
+                );
+            if is_mobile {
+                let ex_c = ext_err.clone();
+                let dl_c = dl_err.clone();
+                card = card.child(
+                    view()
+                        .absolute()
+                        .left(px(16.0))
+                        .right(px(16.0))
+                        .bottom(px(28.0))
+                        .center()
+                        .child(
+                            ui_row(8.0)
+                                .flex_wrap()
+                                .justify_center()
+                                .child(preview_dock_btn(
+                                    "video-stage-open-external",
+                                    Ic::ExternalLink,
+                                    Some(s.tr("mediaOpenWithSystemApp")),
+                                    move || SS::from(s.tr("mediaOpenWithSystemApp")),
+                                    || true,
+                                    ex_c,
+                                ))
+                                .child(preview_dock_primary_btn(
+                                    "video-stage-download",
+                                    Ic::Download,
+                                    Some(s.tr("mediaSaveShortLabel")),
+                                    move || SS::from(s.tr("downloadFile")),
+                                    dl_c,
+                                )),
+                        ),
+                );
+            }
+            card
         } else {
             let mut card = view()
                 .key("vid-fallback")
@@ -11057,7 +11255,7 @@ fn overlay_video_player(
                         sheet_id,
                         (*tm).clone(),
                         (*mm).clone(),
-                        None,
+                        poster_img_m.get_untracked(),
                         Ic::Video,
                         tiles,
                         rows,
@@ -11152,22 +11350,6 @@ fn overlay_video_player(
         .child(speed_pill)
         .child(preview_dock_divider())
         .child(preview_dock_btn(
-            "video-forward",
-            Ic::ArrowUpRight,
-            show_lbl.then(|| s.tr("mediaForwardShortLabel")),
-            move || SS::from(s.tr("mediaForwardAction")),
-            move || fid.is_some(),
-            fwd_cb,
-        ))
-        .child(preview_dock_btn(
-            "video-share",
-            Ic::Share,
-            show_lbl.then(|| s.tr("mediaShareAction")),
-            move || SS::from(s.tr("mediaSystemShareAction")),
-            || true,
-            share_cb,
-        ))
-        .child(preview_dock_btn(
             "video-open-external",
             Ic::ExternalLink,
             show_lbl.then(|| s.tr("imagePreviewOpenShortLabel")),
@@ -11222,6 +11404,16 @@ fn overlay_web_share_ready(
     } else {
         badge.short_label.to_string()
     };
+    let preview_att = crate::state::AttachmentItem {
+        id: file_id,
+        name: name.clone(),
+        mime: mime.clone(),
+        size_bytes,
+        thumbhash: thumbhash.clone(),
+        width,
+        height,
+    };
+    let preview_thumb = crate::pinned_view::render_att_thumb(s, &preview_att, 40.0, 8.0);
     let preview_card = ui_row(10.0)
         .w_full()
         .p(px(12.0))
@@ -11229,17 +11421,7 @@ fn overlay_web_share_ready(
         .bg(P::subtle())
         .border_1()
         .border_color(P::line())
-        .child(
-            view()
-                .flex_shrink_0()
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(9.0))
-                .bg(badge.bg)
-                .items_center()
-                .justify_center()
-                .child(ui_txt(badge.short_label, 11.0, BLD, badge.fg).font_family(F::MONO)),
-        )
+        .child(preview_thumb)
         .child(
             ui_col(2.0)
                 .flex_1()
@@ -11341,6 +11523,15 @@ fn overlay_forward_attachment(
 
     let close_cb = move || s.overlay.set(None);
 
+    let preview_att = crate::state::AttachmentItem {
+        id: file_id,
+        name: name.clone(),
+        mime: mime.clone(),
+        size_bytes,
+        thumbhash: thumbhash.clone(),
+        width,
+        height,
+    };
     let preview_pill = ui_row(10.0)
         .w_full()
         .p(px(10.0))
@@ -11348,7 +11539,12 @@ fn overlay_forward_attachment(
         .bg(P::subtle())
         .border_1()
         .border_color(P::line())
-        .child(att::file_emblem_box(&badge, false, true))
+        .child(crate::pinned_view::render_att_thumb(
+            s,
+            &preview_att,
+            38.0,
+            8.0,
+        ))
         .child(
             grow_col(2.0)
                 .overflow_hidden()
@@ -11380,117 +11576,299 @@ fn overlay_forward_attachment(
         false,
     );
 
-    let list_h = if touch { 240.0 } else { 220.0 };
-    let est_h = if touch { 48.0 } else { 40.0 };
+    #[derive(Clone)]
+    enum ForwardTargetRow {
+        SectionHeader {
+            id: &'static str,
+            title: String,
+            count: usize,
+            top_divider: bool,
+        },
+        Target {
+            ch: Box<Ch>,
+            has_divider: bool,
+        },
+    }
+
+    let win_h = untracked(window).height.0;
+    let list_h = if touch {
+        if win_h > 0.0 {
+            (win_h * 0.34).clamp(180.0, 276.0)
+        } else {
+            268.0
+        }
+    } else {
+        264.0
+    };
+    let est_h = if touch { 48.0 } else { 42.0 };
+    let av_sz = if touch { 28.0 } else { 24.0 };
+    let div_inset_l = 12.0 + av_sz + 10.0;
     let targets_list = dynamic(move || {
-        let q = query.get().trim().to_ascii_lowercase();
-        let chs: Vec<(bool, Ch)> = s.channels.with(|all| {
-            all.iter()
-                .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
-                .cloned()
-                .enumerate()
-                .map(|(idx, ch)| (idx > 0, ch))
-                .collect()
-        });
-        if chs.is_empty() {
-            return view().w_full().py(px(20.0)).center().child(txt(
+        let q = query.get().trim().to_lowercase();
+        let (reg_chs, dm_chs) = s.ordered_channels_and_dms();
+        let channels: Vec<Ch> = reg_chs
+            .into_iter()
+            .filter(|c| ClientStore::channel_matches_query(c, &q))
+            .collect();
+        let dms: Vec<Ch> = dm_chs
+            .into_iter()
+            .filter(|c| ClientStore::channel_matches_query(c, &q))
+            .collect();
+        if channels.is_empty() && dms.is_empty() {
+            return view().w_full().py(px(24.0)).center().child(txt(
                 s.tr("mediaForwardNoTargets"),
                 12.5,
                 P::ink3(),
             ));
         }
-        adaptive_list_or_col(
-            Arc::new(chs),
-            (5, est_h, list_h, 0.0),
-            |(_, ch)| ch.id.to_string(),
-            move |(has_div, ch)| {
-                let cid = ch.id;
-                let is_dm = ch.kind == "dm";
-                let is_priv = ch.kind == "private";
-                let label = ch.name.clone();
-                let row = ui_pressable(&format!("forward-target-{cid}"), move || {
-                    selected_ids.update(|ids| {
-                        if let Some(pos) = ids.iter().position(|&x| x == cid) {
-                            ids.remove(pos);
-                        } else {
-                            ids.push(cid);
-                        }
-                    });
-                })
-                .w_full()
-                .min_h(px(est_h))
-                .px(px(12.0))
-                .py(px(8.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .hover(|st| st.bg(P::subtle()))
-                .child(
-                    ui_row(8.0)
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(ico(
-                            if is_dm {
-                                Ic::Chat
-                            } else if is_priv {
-                                Ic::Lock
-                            } else {
-                                Ic::Hash
-                            },
-                            15.0,
-                            P::ink3(),
-                        ))
+
+        let mut rows: Vec<ForwardTargetRow> = Vec::with_capacity(channels.len() + dms.len() + 2);
+        if !channels.is_empty() {
+            rows.push(ForwardTargetRow::SectionHeader {
+                id: "forward-section-channels",
+                title: s.tr("sectionChannels"),
+                count: channels.len(),
+                top_divider: false,
+            });
+            for (idx, ch) in channels.into_iter().enumerate() {
+                rows.push(ForwardTargetRow::Target {
+                    ch: Box::new(ch),
+                    has_divider: idx > 0,
+                });
+            }
+        }
+        if !dms.is_empty() {
+            let has_prev = !rows.is_empty();
+            rows.push(ForwardTargetRow::SectionHeader {
+                id: "forward-section-dms",
+                title: s.tr("directMessages"),
+                count: dms.len(),
+                top_divider: has_prev,
+            });
+            for (idx, ch) in dms.into_iter().enumerate() {
+                rows.push(ForwardTargetRow::Target {
+                    ch: Box::new(ch),
+                    has_divider: idx > 0,
+                });
+            }
+        }
+
+        let render_row = move |item: &ForwardTargetRow| -> View {
+            match item {
+                ForwardTargetRow::SectionHeader {
+                    id,
+                    title,
+                    count,
+                    top_divider,
+                } => {
+                    let hdr = ui_row(8.0)
+                        .test_id(id)
+                        .w_full()
+                        .pl(px(12.0))
+                        .pr(px(16.0))
+                        .pt(px(8.0))
+                        .pb(px(6.0))
+                        .bg(P::sheet_bg())
+                        .border_b_1()
+                        .border_color(P::line())
+                        .justify_between()
                         .child(
-                            ui_txt(label, if touch { 14.5 } else { 13.0 }, MED, P::ink())
+                            ui_txt(
+                                title.clone(),
+                                if touch { 12.0 } else { 11.5 },
+                                SB,
+                                P::ink3(),
+                            )
+                            .line_height(px(16.0)),
+                        )
+                        .child(
+                            txt(count.to_string(), 11.0, P::ink4())
+                                .tabular_nums()
+                                .line_height(px(15.0)),
+                        );
+                    if *top_divider {
+                        ui_col(0.0).w_full().child(ui_divider()).child(hdr)
+                    } else {
+                        hdr
+                    }
+                }
+                ForwardTargetRow::Target { ch, has_divider } => {
+                    let cid = ch.id;
+                    let is_dm = ch.is_direct();
+                    let is_group = ch.is_group_direct();
+                    let is_priv = ch.kind == "private";
+                    let label = non_empty_or(
+                        &ch.name,
+                        s.t(if is_dm {
+                            "directMessages"
+                        } else {
+                            "channelFallback"
+                        }),
+                    );
+                    let lead = if is_group {
+                        view()
+                            .flex_shrink_0()
+                            .w(px(av_sz))
+                            .h(px(av_sz))
+                            .rounded(px(R::XS))
+                            .bg(P::subtle())
+                            .border_1()
+                            .border_color(P::line())
+                            .center()
+                            .child(ico(Ic::Users, if touch { 14.0 } else { 13.0 }, P::ink2()))
+                    } else if is_dm {
+                        let (pid, av) = s.dm_peer_avatar_info(ch);
+                        view().flex_shrink_0().child(reactive_avatar(
+                            s,
+                            &label,
+                            av.as_deref(),
+                            av_sz,
+                            true,
+                            pid,
+                        ))
+                    } else {
+                        view()
+                            .flex_shrink_0()
+                            .w(px(av_sz))
+                            .h(px(av_sz))
+                            .rounded(px(R::XS))
+                            .bg(P::subtle())
+                            .border_1()
+                            .border_color(P::line())
+                            .center()
+                            .child(ico(
+                                if is_priv { Ic::Lock } else { Ic::Hash },
+                                if touch { 14.0 } else { 13.0 },
+                                P::ink2(),
+                            ))
+                    };
+                    let row = ui_pressable(&format!("forward-target-{cid}"), move || {
+                        if touch {
+                            s.trigger_haptic(nsh_core::Haptic::Selection);
+                        }
+                        selected_ids.update(|ids| {
+                            if let Some(pos) = ids.iter().position(|&x| x == cid) {
+                                ids.remove(pos);
+                            } else {
+                                ids.push(cid);
+                            }
+                        });
+                    })
+                    .w_full()
+                    .min_h(px(est_h))
+                    .pl(px(12.0))
+                    .pr(px(16.0))
+                    .py(px(if touch { 10.0 } else { 8.0 }))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .bg(move || {
+                        if selected_ids.with(|ids| ids.contains(&cid)) {
+                            P::subtle()
+                        } else {
+                            P::transparent()
+                        }
+                    })
+                    .hover(|st| st.bg(P::subtle()))
+                    .child(
+                        ui_row(10.0).min_w(px(0.0)).flex_1().child(lead).child(
+                            ui_txt(label, if touch { 14.5 } else { 13.5 }, MED, P::ink())
+                                .line_height(px(if touch { 20.0 } else { 19.0 }))
                                 .truncate(),
                         ),
-                )
-                .child(
-                    view()
-                        .w(px(19.0))
-                        .h(px(19.0))
-                        .rounded(px(R::FULL))
-                        .border(move || {
-                            px(if selected_ids.with(|ids| ids.contains(&cid)) {
-                                1.5
-                            } else {
-                                1.0
+                    )
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(R::FULL))
+                            .border(move || {
+                                px(if selected_ids.with(|ids| ids.contains(&cid)) {
+                                    1.5
+                                } else {
+                                    1.0
+                                })
                             })
-                        })
-                        .border_color(move || {
-                            if selected_ids.with(|ids| ids.contains(&cid)) {
-                                P::selection_border()
-                            } else {
-                                P::line_strong()
-                            }
-                        })
-                        .bg(move || {
-                            if selected_ids.with(|ids| ids.contains(&cid)) {
-                                P::surface()
-                            } else {
-                                P::transparent()
-                            }
-                        })
-                        .center()
-                        .child(when(
-                            move || selected_ids.with(|ids| ids.contains(&cid)),
-                            move || ico(Ic::Check, 12.0, P::accent()),
-                        )),
-                );
-                if *has_div {
-                    ui_col(0.0).w_full().child(ui_divider()).child(row)
-                } else {
-                    row
+                            .border_color(move || {
+                                if selected_ids.with(|ids| ids.contains(&cid)) {
+                                    P::selection_border()
+                                } else {
+                                    P::line_strong()
+                                }
+                            })
+                            .bg(move || {
+                                if selected_ids.with(|ids| ids.contains(&cid)) {
+                                    P::surface()
+                                } else {
+                                    P::transparent()
+                                }
+                            })
+                            .center()
+                            .child(when(
+                                move || selected_ids.with(|ids| ids.contains(&cid)),
+                                move || ico(Ic::Check, 12.0, P::accent()),
+                            )),
+                    );
+                    if *has_divider {
+                        ui_col(0.0)
+                            .w_full()
+                            .child(
+                                view()
+                                    .w_full()
+                                    .pl(px(div_inset_l))
+                                    .pr(px(16.0))
+                                    .child(ui_divider()),
+                            )
+                            .child(row)
+                    } else {
+                        row
+                    }
                 }
-            },
-        )
+            }
+        };
+
+        if rows.len() <= 6 {
+            let content = rows
+                .iter()
+                .fold(ui_col(0.0).w_full(), |col, it| col.child(render_row(it)));
+            let mut sc = scroll()
+                .w_full()
+                .max_h(px(list_h))
+                .bounces(false)
+                .oarchat_vertical_scroll(false);
+            if touch {
+                sc = sc.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+            }
+            return view().w_full().child(sc.child(content));
+        }
+        let arc = Arc::new(rows);
+        let (cnt, k_it, r_it) = (arc.len(), arc.clone(), arc);
+        let mut lst = list(cnt, move |pos: Position| {
+            let (items, rf) = (r_it.clone(), render_row);
+            dynamic(move || items.get(pos.index()).map_or_else(view, rf))
+        })
+        .estimated_item_size(px(est_h))
+        .bounces(false)
+        .oarchat_vertical_scroll(false)
+        .fading_edge_length(move || vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
+        .key_at(move |i: usize| match k_it.get(i) {
+            Some(ForwardTargetRow::SectionHeader { id, .. }) => format!("hdr:{id}"),
+            Some(ForwardTargetRow::Target { ch, .. }) => format!("ch:{}", ch.id),
+            None => i.to_string(),
+        });
+        if touch {
+            lst = lst.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+        }
+        view().w_full().child(lst.w_full().h(px(list_h)))
     });
 
     let targets_box = view()
         .w_full()
         .max_h(px(list_h))
         .rounded(px(R::MD))
+        .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .overflow_hidden()
@@ -11656,8 +12034,7 @@ fn overlay_channel_directory(cx: Cx) -> View {
     let q3 = cx.btn("dir-close", "close", V::Primary, move || s.close_overlay());
     cx.dlg(q4, "nshDirTitle", "nshDirSub", body, q3)
 }
-fn overlay_invite_qr(cx: Cx, code: String, url: String) -> View {
-    let (s, u_cp) = (cx.s, url.clone());
+fn invite_qr_svg_view(s: S, url: String, sz: f32, pad: f32, rad: f32, rm: bool) -> View {
     let qr_st: Signal<Option<Option<SharedString>>> =
         signal(s.qr_svg_cache.with(|c| c.get(&url).cloned()).map(Some));
     if qr_st.get_untracked().is_none() {
@@ -11686,20 +12063,18 @@ fn overlay_invite_qr(cx: Cx, code: String, url: String) -> View {
             finish(u_enc, enc);
         }
     }
-    let rm = cx.p.reduce_motion;
-    let qbox = dynamic(move || match qr_st.get() {
+    let box_sz = sz + pad * 2.0;
+    let finder_sz = (sz * 0.24).clamp(18.0, 42.0);
+    let inner_sz = (finder_sz * 0.44).clamp(8.0, 18.0);
+    view().child(dynamic(move || match qr_st.get() {
         Some(Some(m)) => enter_surface_fade(
-            boxed(R::LG, P::surface(), P::line_strong())
+            boxed(rad, P::surface(), P::line())
                 .key("qr-svg")
-                .p(px(14.0))
-                .child(
-                    svg(ImageSrc::svg_markup(m.as_ref()))
-                        .w(px(176.0))
-                        .h(px(176.0)),
-                ),
+                .p(px(pad))
+                .child(svg(ImageSrc::svg_markup(m.as_ref())).w(px(sz)).h(px(sz))),
             rm,
         ),
-        Some(None) => subtle_box(14.0, R::MD).key("qr-err").w_full().child(txt(
+        Some(None) => subtle_box(12.0, R::MD).key("qr-err").w_full().child(txt(
             s.t("errQrPayloadTooLong"),
             T::CAPTION,
             P::ink2(),
@@ -11707,19 +12082,19 @@ fn overlay_invite_qr(cx: Cx, code: String, url: String) -> View {
         None => {
             let finder = || {
                 view()
-                    .wh(42.0, 42.0)
-                    .rounded(px(8.0))
+                    .wh(finder_sz, finder_sz)
+                    .rounded(px((finder_sz * 0.18).max(4.0)))
                     .border_2()
                     .border_color(P::line_strong())
                     .center()
-                    .child(view().wh(18.0, 18.0).rounded(px(4.0)).bg(P::well()))
+                    .child(view().wh(inner_sz, inner_sz).rounded(px(3.0)).bg(P::well()))
             };
-            let sk = boxed(R::LG, P::subtle(), P::line())
+            let sk = boxed(rad, P::subtle(), P::line())
                 .key("qr-loading")
                 .test_id("qr-loading-skeleton")
-                .w(px(204.0))
-                .h(px(204.0))
-                .p(px(20.0))
+                .w(px(box_sz))
+                .h(px(box_sz))
+                .p(px((pad + 4.0).min(18.0)))
                 .flex_col()
                 .justify_between()
                 .child(
@@ -11730,23 +12105,36 @@ fn overlay_invite_qr(cx: Cx, code: String, url: String) -> View {
                         .child(finder()),
                 )
                 .child(
-                    ui_row(8.0)
+                    ui_row(6.0)
                         .w_full()
                         .justify_between()
                         .items_end()
                         .child(finder())
                         .child(
-                            ui_col(8.0)
+                            ui_col(5.0)
                                 .items_end()
-                                .child(view().wh(54.0, 12.0).rounded(px(4.0)).bg(P::well()))
-                                .child(view().wh(36.0, 12.0).rounded(px(4.0)).bg(P::well())),
+                                .child(view().wh(finder_sz, 8.0).rounded(px(3.0)).bg(P::well()))
+                                .child(
+                                    view()
+                                        .wh(finder_sz * 0.65, 8.0)
+                                        .rounded(px(3.0))
+                                        .bg(P::well()),
+                                ),
                         ),
                 );
             skeleton_pulse(sk, rm)
         }
-    });
-    let z0 = ui_txt(code, 18.0, BLD, P::ink()).font_family(F::MONO);
-    let z1 = txt(url, T::MICRO, P::ink3()).font_family(F::MONO);
+    }))
+}
+fn overlay_invite_qr(cx: Cx, code: String, url: String) -> View {
+    let (s, u_cp) = (cx.s, url.clone());
+    let qbox = invite_qr_svg_view(s, url.clone(), 176.0, 14.0, R::LG, cx.p.reduce_motion);
+    let z0 = ui_txt(format_invite_code_display(&code), 18.0, BLD, P::ink())
+        .font_family(F::MONO)
+        .tabular_nums();
+    let z1 = txt(display_short_invite_url(&url), T::MICRO, P::ink3())
+        .font_family(F::MONO)
+        .truncate();
     let body = ui_col(12.0).items_center().c3(qbox, z0, z1);
     let q2 = ("qr-copy-link", "nshCopyInviteLink", V::Secondary);
     let q1 = move || copy_toast(s, u_cp.clone(), s.tr("nshToastCopiedInvite"));
@@ -12604,6 +12992,9 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
         AO::MobileQuickActions => overlay_mobile_quick_actions(s),
         AO::InviteWorkspace => invite_workspace_dialog(s, p),
         AO::WorkspaceRename => crate::settings::overlay_rename_workspace(s, p),
+        AO::WorkspaceSsoConfig => crate::workspace_enterprise::overlay_workspace_sso(s, p),
+        AO::WorkspaceScimTokens => crate::workspace_enterprise::overlay_workspace_scim(s, p),
+        AO::WorkspaceWhiteLabel => crate::workspace_enterprise::overlay_workspace_white_label(s, p),
         AO::ConfirmDeleteMessage(mid) => {
             let q9 = "nshConfirmDeleteMsgBody";
             let q8 = ["confirm-delete-message", "nshCtxDelete", q9, "nshCtxDelete"];
@@ -12704,7 +13095,12 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             let body = view().w_full().max_h(px(520.0));
             let tbl_v =
                 untracked(|| ms::render_markdown_table(s, &tbl, p.chat_body_size(), lh, false));
-            let body = body.child(scroll().bounces(false).child(tbl_v));
+            let body = body.child(
+                scroll()
+                    .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .child(tbl_v),
+            );
             let u2 = cx.cbtn("expanded-table-close", "close", V::Secondary);
             let ft = view().flex_row().justify_end().child(u2);
             cx.dlg("dialog-expanded-table", "tableExpandView", "", body, ft)
@@ -12825,6 +13221,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         .w_full()
                         .max_h(px(if touch { 352.0 } else { 332.0 }))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .scrollbar(if touch {
                             nsh_core::ScrollbarSetting::Hidden
                         } else {
@@ -13095,10 +13492,20 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             scope,
             channel_id,
             paths,
+            file_sizes,
         } => {
             let file_list = paths
                 .iter()
-                .map(|(path, _)| format!("• {path}"))
+                .enumerate()
+                .map(|(idx, (path, _))| {
+                    let sz_opt = file_sizes.get(idx).copied().filter(|&v| v > 0);
+                    match sz_opt {
+                        Some(sz) => {
+                            format!("• {path} ({})", oarchat_i18n::formatters::format_bytes(sz))
+                        }
+                        None => format!("• {path}"),
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let body = s.tr_args("composerConfirmLocalFileBody", &[("files", &file_list)]);
@@ -13122,6 +13529,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 },
             )
         }
+        AO::UploadQuotaBlocked(info) => overlay_upload_quota_blocked(s, *info, p),
         AO::FilesChannelPickerSheet => crate::files_view::overlay_files_channel_picker_sheet(s),
         AO::FilesSortPickerSheet => crate::files_view::overlay_files_sort_picker_sheet(s),
         AO::ConfirmPromoteAdmin { user_id, name } => oarchat_confirm_dialog(
@@ -13290,10 +13698,10 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             move || ext::revoke_siem_token(s, token_id),
         ),
         AO::InviteGuest => {
-            let channels: Vec<(Uuid, String)> = s.channels.with_untracked(|chs| {
-                chs.iter()
-                    .filter(|c| c.kind != "dm")
-                    .map(|c| (c.id, c.name.clone()))
+            let channels: Vec<(Uuid, String)> = untracked(|| {
+                s.ordered_regular_channels()
+                    .into_iter()
+                    .map(|c| (c.id, c.name))
                     .collect()
             });
             let ch_picker = dynamic(move || {
@@ -13443,53 +13851,122 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             "confirmRevokeGuestAction",
             move || ext::revoke_workspace_guest(s, user_id),
         ),
-        AO::ConfirmRevokeScimToken { token_id, name } => cx.cfm(
-            "confirm-revoke-scim-token",
-            s.tr("confirmRevokeScimTitle"),
-            s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
-            "confirmRevokeScimAction",
-            move || ext::revoke_scim_token(s, token_id),
-        ),
+        AO::ConfirmRevokeScimToken { token_id, name } => {
+            if !crate::settings::settings_uses_single_column(s)
+                || s.workspace_subview.with_untracked(Option::is_none)
+            {
+                cx.cfm_back(
+                    [
+                        "confirm-revoke-scim-token",
+                        "confirmRevokeScimTitle",
+                        "confirmRevokeScimAction",
+                    ],
+                    s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
+                    AO::WorkspaceScimTokens,
+                    move || ext::revoke_scim_token(s, token_id),
+                )
+            } else {
+                cx.cfm(
+                    "confirm-revoke-scim-token",
+                    s.tr("confirmRevokeScimTitle"),
+                    s.tr_args("confirmRevokeScimBody", &[("name", &name)]),
+                    "confirmRevokeScimAction",
+                    move || ext::revoke_scim_token(s, token_id),
+                )
+            }
+        }
         AO::ConnectIntegration { provider } => {
-            let prov_name = match provider.as_str() {
-                "github" => "GitHub",
-                "gitlab" => "GitLab",
-                "linear" => "Linear",
-                "sentry" => "Sentry",
-                _ => "Integration",
+            let (prov_name, prov_ic, sig_hdr) = match provider.as_str() {
+                "github" => ("GitHub", Ic::BrandGithub, "X-Hub-Signature-256"),
+                "gitlab" => ("GitLab", Ic::BrandGitlab, "X-Gitlab-Token"),
+                "linear" => ("Linear", Ic::BrandLinear, "Linear-Signature"),
+                "sentry" => ("Sentry", Ic::BrandSentry, "Sentry-Hook-Signature"),
+                _ => ("Integration", Ic::Link, "X-Webhook-Signature"),
             };
+            let prov_ent = provider.clone();
+            let is_entitled = computed(move || {
+                s.integration_templates.with(|ts| {
+                    if ts.is_empty() {
+                        true
+                    } else if let Some(t) = ts.iter().find(|t| t.provider == prov_ent) {
+                        t.entitled
+                    } else {
+                        ts.iter().any(|t| t.entitled)
+                    }
+                })
+            });
             let prov_submit = provider.clone();
-            let channels: Vec<(Uuid, String)> = s.channels.with_untracked(|chs| {
-                chs.iter()
-                    .filter(|c| c.kind != "dm")
-                    .map(|c| (c.id, c.name.clone()))
+            let channels: Vec<(Uuid, String)> = untracked(|| {
+                s.ordered_regular_channels()
+                    .into_iter()
+                    .map(|c| (c.id, c.name))
                     .collect()
             });
+            let has_channels = !channels.is_empty();
             let ch_validation_err = signal(false);
+            let plan_banner = dynamic(move || {
+                if !is_entitled.get() && !s.is_mobile_store_billing_hidden() {
+                    oarchat_ui::oarchat_dialog_banner(
+                        "dlg-integration-plan-banner",
+                        s.t("settingsIntegrationsPlanHint"),
+                        oarchat_ui::OarChatDialogBannerTone::Info,
+                    )
+                } else {
+                    view()
+                }
+            });
             let ch_picker = dynamic(move || {
+                if channels.is_empty() {
+                    return view()
+                        .test_id("dlg-integration-no-channels")
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(R::SM))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .child(
+                            ui_txt(
+                                s.t("settingsIntegrationsNoChannels"),
+                                T::CAPTION,
+                                FontWeight::NORMAL,
+                                P::ink3(),
+                            )
+                            .line_height(px(18.0)),
+                        );
+                }
                 let sel = s.integration_target_channel_id.get();
+                let locked = !is_entitled.get()
+                    || s.integration_busy.get()
+                    || s.integration_created_url.with(Option::is_some);
                 let mut row = ui_row(6.0).w_full().flex_wrap();
                 for (cid, cname) in &channels {
                     let cid_c = *cid;
                     let is_sel = sel == Some(cid_c);
-                    row = row.child(
+                    let chip = if locked {
+                        view().test_id(&format!("dlg-int-ch-{cid_c}")).opacity(0.6)
+                    } else {
                         ui_pressable(&format!("dlg-int-ch-{cid_c}"), move || {
                             ch_validation_err.set(false);
                             s.integration_target_channel_id.set(Some(cid_c));
                         })
-                        .min_h(px(if cx.p.is_touch { 44.0 } else { 30.0 }))
+                    };
+                    let chip = chip
+                        .min_h(px(if cx.p.is_touch { 44.0 } else { 32.0 }))
                         .px(px(10.0))
                         .rounded(px(R::SM))
-                        .bg(if is_sel { P::surface() } else { P::subtle() })
-                        .border_1()
-                        .border_color(if is_sel {
-                            P::selection_border()
+                        .bg(if is_sel {
+                            P::selection_card_bg()
                         } else {
-                            P::line()
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(
+                            P::subtle()
+                        });
+                    let chip = if is_sel {
+                        chip.border(px(1.5)).border_color(P::selection_border())
+                    } else {
+                        chip.border_1().border_color(P::line())
+                    };
+                    row = row.child(
+                        chip.items_center().justify_center().child(
                             ui_txt(
                                 format!("#{cname}"),
                                 T::CAPTION,
@@ -13513,8 +13990,9 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     .p(px(10.0))
                     .rounded(px(R::SM))
                     .bg(P::subtle())
-                    .border_1()
+                    .border(px(1.5))
                     .border_color(P::selection_border())
+                    .overflow_hidden()
                     .child(ui_txt(
                         s.t("settingsIntegrationsCreatedUrlLabel"),
                         T::MICRO,
@@ -13523,10 +14001,13 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     ))
                     .child(
                         text(url)
+                            .w_full()
+                            .min_w(px(0.0))
                             .font_family(oarchat_theme::TideFontFamilies::MONO)
                             .text_size(px(12.0))
                             .line_height(px(17.0))
-                            .text_color(P::accent()),
+                            .text_color(P::accent())
+                            .truncate(),
                     )
                     .child(ui_row(8.0).w_full().justify_end().child(oarchat_button(
                         "dlg-integration-copy-url",
@@ -13547,13 +14028,18 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 move || {
                     oarchat_ui::oarchat_dialog_banner(
                         "dlg-integration-channel-error",
-                        s.t("settingsIntegrationsDialogSub"),
+                        s.t("settingsIntegrationsChannelRequired"),
                         oarchat_ui::OarChatDialogBannerTone::Error,
                     )
                 },
             );
+            let secret_lbl = s.tr_args(
+                "settingsIntegrationsSecretLabelWithHeader",
+                &[("header", sig_hdr)],
+            );
             let body = ui_col(12.0)
                 .w_full()
+                .child(plan_banner)
                 .child(
                     ui_col(6.0)
                         .w_full()
@@ -13570,22 +14056,41 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     ui_col(4.0)
                         .w_full()
                         .child(ui_txt(
-                            s.t("settingsIntegrationsSecretLabel"),
+                            secret_lbl,
                             T::CAPTION,
                             FontWeight::MEDIUM,
                             P::ink2(),
                         ))
-                        .child(oarchat_input(
-                            "dlg-integration-secret-input",
-                            s.integration_secret_input,
-                            s.t("settingsIntegrationsSecretPlaceholder"),
-                            cx.p,
-                            true,
-                        )),
+                        .child(
+                            oarchat_input(
+                                "dlg-integration-secret-input",
+                                s.integration_secret_input,
+                                s.t("settingsIntegrationsSecretPlaceholder"),
+                                cx.p,
+                                true,
+                            )
+                            .w_full()
+                            .disabled(move || {
+                                !is_entitled.get()
+                                    || s.integration_busy.get()
+                                    || s.integration_created_url.with(Option::is_some)
+                            })
+                            .opacity(move || {
+                                if !is_entitled.get()
+                                    || s.integration_busy.get()
+                                    || s.integration_created_url.with(Option::is_some)
+                                {
+                                    0.65_f32
+                                } else {
+                                    1.0_f32
+                                }
+                            }),
+                        ),
                 )
                 .child(created_box);
             let foot = dynamic(move || {
                 let busy = s.integration_busy.get();
+                let entitled = is_entitled.get();
                 let created = s.integration_created_url.with(Option::is_some);
                 let prov_c = prov_submit.clone();
                 ui_row(8.0)
@@ -13613,11 +14118,12 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         s.t("settingsIntegrationsCreateBtn"),
                         V::Primary,
                         cx.p,
-                        !busy && !created,
+                        entitled && !busy && !created && has_channels,
                         false,
                         false,
                         move || {
-                            if s.integration_busy.get_untracked()
+                            if !is_entitled.get_untracked()
+                                || s.integration_busy.get_untracked()
                                 || s.integration_created_url.with_untracked(Option::is_some)
                             {
                                 return;
@@ -13628,10 +14134,6 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                                 ext::create_official_integration(s, prov_c.clone(), cid, sec);
                             } else {
                                 ch_validation_err.set(true);
-                                s.show_toast(
-                                    s.tr("settingsIntegrationsDialogSub"),
-                                    OpsToastTone::Warning,
-                                );
                             }
                         },
                     ))
@@ -13640,16 +14142,23 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 "settingsIntegrationsDialogTitle",
                 &[("provider", prov_name)],
             );
-            oarchat_dialog_dismissible(
+            let dlg_sub = text(s.tr("settingsIntegrationsDialogSub"))
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .text_color(P::ink3());
+            oarchat_ui::oarchat_rich_dialog_reactive(
                 "dlg-integration-setup",
-                &dlg_title,
-                Some(s.t("settingsIntegrationsDialogSub")),
+                Some((prov_ic, oarchat_ui::OarChatDialogIconTone::Neutral)),
+                dlg_title,
+                Some(dlg_sub.into_element()),
+                520.0,
                 cx.p,
                 move || {
                     !s.integration_busy.get() && s.integration_created_url.with(Option::is_none)
                 },
                 move || s.close_overlay(),
                 body,
+                None,
                 foot,
             )
         }
@@ -13723,10 +14232,11 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
 enum InvitePicker {
     EmailRole,
     EmailExpiry,
-    LinkRole,
-    LinkExpiry,
-    LinkMaxUses,
-    LinkMoreMenu,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InviteDialogTab {
+    LinkQr,
+    Email,
 }
 const INVITE_SEPS: [char; 9] = [
     ',', ';', ' ', '\n', '\r', '\t', '\u{FF0C}', '\u{FF1B}', '\u{3001}',
@@ -13762,12 +14272,26 @@ fn is_valid_invite_email(email: &str) -> bool {
         && dom.split('.').all(|s| !s.is_empty())
 }
 pub(crate) fn format_invite_code_display(code: &str) -> String {
-    let c = code.trim().to_ascii_uppercase();
-    if c.len() == 8 && c.is_ascii() {
-        format!("{} {}", &c[..4], &c[4..])
-    } else {
-        c
+    let trimmed = code.trim();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if stripped.is_ascii() {
+        if stripped.len() == 8 {
+            return format!("{}-{}", &stripped[..4], &stripped[4..]);
+        }
+        return stripped;
     }
+    trimmed.to_ascii_uppercase()
+}
+fn display_short_invite_url(url: &str) -> String {
+    let t = url.trim();
+    t.strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(t)
+        .to_string()
 }
 fn invite_role_label(s: S, r: &str) -> String {
     s.tr(match r {
@@ -13796,17 +14320,23 @@ struct InvLay {
     s: S,
     ap: IP,
     compact: bool,
+    touch: bool,
     narrow: bool,
     ultra: bool,
+    rm: bool,
 }
 impl InvLay {
     fn act(self, a: (&str, Option<Ic>, V, bool, bool), lbl: String, cb: impl Act) -> View {
         let (id, ic, var, exp, dis) = a;
-        let (c, d) = (self.compact as usize, dis as usize);
+        let (c, t, d) = (self.compact as usize, self.touch as usize, dis as usize);
         let (bg, fg, bc, hbg) = match var {
             V::Primary | V::Accent => {
-                let q0 = P::brand_surface_deep();
-                (P::brand_surface(), P::on_brand(), P::brand_surface(), q0)
+                if dis {
+                    (P::well(), P::ink3(), P::line(), P::well())
+                } else {
+                    let q0 = P::brand_surface_deep();
+                    (P::brand_surface(), P::on_brand(), P::brand_surface(), q0)
+                }
             }
             V::Secondary => {
                 let q1 = [P::subtle(), P::surface()][d];
@@ -13817,26 +14347,30 @@ impl InvLay {
             V::Danger => (P::red(), P::on_brand(), P::red(), P::red()),
             V::DangerSoft => (P::red_soft(), P::red(), P::danger_border(), P::red_soft()),
         };
-        let b = boxed([R::SM, R::MD][c], bg, bc).test_id(id).role(BTN);
-        let b = b.transition().min_h(px([34.0, 44.0][c]));
-        let b = b.px(px([12.0, 14.0][c])).row_c().justify_center();
-        let mut b = b.gap(px(6.0));
+        let b = boxed([R::MD, R::MD][c], bg, bc).test_id(id).role(BTN);
+        let b = b.transition().min_h(px([38.0, 44.0][t]));
+        let b = b.px(px([14.0, 14.0][c])).row_c().justify_center();
+        let mut b = b.gap(px(7.0));
         if exp {
             b = b.w_full();
         }
         b = if dis {
-            b.opacity(0.65)
+            b.opacity(0.75)
         } else {
             let u1 = b.cursor_pointer().hover(move |s| s.bg(hbg));
             u1.active(|s| s.opacity(0.84)).on_press(move |_: &()| cb())
         };
         if let Some(i) = ic {
-            b = b.child(ico(i, [14.0, 16.0][c], fg));
+            b = b.child(ico(i, [15.0, 16.0][c], fg));
         }
-        b.child(ui_txt(lbl, [13.0, 14.0][c], MED, fg))
+        let fw = match var {
+            V::Primary | V::Accent => SB,
+            _ => MED,
+        };
+        b.child(ui_txt(lbl, [13.5, 14.5][c], fw, fg).truncate())
     }
     fn opt(self, id: &str, ic: Ic, lbl: String, sel: bool, cb: impl Act) -> View {
-        let (c, ap) = (self.compact as usize, self.ap);
+        let (c, t, ap) = (self.compact as usize, self.touch as usize, self.ap);
         let u2 = ico(ic, [15.0, 17.0][c], P::ink2());
         let u3 = ui_txt(lbl, [13.0, 14.0][c], [NRM, SB][sel as usize], P::ink());
         let l = ui_row(9.0).c2(u2, u3);
@@ -13846,7 +14380,7 @@ impl InvLay {
             cb();
         })
         .w_full();
-        let u4 = u4.min_h(px([34.0, 44.0][c]));
+        let u4 = u4.min_h(px([34.0, 44.0][t]));
         let u4 = u4.pad_xy([9.0, 11.0][c], [5.0, 8.0][c]);
         let u4 = u4.rounded(px([R::XS, R::SM][c])).bg(P::transparent());
         u4.hov_sub().row_btw().gap(px(8.0)).c2(l, chk)
@@ -13858,11 +14392,16 @@ impl InvLay {
         lbl_fn: impl Fn() -> String + 'static,
         menu_fn: impl Fn() -> View + 'static,
     ) -> View {
-        let (c, m_id, aref) = (self.compact as usize, mid.to_string(), element_ref());
+        let (c, t, m_id, aref) = (
+            self.compact as usize,
+            self.touch as usize,
+            mid.to_string(),
+            element_ref(),
+        );
         let (e, ap) = (en as usize, self.ap);
         let el = boxed([R::SM, R::MD][c], P::surface(), P::line_strong()).test_id(id);
         let el = el.element_ref(&aref).role(BTN).transition();
-        let el = el.min_h(px([32.0, 44.0][c])).px(px(10.0)).row_btw();
+        let el = el.min_h(px([36.0, 44.0][t])).px(px(11.0)).row_btw();
         let mut el = el.gap(px(6.0));
         if exp {
             el = el.w_full();
@@ -13874,9 +14413,17 @@ impl InvLay {
             el.opacity(0.65)
         };
         let u6 = dynamic(move || ico(ic_fn(), 14.0, [P::ink3(), P::ink2()][e]));
-        let u7 = ui_txt(lbl_fn, [12.5, 13.5][c], MED, [P::ink3(), P::ink()][e]).truncate();
+        let u7 = ui_txt(lbl_fn, [13.0, 14.0][c], MED, [P::ink3(), P::ink()][e])
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .truncate();
         let (l, q3, s) = (
-            ui_row(6.0).c2(u6, u7),
+            ui_row(6.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .c2(u6, u7),
             move || en && ap.get() == Some(tgt),
             self.s,
         );
@@ -13895,218 +14442,245 @@ impl InvLay {
         let u9 = view_if(en, || ico(Ic::ChevronDown, 13.0, P::ink3()));
         el.c3(l, u9, pop)
     }
-    fn tog(self, tid: K, ic: Ic, lbl: String, open_fn: impl Pred, cb_fn: impl Act + Clone) -> AE {
-        let c = self.compact as usize;
-        dynamic(move || {
-            let (o, cb) = (open_fn() as usize, cb_fn.clone());
-            let ub = ui_txt(lbl.clone(), [12.5, 13.0][c], MED, P::ink2());
-            let ua = ui_pressable(tid, cb).min_h(px([30.0, 44.0][c]));
-            let ua = ua.px(px([8.0, 12.0][c])).rounded(px([R::SM, R::MD][c]));
-            let ua = ua.bg([P::transparent(), P::subtle()][o]);
-            let ua = ua.bdr([P::transparent(), P::line()][o]).hov_sub().row_c();
-            ua.gap(px(5.0)).c2(ico(ic, 14.0, P::ink2()), ub)
-        })
+    fn rule_chip(self, id: &str, lbl: String, active: bool, cb: impl Act) -> View {
+        let (c, t) = (self.compact as usize, self.touch as usize);
+        let bg = if active {
+            P::selection_card_bg()
+        } else {
+            P::subtle()
+        };
+        let bdr = if active {
+            P::selection_border()
+        } else {
+            P::line()
+        };
+        let fg = if active { P::ink() } else { P::ink2() };
+        let fw = [MED, SB][active as usize];
+        ui_pressable(id, cb)
+            .min_h(px([30.0, 44.0][t]))
+            .pad_xy([10.0, 11.0][c], [5.0, 6.0][c])
+            .rounded(px(R::SM))
+            .bg(bg)
+            .bdr(bdr)
+            .hover(move |st| {
+                st.border_color(if active {
+                    P::selection_border()
+                } else {
+                    P::line_strong()
+                })
+            })
+            .center()
+            .child(ui_txt(lbl, [12.0, 12.5][c], fw, fg))
     }
-    fn role_btn(self, rsig: Sig<String>, can_adm: bool, email_p: bool, tgt: IPk) -> View {
-        let (k, s) = (["link", "email"][email_p as usize], self.s);
-        let id1 = format!("invite-{k}-role-picker");
-        let id2 = format!("invite-{k}-role-menu");
-        let q7 = (id1.as_str(), id2.as_str(), can_adm, self.narrow, tgt);
+    fn role_btn(self, rsig: Sig<String>, can_adm: bool) -> View {
+        let s = self.s;
+        let q7 = (
+            "invite-email-role-picker",
+            "invite-email-role-menu",
+            can_adm,
+            self.narrow,
+            IPk::EmailRole,
+        );
         let q6 = move || [Ic::User, Ic::Shield][(rsig.get() == "admin") as usize];
         let q8 = move || invite_role_label(s, &rsig.get());
         let q5 = move || {
-            let (q10, r) = (format!("invite-{k}-role-member"), rsig.get());
-            let (q17, q1b) = (s.tr("settingsRoleMember"), s.tr("settingsRoleAdmin"));
-            let (q18, qe) = (r == "member", move || rsig.set("member".to_string()));
-            let m0 = self.opt(&q10, Ic::User, q17, q18, qe);
-            let (q1a, q1c) = (format!("invite-{k}-role-admin"), r == "admin");
-            let q19 = move || rsig.set("admin".to_string());
-            let m1 = self.opt(&q1a, Ic::Shield, q1b, q1c, q19);
+            let r = rsig.get();
+            let m0 = self.opt(
+                "invite-email-role-member",
+                Ic::User,
+                s.tr("settingsRoleMember"),
+                r == "member",
+                move || rsig.set("member".to_string()),
+            );
+            let m1 = self.opt(
+                "invite-email-role-admin",
+                Ic::Shield,
+                s.tr("settingsRoleAdmin"),
+                r == "admin",
+                move || rsig.set("admin".to_string()),
+            );
             view().w_full().flex_col().c2(m0, m1)
         };
         self.pop(q7, q6, q8, q5)
     }
-    fn exp_btn(self, tsig: Sig<i64>, email_p: bool, tgt: IPk) -> View {
-        let (k, qc, s) = (["link", "email"][email_p as usize], || Ic::Clock, self.s);
-        let id1 = format!("invite-{k}-expiry-picker");
-        let id2 = format!("invite-{k}-expiry-menu");
-        let qa = (id1.as_str(), id2.as_str(), true, self.narrow, tgt);
+    fn exp_btn(self, tsig: Sig<i64>) -> View {
+        let s = self.s;
+        let qa = (
+            "invite-email-expiry-picker",
+            "invite-email-expiry-menu",
+            true,
+            self.narrow,
+            IPk::EmailExpiry,
+        );
         let qb = move || invite_expiry_label(s, tsig.get());
         let q9 = move || {
-            let (ttl, q1d) = (tsig.get(), [1_i64, 7, 30, 90].into_iter());
-            q1d.fold(view().w_full().flex_col(), |m, d| {
-                let (q1g, q1p) = (format!("invite-{k}-expiry-{d}"), invite_expiry_label(s, d));
-                let q1f = self.opt(&q1g, Ic::Clock, q1p, ttl == d, move || tsig.set(d));
-                m.child(q1f)
-            })
+            let ttl = tsig.get();
+            [1_i64, 7, 30, 90]
+                .into_iter()
+                .fold(view().w_full().flex_col(), |m, d| {
+                    let q1f = self.opt(
+                        &format!("invite-email-expiry-{d}"),
+                        Ic::Clock,
+                        invite_expiry_label(s, d),
+                        ttl == d,
+                        move || tsig.set(d),
+                    );
+                    m.child(q1f)
+                })
         };
-        self.pop(qa, qc, qb, q9)
+        self.pop(qa, || Ic::Clock, qb, q9)
     }
-    fn active_card(self, inv: WorkspaceInviteItem, ws_nm: String, prim_ok: bool) -> View {
-        let (qd, iid, s, ap) = ("inviteRoleSummary", inv.id.clone(), self.s, self.ap);
-        let (c, icd) = (self.compact as usize, inv.code.clone());
-        let iurl = inv.invite_url.clone();
-        let (cp_u, cp_c, qr_c, qr_u) = (iurl.clone(), icd.clone(), icd.clone(), iurl.clone());
-        let (sh_c, sh_u) = (icd.clone(), iurl.clone());
-        let rsum = s.tr_args(qd, &[("role", &invite_role_label(s, &inv.role))]);
-        let usum = match inv.max_uses {
-            Some(m) if m < 10_000 => s.tr_args(
-                "inviteRemainingUses",
-                &[
-                    ("remaining", &m.saturating_sub(inv.used_count).to_string()),
-                    ("max", &m.to_string()),
-                ],
-            ),
-            _ => s.tr("inviteMaxUsesUnlimited"),
-        };
-        let meta = format!(
-            "{rsum} \u{00B7} {usum} \u{00B7} {}",
-            s.tr_args("settingsInvitesExpires", &[("date", &inv.expires_at)])
-        );
-        let uc = ui_txt(icd, 12.0, SB, P::ink()).font_family(F::MONO);
-        let uc = uc.tabular_nums();
-        let bdg = boxed(R::XS, P::well(), P::line()).test_id("invite-dialog-active-code");
-        let bdg = bdg.pad_xy(8.0, 3.0).child(uc);
-        let ud = ui_txt(iurl, 13.0, MED, P::ink()).truncate();
-        let llbl = ui_row(8.0).c2(ico(Ic::Link, 15.0, P::ink3()), ud);
-        let uin = if self.ultra {
-            let ue = ui_col(6.0).w_full().items_start().child(llbl.w_full());
-            ue.child(bdg)
-        } else {
-            let uf = ui_row(8.0).w_full().justify_between();
-            uf.c2(llbl.flex_1().min_w(px(0.0)), bdg)
-        };
-        let ubox = boxed(R::SM, P::surface(), P::line()).w_full();
-        let qi = [V::Secondary, V::Primary][prim_ok as usize];
-        let (qh, ubox) = (s.tr("inviteCopyLink"), ubox.pad_xy(12.0, 8.0).child(uin));
-        let qf = ("invite-copy-link", Some(Ic::Copy), qi, self.narrow, false);
-        let qg = move || copy_toast(s, cp_u.clone(), s.tr("nshToastCopiedInvite"));
-        let (b_link, qm) = (self.act(qf, qh, qg), self.narrow && !self.ultra);
-        let qj = ("invite-copy-code", None, V::Secondary, qm, false);
-        let ql = s.tr("inviteCopyCode");
-        let qk = move || copy_toast(s, cp_c.clone(), s.tr("settingsInvitesCopied"));
-        let (b_code, qq) = (self.act(qj, ql, qk), self.narrow && !self.ultra);
-        let qo = ("invite-show-qr", Some(Ic::QrCode), V::Secondary, qq, false);
-        let qp = s.tr("inviteShowQr");
-        let qn = move || {
-            s.overlay.set(Some(AO::InviteQrCode {
-                code: qr_c.clone(),
-                url: qr_u.clone(),
-            }))
-        };
-        let (qt, msz) = (move || ap.get() == Some(IPk::LinkMoreMenu), [34.0, 44.0][c]);
-        let (b_qr, mref) = (self.act(qo, qp, qn), element_ref());
-        let qs = move || {
-            let (q1k, q1m) = (s.tr("inviteCreateCustomLink"), "invite-more-reset-link");
-            let (sw, q1i, su) = (ws_nm.clone(), s.tr("inviteCopyShareText"), sh_u.clone());
-            let (sc, id2) = (sh_c.clone(), iid.clone());
-            let dis = move || {
-                if ap.get() == Some(IPk::LinkMoreMenu) {
-                    ap.set(None);
-                }
-            };
-            let q1h = move || {
-                let ws_l = s.tr_args("inviteToWorkspace", &[("name", &sw)]);
-                let payload = format!(
-                    "{ws_l}\n{su}\n{}: {}",
-                    s.tr("settingsInvitesTitle"),
-                    format_invite_code_display(&sc)
-                );
-                copy_toast(s, payload, s.tr("inviteShareTextCopied"));
-            };
-            let q1j = move || s.invite_show_link_options.set(true);
-            let q1n = s.tr("inviteResetLink");
-            let o0 = self.opt("invite-more-share-text", Ic::Copy, q1i, false, q1h);
-            let o1 = self.opt("invite-more-new-link", Ic::Plus, q1k, false, q1j);
-            let div = view().w_full().pad_xy(5.0, 4.0).child(ui_divider());
-            let q1l = move || {
-                s.overlay.set(Some(AO::ConfirmResetInvite {
-                    invite_id: id2.clone(),
-                }))
-            };
-            let o2 = self.opt(q1m, Ic::RefreshCw, q1n, false, q1l);
-            let mn = boxed([R::MD, R::LG][c], P::menu_surface(), P::menu_border());
-            let mn = mn.test_id("invite-link-more-menu");
-            let mn = mn.w(px([220.0, 204.0][self.ultra as usize])).p(px(5.0));
-            let mn = mn.shadow_lg().flex_col().on_press(|_: &()| {}).child(o0);
-            let mn = mn.c3(o1, div, o2);
-            anchor_pop(s, &mref, Align::End, dis, mn)
-        };
-        let (mpop, ug) = (when(qt, qs), ico(Ic::MoreHoriz, [16.0, 18.0][c], P::ink2()));
-        let mbtn = ui_pressable("invite-link-more-btn", move || {
-            ap.set((ap.get() != Some(IPk::LinkMoreMenu)).then_some(IPk::LinkMoreMenu))
-        });
-        let mbtn = mbtn.element_ref(&mref).w(px(msz)).h(px(msz));
-        let mbtn = mbtn.rounded(px([R::SM, R::MD][c])).bg(P::surface());
-        let mbtn = mbtn.bdr(P::line_strong()).hov_sub().center().child(ug);
-        let mbtn = mbtn.child(mpop);
-        let acts = if self.narrow {
-            let sub = if self.ultra {
-                let uh = ui_row(8.0).w_full().flex_wrap().c2(b_code, b_qr);
-                uh.child(mbtn)
-            } else {
-                half_pair(b_code, b_qr).child(mbtn)
-            };
-            ui_col(8.0).w_full().mt(px(12.0)).c2(b_link, sub)
-        } else {
-            let uj = ui_row(8.0).c3(b_link, b_code, b_qr);
-            let ui = ui_row(8.0).w_full().mt(px(12.0)).justify_between();
-            ui.c2(uj, mbtn)
-        };
-        let ul = view().mt(px(8.0)).child(txt(meta, 12.0, P::ink3()));
-        let uk = subtle_box(14.0, R::MD).test_id("invite-active-link-card");
-        uk.w_full().flex_col().c3(ubox, ul, acts)
-    }
-    fn opts(
+    fn rule_drawer(
         self,
         cx: Cx,
         can_adm: bool,
-        has_em: M<bool>,
+        active_id: Option<String>,
         ls: (Sig<String>, Sig<i64>, Sig<i64>),
     ) -> View {
         let (lrole, lttl, lmax) = ls;
-        let (qz, qx, s) = ("invite-link-uses-menu", || Ic::Users, self.s);
-        let (q16, qy) = ("invite-link-note-input", "invite-link-max-uses-picker");
-        let (ap, lr) = (self.ap, self.role_btn(lrole, can_adm, false, IPk::LinkRole));
-        let le = self.exp_btn(lttl, false, IPk::LinkExpiry);
-        let qv = (qy, qz, true, self.narrow, IPk::LinkMaxUses);
-        let qw = move || invite_max_uses_label(s, lmax.get());
-        let qu = move || {
-            let (u0, q1o) = (lmax.get(), [5_i64, 20, 100, 10_000].into_iter());
-            q1o.fold(view().w_full().flex_col(), |m, u| {
-                let (q21, q22) = (format!("invite-link-uses-{u}"), invite_max_uses_label(s, u));
-                let q20 = self.opt(&q21, Ic::Users, q22, u0 == u, move || lmax.set(u));
-                m.child(q20)
-            })
-        };
-        let lu = self.pop(qv, qx, qw, qu);
-        let pks = if self.narrow {
-            ui_col(8.0).w_full().c2(half_pair(lr, le), lu)
-        } else {
-            ui_row(8.0).w_full().flex_wrap().c2(lr, le).child(lu)
-        };
-        let cbtn = dynamic(move || {
-            let (q13, q15) = (s.tr("inviteCreateCustomLink"), "invite-create-custom-link");
-            let q14 = [V::Primary, V::Secondary][has_em.get() as usize];
-            let q12 = (q15, Some(Ic::Plus), q14, self.narrow, false);
-            let q11 = move || {
-                ap.set(None);
-                let (q1r, q1s, q1t) = (lrole.get(), lttl.get(), lmax.get());
-                let q1q = Some(s.invite_link_note_input.get());
-                live_api::create_live_invite_with_options(s, q1r, q1s, q1t, q1q);
-            };
-            let b = self.act(q12, q13, q11);
-            let uo = if self.narrow {
-                view().w_full().child(b)
-            } else {
-                b
-            };
-            view().w_full().flex_row().justify_end().child(uo)
+        let s = self.s;
+        let role_row = dynamic(move || {
+            let cur = lrole.get();
+            let mut chips = ui_row(6.0).flex_wrap().child(self.rule_chip(
+                "invite-link-role-member",
+                s.tr("settingsRoleMember"),
+                cur == "member",
+                move || lrole.set("member".into()),
+            ));
+            if can_adm {
+                chips = chips.child(self.rule_chip(
+                    "invite-link-role-admin",
+                    s.tr("settingsRoleAdmin"),
+                    cur == "admin",
+                    move || lrole.set("admin".into()),
+                ));
+            }
+            ui_row(8.0)
+                .w_full()
+                .justify_between()
+                .items_center()
+                .c2(ui_txt(s.tr("inviteRoleLabel"), 12.5, MED, P::ink2()), chips)
         });
-        let uq = cx.inp(q16, s.invite_link_note_input, "inviteNotePlaceholder");
-        let up = subtle_box(14.0, R::MD).test_id("invite-link-options-panel");
-        let up = up.w_full().mt(px(12.0)).flex_col().gap(px(12.0)).child(pks);
-        up.c2(uq, cbtn)
+        let exp_row = dynamic(move || {
+            let cur = lttl.get();
+            let chips = [1_i64, 7, 30]
+                .into_iter()
+                .fold(ui_row(6.0).flex_wrap(), |r, d| {
+                    r.child(self.rule_chip(
+                        &format!("invite-link-expiry-{d}"),
+                        invite_expiry_label(s, d),
+                        cur == d,
+                        move || lttl.set(d),
+                    ))
+                });
+            ui_row(8.0).w_full().justify_between().items_center().c2(
+                ui_txt(s.tr("inviteExpiryLabel"), 12.5, MED, P::ink2()),
+                chips,
+            )
+        });
+        let uses_row = dynamic(move || {
+            let cur = lmax.get();
+            let opts: &[i64] = if self.narrow {
+                &[5, 20, 10_000]
+            } else {
+                &[5, 20, 100, 10_000]
+            };
+            let chips = opts.iter().copied().fold(ui_row(6.0).flex_wrap(), |r, u| {
+                r.child(self.rule_chip(
+                    &format!("invite-link-uses-{u}"),
+                    invite_max_uses_label(s, u),
+                    cur == u,
+                    move || lmax.set(u),
+                ))
+            });
+            ui_row(8.0).w_full().justify_between().items_center().c2(
+                ui_txt(s.tr("inviteMaxUsesLabel"), 12.5, MED, P::ink2()),
+                chips,
+            )
+        });
+        let note_inp = cx.inp(
+            "invite-link-note-input",
+            s.invite_link_note_input,
+            "inviteNotePlaceholder",
+        );
+        let t = self.touch as usize;
+        let reset_btn = active_id.map(|iid| {
+            ui_pressable("invite-reset-link-btn", move || {
+                s.overlay.set(Some(AO::ConfirmResetInvite {
+                    invite_id: iid.clone(),
+                }));
+            })
+            .min_h(px([30.0, 44.0][t]))
+            .pad_xy(8.0, 5.0)
+            .rounded(px(R::SM))
+            .hover(|st| st.bg(P::red_soft()))
+            .row_c()
+            .gap(px(5.0))
+            .c2(
+                ico(Ic::RefreshCw, 13.0, P::red()),
+                ui_txt(
+                    s.tr(if self.narrow {
+                        "inviteResetLink"
+                    } else {
+                        "inviteResetCodeHint"
+                    }),
+                    12.0,
+                    MED,
+                    P::red(),
+                ),
+            )
+        });
+        // Keep the rule drawer open until `create_live_invite_with_options` succeeds
+        // (`apply_created_live_invite` collapses it) and guard against re-entry while busy.
+        let create_btn = dynamic(move || {
+            let busy = s.invites_creating_quick.get();
+            let mut b = boxed(R::SM, P::surface(), P::line_strong())
+                .test_id("invite-create-custom-link")
+                .role(BTN)
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(12.0, 5.0)
+                .center();
+            b = if busy {
+                b.opacity(0.65)
+            } else {
+                b.cursor_pointer()
+                    .hov_sub()
+                    .active(|st| st.opacity(0.84))
+                    .on_press(move |_: &()| {
+                        if s.invites_creating_quick.get_untracked() {
+                            return;
+                        }
+                        let (r, ttl, m) = (lrole.get(), lttl.get(), lmax.get());
+                        let note = Some(s.invite_link_note_input.get());
+                        live_api::create_live_invite_with_options(s, r, ttl, m, note);
+                    })
+            };
+            b.child(ui_txt(
+                s.tr("inviteCreateWithRules"),
+                12.5,
+                MED,
+                if busy { P::ink3() } else { P::ink() },
+            ))
+        });
+        let footer = view()
+            .w_full()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(P::line())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .c2(reset_btn.unwrap_or_else(view), create_btn);
+
+        boxed(R::MD, P::surface(), P::line())
+            .test_id("invite-link-options-panel")
+            .w_full()
+            .p(px(12.0))
+            .flex_col()
+            .gap(px(10.0))
+            .c4(role_row, exp_row, uses_row, note_inp)
+            .child(footer)
     }
 }
 fn invite_alert_banner(msg: String, inf: bool) -> View {
@@ -14117,7 +14691,7 @@ fn invite_alert_banner(msg: String, inf: bool) -> View {
         [P::red_soft(), P::subtle()][i],
         [P::danger_border(), P::line()][i],
     );
-    u0.w_full().mt(px(10.0)).pad_xy(12.0, 9.0).child(u1)
+    u0.w_full().pad_xy(12.0, 9.0).child(u1)
 }
 fn invite_email_chips_view(s: S) -> View {
     let chips = s.invite_email_chips.get();
@@ -14149,20 +14723,31 @@ fn invite_email_chips_view(s: S) -> View {
     w
 }
 fn invite_workspace_dialog(s: S, p: VP) -> View {
-    let (compact, q7) = (p.is_compact_overlay(), "invite-header-close");
-    let (ap, cx, qg) = (signal(None), Cx { s, p }, "invite-email-note-toggle");
-    let (qr, c) = ("invite-link-options-toggle", compact as usize);
+    let compact = p.is_compact_overlay();
+    let touch = p.is_touch || compact;
+    let (c, t) = (compact as usize, touch as usize);
+    let ap = signal(None);
+    let cx = Cx { s, p };
     let lay = InvLay {
         s,
         ap,
         compact,
+        touch,
         narrow: compact || p.width < 460.0,
         ultra: p.width < 360.0,
+        rm: p.reduce_motion,
     };
+    let active_tab = signal(InviteDialogTab::LinkQr);
+    let qr_expanded = signal(false);
+    let code_copied = signal(false);
     let (erole, ettl, show_note) = (signal("member".to_string()), signal(7_i64), signal(false));
     let (lrole, lttl, lmax) = (signal("member".to_string()), signal(7_i64), signal(20_i64));
     let ws_nm = untracked(|| s.active_workspace())
         .map_or_else(|| s.tr("workspaceFallbackName"), |w| w.name);
+    let ws_initial = ws_nm
+        .chars()
+        .next()
+        .map_or_else(|| "W".to_string(), |ch| ch.to_uppercase().to_string());
     let can_adm = my_workspace_role(s) == "owner";
     let collect_em = move || {
         let mut out = s.invite_email_chips.get();
@@ -14192,185 +14777,776 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         let q3 = show_note.get().then(|| s.invite_email_note_input.get());
         ext::send_email_invite_with_options(s, cands, q4, q5, q3);
     };
-    let (qc, q6) = (s.tr("inviteWorkspaceSubtitle"), move || s.overlay.set(None));
-    let (q8, q9, qa) = (px([28.0, 44.0][c]), [16.0, 18.0][c], [7.0, 10.0][c]);
-    let cls_b = ic_btn(q7, q8, qa, Ic::Close, q9, P::ink3(), q6);
-    let qb = s.tr_args("inviteToWorkspace", &[("name", &ws_nm)]);
-    let u0 = ui_txt(qb, T::scaled([15.5, 16.0][c], p.text_scale), SB, P::ink());
-    let u1 = txt(qc, T::scaled(12.0, p.text_scale), P::ink3());
-    let h_titles = grow_col(2.0).c2(u0, u1);
-    let u2 = icon_tile(34.0, R::MD, Ic::UserPlus, 17.0, P::ink(), false).mt(px(1.0));
-    let hband = view().w_full().border_b_1().border_color(P::line());
-    let hband = hband.flex_row().items_start().gap(px(12.0));
-    let hband = hband.pad4(
-        [20.0, 16.0][c],
-        [16.0, 10.0][c],
-        [17.0, 14.0][c],
-        [15.0, 12.0][c],
+
+    // 1. Crisp single-line header ("邀请成员" + single-line truncated workspace subtitle)
+    let cls_b = ic_btn(
+        "invite-header-close",
+        px([30.0, 44.0][t]),
+        [8.0, 10.0][c],
+        Ic::Close,
+        [16.0, 18.0][c],
+        P::ink3(),
+        move || s.overlay.set(None),
     );
+    let ws_mini = view()
+        .flex_shrink_0()
+        .wh(15.0, 15.0)
+        .rounded(px(4.0))
+        .bg(P::ink())
+        .center()
+        .child(ui_txt(ws_initial, 9.5, BLD, P::surface()));
+    let ws_sub = ui_row(5.0).w_full().min_w(px(0.0)).overflow_hidden().c2(
+        ws_mini,
+        txt(ws_nm.clone(), T::scaled(12.0, p.text_scale), P::ink3())
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .truncate(),
+    );
+    let h_titles = grow_col(2.0).min_w(px(0.0)).overflow_hidden().c2(
+        ui_txt(
+            s.tr("inviteMembers"),
+            T::scaled([16.0, 16.5][c], p.text_scale),
+            SB,
+            P::ink(),
+        )
+        .truncate(),
+        ws_sub,
+    );
+    let h_icon = icon_tile(34.0, R::MD, Ic::UserPlus, 17.0, P::ink(), false);
+    let hband = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .pad4(
+            [18.0, 16.0][c],
+            [16.0, 14.0][c],
+            [16.0, 14.0][c],
+            [12.0, 10.0][c],
+        )
+        .c3(h_icon, h_titles, cls_b);
+
+    // 2. Clean 2-Tab Segmented Control ("链接与扫码" | "邮箱邀请")
     let ecnt_m = computed(move || collect_em().len());
-    let hband = hband.c3(u2, h_titles, cls_b);
-    let has_em = computed(move || ecnt_m.get() > 0);
-    let ecnt_b = dynamic(move || {
-        let n = ecnt_m.get();
-        view_if(n > 0, || {
-            let u4 = ui_txt(n.to_string(), 11.0, SB, P::ink2()).tabular_nums();
-            let u3 = boxed(R::FULL, P::well(), P::line()).pad_xy(7.0, 2.0);
-            u3.child(u4)
-        })
-    });
-    let qh = move || show_note.get();
-    let u6 = ui_txt(s.tr("inviteByEmailSection"), 13.0, SB, P::ink()).truncate();
-    let (u5, qf) = (grow_row(8.0).c2(u6, ecnt_b), s.tr("inviteByEmailNoteLabel"));
-    let qe = move || show_note.set(!show_note.get());
-    let u7 = lay.tog(qg, Ic::Edit, qf, qh, qe);
-    let esec_hdr = ui_row(8.0).w_full().justify_between().c2(u5, u7);
-    let einp = input()
-        .test_id("invite-email-input")
-        .auto_correct(false)
-        .cursor(Cursor::Text);
-    let einp = einp.w_full().min_h(px([30.0, 36.0][c]));
-    let einp = einp.text_size(px([13.5, 14.0][c])).text_color(P::ink());
-    let einp = einp.placeholder(s.tr("inviteByEmailHint"));
-    let einp = einp.value(move || s.invite_email_input.get());
-    let einp = einp.on_change(move |val: &str| {
-        if val.ends_with(&INVITE_SEPS[..]) {
-            let ps = parse_invite_emails(val);
-            if !ps.is_empty() {
-                let mut l = s.invite_email_chips.get();
-                for it in ps {
-                    if !l.iter().any(|e| e.eq_ignore_ascii_case(&it)) {
-                        l.push(it);
+    let mk_tabs_bar = move || {
+        view()
+            .w_full()
+            .px(px([18.0, 16.0][c]))
+            .pb(px([14.0, 12.0][c]))
+            .child(dynamic(move || {
+                let cur = active_tab.get();
+                let ecnt = ecnt_m.get();
+                let mk_tab = |id: &str, tab: InviteDialogTab, ic: Ic, lbl: String, badge: usize| {
+                    let is_on = cur == tab;
+                    let fg = [P::ink2(), P::ink()][is_on as usize];
+                    let fw = [MED, SB][is_on as usize];
+                    let mut inner = ui_row(6.0).items_center().justify_center().c2(
+                        ico(ic, [14.0, 15.0][c], fg),
+                        ui_txt(lbl, [13.0, 14.0][c], fw, fg),
+                    );
+                    if badge > 0 {
+                        inner = inner.child(
+                            boxed(R::FULL, P::selection_card_bg(), P::selection_border())
+                                .pad_xy(6.0, 1.0)
+                                .child(
+                                    ui_txt(badge.to_string(), 11.0, SB, P::accent()).tabular_nums(),
+                                ),
+                        );
+                    }
+                    let mut b = ui_pressable(id, move || {
+                        ap.set(None);
+                        qr_expanded.set(false);
+                        active_tab.set(tab);
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px([34.0, 44.0][t]))
+                    .rounded(px(R::SM))
+                    .center()
+                    .child(inner);
+                    if is_on {
+                        b = b
+                            .bg(P::surface())
+                            .border_1()
+                            .border_color(P::line())
+                            .shadow_2xs();
+                    } else {
+                        b = b.bg(P::transparent()).hover(|st| st.bg(P::subtle()));
+                    }
+                    b
+                };
+                view()
+                    .test_id("invite-tab-bar")
+                    .w_full()
+                    .p(px(3.0))
+                    .rounded(px(11.0))
+                    .bg(P::well())
+                    .flex_row()
+                    .gap(px(3.0))
+                    .c2(
+                        mk_tab(
+                            "invite-tab-link",
+                            InviteDialogTab::LinkQr,
+                            Ic::Link,
+                            s.tr("inviteTabLinkQr"),
+                            0,
+                        ),
+                        mk_tab(
+                            "invite-tab-email",
+                            InviteDialogTab::Email,
+                            Ic::Mail,
+                            s.tr("inviteTabEmail"),
+                            ecnt,
+                        ),
+                    )
+            }))
+    };
+
+    // 3. Tab 1: Link & QR Panel
+    let ws_for_link = ws_nm.clone();
+    let mk_link_panel = move || {
+        let ws_for_link = ws_for_link.clone();
+        let active_inv = s
+            .workspace_invites
+            .get()
+            .into_iter()
+            .find(|i| i.is_link_invite() && i.is_valid_now() && i.has_code());
+        let rules_open = s.invite_show_link_options.get();
+        let lerr = s
+            .invite_link_error
+            .get()
+            .map_or_else(view, |m| invite_alert_banner(m, false));
+
+        if let Some(inv) = active_inv {
+            let iid = inv.id.clone();
+            let raw_code = inv.code.clone();
+            let disp_code = format_invite_code_display(&raw_code);
+            let full_url = inv.invite_url.clone();
+            let short_url = display_short_invite_url(&full_url);
+            let rsum = s.tr_args(
+                "inviteRoleSummary",
+                &[("role", &invite_role_label(s, &inv.role))],
+            );
+            let usum = match inv.max_uses {
+                Some(m) if m < 10_000 => s.tr_args(
+                    "inviteRemainingUses",
+                    &[
+                        ("remaining", &m.saturating_sub(inv.used_count).to_string()),
+                        ("max", &m.to_string()),
+                    ],
+                ),
+                _ => s.tr("inviteMaxUsesUnlimited"),
+            };
+            let meta_line = format!(
+                "{rsum} \u{00B7} {usum} \u{00B7} {}",
+                s.tr_args("settingsInvitesExpires", &[("date", &inv.expires_at)])
+            );
+
+            // Tap-to-copy 8-char invite code row
+            let cp_code_val = disp_code.clone();
+            let code_row = ui_pressable("invite-copy-code", move || {
+                copy_toast(s, cp_code_val.clone(), s.tr("settingsInvitesCopied"));
+                code_copied.set(true);
+                crate::state::spawn_delayed(1600, move || {
+                    let _ = code_copied.try_set(false);
+                });
+            })
+            .w_full()
+            .min_h(px([44.0, 50.0][c]))
+            .pad_xy([12.0, 14.0][c], [8.0, 10.0][c])
+            .rounded(px(R::MD))
+            .bg(P::subtle())
+            .bdr(P::line())
+            .hover(|st| st.bg(P::well()).border_color(P::line_strong()))
+            .row_btw()
+            .gap(px(8.0))
+            .c2(
+                ui_txt(
+                    disp_code.clone(),
+                    if lay.ultra { 17.5 } else { [19.0, 21.0][c] },
+                    SB,
+                    P::ink(),
+                )
+                .font_family(F::MONO)
+                .tabular_nums()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .truncate()
+                .test_id("invite-dialog-active-code"),
+                dynamic(move || {
+                    let ok = code_copied.get();
+                    let fg = if ok { P::green() } else { P::ink2() };
+                    boxed(R::XS, P::surface(), P::line())
+                        .flex_shrink_0()
+                        .pad_xy(8.0, 4.0)
+                        .row_c()
+                        .gap(px(4.0))
+                        .c2(
+                            ico(if ok { Ic::Check } else { Ic::Copy }, 12.5, fg),
+                            ui_txt(
+                                s.tr(if ok {
+                                    "copiedShortLabel"
+                                } else {
+                                    "copyShortLabel"
+                                }),
+                                12.0,
+                                MED,
+                                fg,
+                            ),
+                        )
+                }),
+            );
+
+            // Clean short URL row (strictly flex_1 + min_w(0) + overflow_hidden + truncate!)
+            let url_row = boxed(R::SM, P::subtle(), P::line())
+                .w_full()
+                .min_h(px([36.0, 40.0][c]))
+                .pad_xy([10.0, 12.0][c], [7.0, 8.0][c])
+                .row_c()
+                .gap(px(7.0))
+                .c2(
+                    view().flex_shrink_0().child(ico(Ic::Link, 14.0, P::ink3())),
+                    ui_txt(short_url, 12.5, MED, P::ink2())
+                        .font_family(F::MONO)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .truncate(),
+                );
+
+            let code_hdr = ui_row(8.0).w_full().justify_between().c2(
+                ui_txt(s.tr("inviteShortCodeLabel"), 11.5, MED, P::ink3()),
+                ui_txt(s.tr("inviteTapToCopyHint"), 11.5, NRM, P::ink4()),
+            );
+            let left_col = ui_col(10.0).flex_1().min_w(px(0.0)).overflow_hidden().c2(
+                ui_col(4.0).w_full().c2(code_hdr, code_row),
+                if lay.narrow {
+                    url_row
+                } else {
+                    ui_col(4.0).w_full().c2(
+                        ui_txt(s.tr("inviteLinkLabel"), 11.5, MED, P::ink3()),
+                        url_row,
+                    )
+                },
+            );
+
+            // Hero Share Card: side-by-side with inline QR tile on desktop, clean stack on mobile
+            let hero_card = if lay.narrow {
+                boxed(R::LG, P::surface(), P::line())
+                    .test_id("invite-active-link-card")
+                    .w_full()
+                    .p(px(14.0))
+                    .flex_col()
+                    .child(left_col)
+            } else {
+                let qr_tile = ui_pressable("invite-show-qr", move || qr_expanded.set(true))
+                    .flex_shrink_0()
+                    .w(px(116.0))
+                    .p(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(P::subtle())
+                    .bdr(P::line())
+                    .hover(|st| st.border_color(P::line_strong()))
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .c2(
+                        invite_qr_svg_view(s, full_url.clone(), 84.0, 6.0, R::SM, lay.rm),
+                        ui_txt(s.tr("inviteQrScanExpand"), 11.0, MED, P::ink3()).truncate(),
+                    );
+                boxed(R::LG, P::surface(), P::line())
+                    .test_id("invite-active-link-card")
+                    .w_full()
+                    .p(px(14.0))
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(14.0))
+                    .c2(left_col, qr_tile)
+            };
+
+            // Mobile inline expandable QR poster (zero modal-on-modal!)
+            let mob_qr_url = full_url.clone();
+            let mobile_qr_poster = view_if(lay.narrow && qr_expanded.get(), || {
+                boxed(R::LG, P::surface(), P::line())
+                    .test_id("invite-mobile-qr-poster")
+                    .w_full()
+                    .p(px(16.0))
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .c2(
+                        invite_qr_svg_view(s, mob_qr_url, 152.0, 10.0, R::MD, lay.rm),
+                        txt(s.tr("inviteQrInlineHint"), 12.5, P::ink2()),
+                    )
+            });
+
+            // 1-Line Rule Summary + Collapsible Rule Chip Drawer
+            let rule_bar = ui_row(8.0).w_full().justify_between().items_center().c2(
+                txt(meta_line, 12.0, P::ink3())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate(),
+                ui_pressable("invite-link-options-toggle", move || {
+                    s.invite_show_link_options
+                        .set(!s.invite_show_link_options.get_untracked());
+                })
+                .flex_shrink_0()
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(8.0, 4.0)
+                .rounded(px(R::SM))
+                .hover(|st| st.bg(P::subtle()))
+                .row_c()
+                .gap(px(4.0))
+                .c2(
+                    ui_txt(
+                        s.tr(if rules_open {
+                            "inviteDoneRules"
+                        } else {
+                            "inviteEditRules"
+                        }),
+                        [12.5, 13.0][c],
+                        MED,
+                        P::accent(),
+                    ),
+                    ico(
+                        if rules_open {
+                            Ic::ChevronUp
+                        } else {
+                            Ic::ChevronDown
+                        },
+                        13.5,
+                        P::accent(),
+                    ),
+                ),
+            );
+            let rule_drawer = view_if(rules_open, || {
+                lay.rule_drawer(cx, can_adm, Some(iid.clone()), (lrole, lttl, lmax))
+            });
+
+            // Single Primary CTA ("复制邀请链接") + Neutral Secondary Actions
+            let cp_link_url = full_url.clone();
+            let b_copy_link = lay.act(
+                ("invite-copy-link", Some(Ic::Copy), V::Primary, true, false),
+                s.tr("inviteCopyInviteLink"),
+                move || copy_toast(s, cp_link_url.clone(), s.tr("nshToastCopiedInvite")),
+            );
+            let sh_ws = ws_for_link.clone();
+            let sh_url = full_url.clone();
+            let sh_code = disp_code.clone();
+            let share_cb = move || {
+                let ws_l = s.tr_args("inviteToWorkspace", &[("name", &sh_ws)]);
+                let payload = format!(
+                    "{ws_l}\n{sh_url}\n{}: {sh_code}",
+                    s.tr("settingsInvitesTitle"),
+                );
+                copy_toast(s, payload, s.tr("inviteShareTextCopied"));
+            };
+            let actions = if lay.narrow {
+                let qr_open = qr_expanded.get();
+                let b_mob_qr = lay.act(
+                    (
+                        "invite-show-qr",
+                        Some(Ic::QrCode),
+                        V::Secondary,
+                        true,
+                        false,
+                    ),
+                    s.tr(if qr_open {
+                        "inviteHideQr"
+                    } else {
+                        "inviteFaceToFaceQr"
+                    }),
+                    move || qr_expanded.set(!qr_expanded.get_untracked()),
+                );
+                let b_mob_share = lay.act(
+                    (
+                        "invite-copy-share",
+                        Some(Ic::Share),
+                        V::Secondary,
+                        true,
+                        false,
+                    ),
+                    s.tr("inviteShareShort"),
+                    share_cb,
+                );
+                let pair = if lay.ultra {
+                    ui_col(8.0).w_full().c2(b_mob_qr, b_mob_share)
+                } else {
+                    half_pair(b_mob_qr, b_mob_share)
+                };
+                ui_col(8.0).w_full().c2(b_copy_link, pair)
+            } else {
+                let b_share = lay.act(
+                    (
+                        "invite-copy-share",
+                        Some(Ic::Share),
+                        V::Secondary,
+                        false,
+                        false,
+                    ),
+                    s.tr("inviteCopyShareText"),
+                    share_cb,
+                );
+                ui_row(8.0)
+                    .w_full()
+                    .c2(view().flex_1().min_w(px(0.0)).child(b_copy_link), b_share)
+            };
+
+            ui_col(12.0)
+                .w_full()
+                .c4(hero_card, mobile_qr_poster, rule_bar, rule_drawer)
+                .c2(actions, lerr)
+        } else {
+            let empty_card = boxed(R::LG, P::surface(), P::line())
+                .test_id("invite-empty-link-card")
+                .w_full()
+                .p(px(16.0))
+                .flex_col()
+                .gap(px(12.0))
+                .c2(
+                    ui_row(12.0).w_full().c2(
+                        icon_tile(36.0, R::SM, Ic::Link, 16.0, P::ink2(), true),
+                        flex1().child(txt(s.tr("inviteQuickShareEmpty"), 13.0, P::ink2())),
+                    ),
+                    dynamic(move || {
+                        let busy = s.invites_creating_quick.get();
+                        lay.act(
+                            (
+                                "invite-generate-new",
+                                Some(Ic::Link),
+                                V::Primary,
+                                true,
+                                busy,
+                            ),
+                            s.tr("inviteGenerateLink"),
+                            move || {
+                                if s.invites_creating_quick.get_untracked() {
+                                    return;
+                                }
+                                let (r, ttl, m) = (lrole.get(), lttl.get(), lmax.get());
+                                let note = Some(s.invite_link_note_input.get());
+                                live_api::create_live_invite_with_options(s, r, ttl, m, note);
+                            },
+                        )
+                    }),
+                );
+            let empty_rule_bar = ui_row(8.0).w_full().justify_end().items_center().child(
+                ui_pressable("invite-link-options-toggle", move || {
+                    s.invite_show_link_options
+                        .set(!s.invite_show_link_options.get_untracked());
+                })
+                .flex_shrink_0()
+                .min_h(px([30.0, 44.0][t]))
+                .pad_xy(8.0, 4.0)
+                .rounded(px(R::SM))
+                .hover(|st| st.bg(P::subtle()))
+                .row_c()
+                .gap(px(4.0))
+                .c2(
+                    ui_txt(
+                        s.tr(if rules_open {
+                            "inviteDoneRules"
+                        } else {
+                            "inviteEditRules"
+                        }),
+                        [12.5, 13.0][c],
+                        MED,
+                        P::accent(),
+                    ),
+                    ico(
+                        if rules_open {
+                            Ic::ChevronUp
+                        } else {
+                            Ic::ChevronDown
+                        },
+                        13.5,
+                        P::accent(),
+                    ),
+                ),
+            );
+            let rule_drawer = view_if(rules_open, || {
+                lay.rule_drawer(cx, can_adm, None, (lrole, lttl, lmax))
+            });
+            ui_col(12.0)
+                .w_full()
+                .c4(empty_card, empty_rule_bar, rule_drawer, lerr)
+        }
+    };
+
+    // 4. Tab 2: Email Invite Panel (Spacious, Calm, Single Primary CTA)
+    let ws_for_email = ws_nm.clone();
+    let mk_email_panel = move || {
+        let einp_ref = element_ref();
+        let einp = input()
+            .test_id("invite-email-input")
+            .element_ref(&einp_ref)
+            .auto_correct(false)
+            .cursor(Cursor::Text)
+            .w_full()
+            .min_h(px([36.0, 40.0][c]))
+            .text_size(px([13.5, 14.0][c]))
+            .text_color(P::ink())
+            .placeholder(s.tr("inviteByEmailHint"))
+            .value(move || s.invite_email_input.get())
+            .on_change(move |val: &str| {
+                if val.ends_with(&INVITE_SEPS[..]) {
+                    let ps = parse_invite_emails(val);
+                    if !ps.is_empty() {
+                        let mut l = s.invite_email_chips.get();
+                        for it in ps {
+                            if !l.iter().any(|e| e.eq_ignore_ascii_case(&it)) {
+                                l.push(it);
+                            }
+                        }
+                        s.invite_email_chips.set(l);
+                        s.invite_email_input.set(String::new());
+                        s.invite_email_banner.set(None);
+                        return;
                     }
                 }
-                s.invite_email_chips.set(l);
-                s.invite_email_input.set(String::new());
+                s.invite_email_input.set(val.to_string());
                 s.invite_email_banner.set(None);
-                return;
-            }
-        }
-        s.invite_email_input.set(val.to_string());
-        s.invite_email_banner.set(None);
-    });
-    let u8 = dynamic(move || invite_email_chips_view(s));
-    let ebox = boxed(R::MD, P::surface(), P::line_strong()).w_full();
-    let ebox = ebox.min_h(px([44.0, 48.0][c])).pad_xy(12.0, 6.0).flex_col();
-    let (ebox, qj) = (ebox.c2(u8, einp), move || show_note.get());
-    let qi = move || {
-        let qo = "invite-email-note-input";
-        let ua = cx.inp(qo, s.invite_email_note_input, "inviteByEmailNoteHint");
-        view().w_full().mt(px(8.0)).child(ua)
-    };
-    let (eeb, enote) = (lay.exp_btn(ettl, true, IPk::EmailExpiry), when(qj, qi));
-    let erb = lay.role_btn(erole, can_adm, true, IPk::EmailRole);
-    let esend = dynamic(move || {
-        let (qn, n) = ("invite-send-email-btn", ecnt_m.get());
-        let lbl = if n > 1 {
-            s.tr_args("inviteSendCountAction", &[("count", &n.to_string())])
+            });
+        let ebox = boxed(R::MD, P::surface(), P::line_strong())
+            .w_full()
+            .min_h(px([86.0, 92.0][c]))
+            .pad_xy(12.0, 10.0)
+            .cursor(Cursor::Text)
+            .on_press(move |_: &()| einp_ref.focus())
+            .flex_col()
+            .c2(dynamic(move || invite_email_chips_view(s)), einp);
+        let erb = lay.role_btn(erole, can_adm);
+        let eeb = lay.exp_btn(ettl);
+        let note_toggle = dynamic(move || {
+            let open = show_note.get();
+            ui_pressable("invite-email-note-toggle", move || {
+                show_note.set(!show_note.get_untracked());
+            })
+            .min_h(px([34.0, 44.0][t]))
+            .pad_xy(8.0, 4.0)
+            .rounded(px(R::SM))
+            .hov_sub()
+            .row_c()
+            .child(ui_txt(
+                s.tr(if open {
+                    "inviteHideNoteToggle"
+                } else {
+                    "inviteAddNoteToggle"
+                }),
+                [12.5, 13.0][c],
+                MED,
+                P::ink2(),
+            ))
+        });
+        let email_opts_row = if lay.narrow {
+            ui_col(8.0).w_full().c2(half_pair(erb, eeb), note_toggle)
         } else {
-            s.tr("inviteSendAction")
+            ui_row(8.0)
+                .w_full()
+                .justify_between()
+                .items_center()
+                .c2(ui_row(8.0).c2(erb, eeb), note_toggle)
         };
-        let qm = [V::Secondary, V::Primary][(n > 0) as usize];
-        let ql = (qn, Some(Ic::Mail), qm, lay.narrow, n == 0);
-        lay.act(ql, lbl, submit_em)
-    });
-    let ectrls = if lay.narrow {
-        let uc = view().w_full().mt(px(10.0)).child(esend);
-        let ub = view().w_full().mt(px(12.0)).flex_col();
-        ub.c2(half_pair(erb, eeb), uc)
-    } else {
-        let ue = ui_row(8.0).c2(erb, eeb);
-        let ud = ui_row(8.0).w_full().mt(px(12.0)).justify_between();
-        ud.c2(ue, esend)
+        let enote = when(
+            move || show_note.get(),
+            move || {
+                cx.inp(
+                    "invite-email-note-input",
+                    s.invite_email_note_input,
+                    "inviteByEmailNoteHint",
+                )
+            },
+        );
+        let email_helper = txt(
+            s.tr_args("inviteEmailHelper", &[("name", &ws_for_email)]),
+            12.0,
+            P::ink3(),
+        );
+        let esend = dynamic(move || {
+            let n = ecnt_m.get();
+            let lbl = if n > 1 {
+                s.tr_args("inviteSendCountAction", &[("count", &n.to_string())])
+            } else {
+                s.tr("inviteSendAction")
+            };
+            lay.act(
+                (
+                    "invite-send-email-btn",
+                    Some(Ic::Mail),
+                    V::Primary,
+                    true,
+                    n == 0,
+                ),
+                lbl,
+                submit_em,
+            )
+        });
+        let ebanner = dynamic(move || {
+            s.invite_email_banner
+                .get()
+                .map_or_else(view, |(m, i)| invite_alert_banner(m, i))
+        });
+        ui_col(12.0)
+            .w_full()
+            .c4(ebox, email_opts_row, enote, email_helper)
+            .c2(esend, ebanner)
     };
-    let ebanner = dynamic(move || {
-        s.invite_email_banner
-            .get()
-            .map_or_else(view, |(m, i)| invite_alert_banner(m, i))
-    });
-    let qq = move || s.invite_show_link_options.get();
-    let uf = ui_txt(s.tr("inviteByLinkSection"), 13.0, SB, P::ink()).truncate();
-    let qs = s.tr("inviteCustomizeLink");
-    let qp = move || {
-        ap.set(None);
-        s.invite_show_link_options
-            .set(!s.invite_show_link_options.get());
-    };
-    let (ug, ws_sh) = (lay.tog(qr, Ic::Sliders, qs, qq, qp), ws_nm.clone());
-    let lsec_hdr = ui_row(8.0).w_full().justify_between().c2(uf, ug);
-    let lcard_d = dynamic(move || {
-        let qw = s.tr("inviteGenerateLink");
-        let pok = !has_em.get() && !s.invite_show_link_options.get();
-        if let Some(inv) = s
+
+    // 5. Desktop In-Dialog Enlarged QR View (replaces body cleanly, zero second modal stack!)
+    let ws_for_qr = ws_nm.clone();
+    let mk_desktop_qr_view = move || {
+        let Some(inv) = s
             .workspace_invites
             .get()
             .into_iter()
             .find(|i| i.is_link_invite() && i.is_valid_now() && i.has_code())
-        {
-            return lay.active_card(inv, ws_sh.clone(), pok);
-        }
-        let qx = [V::Secondary, V::Primary][pok as usize];
-        let qv = ("invite-generate-new", Some(Ic::Link), qx, lay.narrow, false);
-        let qu = move || {
-            let (q13, q14, q15) = (lrole.get(), lttl.get(), lmax.get());
-            let q12 = Some(s.invite_link_note_input.get());
-            live_api::create_live_invite_with_options(s, q13, q14, q15, q12);
+        else {
+            return view();
         };
-        let gb = lay.act(qv, qw, qu);
-        let uh = icon_tile(36.0, R::SM, Ic::Link, 16.0, P::ink2(), true);
-        let ui = flex1().child(txt(s.tr("inviteQuickShareEmpty"), 13.0, P::ink2()));
-        let l = ui_row(12.0).c2(uh, ui);
-        let inr = if lay.narrow {
-            ui_col(12.0).w_full().c2(l.w_full(), gb)
-        } else {
-            let uj = ui_row(12.0).w_full().justify_between();
-            uj.c2(l.flex_1().min_w(px(0.0)), gb)
+        let disp_code = format_invite_code_display(&inv.code);
+        let full_url = inv.invite_url.clone();
+        let rsum = s.tr_args(
+            "inviteRoleSummary",
+            &[("role", &invite_role_label(s, &inv.role))],
+        );
+        let usum = match inv.max_uses {
+            Some(m) if m < 10_000 => s.tr_args(
+                "inviteRemainingUses",
+                &[
+                    ("remaining", &m.saturating_sub(inv.used_count).to_string()),
+                    ("max", &m.to_string()),
+                ],
+            ),
+            _ => s.tr("inviteMaxUsesUnlimited"),
         };
-        let uk = subtle_box([16.0, 14.0][lay.narrow as usize], R::MD);
-        uk.test_id("invite-empty-link-card").w_full().child(inr)
-    });
-    let lcard = view().w_full().mt(px(12.0)).child(lcard_d);
-    let qz = move || s.invite_show_link_options.get();
-    let qy = move || lay.opts(cx, can_adm, has_em, (lrole, lttl, lmax));
-    let lopts = when(qz, qy);
-    let lerr = dynamic(move || {
-        s.invite_link_error
-            .get()
-            .map_or_else(view, |m| invite_alert_banner(m, false))
-    });
-    let un = txt(s.tr("inviteLinkHint"), 12.0, P::ink3());
-    let body = view().w_full().px(px([20.0, 16.0][c]));
-    let ul = ui_divider().mt(px([20.0, 16.0][c])).mb(px(16.0));
-    let um = view().mt(px(4.0)).child(un);
-    let body = body.pt(px([18.0, 16.0][c])).pb(px([20.0, 18.0][c]));
-    let body = body.flex_col().c2(esec_hdr, view().h(px(8.0)));
-    let body = body.c4(ebox, enote, ectrls, ebanner);
-    let body = body.c4(ul, lsec_hdr, um, lcard).c2(lopts, lerr);
+        let meta = format!(
+            "{rsum} \u{00B7} {usum} \u{00B7} {}",
+            s.tr_args("settingsInvitesExpires", &[("date", &inv.expires_at)])
+        );
+        let cp_u = full_url.clone();
+        ui_col(12.0)
+            .test_id("invite-qr-enlarge-view")
+            .w_full()
+            .items_center()
+            .py(px(6.0))
+            .c4(
+                ui_txt(
+                    s.tr_args("inviteQrTitle", &[("name", &ws_for_qr)]),
+                    14.5,
+                    SB,
+                    P::ink(),
+                )
+                .truncate(),
+                invite_qr_svg_view(s, full_url, 176.0, 12.0, R::LG, lay.rm),
+                ui_txt(disp_code, 18.0, SB, P::ink())
+                    .font_family(F::MONO)
+                    .tabular_nums(),
+                txt(meta, 12.0, P::ink3()),
+            )
+            .child(ui_row(8.0).mt(px(4.0)).c2(
+                lay.act(
+                    (
+                        "invite-qr-back",
+                        Some(Ic::ArrowLeft),
+                        V::Secondary,
+                        false,
+                        false,
+                    ),
+                    s.tr("inviteBackAction"),
+                    move || qr_expanded.set(false),
+                ),
+                lay.act(
+                    (
+                        "invite-qr-copy-link",
+                        Some(Ic::Copy),
+                        V::Primary,
+                        false,
+                        false,
+                    ),
+                    s.tr("inviteCopyInviteLink"),
+                    move || copy_toast(s, cp_u.clone(), s.tr("nshToastCopiedInvite")),
+                ),
+            ))
+    };
+
+    let active_body = view()
+        .w_full()
+        .px(px([18.0, 16.0][c]))
+        .pb(px([18.0, 16.0][c]))
+        .flex_col()
+        .child(dynamic(move || {
+            if !lay.narrow && qr_expanded.get() {
+                let has_active_link = s.workspace_invites.with(|all| {
+                    all.iter()
+                        .any(|i| i.is_link_invite() && i.is_valid_now() && i.has_code())
+                });
+                if has_active_link {
+                    return mk_desktop_qr_view();
+                }
+                qr_expanded.set(false);
+            }
+            match active_tab.get() {
+                InviteDialogTab::LinkQr => mk_link_panel(),
+                InviteDialogTab::Email => mk_email_panel(),
+            }
+        }));
+
+    // 6. Quiet Desktop-Only Footer (ESC hint on pointer devices + "管理历史邀请")
     let ft = view_if(!compact, || {
-        let ur = txt(s.tr("close"), 11.0, P::ink3());
-        let uo = ui_txt("ESC", 10.0, SB, P::ink2()).tabular_nums();
-        let esc = boxed(R::XS, P::surface(), P::line_strong()).pad_xy(5.5, 2.0);
-        let esc = esc.child(uo);
-        let uq = ui_row(6.0).c2(esc, ur);
-        let us = cx.cbtn("invite-close", "close", V::Secondary);
-        let up = ui_row(0.0).w_full().pad_xy(20.0, 12.0).bg(P::subtle());
-        let up = up.border_t_1().border_color(P::line()).justify_between();
-        up.c2(uq, us)
+        let left = if p.is_touch {
+            view()
+        } else {
+            let esc = boxed(R::XS, P::surface(), P::line_strong())
+                .pad_xy(5.5, 2.0)
+                .child(ui_txt("ESC", 10.0, SB, P::ink2()).tabular_nums());
+            ui_row(6.0).c2(esc, txt(s.tr("close"), 11.5, P::ink3()))
+        };
+        let right = ui_pressable("invite-manage-history", move || {
+            batch(|| {
+                s.overlay.set(None);
+                s.invites_drawer_expanded.set(true);
+                s.open_settings_section_direct(crate::state::SettingsSection::Members);
+            });
+        })
+        .min_h(px([28.0, 44.0][t]))
+        .pad_xy(6.0, 4.0)
+        .rounded(px(R::XS))
+        .hov_sub()
+        .row_c()
+        .gap(px(4.0))
+        .c2(
+            ui_txt(s.tr("inviteManageRecords"), 12.0, MED, P::ink2()),
+            ico(Ic::ChevronRight, 13.0, P::ink3()),
+        );
+        ui_row(0.0)
+            .w_full()
+            .pad_xy(18.0, 10.0)
+            .bg(P::subtle())
+            .border_t_1()
+            .border_color(P::line())
+            .justify_between()
+            .c2(left, right)
     });
-    let bmh = if lay.ultra { 440.0 } else { [540.0, 520.0][c] };
+
+    let bmh = if lay.ultra { 480.0 } else { [540.0, 560.0][c] };
     let win_h = untracked(window).height.0;
     let short_landscape =
         s.viewport_flags_memo.get_untracked().is_touch_or_compact && win_h > 0.0 && win_h <= 500.0;
-    let card = boxed(R::LG, P::menu_surface(), P::line()).test_id("dialog-invite-workspace");
-    let card = card
+    let card = boxed([R::LG, 20.0][c], P::menu_surface(), P::line())
+        .test_id("dialog-invite-workspace")
         .relative()
         .w_full()
-        .max_w(px(540.0))
+        .max_w(px([484.0, 368.0][c]))
         .max_h(relative(if short_landscape { 1.0 } else { 0.92 }))
         .shadow_lg()
         .overflow_hidden()
         .flex_col()
         .on_press(|_: &()| {});
+    let tabs_shown = when(move || lay.narrow || !qr_expanded.get(), mk_tabs_bar);
     let card = if short_landscape {
         card.child(
             scroll()
@@ -14378,8 +15554,14 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-                .child(view().w_full().flex_col().c3(hband, body, ft)),
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .c4(hband, tabs_shown, active_body, ft),
+                ),
         )
     } else {
         let ut = scroll()
@@ -14388,34 +15570,37 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             .min_h(px(0.0))
             .max_h(px(bmh))
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-            .child(body);
-        card.c3(hband, ut, ft)
+            .child(active_body);
+        card.c4(hband, tabs_shown, ut, ft)
     };
     let card = enter_dialog(card.relative(), p.reduce_motion);
-    let scrim = abs0().test_id("dialog-invite-workspace-scrim");
-    let scrim = scrim.bg(P::backdrop());
     let scrim = fade_backdrop(
-        scrim.on_press(move |_: &()| s.overlay.set(None)),
+        abs0()
+            .test_id("dialog-invite-workspace-scrim")
+            .bg(P::backdrop())
+            .on_press(move |_: &()| s.overlay.set(None)),
         p.reduce_motion,
     );
-    let uu = abs0().test_id("dialog-invite-workspace-backdrop");
-    let uu = uu.pt(move || {
-        px(s.viewport_chrome_memo
-            .get()
-            .dialog_top_inset([20.0, 12.0][c]))
-    });
-    let uu = uu.pb(move || {
-        let kb = keyboard_height().0.max(0.0);
-        if kb > 0.0 {
-            px(12.0 + kb)
-        } else if compact {
-            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
-            px(16.0 + sb)
-        } else {
-            px(24.0)
-        }
-    });
+    let uu = abs0()
+        .test_id("dialog-invite-workspace-backdrop")
+        .pt(move || {
+            px(s.viewport_chrome_memo
+                .get()
+                .dialog_top_inset([20.0, 12.0][c]))
+        })
+        .pb(move || {
+            let kb = keyboard_height().0.max(0.0);
+            if kb > 0.0 {
+                px(12.0 + kb)
+            } else if compact {
+                let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
+                px(16.0 + sb)
+            } else {
+                px(24.0)
+            }
+        });
     uu.pl(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_left))
         .pr(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_right))
         .center()
@@ -15532,6 +16717,7 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
                             .w_full()
                             .max_h(px(210.0))
                             .bounces(false)
+                            .oarchat_vertical_scroll(false)
                             .child(list),
                     )
                 }
@@ -15807,6 +16993,7 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
                             .w_full()
                             .max_h(px(210.0))
                             .bounces(false)
+                            .oarchat_vertical_scroll(false)
                             .child(list),
                     )
                 }
@@ -16042,5 +17229,453 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
         move || s.close_overlay(),
         body,
         footer,
+    )
+}
+
+fn overlay_upload_quota_blocked(
+    s: ClientStore,
+    info: crate::state::UploadQuotaBlockState,
+    p: ViewportProfile,
+) -> View {
+    use crate::state::{
+        SettingsSection, UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource,
+    };
+
+    let billing_hidden = s.is_mobile_store_billing_hidden_untracked();
+    let compact = p.is_compact_shell();
+    let limit_lbl = crate::billing_view::format_upload_limit_label(info.limit_bytes as i64);
+
+    let (icon_pair, title_key, sub_key) = match info.primary_reason {
+        QReason::WorkspaceFrozen => (
+            (Ic::Lock, oarchat_ui::OarChatDialogIconTone::Destructive),
+            "uploadQuotaTitleFrozen",
+            "uploadQuotaSubFrozen",
+        ),
+        QReason::WorkspaceStorageExceeded => (
+            (
+                Ic::AlertTriangle,
+                oarchat_ui::OarChatDialogIconTone::Warning,
+            ),
+            "uploadQuotaTitleStorage",
+            "uploadQuotaSubStorage",
+        ),
+        QReason::SingleFileLimitExceeded => (
+            (
+                Ic::AlertTriangle,
+                oarchat_ui::OarChatDialogIconTone::Warning,
+            ),
+            "uploadQuotaTitleSingleFile",
+            "uploadQuotaSubSingleFile",
+        ),
+    };
+
+    let mut body_col = ui_col(12.0).w_full();
+
+    // 1. Rejected file summary card (max 3 visible rows + overflow caption)
+    if !info.rejected_files.is_empty() {
+        let max_shown = 3usize;
+        let mut list_col = ui_col(0.0)
+            .test_id("upload-quota-rejected-list")
+            .w_full()
+            .rounded(px(R::MD))
+            .bg(P::subtle())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden();
+
+        for (idx, item) in info.rejected_files.iter().take(max_shown).enumerate() {
+            if idx > 0 {
+                list_col = list_col.child(view().w_full().h(px(1.0)).bg(P::line()));
+            }
+            let display_name = if item.name.trim().is_empty() {
+                s.tr("uploadQuotaUntitledFile")
+            } else {
+                item.name.clone()
+            };
+            let file_icon = if crate::attachments::is_video_attachment(&display_name, "") {
+                Ic::Video
+            } else if crate::attachments::is_raster_image_attachment(&display_name, "") {
+                Ic::Image
+            } else if matches!(
+                crate::attachments::file_extension_lower(&display_name).as_str(),
+                "zip" | "tar" | "gz" | "7z" | "rar"
+            ) {
+                Ic::FileArchive
+            } else {
+                Ic::FileText
+            };
+            let size_badge_txt = match item.size_bytes.filter(|&v| v > 0) {
+                Some(sz) => oarchat_i18n::formatters::format_bytes(sz),
+                None => s.tr_args("uploadQuotaSizeOverLimit", &[("limit", &limit_lbl)]),
+            };
+            let size_pill = view()
+                .flex_shrink_0()
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded(px(R::XS))
+                .bg(P::red_soft())
+                .border_1()
+                .border_color(P::danger_border())
+                .child(
+                    ui_txt(size_badge_txt, 11.0, SB, P::red_text())
+                        .font_family(oarchat_theme::TideFontFamilies::MONO)
+                        .tabular_nums()
+                        .line_height(px(14.0)),
+                );
+            let row = ui_row(8.0)
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .items_center()
+                .justify_between()
+                .child(
+                    ui_row(8.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .child(ico(file_icon, 15.0, P::ink2()))
+                        .child(
+                            ui_txt(display_name, 13.0, MED, P::ink())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .line_height(px(18.0)),
+                        ),
+                )
+                .child(size_pill);
+            list_col = list_col.child(row);
+        }
+        if info.rejected_files.len() > max_shown {
+            let extra_s = (info.rejected_files.len() - max_shown).to_string();
+            list_col = list_col
+                .child(view().w_full().h(px(1.0)).bg(P::line()))
+                .child(
+                    view().w_full().px(px(12.0)).py(px(7.0)).child(
+                        ui_txt(
+                            s.tr_args("uploadQuotaMoreFiles", &[("count", &extra_s)]),
+                            11.5,
+                            MED,
+                            P::ink3(),
+                        )
+                        .tabular_nums(),
+                    ),
+                );
+        }
+        body_col = body_col.child(list_col);
+    }
+
+    // 2. Partial-batch acceptance notice (when other valid files in same drop/pick started)
+    if info.accepted_count > 0 {
+        let acc_s = info.accepted_count.to_string();
+        body_col = body_col.child(oarchat_ui::oarchat_dialog_banner(
+            "upload-quota-accepted-banner",
+            s.tr_args("uploadQuotaAcceptedNotice", &[("count", &acc_s)]),
+            oarchat_ui::OarChatDialogBannerTone::Success,
+        ));
+    }
+
+    // 3. Clean flat quota metric block (matches Quiet Precision v5.0 billing data cards)
+    match info.primary_reason {
+        QReason::SingleFileLimitExceeded => {
+            let plan_label_opt = if info.self_hosted_unrestricted {
+                Some(s.tr("settingsBillingPlanSelfHosted"))
+            } else {
+                info.plan_tier
+                    .as_deref()
+                    .and_then(|t| crate::billing_view::billing_plan_label(s, t))
+            };
+            let mut metric_row = ui_row(12.0)
+                .test_id("upload-quota-limit-metrics")
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(R::MD))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line());
+            if let Some(plan_lbl) = plan_label_opt {
+                metric_row = metric_row.child(
+                    ui_col(2.0)
+                        .min_w(px(0.0))
+                        .child(ui_txt(
+                            s.t("uploadQuotaCurrentPlanLabel"),
+                            11.0,
+                            MED,
+                            P::ink3(),
+                        ))
+                        .child(ui_txt(plan_lbl, 13.5, SB, P::ink()).line_height(px(18.0))),
+                );
+            }
+            metric_row = metric_row.child(
+                ui_col(2.0)
+                    .min_w(px(0.0))
+                    .child(ui_txt(s.t("uploadQuotaLimitLabel"), 11.0, MED, P::ink3()))
+                    .child(
+                        ui_txt(limit_lbl.clone(), 13.5, SB, P::ink())
+                            .font_family(oarchat_theme::TideFontFamilies::MONO)
+                            .tabular_nums()
+                            .line_height(px(18.0)),
+                    ),
+            );
+            body_col = body_col.child(metric_row);
+        }
+        QReason::WorkspaceStorageExceeded => {
+            if let Some(quota_b) = info.storage_quota_bytes.filter(|&v| v > 0) {
+                let used_b = info.storage_used_bytes.unwrap_or(0);
+                let rem_b = info
+                    .remaining_storage_bytes
+                    .unwrap_or_else(|| quota_b.saturating_sub(used_b));
+                let ratio = (used_b as f32 / quota_b as f32).clamp(0.0, 1.0);
+                let bar_fill = if ratio >= 0.95 {
+                    P::red()
+                } else if ratio >= 0.85 {
+                    P::amber()
+                } else {
+                    P::accent()
+                };
+                let used_s = crate::billing_view::format_storage_bytes(used_b as i64);
+                let quota_s = crate::billing_view::format_storage_bytes(quota_b as i64);
+                let rem_s = crate::billing_view::format_storage_bytes(rem_b as i64);
+                let summary_s = s.tr_args(
+                    "settingsBillingStorageSummary",
+                    &[("used", &used_s), ("quota", &quota_s)],
+                );
+                let top_row = ui_row(8.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(ui_txt(
+                        s.t("uploadQuotaStorageUsedLabel"),
+                        11.5,
+                        MED,
+                        P::ink3(),
+                    ))
+                    .child(
+                        ui_txt(summary_s, 12.0, SB, P::ink())
+                            .font_family(oarchat_theme::TideFontFamilies::MONO)
+                            .tabular_nums(),
+                    );
+                let bar = view()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(P::well())
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .h_full()
+                            .w(relative(ratio.max(0.03)))
+                            .rounded(px(R::FULL))
+                            .bg(bar_fill),
+                    );
+                let mut bottom_row = ui_row(12.0).w_full().flex_wrap().justify_between().child(
+                    ui_row(4.0)
+                        .items_center()
+                        .child(ui_txt(
+                            s.t("uploadQuotaRemainingLabel"),
+                            11.5,
+                            MED,
+                            P::ink3(),
+                        ))
+                        .child(
+                            ui_txt(rem_s, 11.5, SB, P::red_text())
+                                .font_family(oarchat_theme::TideFontFamilies::MONO)
+                                .tabular_nums(),
+                        ),
+                );
+                if let Some(req_b) = info.required_bytes.filter(|&v| v > 0) {
+                    let req_s = oarchat_i18n::formatters::format_bytes(req_b);
+                    bottom_row = bottom_row.child(
+                        ui_row(4.0)
+                            .items_center()
+                            .child(ui_txt(
+                                s.t("uploadQuotaRequiredLabel"),
+                                11.5,
+                                MED,
+                                P::ink3(),
+                            ))
+                            .child(
+                                ui_txt(req_s, 11.5, SB, P::ink2())
+                                    .font_family(oarchat_theme::TideFontFamilies::MONO)
+                                    .tabular_nums(),
+                            ),
+                    );
+                }
+                let storage_card = ui_col(8.0)
+                    .test_id("upload-quota-storage-metrics")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .rounded(px(R::MD))
+                    .bg(P::surface())
+                    .border_1()
+                    .border_color(P::line())
+                    .child(top_row)
+                    .child(bar)
+                    .child(bottom_row);
+                body_col = body_col.child(storage_card);
+            }
+        }
+        QReason::WorkspaceFrozen => {}
+    }
+
+    // 4. Contextual calm guidance copy (strictly honors mobile store billing boundary)
+    let hint_opt: Option<String> = match (info.source, info.primary_reason) {
+        (QSource::AvatarPhoto, QReason::SingleFileLimitExceeded) => {
+            Some(s.tr_args("uploadQuotaAvatarSourceHint", &[("limit", &limit_lbl)]))
+        }
+        (QSource::NotebookMarkdown, QReason::SingleFileLimitExceeded) => {
+            Some(s.tr_args("uploadQuotaNotebookMdHint", &[("limit", &limit_lbl)]))
+        }
+        (QSource::ImportArchive, QReason::SingleFileLimitExceeded) => {
+            Some(s.tr_args("uploadQuotaImportHint", &[("limit", &limit_lbl)]))
+        }
+        (_, QReason::WorkspaceFrozen) => None,
+        (_, QReason::WorkspaceStorageExceeded) => Some(if billing_hidden {
+            s.tr("uploadQuotaStorageCleanHintMobileStore")
+        } else {
+            s.tr("uploadQuotaStorageCleanHint")
+        }),
+        (_, QReason::SingleFileLimitExceeded) => Some(if billing_hidden {
+            s.tr_args("uploadQuotaMobileStoreHint", &[("limit", &limit_lbl)])
+        } else if info.self_hosted_unrestricted {
+            s.tr_args("uploadQuotaSelfHostedHint", &[("limit", &limit_lbl)])
+        } else if info.can_manage_billing && info.billing_enabled {
+            if let Some(up_bytes) = info.next_upgrade_max_file_bytes {
+                let up_lbl = crate::billing_view::format_upload_limit_label(up_bytes as i64);
+                s.tr_args("uploadQuotaUpgradeHint", &[("limit", &up_lbl)])
+            } else {
+                // Already on the highest tier: do not tell an admin to contact an admin.
+                s.tr_args("uploadQuotaMobileStoreHint", &[("limit", &limit_lbl)])
+            }
+        } else {
+            s.tr("uploadQuotaAdminHint")
+        }),
+    };
+    if let Some(hint_txt) = hint_opt {
+        body_col = body_col.child(
+            text(hint_txt)
+                .test_id("upload-quota-hint")
+                .w_full()
+                .text_size(px(T::scaled(12.5, p.text_scale)))
+                .line_height(px(T::scaled_line_height(18.5, p.text_scale)))
+                .text_color(P::ink2()),
+        );
+    }
+
+    // 5. Footer actions (Single Primary CTA restraint + >= 44pt mobile targets + store boundary)
+    let show_billing_cta = !billing_hidden
+        && !info.self_hosted_unrestricted
+        && info.can_manage_billing
+        && info.billing_enabled
+        && !matches!(
+            info.source,
+            QSource::AvatarPhoto | QSource::NotebookMarkdown
+        )
+        && !(info.source == QSource::ImportArchive
+            && info.primary_reason == QReason::SingleFileLimitExceeded)
+        && !(info.primary_reason == QReason::SingleFileLimitExceeded
+            && info.next_upgrade_max_file_bytes.is_none());
+    let show_files_cta =
+        !show_billing_cta && info.primary_reason == QReason::WorkspaceStorageExceeded;
+
+    let close_cb = move || s.close_overlay();
+    let footer_actions: View = if show_billing_cta {
+        let primary_key = if info.primary_reason == QReason::SingleFileLimitExceeded {
+            "uploadQuotaActionUpgrade"
+        } else {
+            "uploadQuotaActionManagePlan"
+        };
+        let b_dismiss = oarchat_button(
+            "upload-quota-dismiss",
+            s.t("uploadQuotaActionGotIt"),
+            V::Secondary,
+            p,
+            close_cb,
+        );
+        let b_billing = oarchat_button(
+            "upload-quota-primary-action",
+            s.t(primary_key),
+            V::Primary,
+            p,
+            move || {
+                s.close_overlay();
+                s.open_settings_section_direct(SettingsSection::Billing);
+                if s.is_live_connected_untracked() {
+                    crate::live_api::fetch_workspace_billing(s);
+                }
+            },
+        );
+        if compact {
+            ui_col(8.0)
+                .w_full()
+                .child(b_billing.w_full())
+                .child(b_dismiss.w_full())
+        } else {
+            ui_row(8.0).justify_end().c2(b_dismiss, b_billing)
+        }
+    } else if show_files_cta {
+        let b_dismiss = oarchat_button(
+            "upload-quota-dismiss",
+            s.t("uploadQuotaActionGotIt"),
+            V::Secondary,
+            p,
+            close_cb,
+        );
+        let b_files = oarchat_button(
+            "upload-quota-primary-action",
+            s.t("uploadQuotaActionCleanFiles"),
+            V::Primary,
+            p,
+            move || {
+                s.close_overlay();
+                s.open_workspace_files(None);
+            },
+        );
+        if compact {
+            ui_col(8.0)
+                .w_full()
+                .child(b_files.w_full())
+                .child(b_dismiss.w_full())
+        } else {
+            ui_row(8.0).justify_end().c2(b_dismiss, b_files)
+        }
+    } else {
+        let b_ok = oarchat_button(
+            "upload-quota-dismiss",
+            s.t("uploadQuotaActionGotIt"),
+            V::Primary,
+            p,
+            close_cb,
+        );
+        if compact {
+            ui_col(8.0).w_full().child(b_ok.w_full())
+        } else {
+            ui_row(8.0).justify_end().child(b_ok)
+        }
+    };
+
+    let sub_el = text(s.t(sub_key))
+        .text_size(px(T::scaled(12.5, p.text_scale)))
+        .line_height(px(T::scaled_line_height(18.0, p.text_scale)))
+        .text_color(P::ink2())
+        .into_element();
+    let esc_lead = (!compact && !p.is_touch)
+        .then(|| oarchat_ui::oarchat_dialog_esc_hint(s.t("close")).into_element());
+
+    oarchat_ui::oarchat_rich_dialog(
+        "dialog-upload-quota-blocked",
+        Some(icon_pair),
+        s.t(title_key),
+        Some(sub_el),
+        448.0,
+        p,
+        true,
+        close_cb,
+        body_col,
+        esc_lead,
+        footer_actions,
     )
 }

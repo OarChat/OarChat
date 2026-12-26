@@ -221,9 +221,12 @@ pub(super) fn render_vault_gate_surface(
                 ui_row(8.0)
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .items_center()
                     .child(
                         tb(store.t("notebookTitle"), 15.0, P::ink())
+                            .flex_1()
+                            .min_w(px(0.0))
                             .line_height(px(19.0))
                             .truncate(),
                     )
@@ -289,6 +292,7 @@ pub(super) fn render_vault_gate_surface(
         .min_h(px(0.0))
         .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll(true)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
 
     let hpad = if compact && vp.width < 360.0 {

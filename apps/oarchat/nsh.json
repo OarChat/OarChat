@@ -18,6 +18,9 @@
       "NSFaceIDUsageDescription": "OarChat uses Face ID to quickly unlock your end-to-end encrypted Notebook.",
       "NSLocalNetworkUsageDescription": "OarChat connects to self-hosted OarChat servers on your local network.",
       "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library.",
+      "UIBackgroundModes": [
+        "remote-notification"
+      ],
       "UIRequiresFullScreen": false,
       "UISupportedInterfaceOrientations~ipad": [
         "UIInterfaceOrientationPortrait",

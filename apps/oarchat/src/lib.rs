@@ -221,7 +221,7 @@ fn detect_runtime_touch() -> bool {
     }
 }
 
-fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
+fn toast_top_insets(store: ClientStore) -> (f32, f32, f32, f32) {
     let fg = store.fold_geometry.get();
     let vf = store.viewport_flags_memo.get();
     if fg.is_book() {
@@ -231,7 +231,7 @@ fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
         return (
             l,
             r,
-            c.safe_top.max(0.0),
+            c.safe_top.max(0.0) + 12.0,
             c.safe_bottom.max(keyboard_height().0).max(0.0),
         );
     }
@@ -241,17 +241,23 @@ fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
         return (
             c.safe_left.clamp(0.0, mh),
             c.safe_right.clamp(0.0, mh),
-            c.safe_top.max(0.0),
+            c.titlebar_height.max(c.safe_top).max(0.0) + 12.0,
             c.safe_bottom.max(keyboard_height().0).max(0.0),
         );
     }
-    // Always center floating toasts within the full desktop application window
-    // rather than offsetting into the right-hand conversation or settings pane.
-    (0.0, 0.0, 0.0, 0.0)
+    // Dock floating toasts cleanly at top-center below custom window controls / safe
+    // inset so transient feedback never occludes centered auth cards, dialogs, or forms.
+    let c = store.viewport_chrome_memo.get();
+    (
+        0.0,
+        0.0,
+        c.titlebar_height.max(c.safe_top).max(0.0) + 16.0,
+        0.0,
+    )
 }
 
 fn render_oarchat_toast_overlay(store: ClientStore) -> View {
-    let ins = computed(move || toast_center_insets(store));
+    let ins = computed(move || toast_top_insets(store));
     let vp_key = computed(move || {
         let vf = store.viewport_flags_memo.get();
         (vf.is_compact_shell, vf.is_touch, vf.text_scale_pct)
@@ -261,7 +267,7 @@ fn render_oarchat_toast_overlay(store: ClientStore) -> View {
         let vp = store.viewport.get_untracked();
         tide_toast_reactive_for_viewport("oarchat-toast", store.toast, vp)
     });
-    st!(view(); test_id("oarchat-toast-layer"), absolute, inset_0, flex_col, items_center, justify_center,
+    st!(view(); test_id("oarchat-toast-layer"), absolute, inset_0, flex_col, items_center, justify_start,
         pointer_events(PointerEvents::BoxNone), pl(move || px(ins.get().0)), pr(move || px(ins.get().1)),
         pt(move || px(ins.get().2)), pb(move || px(ins.get().3)), child(inner))
 }
@@ -307,6 +313,7 @@ struct DesktopTraySnapshot {
     unread_mentions: u32,
     focus_active: bool,
     focus_until_hm: Option<String>,
+    notification_permission_denied: bool,
     updater_label: String,
     top_unreads: Vec<DesktopUnreadConversation>,
 }
@@ -616,6 +623,13 @@ fn build_desktop_status_menu(
 
     if authed {
         items.push(MI::separator());
+        if snap.notification_permission_denied {
+            items.push(
+                MI::new(store.tr("trayNotificationsDeniedEnable")).on_select(|| {
+                    oarchat_views::live_api_ext::open_os_notification_settings();
+                }),
+            );
+        }
         if snap.focus_active {
             items.push(MI::new(store.tr("trayFocusDisable")).on_select(move || {
                 store.clear_focus();
@@ -771,10 +785,14 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
                 store.join_invite_code_input.set(code);
                 store.overlay.set(Some(AO::JoinWorkspace));
             } else {
-                store.join_invite_code_input.set(code.clone());
-                store.auth_status_banner.set(Some(
-                    store.tr_args("nshAuthInviteRecognized", &[("code", &code)]),
-                ));
+                batch(|| {
+                    store.join_invite_code_input.set(code.clone());
+                    store.auth_status_banner.set(Some(
+                        store.tr_args("nshAuthInviteRecognized", &[("code", &code)]),
+                    ));
+                    store.auth_status_banner_is_error.set(false);
+                    store.auth_status_banner_go_signin.set(false);
+                });
             }
             switched
         }
@@ -993,10 +1011,266 @@ fn wire_live_runtime(
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     main_win: nsh_core::element::desktop::WindowRef,
 ) {
+    #[cfg(target_os = "ios")]
+    spawn(async move {
+        let _ = run_on_main_thread(oarchat_nshm::install_ios_push_handlers).await;
+    });
     #[cfg(target_os = "android")]
     spawn(async move {
-        let _ = run_on_main_thread(oarchat_nshm::enable_high_refresh_rate_display).await;
+        let _ = run_on_main_thread(|| {
+            oarchat_nshm::install_android_push_handlers();
+            let _ = oarchat_nshm::enable_high_refresh_rate_display();
+        })
+        .await;
     });
+    spawn(async move {
+        loop {
+            let target = oarchat_nshm::next_push_deep_link().await;
+            let _ = store.handle_push_deep_link(
+                target.workspace_id,
+                target.channel_id,
+                target.message_id,
+            );
+        }
+    });
+    #[cfg(target_os = "ios")]
+    {
+        effect(move || {
+            let live_ws = store.auth_stage.get() == AuthStage::Authenticated
+                && store.live_mode.get()
+                && store.ws_connected.get();
+            oarchat_nshm::set_ios_ws_connected(live_ws);
+        });
+        let apns_init_attempted: Stored<bool> = stored(false);
+        let prev_perm_denied: Stored<bool> = stored(false);
+        let pending_reregister: Stored<bool> = stored(false);
+        let prev_ws_online: Stored<bool> = stored(false);
+        let prev_enabled: Stored<Option<bool>> = stored(None);
+        let disabled_unregistered: Stored<bool> = stored(false);
+        effect(move || {
+            let authed = store.auth_stage.get() == AuthStage::Authenticated;
+            let enabled = store.desktop_notifications_enabled.get();
+            let live = store.live_mode.get();
+            let verified = store.session_identity_verified.get();
+            let has_access = store.access_token.get().is_some();
+            let _has_refresh = store.refresh_token.get().is_some();
+            let ws_online = store.ws_connected.get();
+            let _locale = store.locale.get();
+            let _user = store.current_user_id.get();
+            let perm_denied = store.notification_permission_denied.get();
+            let perm_edge = prev_perm_denied.with(|prev| {
+                let recovered = *prev && !perm_denied;
+                *prev = perm_denied;
+                recovered
+            });
+            if !authed || !live {
+                apns_init_attempted.replace(false);
+                pending_reregister.replace(false);
+                prev_ws_online.replace(false);
+                prev_enabled.replace(None);
+                disabled_unregistered.replace(false);
+                oarchat_views::live_api_ext::clear_synced_apns_registration_cache();
+                return;
+            }
+            if perm_edge {
+                pending_reregister.replace(true);
+            }
+            if !has_access || !verified {
+                return;
+            }
+            let (enabled_just_on, enabled_just_off) = prev_enabled.with(|prev| {
+                let on = *prev == Some(false) && enabled;
+                let off = *prev == Some(true) && !enabled;
+                *prev = Some(enabled);
+                (on, off)
+            });
+            let ws_reconnected = prev_ws_online.with(|prev| {
+                let rec = !*prev && ws_online;
+                *prev = ws_online;
+                rec
+            });
+            if !enabled {
+                let need_unreg = enabled_just_off
+                    || disabled_unregistered.with(|done| {
+                        let prev = *done;
+                        *done = true;
+                        !prev
+                    });
+                if need_unreg {
+                    oarchat_views::live_api_ext::unregister_ios_apns_device(store);
+                }
+                return;
+            }
+            disabled_unregistered.replace(false);
+            let cur_reg = oarchat_nshm::current_ios_apns_registration();
+            let perm_recovered = pending_reregister.with(|p| *p);
+            let first_init = !apns_init_attempted.with(|flag| *flag);
+            let retry_missing = cur_reg.is_none() && (ws_reconnected || enabled_just_on);
+            if perm_recovered || first_init || retry_missing {
+                pending_reregister.replace(false);
+                apns_init_attempted.replace(true);
+                let _ = oarchat_nshm::start_ios_apns_registration();
+            }
+            if let Some(reg) = cur_reg {
+                oarchat_views::live_api_ext::sync_ios_apns_device(store, reg);
+            }
+        });
+        spawn(async move {
+            loop {
+                let reg = oarchat_nshm::next_apns_registration().await;
+                oarchat_views::live_api_ext::sync_ios_apns_device(store, reg);
+            }
+        });
+    }
+    #[cfg(target_os = "android")]
+    {
+        let fcm_init_attempted: Stored<bool> = stored(false);
+        let prev_perm_denied: Stored<bool> = stored(false);
+        let pending_reregister: Stored<bool> = stored(false);
+        let prev_ws_online: Stored<bool> = stored(false);
+        let prev_enabled: Stored<Option<bool>> = stored(None);
+        let disabled_unregistered: Stored<bool> = stored(false);
+        let fcm_has_cached_token: Stored<bool> = stored(false);
+        let fcm_probe_gen: Stored<u64> = stored(0);
+        effect(move || {
+            let authed = store.auth_stage.get() == AuthStage::Authenticated;
+            let enabled = store.desktop_notifications_enabled.get();
+            let live = store.live_mode.get();
+            let verified = store.session_identity_verified.get();
+            let has_access = store.access_token.get().is_some();
+            let _has_refresh = store.refresh_token.get().is_some();
+            let ws_online = store.ws_connected.get();
+            let _locale = store.locale.get();
+            let _user = store.current_user_id.get();
+            let perm_denied = store.notification_permission_denied.get();
+            let perm_edge = prev_perm_denied.with(|prev| {
+                let recovered = *prev && !perm_denied;
+                *prev = perm_denied;
+                recovered
+            });
+            if !authed || !live {
+                fcm_init_attempted.replace(false);
+                pending_reregister.replace(false);
+                prev_ws_online.replace(false);
+                prev_enabled.replace(None);
+                disabled_unregistered.replace(false);
+                fcm_has_cached_token.replace(false);
+                fcm_probe_gen.with(|g| *g = g.wrapping_add(1));
+                oarchat_views::live_api_ext::clear_synced_fcm_registration_cache();
+                return;
+            }
+            if perm_edge {
+                pending_reregister.replace(true);
+            }
+            if !has_access || !verified {
+                return;
+            }
+            let (enabled_just_on, enabled_just_off) = prev_enabled.with(|prev| {
+                let on = *prev == Some(false) && enabled;
+                let off = *prev == Some(true) && !enabled;
+                *prev = Some(enabled);
+                (on, off)
+            });
+            let ws_reconnected = prev_ws_online.with(|prev| {
+                let rec = !*prev && ws_online;
+                *prev = ws_online;
+                rec
+            });
+            if !enabled {
+                let need_unreg = enabled_just_off
+                    || disabled_unregistered.with(|done| {
+                        let prev = *done;
+                        *done = true;
+                        !prev
+                    });
+                if need_unreg {
+                    oarchat_views::live_api_ext::clear_synced_fcm_registration_cache();
+                    let probe_gen = fcm_probe_gen.with(|g| {
+                        *g = g.wrapping_add(1);
+                        *g
+                    });
+                    if !oarchat_nshm::is_android_fcm_unavailable() {
+                        // Offload JNI SharedPreferences cold-cache lookup off the Engine/UI thread.
+                        spawn(async move {
+                            let reg = nsh_core::prelude::blocking(|| {
+                                if oarchat_nshm::is_android_fcm_unavailable() {
+                                    None
+                                } else {
+                                    oarchat_nshm::current_android_fcm_registration()
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if fcm_probe_gen.try_with(|g| *g != probe_gen) != Some(false) {
+                                return;
+                            }
+                            if store.auth_stage.get_untracked() != AuthStage::Authenticated
+                                || !store.live_mode.get_untracked()
+                                || store.desktop_notifications_enabled.get_untracked()
+                            {
+                                return;
+                            }
+                            if let Some(reg) = reg {
+                                oarchat_views::live_api_ext::unregister_android_fcm_device_with_token(
+                                    store,
+                                    reg.token,
+                                );
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+            disabled_unregistered.replace(false);
+            let perm_recovered = pending_reregister.with(|p| *p);
+            let first_init = !fcm_init_attempted.with(|flag| *flag);
+            let retry_missing = !fcm_has_cached_token.with(|has| *has)
+                && !oarchat_nshm::is_android_fcm_unavailable()
+                && (ws_reconnected || enabled_just_on);
+            let should_start = perm_recovered || first_init || retry_missing;
+            if should_start {
+                pending_reregister.replace(false);
+                fcm_init_attempted.replace(true);
+            }
+            let probe_gen = fcm_probe_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            // Offload JNI Firebase init & SharedPreferences lookup off the Engine/UI thread.
+            spawn(async move {
+                let reg = nsh_core::prelude::blocking(move || {
+                    if should_start && !oarchat_nshm::is_android_fcm_unavailable() {
+                        let _ = oarchat_nshm::start_android_fcm_registration();
+                    }
+                    oarchat_nshm::current_android_fcm_registration()
+                })
+                .await
+                .ok()
+                .flatten();
+                if fcm_probe_gen.try_with(|g| *g != probe_gen) != Some(false) {
+                    return;
+                }
+                if store.auth_stage.get_untracked() != AuthStage::Authenticated
+                    || !store.live_mode.get_untracked()
+                    || !store.desktop_notifications_enabled.get_untracked()
+                {
+                    return;
+                }
+                if let Some(reg) = reg {
+                    fcm_has_cached_token.replace(true);
+                    oarchat_views::live_api_ext::sync_android_fcm_device(store, reg);
+                }
+            });
+        });
+        spawn(async move {
+            loop {
+                let reg = oarchat_nshm::next_fcm_registration().await;
+                fcm_has_cached_token.replace(true);
+                oarchat_views::live_api_ext::sync_android_fcm_device(store, reg);
+            }
+        });
+    }
     oarchat_views::wire_system_locale_sync(store);
     oarchat_views::desktop_updater::wire_desktop_updater(store);
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1054,6 +1328,11 @@ fn wire_live_runtime(
             store.desktop_window_focused.set(visible_and_focused);
             if visible_and_focused {
                 store.mark_active_channel_read_if_visible();
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated
+                    && store.desktop_notifications_enabled.get_untracked()
+                {
+                    store.refresh_notification_permission();
+                }
             }
         });
         let attn_win = main_win.clone();
@@ -1113,6 +1392,9 @@ fn wire_live_runtime(
             } else {
                 Vec::new()
             };
+            let notification_permission_denied = authenticated
+                && store.desktop_notifications_enabled.get()
+                && store.notification_permission_denied.get();
             DesktopTraySnapshot {
                 locale,
                 dark_appearance,
@@ -1121,6 +1403,7 @@ fn wire_live_runtime(
                 unread_mentions: summary.unread_mentions,
                 focus_active: focus.active,
                 focus_until_hm,
+                notification_permission_denied,
                 updater_label,
                 top_unreads,
             }
@@ -1133,11 +1416,28 @@ fn wire_live_runtime(
     }
     oarchat_views::local_cache::bootstrap_local_cache_and_migrate();
 
-    // Auto-clear active channel unread badge when returning from Settings or another rail view.
+    // Auto-clear active channel / open thread unread badge when returning from Settings,
+    // switching rail views, opening a mobile chat, opening a thread, or completing live session verification.
     effect(move || {
         let rail = store.rail_view.get();
         let settings = store.settings_open.get();
-        if rail == RailView::Home && !settings {
+        let mobile_chat_open = store.mobile_chat_open.get();
+        let right_panel = store.right_panel.get();
+        let active_thread = store.active_thread_root_id.get();
+        let _verified = store.session_identity_verified.get();
+        if settings
+            && store.auth_stage.get_untracked() == AuthStage::Authenticated
+            && store.desktop_notifications_enabled.get_untracked()
+        {
+            store.refresh_notification_permission();
+        }
+        if !settings
+            && (rail == RailView::Home
+                || rail == RailView::Threads
+                || mobile_chat_open
+                || (right_panel == oarchat_views::state::RightPanel::Thread
+                    && active_thread.is_some()))
+        {
             store.mark_active_channel_read_if_visible();
         }
     });
@@ -1371,6 +1671,23 @@ fn can_trigger_composer_upload_shortcut(s: ClientStore) -> bool {
         && s.overlay.with_untracked(Option::is_none)
 }
 
+fn can_trigger_channel_page_scroll(s: ClientStore) -> bool {
+    can_trigger_composer_upload_shortcut(s)
+        && !s.active_channel_id.get_untracked().is_nil()
+        && s.right_panel.get_untracked() == RightPanel::None
+        && !s.workspace_menu_open.get_untracked()
+        && !s.pad_sidebar_drawer_open.get_untracked()
+        && !s.channel_notify_menu_open.get_untracked()
+        && !s.composer_popup_open.get_untracked()
+        && !s.composer_emoji_open.get_untracked()
+        && !s.composer_plus_menu_open.get_untracked()
+        && !s.composer_mention_manual_open.get_untracked()
+        && s.reaction_picker_anchor.get_untracked() == ReactionPickerAnchor::None
+        && s.context_menu_message_id.with_untracked(Option::is_none)
+        && s.composer_draft
+            .with_untracked(|d| !d.contains('\n') && d.len() <= 80)
+}
+
 fn handle_global_escape(store: ClientStore) {
     if store.is_escape_consumed_untracked() {
         return;
@@ -1591,6 +1908,23 @@ fn bind_global_shortcuts(store: ClientStore) {
                 oarchat_views::trigger_composer_pick_files(store);
             }
         });
+    }
+    for (k, dir) in [("pageup", -1i8), ("pagedown", 1i8)] {
+        on_key_with(
+            k,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                pass_through: true,
+                ..Default::default()
+            },
+            move |_: &str| {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated
+                    && can_trigger_channel_page_scroll(store)
+                {
+                    store.trigger_channel_page_scroll(dir);
+                }
+            },
+        );
     }
     on_key_with(
         "Escape",
@@ -1894,7 +2228,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         });
         if is_active && !was_active {
             oarchat_views::local_cache::flush_pending_credential_save_if_needed();
-            if store.notification_permission_denied.get_untracked()
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated
                 && store.desktop_notifications_enabled.get_untracked()
             {
                 store.refresh_notification_permission();
@@ -2127,6 +2461,10 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
 
 #[native_module("oarchat/native")]
 fn native(registry: &mut Registry) {
+    // On iOS, installs `on_application_event` + `set_foreign_handler` on the main
+    // thread before `nsh_platform_ios::run_app` chooses its AppDelegate class.
+    // No-op on non-iOS platforms.
+    oarchat_nshm::install_ios_push_handlers();
     registry.register::<OarChatRoot>();
 }
 
@@ -2356,8 +2694,10 @@ mod tests {
             .expect("open members right dock");
         app.press("id:sidebar-invite-btn")
             .expect("open invite dialog");
-        app.wait_for("text:https://oarchat.com/invite/#code=F5D2PUGT")
+        app.wait_for("text:oarchat.com/invite/#code=F5D2PUGT")
             .expect("invite link displayed");
+        app.wait_for("text:F5D2-PUGT")
+            .expect("formatted invite short code displayed");
         app.press("id:invite-copy-link").expect("copy invite link");
         app.wait_for("已复制邀请链接")
             .expect("copy confirmation toast emitted");
@@ -2729,7 +3069,8 @@ mod tests {
 
     #[test]
     fn invite_workspace_dialog_matches_flutter_desktop_540pt_and_mobile_touch_layout() {
-        // 1. Desktop (1280x800): 540pt 3-band dialog with email chips/pickers, active link card, QR, link settings & ESC footer
+        // 1. Desktop (1280x800): 484pt 2-tab Quiet Precision dialog (Link & QR default + Email tab),
+        //    8-char formatted invite code (XXXX-XXXX), in-dialog QR enlarge, rule chips & ESC footer.
         let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
         dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
         let mut dapp = Headless::start(dcfg).expect("start DesktopAppFixture");
@@ -2738,14 +3079,18 @@ mod tests {
             .expect("open workspace menu");
         dapp.press("id:ws-menu-invite")
             .expect("open invite dialog from workspace menu");
-        dapp.wait_for("邀请成员加入 Acme Studio")
-            .expect("Flutter workspace invite header rendered");
-        dapp.wait_for("通过邮箱邀请")
-            .expect("email invite section rendered");
-        dapp.wait_for("邀请链接与二维码")
-            .expect("link & QR section rendered");
+        dapp.wait_for("邀请成员")
+            .expect("desktop invite header rendered");
+        dapp.wait_for("id:invite-tab-link")
+            .expect("Link & QR tab rendered");
+        dapp.wait_for("id:invite-tab-email")
+            .expect("Email tab rendered");
+        dapp.wait_for("F5D2-PUGT")
+            .expect("8-char formatted invite code rendered");
         dapp.wait_for("ESC")
             .expect("desktop footer ESC hint rendered");
+        dapp.wait_for("id:invite-manage-history")
+            .expect("desktop footer manage history link rendered");
         let dlg_bounds = dapp
             .screen()
             .layout("id:dialog-invite-workspace")
@@ -2753,12 +3098,40 @@ mod tests {
             .expect("desktop invite dialog bounds")
             .bounds;
         assert!(
-            (dlg_bounds.size.width.0 - 540.0).abs() <= 0.5,
-            "desktop invite dialog width must match Flutter 540pt +/- 0.5pt, got {}",
+            (dlg_bounds.size.width.0 - 484.0).abs() <= 0.5,
+            "desktop invite dialog width must match 484pt +/- 0.5pt, got {}",
             dlg_bounds.size.width.0
         );
-        // Opening role dropdown & active-link `...` menu must float in NSH `overlay()` with ZERO dialog resize
-        let before_h = dlg_bounds.size.height.0;
+        // Copy 8-char code + toggle rule chip drawer + open/close in-dialog enlarged QR view
+        dapp.press("id:invite-copy-code").expect("copy invite code");
+        dapp.wait_for("邀请码已复制")
+            .expect("copy code confirmation toast");
+        dapp.press("id:invite-link-options-toggle")
+            .expect("toggle link rules drawer");
+        dapp.wait_for("id:invite-link-options-panel")
+            .expect("link rules chip drawer expanded");
+        dapp.press("id:invite-link-options-toggle")
+            .expect("collapse link rules drawer");
+        dapp.press("id:invite-show-qr")
+            .expect("open in-dialog enlarged QR view");
+        dapp.wait_for("id:invite-qr-enlarge-view")
+            .expect("desktop enlarged QR view rendered inside dialog");
+        dapp.press("id:invite-qr-back")
+            .expect("return from enlarged QR view");
+        dapp.wait_for("id:invite-active-link-card")
+            .expect("returned to active link card");
+
+        // Switch to Email tab -> verify floating role dropdown overlay causes ZERO dialog resize
+        dapp.press("id:invite-tab-email")
+            .expect("switch to Email tab");
+        dapp.wait_for("id:invite-email-input")
+            .expect("email input rendered on Email tab");
+        let email_bounds = dapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query dialog on Email tab")
+            .expect("dialog bounds")
+            .bounds;
         dapp.press("id:invite-email-role-picker")
             .expect("open role dropdown overlay");
         dapp.wait_for("id:invite-email-role-menu")
@@ -2770,11 +3143,11 @@ mod tests {
             .expect("dialog bounds")
             .bounds;
         assert!(
-            (after_role_bounds.size.height.0 - before_h).abs() <= 0.5
-                && (after_role_bounds.size.width.0 - dlg_bounds.size.width.0).abs() <= 0.5,
+            (after_role_bounds.size.height.0 - email_bounds.size.height.0).abs() <= 0.5
+                && (after_role_bounds.size.width.0 - email_bounds.size.width.0).abs() <= 0.5,
             "opening role dropdown must not resize dialog (before={}x{}, after={}x{})",
-            dlg_bounds.size.width.0,
-            before_h,
+            email_bounds.size.width.0,
+            email_bounds.size.height.0,
             after_role_bounds.size.width.0,
             after_role_bounds.size.height.0
         );
@@ -2800,45 +3173,13 @@ mod tests {
                 .is_none(),
             "selecting role must dismiss floating overlay"
         );
-        dapp.press("id:invite-link-more-btn")
-            .expect("open active link more menu");
-        dapp.wait_for("id:invite-link-more-menu")
-            .expect("more menu floated in overlay");
-        let after_more_bounds = dapp
-            .screen()
-            .layout("id:dialog-invite-workspace")
-            .expect("query dialog after opening more menu")
-            .expect("dialog bounds")
-            .bounds;
-        assert!(
-            (after_more_bounds.size.height.0 - before_h).abs() <= 0.5,
-            "opening active link more menu must not resize dialog (before={}, after={})",
-            before_h,
-            after_more_bounds.size.height.0
-        );
-        dapp.press("id:invite-link-more-btn")
-            .expect("close active link more menu");
-        // Toggle personal note & link settings panels cleanly
         dapp.press("id:invite-email-note-toggle")
             .expect("toggle email note");
         dapp.wait_for("id:invite-email-note-input")
             .expect("email note input expanded");
-        dapp.press("id:invite-link-options-toggle")
-            .expect("toggle link settings");
-        dapp.wait_for("id:invite-link-options-panel")
-            .expect("link settings panel expanded");
-        dapp.press("id:invite-link-options-toggle")
-            .expect("collapse link settings");
-        // Verify active link card actions: Copy Code + QR code dialog
-        dapp.press("id:invite-copy-code").expect("copy invite code");
-        dapp.wait_for("邀请码已复制")
-            .expect("copy code confirmation toast");
-        dapp.press("id:invite-show-qr").expect("open QR modal");
-        dapp.wait_for("id:dialog-invite-qr")
-            .expect("QR modal opened from invite dialog");
-        dapp.press("id:qr-close").expect("close QR modal");
 
-        // 2. Mobile (390x844): touch-native >= 44pt buttons, top-right close button, no redundant footer
+        // 2. Mobile (390x844): single-screen fit with >= 44pt touch controls, inline QR poster,
+        //    zero horizontal overflow, and floating email dropdown with zero dialog resize.
         let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
         mcfg.viewport = Size::new(Points(390.0), Points(844.0));
         let mut mapp = Headless::start(mcfg).expect("start MobileHubFixture");
@@ -2847,22 +3188,23 @@ mod tests {
             .expect("open mobile workspace switcher sheet");
         mapp.press("id:mobile-ws-sheet-invite")
             .expect("open invite dialog from mobile workspace sheet");
-        mapp.wait_for("邀请成员加入 Acme Studio")
+        mapp.wait_for("邀请成员")
             .expect("mobile invite dialog rendered");
+        mapp.wait_for("F5D2-PUGT")
+            .expect("mobile 8-char formatted invite code rendered");
         assert!(
             mapp.screen()
-                .layout("id:invite-close")
-                .expect("query desktop-only footer close")
+                .layout("id:invite-manage-history")
+                .expect("query desktop-only footer")
                 .is_none(),
-            "compact mobile invite dialog hides redundant desktop footer close button"
+            "compact mobile invite dialog hides desktop footer"
         );
         for touch_id in [
             "id:invite-header-close",
-            "id:invite-send-email-btn",
-            "id:invite-copy-link",
             "id:invite-copy-code",
+            "id:invite-copy-link",
             "id:invite-show-qr",
-            "id:invite-link-more-btn",
+            "id:invite-copy-share",
         ] {
             let b = mapp
                 .screen()
@@ -2876,7 +3218,30 @@ mod tests {
                 b.size.height.0
             );
         }
-        // Verify mobile (390x844) role picker & `...` more menu float in NSH `overlay()` with ZERO dialog resize and >= 44pt rows
+        // Toggle mobile inline QR poster (zero modal-on-modal!)
+        mapp.press("id:invite-show-qr")
+            .expect("expand mobile inline QR poster");
+        mapp.wait_for("id:invite-mobile-qr-poster")
+            .expect("mobile inline QR poster expanded");
+        mapp.press("id:invite-show-qr")
+            .expect("collapse mobile inline QR poster");
+
+        // Switch mobile dialog to Email tab and verify >= 44pt controls & floating dropdown
+        mapp.press("id:invite-tab-email")
+            .expect("switch mobile dialog to Email tab");
+        mapp.wait_for("id:invite-send-email-btn")
+            .expect("mobile email send button rendered");
+        let mob_send_b = mapp
+            .screen()
+            .layout("id:invite-send-email-btn")
+            .expect("query mobile send btn")
+            .expect("mobile send btn bounds")
+            .bounds;
+        assert!(
+            mob_send_b.size.height.0 >= 44.0 - 0.5,
+            "mobile send button must be >= 44pt tall, got {}",
+            mob_send_b.size.height.0
+        );
         let mob_before = mapp
             .screen()
             .layout("id:dialog-invite-workspace")
@@ -2931,38 +3296,6 @@ mod tests {
         mapp.wait_for("管理员")
             .expect("mobile trigger updated to admin");
 
-        mapp.press("id:invite-link-more-btn")
-            .expect("open mobile link more menu");
-        mapp.wait_for("id:invite-link-more-menu")
-            .expect("mobile link more menu floated");
-        let mob_after_more = mapp
-            .screen()
-            .layout("id:dialog-invite-workspace")
-            .expect("query mobile dialog after more menu")
-            .expect("mobile dialog bounds")
-            .bounds;
-        assert!(
-            (mob_after_more.size.height.0 - mob_before.size.height.0).abs() <= 0.5,
-            "mobile link more menu must not resize dialog (before={}, after={})",
-            mob_before.size.height.0,
-            mob_after_more.size.height.0
-        );
-        let mob_more_menu = mapp
-            .screen()
-            .layout("id:invite-link-more-menu")
-            .expect("query mobile more menu")
-            .expect("mobile more menu bounds")
-            .bounds;
-        assert!(
-            mob_more_menu.origin.x.0 >= -0.5
-                && mob_more_menu.origin.x.0 + mob_more_menu.size.width.0 <= 390.5,
-            "mobile more menu must stay inside 390pt viewport, got x={} w={}",
-            mob_more_menu.origin.x.0,
-            mob_more_menu.size.width.0
-        );
-        mapp.press("id:invite-link-more-btn")
-            .expect("close mobile link more menu");
-
         mapp.press("id:invite-header-close")
             .expect("close mobile invite dialog");
         assert!(
@@ -2973,7 +3306,7 @@ mod tests {
             "header close button must dismiss mobile invite dialog"
         );
 
-        // 3. Compact Mobile (320x640 @ 130% text scale): floating dropdown stays in-bounds with zero resize
+        // 3. Compact Mobile (320x640 @ 130% text scale): zero horizontal overflow & floating dropdown stays in-bounds
         let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
         ccfg.viewport = Size::new(Points(320.0), Points(640.0));
         let mut capp = Headless::start(ccfg).expect("start Compact320Fixture");
@@ -2985,16 +3318,26 @@ mod tests {
             .expect("open 320px invite dialog");
         capp.wait_for("id:dialog-invite-workspace")
             .expect("320px invite dialog rendered");
-        let c_before = capp
+        let c_link_bounds = capp
             .screen()
             .layout("id:dialog-invite-workspace")
             .expect("query 320px dialog")
             .expect("320px dialog bounds")
             .bounds;
         assert!(
-            c_before.origin.x.0 + c_before.size.width.0 <= 320.5,
+            c_link_bounds.origin.x.0 + c_link_bounds.size.width.0 <= 320.5,
             "320px invite dialog must not overflow horizontally"
         );
+        capp.press("id:invite-tab-email")
+            .expect("switch 320px dialog to Email tab");
+        capp.wait_for("id:invite-email-role-picker")
+            .expect("320px email role picker rendered");
+        let c_before = capp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query 320px dialog on Email tab")
+            .expect("320px dialog bounds")
+            .bounds;
         capp.press("id:invite-email-role-picker")
             .expect("open 320px role dropdown overlay");
         capp.wait_for("id:invite-email-role-menu")
@@ -4665,8 +5008,9 @@ mod tests {
     }
 
     #[test]
-    fn tide_toast_matches_flutter_centered_geometry_on_desktop_mobile_and_320_compact() {
-        // 1. Desktop Workspace (1280x800): centered in the full app window + full pointer pass-through
+    fn tide_toast_docks_non_occluding_top_center_on_desktop_auth_mobile_and_320_compact() {
+        // 1. Desktop Workspace (1280x800): horizontally centered & docked cleanly at top-center
+        //    (never covering centered auth cards or dialogs) + full pointer pass-through.
         let mut cfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
         cfg.viewport = Size::new(Points(1280.0), Points(800.0));
         let mut app = Headless::start(cfg).expect("start ToastParityFixture");
@@ -4674,7 +5018,7 @@ mod tests {
         app.press("id:toast-trigger-success")
             .expect("trigger success toast");
         app.wait_for("id:oarchat-toast")
-            .expect("centered success toast rendered");
+            .expect("top-center success toast rendered");
 
         let rect = app
             .screen()
@@ -4684,20 +5028,20 @@ mod tests {
             .bounds;
         let expected_cx = 640.0;
         let actual_cx = rect.origin.x.0 + rect.size.width.0 / 2.0;
-        let actual_cy = rect.origin.y.0 + rect.size.height.0 / 2.0;
         assert!(
             (actual_cx - expected_cx).abs() <= 2.0,
             "desktop toast must center horizontally in the full app window: expected cx={expected_cx}, got {actual_cx}"
         );
         assert!(
-            (actual_cy - 400.0).abs() <= 2.0,
-            "desktop toast must center vertically in the full app window: expected cy=400, got {actual_cy}"
+            (rect.origin.y.0 - 16.0).abs() <= 2.0,
+            "desktop toast must dock at top-center (y=16pt when titlebar_height=0), got y={}",
+            rect.origin.y.0
         );
         assert!(
             rect.size.height.0 >= 40.0 - 0.5
                 && rect.size.width.0 >= 120.0 - 0.5
                 && rect.size.width.0 <= 400.5,
-            "desktop toast size must match Flutter (120..400 x >=40), got {}x{}",
+            "desktop toast size must stay within 120..400 x >=40, got {}x{}",
             rect.size.width.0,
             rect.size.height.0
         );
@@ -4725,8 +5069,65 @@ mod tests {
             "clicking tide-toast-close must dismiss toast"
         );
 
+        // 1b. Desktop Auth Screen (1280x800, Windows custom titlebar 32pt):
+        //     top-center toast sits cleanly ABOVE the centered login card with zero overlap.
+        #[component]
+        fn AuthToastNonOverlapFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
+            });
+            store.show_toast(
+                store.tr("nshAuthEnteredDemo"),
+                oarchat_theme::OpsToastTone::Info,
+            );
+            view()
+                .relative()
+                .size_full()
+                .child(oarchat_views::auth::auth_screen(store))
+                .child(when(
+                    move || store.toast.get().is_some(),
+                    move || render_oarchat_toast_overlay(store),
+                ))
+        }
+        let mut acfg = EngineConfig::new(windowed_root::<AuthToastNonOverlapFixture>());
+        acfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut aapp = Headless::start(acfg).expect("start AuthToastNonOverlapFixture");
+        aapp.wait_for("id:auth-stage-card")
+            .expect("auth card rendered");
+        aapp.wait_for("id:oarchat-toast")
+            .expect("auth top-center toast rendered");
+        let toast_b = aapp
+            .screen()
+            .layout("id:oarchat-toast")
+            .unwrap()
+            .expect("auth toast bounds")
+            .bounds;
+        let card_b = aapp
+            .screen()
+            .layout("id:auth-stage-card")
+            .unwrap()
+            .expect("auth card bounds")
+            .bounds;
+        assert!(
+            (toast_b.origin.y.0 - 48.0).abs() <= 2.0,
+            "Windows custom chrome toast must sit at titlebar(32)+16=48pt, got {}",
+            toast_b.origin.y.0
+        );
+        assert!(
+            toast_b.origin.y.0 + toast_b.size.height.0 <= card_b.origin.y.0 + 1.0,
+            "floating toast (bottom={}) must never overlap centered auth card (top={})",
+            toast_b.origin.y.0 + toast_b.size.height.0,
+            card_b.origin.y.0
+        );
+
         // 2. Mobile (390x844) with Dynamic Island (59pt) + soft keyboard (336pt):
-        //    centered in visible safe band y=59..508 (cy=283.5, cx=195), >=44pt tall, 40x44 close touch target
+        //    docked below Dynamic Island (y = 59 + 12 = 71pt, cx = 195), strictly above soft keyboard,
+        //    >=44pt tall, 40x44 close touch target.
         let mut mcfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
         mcfg.viewport = Size::new(Points(390.0), Points(844.0));
         let mut mapp = Headless::start(mcfg).expect("start mobile toast fixture");
@@ -4745,14 +5146,15 @@ mod tests {
             .expect("mobile toast bounds")
             .bounds;
         let m_cx = mrect.origin.x.0 + mrect.size.width.0 / 2.0;
-        let m_cy = mrect.origin.y.0 + mrect.size.height.0 / 2.0;
         assert!(
             (m_cx - 195.0).abs() <= 2.0,
             "mobile toast must center horizontally at 195pt, got {m_cx}"
         );
         assert!(
-            (m_cy - 283.5).abs() <= 2.5 && mrect.origin.y.0 + mrect.size.height.0 < 844.0 - 336.0,
-            "mobile toast must center above soft keyboard (expected cy=283.5), got cy={m_cy}, bottom={}",
+            (mrect.origin.y.0 - 71.0).abs() <= 2.5
+                && mrect.origin.y.0 + mrect.size.height.0 < 844.0 - 336.0,
+            "mobile toast must dock below Dynamic Island (y=71pt) and well above soft keyboard, got y={}, bottom={}",
+            mrect.origin.y.0,
             mrect.origin.y.0 + mrect.size.height.0
         );
         assert!(
@@ -4774,7 +5176,7 @@ mod tests {
             mclose.size.height.0
         );
 
-        // 3. Compact Mobile (320x640 @ 130%): long error text wraps cleanly inside <= 280pt & stays centered at x=160
+        // 3. Compact Mobile (320x640 @ 130%): long error text wraps cleanly inside <= 280pt & stays top-centered at x=160
         let mut ccfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
         ccfg.viewport = Size::new(Points(320.0), Points(640.0));
         let mut capp = Headless::start(ccfg).expect("start 320px toast fixture");
@@ -4794,9 +5196,12 @@ mod tests {
             .bounds;
         let c_cx = crect.origin.x.0 + crect.size.width.0 / 2.0;
         assert!(
-            crect.size.width.0 <= 280.5 && (c_cx - 160.0).abs() <= 2.0,
-            "320px toast must stay <=280pt wide and centered at x=160, got w={} cx={c_cx}",
-            crect.size.width.0
+            crect.size.width.0 <= 280.5
+                && (c_cx - 160.0).abs() <= 2.0
+                && (crect.origin.y.0 - 12.0).abs() <= 2.5,
+            "320px toast must stay <=280pt wide, centered at x=160 and docked at y=12pt, got w={} cx={c_cx} y={}",
+            crect.size.width.0,
+            crect.origin.y.0
         );
     }
 
@@ -6310,6 +6715,23 @@ mod tests {
             .expect("Settings Detail pushed");
         app.back()
             .expect("native swipe-back from Settings Detail to Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("returned to Settings Index");
+        // 7b. Settings Index -> Workspace Overview -> Level-4 Enterprise SubView -> swipe-back -> Overview -> swipe-back -> Index
+        app.press("id:settings-nav-Workspace")
+            .expect("push Workspace Overview Detail");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("Workspace Overview Detail pushed");
+        app.press("id:ws-open-sso-row")
+            .expect("push Level-4 WorkspaceSubView (SSO) onto native NavStack");
+        app.wait_for("id:mobile-workspace-subview")
+            .expect("Level-4 WorkspaceSubView pushed");
+        app.back()
+            .expect("native swipe-back from Level-4 WorkspaceSubView to Workspace Overview");
+        app.wait_for("id:ws-open-sso-row")
+            .expect("returned to Workspace Overview after Level-4 swipe-back");
+        app.back()
+            .expect("native swipe-back from Workspace Overview to Settings Index");
         app.wait_for("id:settings-back-workspace")
             .expect("returned to Settings Index");
         app.back()
@@ -10956,12 +11378,27 @@ mod tests {
                 unread_mentions: 2,
                 focus_active: false,
                 focus_until_hm: None,
+                notification_permission_denied: false,
                 updater_label: authed_menu.updater_label.clone(),
                 top_unreads: store.desktop_unread_conversations(5),
             };
             let tip_unread = format_desktop_tray_tooltip(store, &tray_unread);
             assert!(tip_unread.contains("5") && tip_unread.contains("2"));
             sync_desktop_tray_and_dock(store, &win, &tray_unread);
+
+            let tray_denied = DesktopTraySnapshot {
+                notification_permission_denied: true,
+                ..tray_unread.clone()
+            };
+            let denied_menu = build_desktop_status_menu(store, &win, &tray_denied, true);
+            let denied_label = store.tr("trayNotificationsDeniedEnable");
+            assert!(
+                denied_menu
+                    .iter()
+                    .any(|item| format!("{item:?}").contains(&denied_label)),
+                "tray menu must expose actionable item when OS notification permission is denied"
+            );
+            sync_desktop_tray_and_dock(store, &win, &tray_denied);
 
             let tray_dnd = DesktopTraySnapshot {
                 focus_active: true,
