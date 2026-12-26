@@ -9,7 +9,9 @@ use oarchat_core::ParsedOarChatLink as Link;
 use oarchat_nshm::format_desktop_window_title;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use oarchat_nshm::{apply_desktop_tray, format_desktop_badge_label};
-use oarchat_nshm::{parse_incoming_deep_link, platform_window_chrome_insets, sync_app_badge};
+use oarchat_nshm::{
+    parse_incoming_deep_link, platform_window_chrome_insets, sync_app_badge_with_redraw,
+};
 use oarchat_ui::{
     ChromeBrightness, OarChatButtonVariant as BtnV, TideAdaptivePalette as P, WindowControlsSide,
     enter_surface_fade, oarchat_brand_mark, oarchat_button, register_oarchat_fonts,
@@ -1343,15 +1345,25 @@ fn wire_live_runtime(
                 }
             }
         });
-        let attn_win = main_win.clone();
-        let last_attn: Stored<u64> = stored(0);
-        effect(move || {
-            let seq = store.desktop_attention_seq.get();
-            let prev = last_attn.replace(seq);
-            if seq > 0 && seq != prev {
-                attn_win.request_attention(false);
-            }
-        });
+        // On Windows & Linux, request subtle taskbar highlight for unfocused incoming messages.
+        // On macOS, avoid `NSApplication.requestUserAttention` so routine messages do not bounce
+        // the Dock icon up and down; unread counts are surfaced via the Dock red numeric badge,
+        // menu bar unread indicator, and native notification banners instead.
+        #[cfg(any(
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        {
+            let attn_win = main_win.clone();
+            let last_attn: Stored<u64> = stored(0);
+            effect(move || {
+                let seq = store.desktop_attention_seq.get();
+                let prev = last_attn.replace(seq);
+                if seq > 0 && seq != prev {
+                    attn_win.request_attention(false);
+                }
+            });
+        }
 
         let menu_snap = computed(move || {
             let authenticated = store.auth_stage.get() == AuthStage::Authenticated;
@@ -1451,6 +1463,7 @@ fn wire_live_runtime(
     });
 
     let last_badge: Stored<Option<u32>> = stored(None);
+    let prev_perm_denied: Stored<Option<bool>> = stored(None);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let title_win = main_win.clone();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1480,10 +1493,18 @@ fn wire_live_runtime(
         } else {
             0
         };
-        if last_badge.with(|slot| (*slot != Some(next)).then(|| *slot = Some(next)).is_some()) {
-            sync_app_badge(next);
+        let perm_denied = store.notification_permission_denied.get();
+        let perm_recovered = prev_perm_denied.with(|slot| {
+            let recovered = *slot == Some(true) && !perm_denied;
+            *slot = Some(perm_denied);
+            recovered
+        });
+        let count_changed =
+            last_badge.with(|slot| (*slot != Some(next)).then(|| *slot = Some(next)).is_some());
+        if count_changed || (perm_recovered && next > 0) {
+            sync_app_badge_with_redraw(next, perm_recovered);
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            {
+            if count_changed {
                 let mut attrs = nsh_core::desktop::WindowAttributes::default();
                 attrs.title = Some(format_desktop_window_title(next, true));
                 title_win.set(attrs);
@@ -2274,6 +2295,8 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     bind_global_shortcuts(store);
     let prev_active =
         stored(nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active);
+    #[cfg(target_os = "macos")]
+    let is_live_runtime = scenario.is_none();
     effect(move || {
         let is_active = nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active;
         let was_active = prev_active.with(|p| {
@@ -2295,9 +2318,23 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 oarchat_views::live_api::on_app_foreground_resume(store);
             }
             store.mark_active_channel_read_if_visible();
+            #[cfg(target_os = "macos")]
+            if is_live_runtime && store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                let badge = untracked(|| store.desktop_badge_count());
+                if badge > 0 {
+                    sync_app_badge_with_redraw(badge, true);
+                }
+            }
         } else if !is_active && was_active {
             if store.auth_stage.get_untracked() == AuthStage::Authenticated {
                 store.persist_boot_snapshot();
+                #[cfg(target_os = "macos")]
+                if is_live_runtime {
+                    let badge = untracked(|| store.desktop_badge_count());
+                    if badge > 0 {
+                        sync_app_badge_with_redraw(badge, true);
+                    }
+                }
             }
             oarchat_views::local_cache::flush_pending_credential_save_if_needed();
             oarchat_views::local_cache::checkpoint_wal_background();
@@ -2556,6 +2593,10 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
 
 #[native_module("oarchat/native")]
 fn native(registry: &mut Registry) {
+    // On macOS, migrate legacy App Sandbox `storage.json` + SQLite + updater state BEFORE
+    // `nsh-engine` opens `FileStorage` so preferences, endpoint region, and boot snapshot
+    // are immediately visible on the very first launch after upgrading off sandboxed builds.
+    oarchat_nshm::migrate_macos_sandbox_data_if_needed();
     // On iOS, installs `on_application_event` + `set_foreign_handler` on the main
     // thread before `nsh_platform_ios::run_app` chooses its AppDelegate class.
     // No-op on non-iOS platforms.
@@ -2763,7 +2804,7 @@ mod tests {
         app.wait_for("🚀")
             .expect("jumbo emoji message appeared in stream");
 
-        // Open Flutter-parity `分类操作` (+) popup menu -> `新建频道` -> Create Channel dialog
+        // Open Flutter-parity `频道分组操作` (+) popup menu -> `新建频道` -> Create Channel dialog
         let default_ch_cat = oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
         app.press("id:sidebar-create-channel")
             .expect("open category actions (+) popup menu");
@@ -4411,14 +4452,18 @@ mod tests {
             b_design_1.origin.y.0
         );
 
-        // Open Flutter-parity single `+` (`分类操作`) popup menu on default category -> create custom category
+        // Open Flutter-parity single `+` (`频道分组操作`) popup menu on default category -> create custom category
         let default_ch_cat = oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
         app.press("id:sidebar-create-channel")
             .expect("open desktop category actions (+) menu");
         app.wait_for(&format!("id:cat-actions-menu-{default_ch_cat}"))
             .expect("desktop category actions menu floated");
+        app.wait_for("新建频道分组")
+            .expect("menu shows 新建频道分组");
+        app.wait_for("重命名频道分组")
+            .expect("menu shows 重命名频道分组");
         app.press(&format!("id:cat-action-new-cat-{default_ch_cat}"))
-            .expect("pick 新建分类 from desktop category actions menu");
+            .expect("pick 新建频道分组 from desktop category actions menu");
         app.wait_for("id:dialog-create-category")
             .expect("create category dialog visible");
         app.type_text("id:new-category-name", "核心研发")
@@ -4428,7 +4473,7 @@ mod tests {
         app.wait_for("核心研发")
             .expect("empty custom category immediately visible in desktop sidebar");
 
-        // Also verify renaming default `频道` -> `讨论区` via `+` (`分类操作`) -> `重命名分类`
+        // Also verify renaming default `频道` -> `讨论区` via `+` (`频道分组操作`) -> `重命名频道分组`
         app.press("id:sidebar-create-channel")
             .expect("open category actions menu to rename default section");
         app.press(&format!("id:cat-action-rename-{default_ch_cat}"))
@@ -4618,7 +4663,7 @@ mod tests {
         mapp.wait_for("重点关注")
             .expect("empty custom category card must render on mobile home hub");
 
-        // Single `+` button on Mobile category card opens `分类操作` floating menu within 390pt
+        // Single `+` button on Mobile category card opens `频道分组操作` floating menu within 390pt
         mapp.press("id:mobile-home-create-ch")
             .expect("open mobile category actions (+) menu");
         mapp.wait_for("id:mobile-channels-actions-menu")
@@ -4690,6 +4735,187 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sidebar_category_collapse_expand_preserves_sibling_node_identities_without_style_bleed() {
+        let node_id_of = |app: &Headless, tid: &str| -> u32 {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(tid))
+                .map(|n| n.id)
+                .unwrap_or_else(|| panic!("expected test_id `{tid}` to be mounted"))
+        };
+        let dm_row_ids = |app: &Headless| -> Vec<(String, u32)> {
+            let mut rows: Vec<(String, u32)> = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .filter_map(|n| {
+                    let tid = n.test_id?;
+                    tid.starts_with("sidebar-dm-")
+                        .then(|| (tid.to_string(), n.id))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+
+        // 1. Desktop sidebar: collapsing & expanding a channel category must NEVER recycle
+        //    unkeyed DOM nodes across unrelated rows (which previously morphed `dhdr` into
+        //    a channel row with a black border transition, morphed `dm_row` into selected
+        //    channel rows, and morphed `drag_insertion_line`'s blue dot into `sidebar-create-dm`).
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(820.0));
+        let mut app = Headless::start(cfg).expect("start desktop fixture");
+        app.wait_for("id:sidebar-ch-产品设计")
+            .expect("desktop sidebar ready");
+        app.wait_for("id:sidebar-create-dm")
+            .expect("DM actions (+) button ready");
+
+        let default_cat = oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
+        let default_hdr_tid = format!("sidebar-cat-header-{default_cat}");
+        let hdr_id_before = node_id_of(&app, &default_hdr_tid);
+        let dm_plus_id_before = node_id_of(&app, "sidebar-create-dm");
+        let dm_rows_before = dm_row_ids(&app);
+        assert!(
+            !dm_rows_before.is_empty(),
+            "fixture must render at least one DM row below channel categories"
+        );
+
+        // Collapse default `频道` category
+        app.press("频道")
+            .expect("collapse default channel category");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:sidebar-ch-产品设计")
+                .unwrap()
+                .is_none(),
+            "collapsing 频道 must hide its child channels"
+        );
+        assert_eq!(
+            node_id_of(&app, &default_hdr_tid),
+            hdr_id_before,
+            "category header must preserve its NodeId on collapse"
+        );
+        assert_eq!(
+            node_id_of(&app, "sidebar-create-dm"),
+            dm_plus_id_before,
+            "sidebar-create-dm (+) must preserve its NodeId on collapse instead of morphing from a channel/drag node"
+        );
+        assert_eq!(
+            dm_row_ids(&app),
+            dm_rows_before,
+            "DM rows must preserve their exact NodeIds on category collapse"
+        );
+        let dm_plus_collapsed = app
+            .screen()
+            .view_style("id:sidebar-create-dm")
+            .unwrap()
+            .expect("sidebar-create-dm style while collapsed");
+        assert_eq!(
+            dm_plus_collapsed.background_color, None,
+            "sidebar-create-dm (+) must remain transparent after category collapse"
+        );
+
+        // Re-expand default `频道` category
+        app.press("频道")
+            .expect("re-expand default channel category");
+        app.wait_for("id:sidebar-ch-产品设计")
+            .expect("channel rows restored after re-expand");
+        app.settle();
+        assert_eq!(
+            node_id_of(&app, &default_hdr_tid),
+            hdr_id_before,
+            "category header must preserve its NodeId on expand"
+        );
+        assert_eq!(
+            node_id_of(&app, "sidebar-create-dm"),
+            dm_plus_id_before,
+            "sidebar-create-dm (+) must preserve its NodeId on expand (never morphing from drag_insertion_line's brand dot)"
+        );
+        assert_eq!(
+            dm_row_ids(&app),
+            dm_rows_before,
+            "DM rows must preserve their exact NodeIds on category expand"
+        );
+        let ch_fe_id = node_id_of(&app, "sidebar-ch-前端开发");
+        assert!(
+            ch_fe_id != dm_plus_id_before && dm_rows_before.iter().all(|(_, id)| *id != ch_fe_id),
+            "re-expanded unselected channel row must mount with a fresh NodeId distinct from DM nodes"
+        );
+        let fe_style = app
+            .screen()
+            .view_style("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("sidebar-ch-前端开发 style");
+        assert_eq!(
+            fe_style.background_color, None,
+            "unselected channel row must have no stale background fill after expand"
+        );
+        assert_eq!(
+            fe_style.border_colors, [0; 4],
+            "unselected channel row must have transparent border colors after expand"
+        );
+        let dm_plus_expanded = app
+            .screen()
+            .view_style("id:sidebar-create-dm")
+            .unwrap()
+            .expect("sidebar-create-dm style while expanded");
+        assert_eq!(
+            dm_plus_expanded.background_color, None,
+            "sidebar-create-dm (+) must remain transparent after category expand"
+        );
+
+        // 2. Mobile Home Hub: collapsing/expanding the default category card must preserve
+        //    the NodeId of sibling category cards rendered below it.
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.environment.idiom = nsh_core::platform::Idiom::Phone;
+        let mut mapp = Headless::start(mcfg).expect("start mobile hub fixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+
+        mapp.press("id:mobile-home-compose")
+            .expect("open mobile quick actions");
+        mapp.press("id:mobile-hub-compose-new-category")
+            .expect("open create category on mobile");
+        mapp.type_text("id:new-category-name", "财务")
+            .expect("type category name");
+        mapp.press("id:create-cat-submit")
+            .expect("create mobile category");
+        mapp.wait_for("财务").expect("mobile category card visible");
+
+        let default_mobile_hdr_tid = format!("mobile-cat-header-{default_cat}");
+        let custom_mobile_hdr_tid = mapp
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|n| n.test_id)
+            .find(|tid| {
+                tid.starts_with("mobile-cat-header-") && tid.as_ref() != default_mobile_hdr_tid
+            })
+            .expect("custom mobile category header present");
+        let custom_mobile_hdr_id = node_id_of(&mapp, &custom_mobile_hdr_tid);
+
+        mapp.press("频道")
+            .expect("collapse default mobile category card");
+        mapp.settle();
+        assert_eq!(
+            node_id_of(&mapp, &custom_mobile_hdr_tid),
+            custom_mobile_hdr_id,
+            "sibling mobile category card must preserve its NodeId when another card collapses"
+        );
+        mapp.press("频道")
+            .expect("re-expand default mobile category card");
+        mapp.settle();
+        assert_eq!(
+            node_id_of(&mapp, &custom_mobile_hdr_tid),
+            custom_mobile_hdr_id,
+            "sibling mobile category card must preserve its NodeId when another card expands"
+        );
+    }
+
     #[component]
     fn ReadOnlyMemberFixture() -> impl IntoElement {
         let store = ClientStore::init_with_fixture(Some("chat_light"));
@@ -4753,7 +4979,7 @@ mod tests {
         app.wait_for("改为私密后，此频道将从频道目录中隐藏，仅现有成员与后续受邀成员可访问。")
             .expect("visibility switch-to-private notice banner shown");
 
-        // Inline `+ 新建分类` inside ChannelSettingsDialog
+        // Inline `+ 新建频道分组` inside ChannelSettingsDialog
         app.press("id:channel-settings-inline-new-cat")
             .expect("expand inline new category");
         app.wait_for("id:channel-settings-inline-cat-panel")
@@ -6453,8 +6679,8 @@ mod tests {
         };
 
         // 1. Desktop: switching from any rail page (@, Later, Threads, Files, Saved) or
-        //    Settings back to Home must NEVER recycle `rail-pane-close`'s bordered node
-        //    into `header-btn-members` (which previously triggered a 150ms border fade-out).
+        //    Settings back to Home must NEVER recycle stale header nodes into `header-btn-members`
+        //    and must NOT render top-right close buttons (`rail-pane-close` / `files-close-button`).
         let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
         cfg.viewport = Size::new(Points(1280.0), Points(800.0));
         let mut app = Headless::start(cfg).expect("start desktop fixture");
@@ -6466,23 +6692,25 @@ mod tests {
             .id("id:header-btn-members")
             .expect("initial header-btn-members node id");
 
-        for (rail_btn, close_sel) in [
-            ("id:rail-nav-mentions", "id:rail-pane-close"),
-            ("id:rail-nav-later", "id:rail-pane-close"),
-            ("id:rail-nav-threads", "id:rail-pane-close"),
-            ("id:rail-nav-files", "id:files-close-button"),
-            ("id:rail-nav-saved", "id:rail-pane-close"),
+        for (rail_btn, header_sel) in [
+            ("id:rail-nav-mentions", "id:mentions-page-header"),
+            ("id:rail-nav-later", "id:later-page-header"),
+            ("id:rail-nav-threads", "id:threads-desktop-header"),
+            ("id:rail-nav-files", "id:files-pane-header"),
+            ("id:rail-nav-saved", "id:saved-page-header"),
         ] {
             app.press(rail_btn).expect("switch to rail page");
-            app.wait_for(close_sel)
-                .expect("rail page header close button visible");
-            let close_id = app
-                .screen()
-                .id(close_sel)
-                .expect("rail close button node id");
-            assert_ne!(
-                close_id, last_members_id,
-                "{rail_btn}: {close_sel} must NOT recycle previous header-btn-members node"
+            app.wait_for(header_sel).expect("rail page header visible");
+            assert!(
+                app.screen().layout("id:rail-pane-close").unwrap().is_none(),
+                "{rail_btn}: desktop rail page must NOT render top-right rail-pane-close button"
+            );
+            assert!(
+                app.screen()
+                    .layout("id:files-close-button")
+                    .unwrap()
+                    .is_none(),
+                "{rail_btn}: desktop rail page must NOT render top-right files-close-button"
             );
 
             app.press("id:rail-nav-home").expect("return to home");
@@ -6492,10 +6720,6 @@ mod tests {
                 .screen()
                 .id("id:header-btn-members")
                 .expect("returned header-btn-members node id");
-            assert_ne!(
-                next_members_id, close_id,
-                "{rail_btn} -> home: header-btn-members must NOT recycle {close_sel} node"
-            );
             assert_ne!(
                 next_members_id, last_members_id,
                 "{rail_btn} -> home: header-btn-members must mount a fresh node"
@@ -7777,16 +8001,23 @@ mod tests {
                 .unwrap()
                 .expect("settings caption buttons bounds")
                 .bounds;
-            let esc = dapp
+            assert!(
+                dapp.screen()
+                    .layout("id:settings-esc-close")
+                    .unwrap()
+                    .is_none(),
+                "desktop Settings must NOT render floating top-right ESC Close button"
+            );
+            let s_bar = dapp
                 .screen()
-                .layout("id:settings-esc-close")
+                .layout("id:settings-window-titlebar")
                 .unwrap()
-                .expect("settings ESC pill bounds")
+                .expect("settings titlebar strip bounds")
                 .bounds;
             assert!(
-                esc.origin.y.0 >= s_cap.origin.y.0 + s_cap.size.height.0,
-                "Settings ESC close pill ({:?}) must clear caption buttons ({:?})",
-                esc,
+                s_bar.size.height.0 >= s_cap.size.height.0 - 0.5,
+                "Settings titlebar strip ({:?}) must clear caption buttons ({:?})",
+                s_bar,
                 s_cap
             );
 
@@ -11505,6 +11736,11 @@ mod tests {
             assert!(tip_dnd.contains("OarChat") && tip_dnd != "OarChat");
             sync_desktop_tray_and_dock(store, &win, &tray_dnd);
 
+            // Badge sync helper works cleanly inside NSH desktop window runtime (both normal and force_redraw).
+            sync_app_badge_with_redraw(5, false);
+            sync_app_badge_with_redraw(5, true);
+            sync_app_badge_with_redraw(0, false);
+
             view().child(text("desktop-menu-tray-ok"))
         }
 
@@ -12095,9 +12331,15 @@ mod tests {
             .expect("open Mobile Notebook Security dialog");
         mapp.wait_for("id:nb-security-dialog")
             .expect("Mobile Security dialog mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:nb-sec-autolock-segmented")
+                .unwrap()
+                .is_none(),
+            "idle auto-lock timer control must not be rendered on mobile"
+        );
         for sid in [
             "id:nb-sec-toggle-chpw",
-            "id:nb-sec-autolock-segmented",
             "id:nb-sec-regen-rec",
             "id:nb-sec-privacy-toggle",
             "id:nb-sec-lock-now",
@@ -12255,5 +12497,351 @@ mod tests {
             .expect("Level 1 Notebook List popped");
         app.wait_for("id:mobile-quick-notebook")
             .expect("returned cleanly to Level 0: Mobile Home Hub");
+    }
+
+    #[test]
+    fn create_channel_member_picker_defaults_empty_supports_pinyin_and_mobile_320px_parity() {
+        use oarchat_views::{
+            ClientStore, MemberItem,
+            state::{LOCAL_DEFAULT_CHANNELS_CATEGORY_ID, LOCAL_DEFAULT_DIRECT_CATEGORY_ID},
+        };
+
+        let guest_id = LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
+        let deact_id = LOCAL_DEFAULT_DIRECT_CATEGORY_ID;
+
+        fn append_guest_and_deactivated(store: ClientStore) {
+            let guest_id = LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
+            let deact_id = LOCAL_DEFAULT_DIRECT_CATEGORY_ID;
+            store.members.update(|ms| {
+                ms.push(MemberItem {
+                    id: guest_id,
+                    display_name: "外协顾问".into(),
+                    email: "guest@partner.test".into(),
+                    role: "guest".into(),
+                    title: "外部合作".into(),
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                    avatar_url: None,
+                    online: false,
+                    last_active: "1 小时前".into(),
+                    last_active_at: None,
+                    deactivated: false,
+                });
+                ms.push(MemberItem {
+                    id: deact_id,
+                    display_name: "已离职成员".into(),
+                    email: "old@acme.test".into(),
+                    role: "member".into(),
+                    title: "Former".into(),
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                    avatar_url: None,
+                    online: false,
+                    last_active: "—".into(),
+                    last_active_at: None,
+                    deactivated: true,
+                });
+            });
+        }
+
+        // 1. Desktop: starts with 0 selected (never defaults to all), excludes self & deactivated,
+        //    pinyin search keeps search input mounted (zero IME reset), chip & clear work,
+        //    and created channel includes ONLY creator + explicitly selected teammates.
+        #[component]
+        fn DesktopCreateChannelPickerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.set_locale_preference(oarchat_views::LocalePreference::ZhCn);
+            append_guest_and_deactivated(store);
+            let mut ids = Vec::new();
+            store.members.update(|ms| {
+                let names_titles = [
+                    ("苏眠", "设计负责人"),
+                    ("林一", "前端架构师"),
+                    ("陈墨", "后端工程师"),
+                ];
+                for (i, (nm, ttl)) in names_titles.iter().enumerate() {
+                    if let Some(m) = ms.get_mut(i) {
+                        m.display_name = (*nm).into();
+                        m.title = (*ttl).into();
+                        m.deactivated = false;
+                        ids.push(m.id);
+                    }
+                }
+            });
+            let (me_id, lin_id, chen_id) = (ids[0], ids[1], ids[2]);
+            store.current_user_id.set(Some(me_id));
+            store.open_create_channel(None);
+            let ids_probe = view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .child(text(format!("ccids:{me_id}|{lin_id}|{chen_id}")).text_size(px(1.0)));
+            let probe = view()
+                .absolute()
+                .top(px(2.0))
+                .left(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .child(
+                    text(move || {
+                        store.channels.with(|chs| {
+                            chs.iter()
+                                .find(|c| c.name == "finance-private")
+                                .map(|c| {
+                                    let names: Vec<&str> = c
+                                        .participants
+                                        .iter()
+                                        .map(|p| p.display_name.as_str())
+                                        .collect();
+                                    format!("picked:{}", names.join(","))
+                                })
+                                .unwrap_or_else(|| "picked:none".into())
+                        })
+                    })
+                    .text_size(px(1.0)),
+                );
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+                .child(ids_probe)
+                .child(probe)
+        }
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopCreateChannelPickerFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(840.0));
+        let mut dapp = Headless::start(dcfg).expect("start desktop create channel fixture");
+
+        dapp.wait_for("id:dialog-create-channel")
+            .expect("create channel dialog mounted");
+        dapp.wait_for("id:create-channel-member-picker")
+            .expect("member picker mounted");
+        let id_line = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("ccids:"))
+            .expect("ccids probe present")
+            .to_string();
+        let parts: Vec<&str> = id_line.strip_prefix("ccids:").unwrap().split('|').collect();
+        let (me_id, lin_id, chen_id) = (parts[0], parts[1], parts[2]);
+
+        dapp.wait_for("仅自己 · 可稍后添加成员")
+            .expect("default footer confirms creator-only (zero auto-selected members)");
+        assert!(
+            dapp.screen()
+                .layout("id:create-channel-selected-members")
+                .unwrap()
+                .is_none(),
+            "selected members chip strip must start hidden with 0 selected"
+        );
+        assert!(
+            dapp.screen()
+                .layout(&format!("id:create-channel-member-{me_id}"))
+                .unwrap()
+                .is_none(),
+            "creator must be excluded from selectable teammate list"
+        );
+        assert!(
+            dapp.screen()
+                .layout(&format!("id:create-channel-member-{deact_id}"))
+                .unwrap()
+                .is_none(),
+            "deactivated workspace members must be excluded from selectable teammate list"
+        );
+        dapp.wait_for(&format!("id:create-channel-member-{lin_id}"))
+            .expect("active teammate 林一 listed");
+        dapp.wait_for(&format!("id:create-channel-member-{chen_id}"))
+            .expect("active teammate 陈墨 listed");
+        dapp.wait_for(&format!("id:create-channel-member-{guest_id}"))
+            .expect("active guest listed with badge");
+
+        // Switching to Private updates contextual hint without auto-selecting everyone
+        dapp.press("id:create-channel-kind-private")
+            .expect("select private visibility");
+        dapp.wait_for("默认仅自己；仅被选中的成员可见并参与此私有频道")
+            .expect("private contextual hint shown");
+        assert!(
+            dapp.screen()
+                .layout("id:create-channel-selected-members")
+                .unwrap()
+                .is_none(),
+            "switching to Private must still default to 0 selected members"
+        );
+
+        // Search by Chinese pinyin initials ("ly" -> 林一) without unmounting search input!
+        let search_node_before = dapp
+            .screen()
+            .id("id:create-channel-member-search")
+            .expect("search input node id before typing");
+        dapp.type_text("id:create-channel-member-search", "ly")
+            .expect("search by pinyin initials");
+        let search_node_after = dapp
+            .screen()
+            .id("id:create-channel-member-search")
+            .expect("search input node id after typing");
+        assert_eq!(
+            search_node_before, search_node_after,
+            "member search input must stay statically mounted to avoid IME composition reset"
+        );
+        dapp.wait_for(&format!("id:create-channel-member-{lin_id}"))
+            .expect("pinyin match surfaces 林一");
+        assert!(
+            dapp.screen()
+                .layout(&format!("id:create-channel-member-{chen_id}"))
+                .unwrap()
+                .is_none(),
+            "non-matching teammate 陈墨 must be filtered out"
+        );
+
+        // Select 林一, clear search, also select 陈墨, then verify chip removal & clear
+        dapp.press(&format!("id:create-channel-member-{lin_id}"))
+            .expect("select 林一");
+        dapp.wait_for("已选 1 人")
+            .expect("selected count pill updates to 1");
+        dapp.wait_for("已选 1 位成员（含你共 2 人）")
+            .expect("footer reflects 1 selected + creator");
+        dapp.press("id:create-channel-member-search-clear")
+            .expect("clear member search");
+        dapp.wait_for(&format!("id:create-channel-member-{chen_id}"))
+            .expect("陈墨 visible again after clearing search");
+        dapp.press(&format!("id:create-channel-member-{chen_id}"))
+            .expect("select 陈墨");
+        dapp.wait_for("已选 2 人")
+            .expect("selected count pill updates to 2");
+        // Remove 陈墨 via removable selected chip
+        dapp.press(&format!("id:create-channel-selected-chip-{chen_id}"))
+            .expect("remove 陈墨 via ceramic chip");
+        dapp.wait_for("已选 1 人")
+            .expect("selected count drops back to 1 after chip removal");
+
+        // Type channel name and create
+        dapp.type_text("id:new-channel-name", "finance-private")
+            .expect("type private channel name");
+        dapp.press("id:create-channel-confirm")
+            .expect("confirm channel creation");
+        dapp.wait_for_gone(
+            "id:dialog-create-channel",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("create channel dialog closed after confirm");
+        dapp.wait_for("text:picked:苏眠,林一")
+            .expect("created channel must contain ONLY creator + explicitly selected member (not all members)");
+
+        // 2. Mobile 320px @ 130% text scale in English: zero overflow, >= 44pt targets, zero CJK
+        #[component]
+        fn Mobile320CreateChannelPickerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.set_locale_preference(oarchat_views::LocalePreference::En);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets {
+                    safe_top: 20.0,
+                    safe_bottom: 16.0,
+                    ..Default::default()
+                },
+            });
+            append_guest_and_deactivated(store);
+            let mut me_id = None;
+            let mut bob_id = None;
+            store.members.update(|ms| {
+                let names_titles = [
+                    ("Alice", "Owner"),
+                    ("Bob", "Frontend"),
+                    ("Charlie", "Backend"),
+                ];
+                for (i, (nm, ttl)) in names_titles.iter().enumerate() {
+                    if let Some(m) = ms.get_mut(i) {
+                        m.display_name = (*nm).into();
+                        m.title = (*ttl).into();
+                        m.deactivated = false;
+                        if i == 0 {
+                            me_id = Some(m.id);
+                        } else if i == 1 {
+                            bob_id = Some(m.id);
+                        }
+                    }
+                }
+                for m in ms.iter_mut() {
+                    if m.role == "guest" {
+                        m.display_name = "Dana".into();
+                        m.title = "Partner".into();
+                    }
+                }
+            });
+            store.channels.update(|chs| {
+                for (i, ch) in chs.iter_mut().enumerate() {
+                    ch.name = format!("channel-{}", i + 1);
+                    ch.topic = format!("Topic {}", i + 1);
+                }
+            });
+            store.current_user_id.set(me_id);
+            store.open_create_channel(None);
+            let bob_probe = view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .child(text(format!("mbob:{}", bob_id.expect("bob member id"))).text_size(px(1.0)));
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
+                .child(bob_probe)
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<Mobile320CreateChannelPickerFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.environment.idiom = nsh_core::platform::Idiom::Phone;
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile 320px create channel fixture");
+
+        mapp.wait_for("id:dialog-create-channel")
+            .expect("mobile create channel dialog mounted");
+        mapp.wait_for("id:create-channel-member-picker")
+            .expect("mobile member picker mounted");
+        let bob_id = mapp
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("mbob:").map(ToOwned::to_owned))
+            .expect("mbob probe present");
+        for tid in [
+            "id:create-channel-member-search".to_string(),
+            format!("id:create-channel-member-{bob_id}"),
+            "id:create-channel-cancel".to_string(),
+            "id:create-channel-confirm".to_string(),
+        ] {
+            let b = mapp
+                .screen()
+                .layout(&tid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing layout for {tid}"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "mobile create channel control {tid} must satisfy >=44pt touch height (got {b:?})"
+            );
+            assert!(
+                b.origin.x.0 + b.size.width.0 <= 320.5,
+                "mobile create channel control {tid} must not overflow 320px viewport (got {b:?})"
+            );
+        }
+        mapp.press(&format!("id:create-channel-member-{bob_id}"))
+            .expect("select Bob on mobile");
+        mapp.wait_for("1 selected")
+            .expect("English selected count pill rendered on mobile");
+        let texts = mapp.screen().texts();
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "English mobile Create Channel dialog must not leak raw CJK: {texts:?}"
+        );
     }
 }

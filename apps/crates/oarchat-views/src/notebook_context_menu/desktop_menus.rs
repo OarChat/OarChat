@@ -432,6 +432,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                     iref.commit_composition();
                     notebook_api::add_tag_to_note(store, note_id, &norm_add);
                 })
+                .key("nb-tag-create-row")
                 .w_full()
                 .min_h(px(30.0))
                 .px(px(8.0))
@@ -459,6 +460,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
         if !matching.is_empty() {
             col = col.child(
                 view()
+                    .key("nb-tag-existing-hdr")
                     .w_full()
                     .px(px(8.0))
                     .pt(px(4.0))
@@ -472,12 +474,14 @@ pub(crate) fn render_desktop_tag_picker_popover(
             );
             for (idx, tag) in matching.into_iter().enumerate() {
                 let is_on = applied.iter().any(|a| a.eq_ignore_ascii_case(&tag));
+                let tag_key = format!("nb-tag-row-{}", tag.trim_start_matches('#'));
                 let tag_toggle = tag.clone();
                 let display = tag.trim_start_matches('#').to_string();
                 let mut row = ui_pressable(&format!("nb-tag-opt-{idx}"), move || {
                     iref.commit_composition();
                     notebook_api::toggle_tag_on_note(store, note_id, &tag_toggle);
                 })
+                .key(tag_key)
                 .w_full()
                 .min_h(px(30.0))
                 .px(px(8.0))

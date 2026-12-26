@@ -1509,6 +1509,7 @@ fn build_members_section(
         }));
         if filtered.is_empty() {
             return ui_col(10.0)
+                .key("members-empty")
                 .test_id("members-search-empty")
                 .w_full()
                 .px(px(16.0))
@@ -1553,23 +1554,27 @@ fn build_members_section(
             .oarchat_vertical_scroll(false)
             .w_full()
             .h(px(520.0));
-            return view().w_full().child(lst);
+            return view().key("members-virt-wrap").w_full().child(lst);
         }
-        let mut col = ui_col(0.0).w_full();
+        let mut col = ui_col(0.0).key("members-col").w_full();
         for (idx, m) in filtered.iter().cloned().enumerate() {
-            col = col.child(build_member_row(
-                store,
-                open_role,
-                role_anim,
-                open_more,
-                more_anim,
-                m,
-                me_id,
-                &my_role,
-                narrow_card,
-                touch_sized,
-                idx > 0,
-            ));
+            let mid = m.id;
+            col = col.child(
+                build_member_row(
+                    store,
+                    open_role,
+                    role_anim,
+                    open_more,
+                    more_anim,
+                    m,
+                    me_id,
+                    &my_role,
+                    narrow_card,
+                    touch_sized,
+                    idx > 0,
+                )
+                .key(format!("member-row-{mid}")),
+            );
         }
         col
     });
@@ -1871,11 +1876,17 @@ fn build_invites_section(
     let mut root = ui_col(0.0).test_id("members-invites-section").w_full();
 
     if let Some(err) = invite_err {
-        root = root.child(view().w_full().pb(px(12.0)).child(oarchat_dialog_banner(
-            "members-invites-error",
-            err,
-            BTone::Error,
-        )));
+        root = root.child(
+            view()
+                .key("members-invites-error-wrap")
+                .w_full()
+                .pb(px(12.0))
+                .child(oarchat_dialog_banner(
+                    "members-invites-error",
+                    err,
+                    BTone::Error,
+                )),
+        );
     }
 
     // 1. Pending Email Invites Card (shown when active email invites exist)
@@ -1885,25 +1896,31 @@ fn build_invites_section(
             Some(count_pill(active_email.len().to_string())),
             narrow,
             None,
-        );
-        let mut email_card =
-            members_card_shell(narrow, P::surface(), narrow).test_id("members-pending-email-card");
+        )
+        .key("members-pending-email-hdr");
+        let mut email_card = members_card_shell(narrow, P::surface(), narrow)
+            .key("members-pending-email-card")
+            .test_id("members-pending-email-card");
         for (i, inv) in active_email.iter().enumerate() {
-            email_card = email_card.child(build_invite_row(
-                store,
-                inv,
-                vp,
-                narrow_card,
-                touch_sized,
-                can_manage,
-                resending_id.as_deref(),
-                i > 0,
-            ));
+            email_card = email_card.child(
+                build_invite_row(
+                    store,
+                    inv,
+                    vp,
+                    narrow_card,
+                    touch_sized,
+                    can_manage,
+                    resending_id.as_deref(),
+                    i > 0,
+                )
+                .key(format!("inv-email-{}", inv.id)),
+            );
         }
-        root = root
-            .child(email_hdr)
-            .child(email_card)
-            .child(view().h(px(if narrow { 16.0 } else { 18.0 })));
+        root = root.child(email_hdr).child(email_card).child(
+            view()
+                .key("members-pending-email-spacer")
+                .h(px(if narrow { 16.0 } else { 18.0 })),
+        );
     }
 
     // 2. Collapsible Invite Links & Records Card
@@ -1993,21 +2010,28 @@ fn build_invites_section(
     hdr_right = hdr_right.child(chev);
 
     let drawer_hdr = ui_row(0.0)
+        .key("members-invites-drawer-hdr")
         .w_full()
         .hover(|s| s.bg(P::subtle()))
         .child(toggle_btn)
         .child(hdr_right);
 
-    let mut drawer_card =
-        members_card_shell(narrow, P::surface(), narrow).test_id("members-invites-drawer");
+    let mut drawer_card = members_card_shell(narrow, P::surface(), narrow)
+        .key("members-invites-drawer")
+        .test_id("members-invites-drawer");
     drawer_card = drawer_card.child(drawer_hdr);
 
     if show_records {
-        drawer_card = drawer_card.child(ui_divider());
+        drawer_card = drawer_card.child(ui_divider().key("invites-drawer-div"));
         if narrow && can_manage {
-            drawer_card =
-                drawer_card.child(view().w_full().px(px(12.0)).pt(px(10.0)).pb(px(6.0)).child(
-                    oarchat_action_button(
+            drawer_card = drawer_card.child(
+                view()
+                    .key("invites-drawer-mobile-gen")
+                    .w_full()
+                    .px(px(12.0))
+                    .pt(px(10.0))
+                    .pb(px(6.0))
+                    .child(oarchat_action_button(
                         "invites-drawer-generate-link",
                         Some(I::Plus),
                         store.t("inviteCreateCustomLink"),
@@ -2021,8 +2045,8 @@ fn build_invites_section(
                             store.open_invite_workspace();
                             store.invite_show_link_options.set(true);
                         },
-                    ),
-                ));
+                    )),
+            );
         }
 
         if loading {
@@ -2075,25 +2099,30 @@ fn build_invites_section(
                 .child(inv_row(0.48, 0.70))
                 .child(ui_divider())
                 .child(inv_row(0.64, 0.82));
-            drawer_card = drawer_card.child(skeleton_pulse(sk, vp.reduce_motion));
+            drawer_card =
+                drawer_card.child(skeleton_pulse(sk, vp.reduce_motion).key("invites-loading"));
         } else if active_links.is_empty() {
-            drawer_card = drawer_card.child(view().w_full().p(px(16.0)).child(tc(
-                store.tr("settingsInvitesEmpty"),
-                13.0,
-                P::ink3(),
-            )));
+            drawer_card =
+                drawer_card.child(view().key("invites-empty").w_full().p(px(16.0)).child(tc(
+                    store.tr("settingsInvitesEmpty"),
+                    13.0,
+                    P::ink3(),
+                )));
         } else {
             for (i, inv) in active_links.iter().enumerate() {
-                drawer_card = drawer_card.child(build_invite_row(
-                    store,
-                    inv,
-                    vp,
-                    narrow_card,
-                    touch_sized,
-                    can_manage,
-                    resending_id.as_deref(),
-                    i > 0,
-                ));
+                drawer_card = drawer_card.child(
+                    build_invite_row(
+                        store,
+                        inv,
+                        vp,
+                        narrow_card,
+                        touch_sized,
+                        can_manage,
+                        resending_id.as_deref(),
+                        i > 0,
+                    )
+                    .key(format!("inv-link-{}", inv.id)),
+                );
             }
         }
 
@@ -2126,26 +2155,32 @@ fn build_invites_section(
                         .set(!store.invites_history_expanded.get_untracked());
                 },
             );
-            drawer_card = drawer_card.child(ui_divider()).child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .items_start()
-                    .child(hist_btn),
-            );
+            drawer_card = drawer_card
+                .child(ui_divider().key("invites-hist-div"))
+                .child(
+                    view()
+                        .key("invites-hist-toggle-wrap")
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .items_start()
+                        .child(hist_btn),
+                );
             if show_history {
                 for inv in &historical {
-                    drawer_card = drawer_card.child(build_invite_row(
-                        store,
-                        inv,
-                        vp,
-                        narrow_card,
-                        touch_sized,
-                        false,
-                        None,
-                        true,
-                    ));
+                    drawer_card = drawer_card.child(
+                        build_invite_row(
+                            store,
+                            inv,
+                            vp,
+                            narrow_card,
+                            touch_sized,
+                            false,
+                            None,
+                            true,
+                        )
+                        .key(format!("inv-hist-{}", inv.id)),
+                    );
                 }
             }
         }

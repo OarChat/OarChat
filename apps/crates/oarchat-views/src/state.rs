@@ -254,7 +254,7 @@ define_types! {
         RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook }
         MembersFilter { All, Online, Admins }
         SearchCategory { All, Messages, Channels, Members }
-        SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, LiveSupport, DataExport, AuditLogs }
+        SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, LiveSupport, Developer, DataExport, AuditLogs }
         DesktopUpdateChannel { Stable, Beta }
         SidebarDragPayload { Channel(Uuid), Direct(Uuid), Category(Uuid) }
         SidebarDropTarget {
@@ -335,7 +335,7 @@ define_types! {
             VerifyEmail, ChangePassword, ForgotPassword,
             ManageSessions, InviteQrCode { code: String, url: String }, EditProfileName, EditProfileTitle,
             ChannelWebhooks, CreateWorkspace, JoinWorkspace, InsertLink,
-            ExpandedTable(oarchat_markdown::TableData), MobileQuickActions, MobileComposerPlusTray, MobileThreadPlusTray, MentionPicker,
+            ExpandedTable(oarchat_markdown::TableData), MobileQuickActions, MobileComposerPlusTray, MobileThreadPlusTray, MediaStaging, MobileCameraModeSheet(ComposerScope), CameraPermissionDenied { is_ios: bool, scope: ComposerScope }, MentionPicker,
             ChannelSettings(Uuid), CreateCategory,
             RenameCategory { category_id: Uuid, name: String },
             ConfirmDeleteCategory { category_id: Uuid, name: String },
@@ -388,6 +388,20 @@ define_types! {
             NotebookForgotPassword,
             NotebookShare(Uuid),
             NotebookNewTemplate,
+            ScheduledMessages,
+            ScheduleComposer { channel_id: Uuid, parent_id: Option<Uuid> },
+            ConfirmDeleteScheduled { schedule_id: Uuid },
+            ConfirmRotateEmailInbox { channel_id: Uuid },
+            CreateBot,
+            EditBot { bot_id: Uuid },
+            BotTokenOnce { name: String, token: String },
+            ConfirmRotateBotToken { bot_id: Uuid, name: String },
+            ConfirmRevokeBot { bot_id: Uuid, name: String },
+            CreateSlashCommand,
+            EditSlashCommand { command_id: Uuid },
+            SlashSecretOnce { command: String, secret: String },
+            ConfirmRotateSlashSecret { command_id: Uuid, command: String },
+            ConfirmDeleteSlashCommand { command_id: Uuid, command: String },
             NotebookMoreSheet(Uuid),
             NotebookFolderEditor {
                 folder_id: Option<Uuid>,
@@ -588,6 +602,15 @@ define_types! {
         }
         ChannelCategoryItem { id: Uuid, name: String, kind: String, name_is_default: bool, channel_ids: Vec<Uuid>, collapsed: bool }
         WebhookItem { id: Uuid, channel_id: Uuid, name: String, url: String, created_at: String }
+        EphemeralMessageItem {
+            id: Uuid,
+            channel_id: Uuid,
+            sender_name: String,
+            icon_emoji: Option<String>,
+            text: String,
+            card: Option<oarchat_protocol::StructuredCardDto>,
+            created_at: DateTime<Utc>,
+        }
         LinkPreviewItem {
             url: String,
             title: String,
@@ -656,6 +679,7 @@ define_types! {
         MentionNameIndex { current_user_name: String, sorted_members: Vec<(String, Uuid)>, by_first_char: HashMap<char, Vec<usize>> }
         BillingSummary { plan_name: String, plan_tier: String, self_hosted_unrestricted: bool, active_seats: u32, seat_limit: u32, storage_used_mb: u64, storage_limit_mb: u64, renewal_date: String, status: String }
         ExportConsentSummary { consented_members: u32, total_active_members: u32 }
+        ExternalChannelUnread { count: u32, max_seq: i64, recent_ids: Vec<Uuid> }
     }
     @copy_def_eq_structs {
         UnreadSummary { total_unread: u32, channel_unread: u32, dm_unread: u32, unread_mentions: u32, unread_threads: u32, mobile_messages_unread: u32, desktop_badge_count: u32 }
@@ -703,6 +727,9 @@ pub enum InstallBlockedReason {
     None,
     /// Running from a read-only disk image (`/Volumes/...`) or macOS App Translocation.
     ReadOnlyVolume,
+    /// Running inside macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID` set), which blocks
+    /// writing staging files next to `/Applications/OarChat.app`.
+    AppSandboxed,
     /// Installation directory is not writable by the current user (e.g. non-admin `/Applications` or `/usr`).
     PermissionDenied,
     /// Unpackaged development run or missing pinned Ed25519 signing key.
@@ -1421,7 +1448,7 @@ compact_items! {
         initial_auth: AuthStage, initial_settings_open: bool, initial_mobile_chat: bool, seed: FixtureSeed,
         viewport_sig: Signal<ViewportProfile>, viewport_height_sig: Signal<f32>,
         fold_geometry_sig: Signal<oarchat_ui::FoldGeometry>, focus_mode_sig: Signal<FocusModeState>,
-        thread_unread_counts_sig: Signal<HashMap<Uuid, u32>>, overlay_sig: Signal<Option<ActiveOverlay>>,
+        thread_unread_counts_sig: Signal<HashMap<Uuid, u32>>, external_channel_unread_counts_sig: Signal<HashMap<Uuid, ExternalChannelUnread>>, overlay_sig: Signal<Option<ActiveOverlay>>,
         mentions_list_sig: Signal<Vec<ChatMessageItem>>, mentions_meta_sig: Signal<HashMap<Uuid, MentionMeta>>,
         threads_list_sig: Signal<Vec<ChatMessageItem>>, threads_meta_sig: Signal<HashMap<Uuid, ThreadSummaryMeta>>,
         followed_thread_ids_sig: Signal<HashSet<Uuid>>,
@@ -1430,6 +1457,8 @@ compact_items! {
         members_sig: Signal<Vec<MemberItem>>, current_user_name_sig: Signal<String>,
         meeting_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>>,
         notebook_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::notebook::NotebookCardDto>>,
+        structured_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::StructuredCardDto>>,
+        email_metas_sig: Signal<HashMap<Uuid, oarchat_protocol::EmailMessageMetaDto>>,
         notebook: crate::notebook_state::NotebookClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
@@ -1440,6 +1469,8 @@ compact_items! {
         reduce_motion_memo: Memo<bool>,
         has_any_meeting_cards_memo: Memo<bool>,
         has_any_notebook_cards_memo: Memo<bool>,
+        has_any_structured_cards_memo: Memo<bool>,
+        has_any_email_metas_memo: Memo<bool>,
     }
 }
 
@@ -1817,7 +1848,8 @@ define_client_store! {
         email_verify_cooldown_secs: u32, email_verify_cooldown_gen: u64,
         email_verify_busy: bool, email_verify_req_seq: u64, email_verify_feedback: Option<(String, bool)>,
         new_channel_name: String, new_channel_topic: String, new_channel_private: bool,
-        new_channel_category_id: Option<Uuid>, invite_email_input: String, invite_email_chips: Vec<String>,
+        new_channel_category_id: Option<Uuid>, new_channel_member_ids: Vec<Uuid>, new_channel_member_query: String,
+        invite_email_input: String, invite_email_chips: Vec<String>,
         invite_email_note_input: String, invite_email_banner: Option<(String, bool)>,
         invite_link_note_input: String, invite_link_error: Option<String>, invite_show_link_options: bool,
         invites_loading: bool, invites_creating_quick: bool, invites_resending_id: Option<String>,
@@ -1848,6 +1880,48 @@ define_client_store! {
         desktop_update_check_seq: u64,
         desktop_update_last_checked_at: Option<DateTime<Utc>>,
         session_restore_retry_actions_visible: bool,
+        media_staging: Option<crate::media_staging::MediaStagingState>,
+        media_staging_caption: String,
+        pending_media_auto_send: Option<crate::media_staging::PendingMediaAutoSend>,
+        internal_only_msg_ids: HashSet<Uuid>,
+        message_icon_emojis: HashMap<Uuid, String>,
+        ephemeral_messages: Vec<EphemeralMessageItem>,
+        card_action_inflight: HashSet<Uuid>,
+        email_reply_open_msg: Option<Uuid>,
+        email_reply_draft: String,
+        email_reply_busy: bool,
+        channel_integrations_tab: u8,
+        channel_email_inboxes: HashMap<Uuid, oarchat_protocol::ChannelEmailInboxDto>,
+        email_inbox_domains_draft: String,
+        email_inbox_busy: bool,
+        scheduled_messages: Vec<oarchat_protocol::ScheduledMessageDto>,
+        scheduled_messages_loading: bool,
+        composer_schedule_menu_open: bool,
+        schedule_draft_text: String,
+        schedule_draft_when: String,
+        schedule_draft_recurrence: String,
+        schedule_draft_ephemeral: bool,
+        schedule_draft_busy: bool,
+        workspace_bots: Vec<oarchat_protocol::WorkspaceBotDto>,
+        workspace_bots_loading: bool,
+        custom_slash_commands: Vec<oarchat_protocol::CustomSlashCommandDto>,
+        custom_slash_commands_loading: bool,
+        developer_tab: u8,
+        developer_curl_tab: u8,
+        bot_form_name: String,
+        bot_form_emoji: String,
+        bot_form_desc: String,
+        bot_form_scopes: Vec<String>,
+        bot_form_channel_ids: Vec<Uuid>,
+        bot_form_enabled: bool,
+        bot_form_busy: bool,
+        slash_form_cmd: String,
+        slash_form_desc: String,
+        slash_form_hint: String,
+        slash_form_url: String,
+        slash_form_ephemeral: bool,
+        slash_form_enabled: bool,
+        slash_form_busy: bool,
     }
     sig_true {
         channels_expanded, dms_expanded, privacy_show_online,
@@ -1895,6 +1969,7 @@ define_client_store! {
         pub channel_read_sync: HashMap<Uuid, ChannelReadSyncState>,
         pub thread_read_sync: HashMap<Uuid, ChannelReadSyncState>,
         pub pin_mut_seq: u64, pub pin_sync: HashMap<Uuid, PinSyncState>,
+        pub cancelled_media_staging_sessions: HashSet<Uuid>,
         pub ws_pin_state_seq: HashMap<Uuid, (Uuid, u64, bool)>,
         pub orphan_file_deletes: HashMap<Uuid, OrphanFileDeleteRecord>,
         pub orphan_file_delete_queue: VecDeque<Uuid>,
@@ -1941,6 +2016,7 @@ define_client_store! {
         pub endpoint_region: Signal<EndpointRegion> = signal(EndpointRegion::LocalDev),
         pub notify_scope: Signal<String> = signal("mentions".to_string()),
         pub thread_unread_counts: Signal<HashMap<Uuid, u32>> = c.thread_unread_counts_sig,
+        pub external_channel_unread_counts: Signal<HashMap<Uuid, ExternalChannelUnread>> = c.external_channel_unread_counts_sig,
         pub audit_category: Signal<String> = signal("all".to_string()),
         pub audit_actor_filter: Signal<String> = signal("all".to_string()),
         pub audit_time_filter: Signal<String> = signal("all".to_string()),
@@ -1949,6 +2025,7 @@ define_client_store! {
         pub avatar_crop_zoom: Signal<f32> = signal(1.0),
         pub workspace_generation: Stored<u64> = stored(1),
         pub cache_generation: Stored<u64> = stored(1),
+        pub(crate) email_inbox_sync: Stored<crate::integrations_api::EmailInboxSyncStore> = stored(crate::integrations_api::EmailInboxSyncStore::new()),
         pub resolved_file_urls: PerKeyLru<(Uuid, MediaVariant), SharedString> = PerKeyLru::new(MAX_RESOLVED_FILE_URL_CACHE, MAX_RESOLVED_FILE_URL_BYTES),
         pub resolved_avatar_urls: PerKeyLru<Uuid, SharedString> = PerKeyLru::new(MAX_RESOLVED_AVATAR_URL_CACHE, MAX_RESOLVED_AVATAR_URL_BYTES),
         pub media_retry_epoch: Signal<u64> = signal(0),
@@ -1982,6 +2059,10 @@ define_client_store! {
         pub has_any_meeting_cards_memo: Memo<bool> = c.has_any_meeting_cards_memo,
         pub notebook_cards: Signal<HashMap<Uuid, oarchat_protocol::notebook::NotebookCardDto>> = c.notebook_cards_sig,
         pub has_any_notebook_cards_memo: Memo<bool> = c.has_any_notebook_cards_memo,
+        pub structured_cards: Signal<HashMap<Uuid, oarchat_protocol::StructuredCardDto>> = c.structured_cards_sig,
+        pub has_any_structured_cards_memo: Memo<bool> = c.has_any_structured_cards_memo,
+        pub email_metas: Signal<HashMap<Uuid, oarchat_protocol::EmailMessageMetaDto>> = c.email_metas_sig,
+        pub has_any_email_metas_memo: Memo<bool> = c.has_any_email_metas_memo,
         pub notebook: crate::notebook_state::NotebookClientState = c.notebook,
         pub support: crate::support_state::SupportClientState = crate::support_state::SupportClientState::new(),
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
@@ -2488,9 +2569,19 @@ impl_store_inlines! {
         if channel_id.is_nil() {
             return;
         }
+        let is_muted = matches!(level.as_str(), "none" | "mute" | "muted");
         self.channel_notify_levels.with(|m| {
             m.insert(channel_id, (level, is_dm));
         });
+        if is_muted
+            && self
+                .external_channel_unread_counts
+                .with_untracked(|ext| ext.contains_key(&channel_id))
+        {
+            self.external_channel_unread_counts.update(|ext| {
+                ext.remove(&channel_id);
+            });
+        }
     }
     pub fn record_channels_notify_levels(self, channels: &[ChannelItem]) {
         if channels.is_empty() {
@@ -2498,7 +2589,7 @@ impl_store_inlines! {
         }
         self.channel_notify_levels.with(|m| {
             for c in channels {
-                m.insert(c.id, (c.notify_level.clone(), c.kind == "dm"));
+                m.insert(c.id, (c.notify_level.clone(), c.is_direct()));
             }
         });
     }
@@ -3083,7 +3174,7 @@ impl_store_inlines! {
                         if actionable == 0 {
                             return None;
                         }
-                        let is_dm = c.kind == "dm";
+                        let is_dm = c.is_direct();
                         let ts = c
                             .last_message_at
                             .map_or(i64::MIN, |dt| dt.timestamp_millis());
@@ -4656,6 +4747,15 @@ impl_store_inlines! {
                 prev = std::mem::replace(&mut c.notify_level, level.to_string());
             }
         });
+        if level == "none"
+            && self
+                .external_channel_unread_counts
+                .with_untracked(|m| m.contains_key(&channel_id))
+        {
+            self.external_channel_unread_counts.update(|m| {
+                m.remove(&channel_id);
+            });
+        }
         self.channel_notify_menu_open.set(false);
         if self.is_live_connected_untracked() {
             live_api::update_channel_notification_preference(self, channel_id, level.to_string(), prev);
@@ -4879,7 +4979,7 @@ impl_store_inlines! {
             self.finish_clear_local_cache_outcome(res, is_live, active_ch);
         });
     }
-    pub fn open_create_channel(self, category_id: Option<Uuid>) { batch(|| { set_defaults!(self.new_channel_name, self.new_channel_topic, self.new_channel_private); self.new_channel_category_id.set(category_id); self.overlay.set(Some(ActiveOverlay::CreateChannel)); }); }
+    pub fn open_create_channel(self, category_id: Option<Uuid>) { batch(|| { set_defaults!(self.new_channel_name, self.new_channel_topic, self.new_channel_private, self.new_channel_member_ids, self.new_channel_member_query); self.new_channel_category_id.set(category_id); self.overlay.set(Some(ActiveOverlay::CreateChannel)); }); }
     pub fn open_channel_settings(self, channel_id: Uuid) { if !channel_id.is_nil() { if self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).is_some_and(|c| c.kind == "dm")) { self.set_right_panel_adaptive(RightPanel::ChannelSettings); } else { self.overlay.set(Some(ActiveOverlay::ChannelSettings(channel_id))); } } }
     pub(crate) fn clear_active_workspace_view_state(self) { let own = self.current_user_avatar_url.with_untracked(|u| parse_avatar_file_id(u.as_deref())); batch(|| self.reset_workspace_data_and_caches(own)); }
     pub fn open_command_palette(self) { batch(|| { set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open); self.reset_command_palette(true); }); }
@@ -5956,7 +6056,11 @@ compact_items! {
                 signal(initial_fold),
                 signal(FocusModeState::default()),
             );
-            let (thread_unread_counts_sig, overlay_sig) = (signal(HashMap::new()), signal(None));
+            let (thread_unread_counts_sig, external_channel_unread_counts_sig, overlay_sig) = (
+                signal(HashMap::new()),
+                signal(HashMap::<Uuid, ExternalChannelUnread>::new()),
+                signal(None),
+            );
             let mentions_list_sig = signal(seed.mentions_list.clone());
             let mentions_meta_sig: Signal<HashMap<Uuid, MentionMeta>> = signal(HashMap::new());
             let threads_list_sig = signal(seed.threads_list.clone());
@@ -5968,6 +6072,8 @@ compact_items! {
             let current_user_name_sig = signal(boot_user_name);
             let meeting_cards_sig = signal(HashMap::new());
             let notebook_cards_sig = signal(HashMap::new());
+            let structured_cards_sig = signal(HashMap::new());
+            let email_metas_sig = signal(HashMap::new());
             let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
             let notebook = crate::notebook_state::NotebookClientState::new(
                 live_mode,
@@ -6190,8 +6296,15 @@ compact_items! {
                         },
                     )
                 });
-                let desktop_badge_count =
-                    badge_channels.saturating_add(orphan_actionable_thread_unread);
+                let external_unread: u32 = external_channel_unread_counts_sig.with(|ext| {
+                    ext.iter()
+                        .filter(|(cid, entry)| entry.count > 0 && !ch_muted_map.contains_key(*cid))
+                        .map(|(_, entry)| entry.count)
+                        .fold(0u32, u32::saturating_add)
+                });
+                let desktop_badge_count = badge_channels
+                    .saturating_add(orphan_actionable_thread_unread)
+                    .saturating_add(external_unread);
                 UnreadSummary {
                     total_unread,
                     channel_unread,
@@ -6211,19 +6324,22 @@ compact_items! {
             let reduce_motion_memo = computed(move || viewport_sig.with(|p| p.reduce_motion));
             let has_any_meeting_cards_memo = computed(move || meeting_cards_sig.with(|m| !m.is_empty()));
             let has_any_notebook_cards_memo = computed(move || notebook_cards_sig.with(|m| !m.is_empty()));
+            let has_any_structured_cards_memo = computed(move || structured_cards_sig.with(|m| !m.is_empty()));
+            let has_any_email_metas_memo = computed(move || email_metas_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
                 initial_settings_open: matches!(scenario, Some("settings_light")),
                 initial_mobile_chat: matches!(scenario, Some("mobile_chat_dark")),
-                seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig,
+                seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, external_channel_unread_counts_sig, overlay_sig,
                 mentions_list_sig, mentions_meta_sig, threads_list_sig, threads_meta_sig, followed_thread_ids_sig,
                 channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
-                notebook_cards_sig, notebook,
+                notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
                 viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
+                has_any_structured_cards_memo, has_any_email_metas_memo,
             });
             store
                 .notebook
@@ -6476,6 +6592,14 @@ compact_items! {
                 ActiveOverlay::MentionPicker => {
                     self.dismiss_mention_picker();
                 }
+                ActiveOverlay::MediaStaging => {
+                    let busy = self
+                        .media_staging
+                        .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.sending));
+                    if !busy {
+                        crate::media_staging::dismiss_media_staging_and_cleanup(self);
+                    }
+                }
                 ActiveOverlay::EmojiPicker => {
                     if self.emoji_picker_for_status.get_untracked() {
                         batch(|| {
@@ -6631,6 +6755,35 @@ compact_items! {
                         self.close_overlay();
                     }
                 }
+                ActiveOverlay::BotTokenOnce { .. } | ActiveOverlay::SlashSecretOnce { .. } => {}
+                ActiveOverlay::ConfirmRotateEmailInbox { .. } => {
+                    self.overlay.set(Some(ActiveOverlay::ChannelWebhooks));
+                }
+                ActiveOverlay::ScheduleComposer { .. } => {
+                    if !self.schedule_draft_busy.get_untracked() {
+                        self.close_overlay();
+                    }
+                }
+                ActiveOverlay::CreateBot | ActiveOverlay::EditBot { .. } => {
+                    if !self.bot_form_busy.get_untracked() {
+                        self.close_overlay();
+                    }
+                }
+                ActiveOverlay::CreateSlashCommand | ActiveOverlay::EditSlashCommand { .. } => {
+                    if !self.slash_form_busy.get_untracked() {
+                        self.close_overlay();
+                    }
+                }
+                ActiveOverlay::ConfirmDeleteScheduled { .. } => {
+                    self.overlay.set(Some(ActiveOverlay::ScheduledMessages));
+                }
+                ActiveOverlay::ScheduledMessages
+                | ActiveOverlay::ConfirmRotateBotToken { .. }
+                | ActiveOverlay::ConfirmRevokeBot { .. }
+                | ActiveOverlay::ConfirmRotateSlashSecret { .. }
+                | ActiveOverlay::ConfirmDeleteSlashCommand { .. } => {
+                    self.close_overlay();
+                }
                 ActiveOverlay::WorkspaceScimTokens => {
                     if !self.scim_busy.get_untracked() {
                         self.close_overlay();
@@ -6780,6 +6933,8 @@ compact_items! {
                         self.new_channel_topic.set(String::new());
                         self.new_channel_private.set(false);
                         self.new_channel_category_id.set(None);
+                        self.new_channel_member_ids.set(Vec::new());
+                        self.new_channel_member_query.set(String::new());
                     }
                     Some(ActiveOverlay::RenameCategory { .. }) => {
                         self.rename_category_name_input.set(String::new());
@@ -7179,6 +7334,8 @@ compact_items! {
                 self.import_wizard_loading, self.import_wizard_active_job_id,
                 self.import_slack_token_input, self.import_passphrase_input, self.import_reports_cache,
                 self.new_export_passphrase_input, self.new_siem_token_name_input,
+                self.new_channel_name, self.new_channel_topic, self.new_channel_private,
+                self.new_channel_category_id, self.new_channel_member_ids, self.new_channel_member_query,
                 self.workspace_guests, self.guests_loading, self.guest_invite_email,
                 self.guest_invite_name, self.guest_invite_channel_ids, self.guest_invite_busy,
                 self.integration_templates, self.integration_target_channel_id,
@@ -7190,6 +7347,18 @@ compact_items! {
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
                 self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards,
+                self.structured_cards, self.email_metas, self.internal_only_msg_ids, self.message_icon_emojis,
+                self.ephemeral_messages, self.card_action_inflight, self.email_reply_open_msg, self.email_reply_draft,
+                self.email_reply_busy, self.channel_integrations_tab, self.channel_email_inboxes,
+                self.email_inbox_domains_draft, self.email_inbox_busy, self.scheduled_messages,
+                self.scheduled_messages_loading, self.composer_schedule_menu_open, self.schedule_draft_text,
+                self.schedule_draft_when, self.schedule_draft_recurrence, self.schedule_draft_ephemeral,
+                self.schedule_draft_busy, self.workspace_bots, self.workspace_bots_loading,
+                self.custom_slash_commands, self.custom_slash_commands_loading, self.developer_tab,
+                self.developer_curl_tab, self.bot_form_name, self.bot_form_emoji, self.bot_form_desc,
+                self.bot_form_scopes, self.bot_form_channel_ids, self.bot_form_enabled, self.bot_form_busy,
+                self.slash_form_cmd, self.slash_form_desc, self.slash_form_hint, self.slash_form_url,
+                self.slash_form_ephemeral, self.slash_form_enabled, self.slash_form_busy,
             );
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
@@ -7204,6 +7373,8 @@ compact_items! {
             self.saved_fetch_seq.set(self.saved_fetch_seq.get_untracked().wrapping_add(1));
             self.import_wizard_step.set(1);
             self.reset_command_palette(false);
+            self.email_inbox_sync
+                .with(crate::integrations_api::EmailInboxSyncStore::clear_channels);
             self.bump_cache_generation();
             if let Some(keep_fid) = preserve_own_avatar {
                 self.resolved_file_urls.retain_with(|(fid, _), _| *fid == keep_fid, |u| revoke_blob_url_if_needed(u.as_str()));
@@ -7425,6 +7596,8 @@ compact_items! {
             }
             self.notebook.reset_for_logout();
             self.support.reset_for_workspace_switch();
+            crate::media_staging::dismiss_media_staging_and_cleanup(self);
+            self.pending_media_auto_send.set(None);
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
                 if touch_disk_caches {
@@ -7499,6 +7672,8 @@ compact_items! {
                     self.privacy_export_dm_consent, self.personal_export_jobs, self.export_consent,
                     self.local_cache_size_bytes, self.advanced_resyncing,
                 );
+                self.thread_unread_counts.set(HashMap::new());
+                self.external_channel_unread_counts.set(HashMap::new());
                 self.emoji_memory_records.with(Vec::clear);
                 self.emoji_memory_loaded_user.replace(None);
                 self.recent_emojis.set(default_recent_emojis());
@@ -8427,6 +8602,27 @@ compact_items! {
                             ch.mention_count = ch.mention_count.saturating_sub(deleted_unread_mentions);
                         }
                     });
+                } else if eff_parent_pre.is_none()
+                    && self
+                        .external_channel_unread_counts
+                        .with_untracked(|ext| {
+                            ext.get(&cid)
+                                .is_some_and(|e| e.recent_ids.contains(&message_id))
+                        })
+                {
+                    self.external_channel_unread_counts.update(|ext| {
+                        if let Some(entry) = ext.get_mut(&cid) {
+                            if let Some(pos) =
+                                entry.recent_ids.iter().position(|id| *id == message_id)
+                            {
+                                entry.recent_ids.remove(pos);
+                                entry.count = entry.count.saturating_sub(1);
+                            }
+                            if entry.count == 0 {
+                                ext.remove(&cid);
+                            }
+                        }
+                    });
                 }
                 if self.active_channel_id.get_untracked() == cid {
                     if deleted_unread_root && self.unread_below_count.get_untracked() > 0 {
@@ -8794,7 +8990,7 @@ compact_items! {
                     found_ch = true;
                     cleared_before = ch.cleared_before_seq;
                     ch_name = ch.name.clone();
-                    ch_is_dm = ch.kind == "dm";
+                    ch_is_dm = ch.is_direct();
                     ch_is_group_dm = ch.is_group_direct();
                     ch_last_seq = ch.last_seq;
                     ch_last_msg_at = ch.last_message_at;
@@ -8841,6 +9037,56 @@ compact_items! {
                     m.insert(mid, card.clone());
                     if !client_id.is_nil() {
                         m.insert(client_id, card);
+                    }
+                });
+            }
+            if let Some(card) = crate::live_api::extract_structured_card_from_body(&message.body) {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.structured_cards.update(|m| {
+                    m.insert(mkey, card.clone());
+                    m.insert(mid, card.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, card);
+                    }
+                });
+            }
+            if let Some(em_val) = message.body.get("email_meta")
+                && let Ok(meta) =
+                    serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(em_val.clone())
+            {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.email_metas.update(|m| {
+                    m.insert(mkey, meta.clone());
+                    m.insert(mid, meta.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, meta);
+                    }
+                });
+            }
+            if message.body.get("internal_only").and_then(|v| v.as_bool()) == Some(true)
+                || message.body.get("only_visible_to_user_id").is_some()
+            {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.internal_only_msg_ids.update(|s| {
+                    s.insert(mkey);
+                    s.insert(mid);
+                    if !client_id.is_nil() {
+                        s.insert(client_id);
+                    }
+                });
+            }
+            if let Some(emoji) = message.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                let em = emoji.to_string();
+                self.message_icon_emojis.update(|m| {
+                    m.insert(mkey, em.clone());
+                    m.insert(mid, em.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, em);
                     }
                 });
             }
@@ -8943,6 +9189,32 @@ compact_items! {
                         ch.mention_count = ch.mention_count.saturating_add(1);
                     }
                 });
+            } else if !found_ch && !is_mine && parent.is_none() {
+                // Incoming WS message for a channel outside the active workspace (or a
+                // resurfaced hidden DM not yet fetched into `self.channels`): keep the
+                // OS Dock/Taskbar badge count accurate until `apply_channels` or
+                // `ChannelRead` reconciles it.
+                let external_actionable = match ch_notify_level {
+                    ChannelNotifyLevel::Nothing => false,
+                    ChannelNotifyLevel::Mentions if !ch_is_dm => is_mention,
+                    _ => true,
+                };
+                if external_actionable {
+                    self.external_channel_unread_counts.update(|ext| {
+                        let entry = ext.entry(channel_id).or_default();
+                        let duplicate_id = entry.recent_ids.contains(&msg_id);
+                        let stale_seq = msg_seq > 0 && msg_seq <= entry.max_seq;
+                        if !duplicate_id && !stale_seq {
+                            entry.count = entry.count.saturating_add(1);
+                            entry.max_seq = entry.max_seq.max(msg_seq);
+                            entry.recent_ids.push(msg_id);
+                            if entry.recent_ids.len() > 64 {
+                                let overflow = entry.recent_ids.len() - 64;
+                                entry.recent_ids.drain(..overflow);
+                            }
+                        }
+                    });
+                }
             }
             if found_ch && viewing_active_root_tail && parent.is_none() && msg_seq > 0 {
                 crate::live_api_ext::mark_channel_read_up_to_live(self, channel_id, Some(msg_seq));
@@ -9143,6 +9415,36 @@ compact_items! {
                     m.insert(updated.id, card.clone());
                     if let Some(ck) = updated.client_key {
                         m.insert(ck, card);
+                    }
+                } else {
+                    m.remove(&updated.id);
+                    if let Some(ck) = updated.client_key {
+                        m.remove(&ck);
+                    }
+                }
+            });
+            let parsed_card = crate::live_api::extract_structured_card_from_body(&message.body);
+            self.structured_cards.update(|m| {
+                if let Some(card) = parsed_card {
+                    m.insert(updated.id, card.clone());
+                    if let Some(ck) = updated.client_key {
+                        m.insert(ck, card);
+                    }
+                } else {
+                    m.remove(&updated.id);
+                    if let Some(ck) = updated.client_key {
+                        m.remove(&ck);
+                    }
+                }
+            });
+            let parsed_em = message.body.get("email_meta").and_then(|v| {
+                serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(v.clone()).ok()
+            });
+            self.email_metas.update(|m| {
+                if let Some(meta) = parsed_em {
+                    m.insert(updated.id, meta.clone());
+                    if let Some(ck) = updated.client_key {
+                        m.insert(ck, meta);
                     }
                 } else {
                     m.remove(&updated.id);
@@ -9416,11 +9718,60 @@ compact_items! {
                 for ev in others { self.apply_ws_event_inner(ev); }
             });
         }
+        pub fn push_local_ephemeral(
+            self,
+            channel_id: Uuid,
+            sender_name: String,
+            icon_emoji: Option<String>,
+            text: String,
+            card: Option<oarchat_protocol::StructuredCardDto>,
+        ) {
+            let item = EphemeralMessageItem {
+                id: Uuid::new_v4(),
+                channel_id,
+                sender_name,
+                icon_emoji,
+                text,
+                card,
+                created_at: Utc::now(),
+            };
+            self.ephemeral_messages.update(|list| {
+                list.push(item);
+                if list.len() > 24 {
+                    let excess = list.len() - 24;
+                    list.drain(0..excess);
+                }
+            });
+        }
+        pub fn dismiss_ephemeral(self, id: Uuid) {
+            self.ephemeral_messages.update(|list| list.retain(|e| e.id != id));
+        }
         pub fn apply_ws_event(self, event: WsServerEvent) { batch(|| self.apply_ws_event_inner(event)); }
         fn apply_ws_event_inner(self, event: WsServerEvent) {
             let locale = self.locale.get_untracked();
             match event {
                 WsServerEvent::MessageCreated { channel_id, message, direct_mentions, parent_reply_count } => self.ws_on_msg_created(locale, channel_id, *message, direct_mentions, parent_reply_count),
+                WsServerEvent::MessageEphemeral { id, channel_id, target_user_id, sender_name, icon_emoji, text, card, created_at } => {
+                    if self.current_user_id.get_untracked().is_none_or(|me| me == target_user_id) {
+                        self.ephemeral_messages.update(|list| {
+                            if !list.iter().any(|e| e.id == id) {
+                                list.push(EphemeralMessageItem {
+                                    id,
+                                    channel_id,
+                                    sender_name,
+                                    icon_emoji,
+                                    text,
+                                    card: card.map(|b| *b),
+                                    created_at,
+                                });
+                                if list.len() > 24 {
+                                    let excess = list.len() - 24;
+                                    list.drain(0..excess);
+                                }
+                            }
+                        });
+                    }
+                }
                 WsServerEvent::MessageUpdated { message, .. } => self.ws_on_msg_updated(locale, *message),
                 WsServerEvent::MessageDeleted { channel_id, message_id, parent_id, parent_reply_count } => {
                     let _ = self.remove_deleted_message_local(Some(channel_id), message_id, parent_id, parent_reply_count, true, true);
@@ -9548,6 +9899,24 @@ compact_items! {
                                     && (c.unread_count > 0 || c.mention_count > 0)
                                 {
                                     needs_partial_refresh = true;
+                                }
+                            }
+                        });
+                    }
+                    if self
+                        .external_channel_unread_counts
+                        .with_untracked(|ext| ext.contains_key(&channel_id))
+                    {
+                        self.external_channel_unread_counts.update(|ext| {
+                            if let Some(entry) = ext.get_mut(&channel_id) {
+                                if entry.max_seq <= 0 || last_read_seq >= entry.max_seq {
+                                    ext.remove(&channel_id);
+                                } else {
+                                    let cap = (entry.max_seq - last_read_seq).max(0) as u32;
+                                    entry.count = entry.count.min(cap);
+                                    if entry.count == 0 {
+                                        ext.remove(&channel_id);
+                                    }
                                 }
                             }
                         });
@@ -9717,6 +10086,17 @@ compact_items! {
                 WsServerEvent::WorkspaceRevoked { workspace_id, .. } => {
                     let seq = crate::local_cache::next_cache_op_seq();
                     self.mark_workspace_revoked(workspace_id, seq);
+                    if let Some(revoked_cids) = self
+                        .known_workspace_channels
+                        .with(|m| m.remove(&workspace_id))
+                        && self
+                            .external_channel_unread_counts
+                            .with_untracked(|ext| revoked_cids.iter().any(|cid| ext.contains_key(cid)))
+                    {
+                        self.external_channel_unread_counts.update(|ext| {
+                            ext.retain(|cid, _| !revoked_cids.contains(cid));
+                        });
+                    }
                     crate::local_cache::purge_workspace_channels_at(workspace_id, seq);
                     if let Some(uid) = self.current_user_id.get_untracked().filter(|u| !u.is_nil()) {
                         crate::notebook_state::clear_persisted_notebook_offline_queue_for_workspace(
@@ -10631,6 +11011,27 @@ compact_items! {
                 }
             });
         }
+        pub(crate) fn clear_main_composer_draft_after_submit(self, ch_id: Uuid) {
+            let had_draft = self.known_nonempty_draft_channels.with(|s| s.remove(&ch_id));
+            self.draft_dirty.replace(false);
+            batch(|| {
+                self.composer_draft.set(String::new());
+                self.composer_selection.set((0, 0));
+                self.composer_mentions.set(Vec::new());
+                self.composer_preview_mode.set(false);
+                self.composer_emoji_open.set(false);
+                self.composer_schedule_menu_open.set(false);
+                self.sync_channel_draft_preview(ch_id, "", Utc::now());
+            });
+            if had_draft {
+                if !self.local_demo_active.get_untracked() {
+                    crate::local_cache::persist_local_draft(ch_id, String::new(), Vec::new());
+                }
+                if self.is_live_connected_untracked() {
+                    crate::live_api_ext::save_live_draft(self, ch_id, String::new(), Vec::new());
+                }
+            }
+        }
         pub fn try_send_composer(self, force_commit_ime: bool) -> bool {
             if self.composer_composing.get() {
                 if force_commit_ime { self.composer_composing.set(false); } else { return false; }
@@ -10670,6 +11071,12 @@ compact_items! {
             }
             let ch_id = self.active_channel_id.get_untracked();
             if ch_id.is_nil() { return false; }
+            if attachments.is_empty()
+                && crate::integrations_api::try_execute_composer_slash_command(self, ch_id, None, &body)
+            {
+                self.clear_main_composer_draft_after_submit(ch_id);
+                return true;
+            }
             let reply_quote = self.reply_targets.with_untracked(|m| m.get(&ch_id).cloned());
             let reply_to_id = reply_quote.as_ref().map(|q| q.message_id);
             let had_reply_target = reply_quote.is_some();
@@ -10839,6 +11246,19 @@ compact_items! {
             let ch_id = self.messages.with_untracked(|all| all.iter().find(|m| m.id == root_id).map(|m| m.channel_id))
                 .or_else(|| self.threads_list.with_untracked(|tl| tl.iter().find(|m| m.id == root_id).map(|m| m.channel_id)))
                 .unwrap_or_else(|| self.active_channel_id.get_untracked());
+            if attachments.is_empty()
+                && body.starts_with('/')
+                && crate::integrations_api::try_execute_composer_slash_command(
+                    self,
+                    ch_id,
+                    Some(root_id),
+                    &body,
+                )
+            {
+                self.thread_reply_draft.set(String::new());
+                self.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                return true;
+            }
             let mut mention_ids = Vec::new();
             self.append_body_mention_ids(&body, &mut mention_ids);
             let att_reqs: Vec<AttachmentRequest> = attachments.iter().map(|a| AttachmentRequest {
@@ -11214,7 +11634,9 @@ compact_items! {
                     | ActiveOverlay::ConfirmClearDmHistory { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmDeleteChannel { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmClearComposerAttachments { channel_id: cid, .. }
-                    | ActiveOverlay::ConfirmLocalFileUpload { channel_id: cid, .. },
+                    | ActiveOverlay::ConfirmLocalFileUpload { channel_id: cid, .. }
+                    | ActiveOverlay::ScheduleComposer { channel_id: cid, .. }
+                    | ActiveOverlay::ConfirmRotateEmailInbox { channel_id: cid },
                 ) => target_channel_id.map_or(active_channel_closing, |tid| *cid == tid),
                 Some(ActiveOverlay::UploadQuotaBlocked(_)) => active_channel_closing,
                 Some(
@@ -11251,6 +11673,9 @@ compact_items! {
                     | ActiveOverlay::MentionPicker
                     | ActiveOverlay::MobileComposerPlusTray
                     | ActiveOverlay::MobileThreadPlusTray
+                    | ActiveOverlay::MobileCameraModeSheet(_)
+                    | ActiveOverlay::ScheduledMessages
+                    | ActiveOverlay::ConfirmDeleteScheduled { .. }
                     | ActiveOverlay::FreeCopyDialog { .. }
                     | ActiveOverlay::ExpandedTable(_)
                     | ActiveOverlay::LinkActionSheet { .. },
@@ -11329,10 +11754,32 @@ compact_items! {
                     | ActiveOverlay::ConfirmDestroyNotebookNote(_)
                     | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
                     | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
-                    | ActiveOverlay::ConfirmResetNotebookVault,
+                    | ActiveOverlay::ConfirmResetNotebookVault
+                    | ActiveOverlay::CameraPermissionDenied { .. }
+                    | ActiveOverlay::CreateBot
+                    | ActiveOverlay::EditBot { .. }
+                    | ActiveOverlay::BotTokenOnce { .. }
+                    | ActiveOverlay::ConfirmRotateBotToken { .. }
+                    | ActiveOverlay::ConfirmRevokeBot { .. }
+                    | ActiveOverlay::CreateSlashCommand
+                    | ActiveOverlay::EditSlashCommand { .. }
+                    | ActiveOverlay::SlashSecretOnce { .. }
+                    | ActiveOverlay::ConfirmRotateSlashSecret { .. }
+                    | ActiveOverlay::ConfirmDeleteSlashCommand { .. },
                 ) => false,
+                Some(ActiveOverlay::MediaStaging) => {
+                    active_channel_closing
+                        || self.media_staging.with_untracked(|opt| {
+                            opt.as_ref().is_some_and(|st| {
+                                target_channel_id.is_some_and(|tid| st.channel_id == tid)
+                            })
+                        })
+                }
             });
             if should_close {
+                if self.media_staging.with_untracked(Option::is_some) {
+                    crate::media_staging::dismiss_media_staging_and_cleanup(self);
+                }
                 self.overlay.set(None);
                 let _ = self.begin_file_preview_request();
                 if self.web_share_ready_bytes.with_untracked(Option::is_some) {
@@ -11622,6 +12069,14 @@ compact_items! {
                 self.channel_notify_levels.with(|m| {
                     m.remove(&channel_id);
                 });
+                if self
+                    .external_channel_unread_counts
+                    .with_untracked(|ext| ext.contains_key(&channel_id))
+                {
+                    self.external_channel_unread_counts.update(|ext| {
+                        ext.remove(&channel_id);
+                    });
+                }
                 self.recent_channel_lru.with(|lru| lru.retain(|&id| id != channel_id));
                 self.known_nonempty_draft_channels.with(|s| s.remove(&channel_id));
                 self.known_workspace_channels.with(|m| {
@@ -12208,6 +12663,14 @@ compact_items! {
             }
             if !channels.is_empty() {
                 let known: HashSet<Uuid> = channels.iter().map(|c| c.id).collect();
+                if self
+                    .external_channel_unread_counts
+                    .with_untracked(|ext| known.iter().any(|cid| ext.contains_key(cid)))
+                {
+                    self.external_channel_unread_counts.update(|ext| {
+                        ext.retain(|cid, _| !known.contains(cid));
+                    });
+                }
                 self.known_workspace_channels.with(|m| {
                     m.insert(workspace_id, known);
                 });
@@ -13569,7 +14032,7 @@ compact_items! {
         if saved_origin.is_empty() {
             return None;
         }
-        if let Some(explicit) = live_api::explicit_api_base_url()
+        if let Some(explicit) = live_api::runtime_pinned_api_base_url()
             && saved_origin != normalize_api_origin(&explicit)
         {
             return None;
@@ -14833,12 +15296,16 @@ mod tests {
         store.new_channel_topic.set("topic".into());
         store.new_channel_private.set(true);
         store.new_channel_category_id.set(Some(Uuid::new_v4()));
+        store.new_channel_member_ids.set(vec![Uuid::new_v4()]);
+        store.new_channel_member_query.set("alice".into());
         store.overlay.set(Some(ActiveOverlay::CreateChannel));
         store.close_overlay();
         assert!(store.new_channel_name.get_untracked().is_empty());
         assert!(store.new_channel_topic.get_untracked().is_empty());
         assert!(!store.new_channel_private.get_untracked());
         assert!(store.new_channel_category_id.get_untracked().is_none());
+        assert!(store.new_channel_member_ids.get_untracked().is_empty());
+        assert!(store.new_channel_member_query.get_untracked().is_empty());
 
         store.rename_category_name_input.set("Stale Cat".into());
         store.overlay.set(Some(ActiveOverlay::RenameCategory {

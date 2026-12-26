@@ -3333,20 +3333,40 @@ async fn acquire_export_permit(
 /// never leak into public, personal, channel, or migration exports.
 /// Pre-reserves each page's estimated byte size in `ExportMemTracker` BEFORE fetching
 /// message `body` JSONB payloads, then reconciles to the exact heap footprint.
+#[allow(clippy::too_many_arguments)]
 async fn load_channel_messages(
     conn: &mut sqlx::PgConnection,
     channel_id: Uuid,
     since: Option<DateTime<Utc>>,
     _include_deleted_thread_replies: bool,
     after_seq_floor: i64,
+    exclude_internal_only: bool,
+    viewer_user_id: Option<Uuid>,
     mem: &mut ExportMemTracker,
 ) -> Result<(Vec<ExportedMessage>, usize)> {
     const PAGE_SIZE: i64 = 250;
-    let thread_clause = " AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > $4))";
+    let pm_internal_clause = if exclude_internal_only {
+        " AND COALESCE((pm.body ->> 'internal_only')::boolean, false) = false"
+    } else {
+        ""
+    };
+    let thread_clause_size = format!(
+        " AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > $4{pm_internal_clause} AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR ($5::uuid IS NOT NULL AND pm.body ->> 'only_visible_to_user_id' = $5::text))))"
+    );
+    let thread_clause_fetch = format!(
+        " AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > $4{pm_internal_clause} AND (pm.body ->> 'only_visible_to_user_id' IS NULL OR ($6::uuid IS NOT NULL AND pm.body ->> 'only_visible_to_user_id' = $6::text))))"
+    );
+    let internal_clause = if exclude_internal_only {
+        " AND COALESCE((m.body ->> 'internal_only')::boolean, false) = false"
+    } else {
+        ""
+    };
+    let only_user_clause_size = " AND (m.body ->> 'only_visible_to_user_id' IS NULL OR ($5::uuid IS NOT NULL AND m.body ->> 'only_visible_to_user_id' = $5::text))";
+    let only_user_clause_fetch = " AND (m.body ->> 'only_visible_to_user_id' IS NULL OR ($6::uuid IS NOT NULL AND m.body ->> 'only_visible_to_user_id' = $6::text))";
     let size_sql = format!(
         "SELECT m.seq, (COALESCE(octet_length(m.body::text), 0) + 256)::bigint AS est_bytes
          FROM messages m
-         WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause}
+         WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause_size}{internal_clause}{only_user_clause_size}
          ORDER BY m.seq ASC
          LIMIT {PAGE_SIZE}"
     );
@@ -3354,7 +3374,7 @@ async fn load_channel_messages(
         "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name, 'Member') AS sender_name, m.seq, m.body, m.created_at, m.edited_at
          FROM messages m
          LEFT JOIN users u ON u.id = m.sender_id
-         WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND m.seq <= $5 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause}
+         WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND m.seq <= $5 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause_fetch}{internal_clause}{only_user_clause_fetch}
          ORDER BY m.seq ASC"
     );
     let mut out = Vec::new();
@@ -3367,6 +3387,7 @@ async fn load_channel_messages(
             .bind(after_seq)
             .bind(since)
             .bind(seq_floor)
+            .bind(viewer_user_id)
             .fetch_all(&mut *conn)
             .await?;
         let planned_count = size_rows.len();
@@ -3386,6 +3407,7 @@ async fn load_channel_messages(
             .bind(since)
             .bind(seq_floor)
             .bind(page_max_seq)
+            .bind(viewer_user_id)
             .fetch_all(&mut *conn)
             .await
         {
@@ -3400,7 +3422,8 @@ async fn load_channel_messages(
         for r in rows {
             let seq: i64 = r.get("seq");
             let sender_name: String = r.get("sender_name");
-            let body: Value = r.get("body");
+            let mut body: Value = r.get("body");
+            crate::messages::sanitize_message_body_for_client(&mut body);
             let est_row = estimate_json_bytes(&body)
                 .saturating_add(sender_name.len())
                 .saturating_add(192);
@@ -3719,7 +3742,8 @@ async fn run_workspace_export_job(
                 return Ok(());
             }
             let (ms, ms_reserved) =
-                load_channel_messages(&mut rtx, ch.id, since, false, 0, &mut mem).await?;
+                load_channel_messages(&mut rtx, ch.id, since, false, 0, false, None, &mut mem)
+                    .await?;
             for m in &ms {
                 exported_msg_ids.push(m.id);
             }
@@ -4298,8 +4322,8 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
             .execute(&mut *rtx)
             .await?;
 
-        let cleared_before_seq: Option<i64> = sqlx::query_scalar(
-            "SELECT cm.cleared_before_seq FROM channel_members cm
+        let access_row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT cm.cleared_before_seq, m.role FROM channel_members cm
              JOIN channels c ON c.id = cm.channel_id
              JOIN memberships m ON m.workspace_id = c.workspace_id AND m.user_id = cm.user_id
              JOIN users u ON u.id = cm.user_id
@@ -4311,17 +4335,25 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
         .bind(job.requested_by)
         .fetch_optional(&mut *rtx)
         .await?;
-        let cleared_before_seq =
-            cleared_before_seq.context("requester no longer has active access to channel")?;
+        let (cleared_before_seq, requester_role) =
+            access_row.context("requester no longer has active access to channel")?;
 
         let crow = sqlx::query("SELECT name, topic FROM channels WHERE id = $1")
             .bind(cid)
             .fetch_one(&mut *rtx)
             .await?;
         let (cname, ctopic): (String, String) = (crow.get("name"), crow.get("topic"));
-        let (msgs, msgs_reserved) =
-            load_channel_messages(&mut rtx, cid, since, false, cleared_before_seq, &mut mem)
-                .await?;
+        let (msgs, msgs_reserved) = load_channel_messages(
+            &mut rtx,
+            cid,
+            since,
+            false,
+            cleared_before_seq,
+            requester_role == "guest",
+            Some(job.requested_by),
+            &mut mem,
+        )
+        .await?;
 
         let mut pending = Vec::new();
         if job.include_attachments && max_bytes > 0 {
@@ -4523,7 +4555,7 @@ async fn run_personal_export_job(
 
         let chs = if include_messages {
             sqlx::query(
-                "SELECT c.id, c.workspace_id, c.name, c.topic, cm.cleared_before_seq, w.slug AS ws_slug, w.name AS ws_name
+                "SELECT c.id, c.workspace_id, c.name, c.topic, cm.cleared_before_seq, m.role AS ws_role, w.slug AS ws_slug, w.name AS ws_name
                  FROM channels c
                  JOIN channel_members cm ON cm.channel_id = c.id
                  JOIN memberships m ON m.workspace_id = c.workspace_id AND m.user_id = cm.user_id
@@ -4545,7 +4577,9 @@ async fn run_personal_export_job(
                  FROM files f
                  JOIN memberships m ON m.workspace_id = f.workspace_id AND m.user_id = f.uploader_id
                  JOIN workspaces w ON w.id = f.workspace_id
-                 WHERE f.uploader_id = $1 AND f.uploaded_at IS NOT NULL
+                 WHERE f.uploader_id = $1
+                   AND NOT f.is_integration_upload
+                   AND f.uploaded_at IS NOT NULL
                    AND m.deactivated_at IS NULL AND w.suspended_at IS NULL
                    AND (
                        EXISTS (
@@ -4557,6 +4591,8 @@ async fn run_personal_export_job(
                            WHERE c_vis.workspace_id = f.workspace_id
                              AND m_vis.deleted_at IS NULL
                              AND m_vis.seq > cm_vis.cleared_before_seq
+                             AND (m.role <> 'guest' OR COALESCE((m_vis.body ->> 'internal_only')::boolean, false) = false)
+                             AND (m_vis.body ->> 'only_visible_to_user_id' IS NULL OR m_vis.body ->> 'only_visible_to_user_id' = $1::text)
                              AND (
                                  m_vis.parent_id IS NULL
                                  OR EXISTS (
@@ -4564,6 +4600,8 @@ async fn run_personal_export_job(
                                      WHERE pm_vis.id = m_vis.parent_id
                                        AND pm_vis.deleted_at IS NULL
                                        AND pm_vis.seq > cm_vis.cleared_before_seq
+                                       AND (m.role <> 'guest' OR COALESCE((pm_vis.body ->> 'internal_only')::boolean, false) = false)
+                                       AND (pm_vis.body ->> 'only_visible_to_user_id' IS NULL OR pm_vis.body ->> 'only_visible_to_user_id' = $1::text)
                                  )
                              )
                              AND (m_vis.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
@@ -4662,11 +4700,20 @@ async fn run_personal_export_job(
                 let cname: String = ch.get("name");
                 let ctopic: String = ch.get("topic");
                 let cleared_before_seq: i64 = ch.get("cleared_before_seq");
+                let ws_role: String = ch.get("ws_role");
                 let ws_slug_raw: String = ch.get("ws_slug");
                 let ws_name_raw: String = ch.get("ws_name");
-                let (ms, ms_reserved) =
-                    load_channel_messages(&mut rtx, cid, None, false, cleared_before_seq, &mut mem)
-                        .await?;
+                let (ms, ms_reserved) = load_channel_messages(
+                    &mut rtx,
+                    cid,
+                    None,
+                    false,
+                    cleared_before_seq,
+                    ws_role == "guest",
+                    Some(uid),
+                    &mut mem,
+                )
+                .await?;
                 ch_data.push((
                     cid,
                     cws_id,

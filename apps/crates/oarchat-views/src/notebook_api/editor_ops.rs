@@ -1249,7 +1249,6 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
             nb.bump_structure();
         });
         nb.index_decrypted_note_async(&note);
-        touch_auto_lock_timer(store);
         store.show_toast(store.tr("notebookImportedToast"), OpsToastTone::Success);
 
         if !live {

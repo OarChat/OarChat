@@ -568,6 +568,20 @@ impl Mailer for DynamicMailer {
             .send_html(to, subject, text, html)
             .await
     }
+    async fn send_with_headers(
+        &self,
+        to: &str,
+        subject: &str,
+        text: &str,
+        html: Option<&str>,
+        extra: &crate::email_tokens::MailExtraHeaders,
+    ) -> Result<()> {
+        self.runtime
+            .load()
+            .mailer
+            .send_with_headers(to, subject, text, html, extra)
+            .await
+    }
     fn is_ready(&self) -> bool {
         self.runtime.load().mailer.is_ready()
     }
@@ -2153,5 +2167,56 @@ mod tests {
                 .code(),
             "invalid_fcm_project_id"
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_mailer_forwards_send_with_headers() {
+        use crate::email_tokens::MailExtraHeaders;
+        struct CapturingMailer {
+            captured: Mutex<Option<MailExtraHeaders>>,
+        }
+        #[async_trait]
+        impl Mailer for CapturingMailer {
+            async fn send(&self, _: &str, _: &str, _: &str) -> Result<()> {
+                panic!("send() fallback must not be called when send_with_headers is overridden");
+            }
+            async fn send_with_headers(
+                &self,
+                _to: &str,
+                _subject: &str,
+                _text: &str,
+                _html: Option<&str>,
+                extra: &MailExtraHeaders,
+            ) -> Result<()> {
+                *self.captured.lock().unwrap() = Some(extra.clone());
+                Ok(())
+            }
+        }
+        let inner = Arc::new(CapturingMailer {
+            captured: Mutex::new(None),
+        });
+        let mut snap = RuntimeSnapshot::default_from_state(
+            "test-jwt-secret-0123456789abcdef",
+            "https://app.example.com",
+            "https://api.example.com",
+            &OAuthConfig::default(),
+        );
+        snap.mailer = inner.clone();
+        let dyn_mailer = DynamicMailer {
+            runtime: Arc::new(ArcSwap::from_pointee(snap)),
+        };
+        let extra = MailExtraHeaders {
+            reply_to: Some("ch-abc@in.oarchat.mail".into()),
+            in_reply_to: Some("<msg-1@acme.com>".into()),
+            references: Some("<msg-1@acme.com>".into()),
+        };
+        dyn_mailer
+            .send_with_headers("buyer@acme.com", "Re: Quote", "OK", None, &extra)
+            .await
+            .unwrap();
+        let got = inner.captured.lock().unwrap().clone().expect("forwarded");
+        assert_eq!(got.reply_to.as_deref(), Some("ch-abc@in.oarchat.mail"));
+        assert_eq!(got.in_reply_to.as_deref(), Some("<msg-1@acme.com>"));
+        assert_eq!(got.references.as_deref(), Some("<msg-1@acme.com>"));
     }
 }

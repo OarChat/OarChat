@@ -21,7 +21,13 @@ pub use fcm::{
     is_android_fcm_unavailable, next_fcm_registration, next_push_deep_link,
     parse_push_deep_link_extras, record_fcm_registration, start_android_fcm_registration,
 };
-pub use media_picker::{NativePickedMedia, pick_native_media};
+pub use media_picker::{
+    NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions, NativeMediaProgress,
+    NativePickedMedia, capture_native_camera, cleanup_staging_file, compress_staged_media_standard,
+    is_native_camera_supported, is_native_media_picker_supported,
+    native_camera_requires_mode_choice, open_app_permission_settings, pick_native_media,
+    pick_native_media_with_progress, sweep_stale_staging_files,
+};
 pub use notebook_context_menu::{
     NativeTextSelection, install_notebook_context_menu_bridge,
     take_recent_notebook_native_selection, take_recent_notebook_native_selection_for,
@@ -439,6 +445,175 @@ pub fn platform_app_data_dir() -> Option<PathBuf> {
     home.map(|h| PathBuf::from(h).join(".oarchat"))
 }
 
+/// Copies a single regular (non-symlink) file from `src` to `dst` if `dst` does not yet
+/// exist, writing atomically through a `0o600` temp file + `sync_all()` + `rename` and
+/// enforcing `0o700` on created parent directories.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_regular_file_if_missing(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    use std::io::Write;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || dst.symlink_metadata().is_ok() {
+        return false;
+    }
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(parent).is_err() {
+            return false;
+        }
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+
+    let Ok(mut src_file) = std::fs::File::open(src) else {
+        return false;
+    };
+    let base_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("migrated");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{base_name}.migrate.{}.{seq}.tmp",
+        std::process::id()
+    ));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let Ok(mut tmp_file) = open_opts.open(&tmp_path) else {
+        return false;
+    };
+    if std::io::copy(&mut src_file, &mut tmp_file).is_err()
+        || tmp_file.flush().is_err()
+        || tmp_file.sync_all().is_err()
+    {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(tmp_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if dst.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    if std::fs::rename(&tmp_path, dst).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+/// Migrates local SQLite cache (`oarchat_nsh.sqlite` + WAL sidecar, omitting `-shm` so SQLite
+/// rebuilds it cleanly), NSH `FileStorage` (`storage.json` + `storage.log` / `storage.json.log`),
+/// and updater preferences (`updates/oarchat-updater.json`) from a prior macOS App Sandbox
+/// container (`src_dir`) into the unsandboxed application support directory (`dst_dir`) without
+/// overwriting existing destination files or deleting originals.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn migrate_sandbox_data_files(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> usize {
+    if src_dir == dst_dir {
+        return 0;
+    }
+    let Ok(src_meta) = std::fs::symlink_metadata(src_dir) else {
+        return 0;
+    };
+    if !src_meta.file_type().is_dir() {
+        return 0;
+    }
+    let mut migrated = 0usize;
+    let src_db = src_dir.join("oarchat_nsh.sqlite");
+    let dst_db = dst_dir.join("oarchat_nsh.sqlite");
+    let dst_wal = dst_dir.join("oarchat_nsh.sqlite-wal");
+    if dst_db.symlink_metadata().is_err()
+        && src_db
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
+    {
+        // Copy `-wal` BEFORE the main SQLite DB (and omit `-shm`) so SQLite never opens
+        // a migrated database missing its uncheckpointed WAL frames.
+        let wal_copied =
+            copy_regular_file_if_missing(&src_dir.join("oarchat_nsh.sqlite-wal"), &dst_wal);
+        if copy_regular_file_if_missing(&src_db, &dst_db) {
+            migrated += 1;
+            if wal_copied {
+                migrated += 1;
+            }
+        } else if wal_copied {
+            let _ = std::fs::remove_file(&dst_wal);
+        }
+    }
+    // Migrate NSH `FileStorage` (`storage.json` + incremental append logs `storage.log` /
+    // `storage.json.log`) even when `storage.json` does not yet exist and only `storage.log`
+    // is present, as long as none of the destination storage files exist yet.
+    const STORAGE_FILES: [&str; 3] = ["storage.json", "storage.log", "storage.json.log"];
+    let any_dst_storage_exists = STORAGE_FILES
+        .iter()
+        .any(|name| dst_dir.join(name).symlink_metadata().is_ok());
+    if !any_dst_storage_exists {
+        for name in STORAGE_FILES {
+            if copy_regular_file_if_missing(&src_dir.join(name), &dst_dir.join(name)) {
+                migrated += 1;
+            }
+        }
+    }
+    if copy_regular_file_if_missing(
+        &src_dir.join("updates").join("oarchat-updater.json"),
+        &dst_dir.join("updates").join("oarchat-updater.json"),
+    ) {
+        migrated += 1;
+    }
+    migrated
+}
+
+/// One-time, idempotent macOS upgrade bridge: earlier v1.0.1–v1.0.6 builds ran inside
+/// macOS App Sandbox (`~/Library/Containers/com.omachat.omachatApp/Data/...`). When a
+/// non-sandboxed Developer ID build launches for the first time, copy local SQLite state
+/// and updater preferences into `~/Library/Application Support/com.omachat.omachatApp`
+/// so drafts, cached history, and update preferences stay intact.
+pub fn migrate_macos_sandbox_data_if_needed() {
+    #[cfg(target_os = "macos")]
+    {
+        static DONE: OnceLock<()> = OnceLock::new();
+        DONE.get_or_init(|| {
+            if std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
+                || non_empty_env("OARCHAT_DATA_DIR").is_some()
+            {
+                return;
+            }
+            let Ok(home) = std::env::var("HOME") else {
+                return;
+            };
+            let id = Ids::MACOS_BUNDLE_ID;
+            let sandbox_dir = PathBuf::from(format!(
+                "{home}/Library/Containers/{id}/Data/Library/Application Support/{id}"
+            ));
+            let target_dir = PathBuf::from(format!("{home}/Library/Application Support/{id}"));
+            let _ = migrate_sandbox_data_files(&sandbox_dir, &target_dir);
+        });
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn legacy_drift_candidate_paths() -> Vec<PathBuf> {
     const DBS: &str = "oarchat_local.sqlite oarchat_local.db oarchat.sqlite oarchat_cache.sqlite app_database.sqlite";
@@ -610,6 +785,17 @@ impl PlatformCredentialStore {
         matches!(code, -128 | -25293 | -25308)
     }
     fn apple_read((svc, acct): (&str, &str)) -> CoreResult<Option<String>> {
+        #[cfg(target_os = "ios")]
+        {
+            use security_framework::passwords::{PasswordOptions, generic_password};
+            let mut opts = PasswordOptions::new_generic_password(svc, acct);
+            opts.set_access_synchronized(Some(false));
+            match generic_password(opts) {
+                Ok(b) => return Ok(String::from_utf8(b).ok()),
+                Err(e) if e.code() == -25300 => {}
+                Err(e) => return Err(cred_err(e)),
+            }
+        }
         match security_framework::passwords::get_generic_password(svc, acct) {
             Ok(b) => Ok(String::from_utf8(b).ok()),
             Err(e) if e.code() == -25300 => Ok(None),
@@ -628,13 +814,208 @@ impl PlatformCredentialStore {
     }
     fn save_os_keychain(creds: &StoredCredentials) -> CoreResult<()> {
         let p = serde_json::to_vec(creds).map_err(|e| CoreError::Storage(e.to_string()))?;
-        security_framework::passwords::set_generic_password(Self::keychain_service(), ACCTS[0], &p)
+        #[cfg(target_os = "ios")]
+        {
+            use core::ffi::c_void;
+            use security_framework::passwords::{PasswordOptions, delete_generic_password_options};
+            #[link(name = "CoreFoundation", kind = "framework")]
+            unsafe extern "C" {
+                static kCFBooleanFalse: *const c_void;
+                static kCFTypeDictionaryKeyCallBacks: u8;
+                static kCFTypeDictionaryValueCallBacks: u8;
+                fn CFStringCreateWithBytes(
+                    alloc: *const c_void,
+                    bytes: *const u8,
+                    num_bytes: isize,
+                    encoding: u32,
+                    is_external: u8,
+                ) -> *const c_void;
+                fn CFDataCreate(
+                    alloc: *const c_void,
+                    bytes: *const u8,
+                    length: isize,
+                ) -> *const c_void;
+                fn CFDictionaryCreate(
+                    alloc: *const c_void,
+                    keys: *const *const c_void,
+                    values: *const *const c_void,
+                    num_values: isize,
+                    key_callbacks: *const c_void,
+                    value_callbacks: *const c_void,
+                ) -> *const c_void;
+                fn CFRelease(cf: *const c_void);
+            }
+            #[link(name = "Security", kind = "framework")]
+            unsafe extern "C" {
+                static kSecClass: *const c_void;
+                static kSecClassGenericPassword: *const c_void;
+                static kSecAttrService: *const c_void;
+                static kSecAttrAccount: *const c_void;
+                static kSecAttrSynchronizable: *const c_void;
+                static kSecAttrAccessible: *const c_void;
+                static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: *const c_void;
+                static kSecValueData: *const c_void;
+                fn SecItemUpdate(query: *const c_void, attrs: *const c_void) -> i32;
+                fn SecItemAdd(attrs: *const c_void, result: *mut *const c_void) -> i32;
+            }
+            struct CfDrop(*const c_void);
+            impl Drop for CfDrop {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { CFRelease(self.0) };
+                    }
+                }
+            }
+            const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+            let service = Self::keychain_service();
+            let acct = ACCTS[0];
+            // Single-transaction atomic Keychain upsert:
+            // 1. Try `SecItemUpdate(query={Class, Service, Account, Sync=false},
+            //    update={ValueData, Accessible=AfterFirstUnlockThisDeviceOnly})` FIRST so
+            //    routine 1h token refreshes NEVER delete-then-add (zero window of lost creds).
+            // 2. Only when `errSecItemNotFound (-25300)` do we execute `SecItemAdd`.
+            // 3. Only if an older entry carries an incompatible `kSecAttrAccessControl`
+            //    (`errSecParam -50`) do we migrate it once by replacing it cleanly.
+            let status: i32 = unsafe {
+                let svc_cf = CFStringCreateWithBytes(
+                    std::ptr::null(),
+                    service.as_ptr(),
+                    service.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                );
+                let acct_cf = CFStringCreateWithBytes(
+                    std::ptr::null(),
+                    acct.as_ptr(),
+                    acct.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                );
+                let data_cf = CFDataCreate(std::ptr::null(), p.as_ptr(), p.len() as isize);
+                let _g_svc = CfDrop(svc_cf);
+                let _g_acct = CfDrop(acct_cf);
+                let _g_data = CfDrop(data_cf);
+                if svc_cf.is_null() || acct_cf.is_null() || data_cf.is_null() {
+                    return Err(cred_err(
+                        "CoreFoundation allocation failed for iOS Keychain",
+                    ));
+                }
+                let kcb = (&raw const kCFTypeDictionaryKeyCallBacks).cast();
+                let vcb = (&raw const kCFTypeDictionaryValueCallBacks).cast();
+
+                let q_keys = [
+                    kSecClass,
+                    kSecAttrService,
+                    kSecAttrAccount,
+                    kSecAttrSynchronizable,
+                ];
+                let q_vals = [kSecClassGenericPassword, svc_cf, acct_cf, kCFBooleanFalse];
+                let query = CFDictionaryCreate(
+                    std::ptr::null(),
+                    q_keys.as_ptr(),
+                    q_vals.as_ptr(),
+                    q_keys.len() as isize,
+                    kcb,
+                    vcb,
+                );
+                let u_keys = [kSecValueData, kSecAttrAccessible];
+                let u_vals = [data_cf, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly];
+                let update = CFDictionaryCreate(
+                    std::ptr::null(),
+                    u_keys.as_ptr(),
+                    u_vals.as_ptr(),
+                    u_keys.len() as isize,
+                    kcb,
+                    vcb,
+                );
+                let a_keys = [
+                    kSecClass,
+                    kSecAttrService,
+                    kSecAttrAccount,
+                    kSecAttrSynchronizable,
+                    kSecAttrAccessible,
+                    kSecValueData,
+                ];
+                let a_vals = [
+                    kSecClassGenericPassword,
+                    svc_cf,
+                    acct_cf,
+                    kCFBooleanFalse,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                    data_cf,
+                ];
+                let add = CFDictionaryCreate(
+                    std::ptr::null(),
+                    a_keys.as_ptr(),
+                    a_vals.as_ptr(),
+                    a_keys.len() as isize,
+                    kcb,
+                    vcb,
+                );
+                let _g_q = CfDrop(query);
+                let _g_u = CfDrop(update);
+                let _g_a = CfDrop(add);
+                if query.is_null() || update.is_null() || add.is_null() {
+                    return Err(cred_err("CFDictionaryCreate failed for iOS Keychain"));
+                }
+                let st = SecItemUpdate(query, update);
+                if st == 0 {
+                    0
+                } else if st == -25300 {
+                    // errSecItemNotFound -> add fresh entry (retry update once on -25299 race)
+                    let add_st = SecItemAdd(add, std::ptr::null_mut());
+                    if add_st == -25299 {
+                        SecItemUpdate(query, update)
+                    } else {
+                        add_st
+                    }
+                } else if st == -50 {
+                    // One-time migration off a legacy `kSecAttrAccessControl` entry
+                    let mut del_opts = PasswordOptions::new_generic_password(service, acct);
+                    del_opts.set_access_synchronized(Some(false));
+                    let _ = delete_generic_password_options(del_opts);
+                    let _ = security_framework::passwords::delete_generic_password(service, acct);
+                    SecItemAdd(add, std::ptr::null_mut())
+                } else {
+                    st
+                }
+            };
+            return if status == 0 {
+                Ok(())
+            } else {
+                Err(cred_err(format!("iOS Keychain OSStatus({status})")))
+            };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            security_framework::passwords::set_generic_password(
+                Self::keychain_service(),
+                ACCTS[0],
+                &p,
+            )
             .map_err(cred_err)
+        }
     }
     fn clear_os_keychain() -> CoreResult<()> {
         let (service, mut err_out) = (Self::keychain_service(), None);
         for svc in Self::keychain_services() {
             for acct in ACCTS {
+                #[cfg(target_os = "ios")]
+                {
+                    use security_framework::passwords::{
+                        PasswordOptions, delete_generic_password_options,
+                    };
+                    let mut opts = PasswordOptions::new_generic_password(svc, acct);
+                    opts.set_access_synchronized(Some(false));
+                    if let Err(e) = delete_generic_password_options(opts) {
+                        if Self::is_keychain_access_denied(e.code()) {
+                            return Err(cred_err(e));
+                        }
+                        if e.code() != -25300 && svc == service && acct == ACCTS[0] {
+                            err_out = Some(cred_err(e));
+                        }
+                    }
+                }
                 if let Err(e) = security_framework::passwords::delete_generic_password(svc, acct) {
                     if Self::is_keychain_access_denied(e.code()) {
                         return Err(cred_err(e));
@@ -1134,7 +1515,10 @@ mod android_keystore {
         .ok()
     }
 
-    fn get_or_create_secret_key<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>, String> {
+    /// Looks up the existing AES-256-GCM key in `AndroidKeyStore` WITHOUT generating a
+    /// replacement key on read, so a transient `keystore2` hiccup after APK replacement
+    /// never overwrites the existing key alias with a fresh random key.
+    fn get_existing_secret_key<'a>(env: &mut JNIEnv<'a>) -> Result<Option<JObject<'a>>, String> {
         let ks_type = env
             .new_string("AndroidKeyStore")
             .map_err(|e| e.to_string())?;
@@ -1169,21 +1553,36 @@ mod android_keystore {
             .map_err(|e| e.to_string())?
             .z()
             .map_err(|e| e.to_string())?;
-        if exists {
-            let key = env
-                .call_method(
-                    &ks,
-                    "getKey",
-                    "(Ljava/lang/String;[C)Ljava/security/Key;",
-                    &[JValue::Object(&alias_j), JValue::Object(&JObject::null())],
-                )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
-            if !key.is_null() {
-                return Ok(key);
-            }
+        if !exists {
+            return Ok(None);
         }
+        let key = env
+            .call_method(
+                &ks,
+                "getKey",
+                "(Ljava/lang/String;[C)Ljava/security/Key;",
+                &[JValue::Object(&alias_j), JValue::Object(&JObject::null())],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        if key.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(key))
+        }
+    }
+
+    fn get_or_create_secret_key<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>, String> {
+        if let Some(key) = get_existing_secret_key(env)? {
+            return Ok(key);
+        }
+        let ks_type = env
+            .new_string("AndroidKeyStore")
+            .map_err(|e| e.to_string())?;
+        let alias_j = env
+            .new_string(Ids::ANDROID_KEYSTORE_ALIAS)
+            .map_err(|e| e.to_string())?;
 
         // Generate a hardware-backed AES-256-GCM key inside AndroidKeyStore (minSdk >= 26).
         let alg = env.new_string("AES").map_err(|e| e.to_string())?;
@@ -1334,7 +1733,9 @@ mod android_keystore {
             return Ok(None);
         }
         let (iv, ct) = raw.split_at(AES_GCM_IV_LEN);
-        let key = get_or_create_secret_key(env)?;
+        let Some(key) = get_existing_secret_key(env)? else {
+            return Err("AndroidKeyStore secret key alias missing".into());
+        };
         let xform = env
             .new_string("AES/GCM/NoPadding")
             .map_err(|e| e.to_string())?;
@@ -1642,56 +2043,76 @@ mod android_keystore {
         None
     }
 
+    fn retry_keystore_op<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        const DELAYS_MS: [u64; 2] = [50, 150];
+        let mut last_err = match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        for delay in DELAYS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
     pub(super) fn read(key: &str) -> Result<Option<String>, String> {
-        with_android_ctx(|env, app_ctx| {
-            let prefs = open_prefs(env, app_ctx)?;
-            if let Some(raw) = prefs_get_string(env, &prefs, key)?
-                && let Some(dec) = decrypt_value(env, &raw)?
-            {
-                return Ok(Some(dec));
-            }
-            if let Some(legacy) = read_legacy_flutter_entry(env, app_ctx, key) {
-                return Ok(Some(legacy));
-            }
-            Ok(None)
+        retry_keystore_op(|| {
+            with_android_ctx(|env, app_ctx| {
+                let prefs = open_prefs(env, app_ctx)?;
+                if let Some(raw) = prefs_get_string(env, &prefs, key)?
+                    && let Some(dec) = decrypt_value(env, &raw)?
+                {
+                    return Ok(Some(dec));
+                }
+                if let Some(legacy) = read_legacy_flutter_entry(env, app_ctx, key) {
+                    return Ok(Some(legacy));
+                }
+                Ok(None)
+            })
         })
     }
 
     pub(super) fn write(key: &str, plaintext: &str) -> Result<(), String> {
-        with_android_ctx(|env, app_ctx| {
-            let encrypted = encrypt_value(env, plaintext.as_bytes())?;
-            let prefs = open_prefs(env, app_ctx)?;
-            let editor = env
-                .call_method(
-                    &prefs,
-                    "edit",
-                    "()Landroid/content/SharedPreferences$Editor;",
-                    &[],
-                )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
-            let k = env.new_string(key).map_err(|e| e.to_string())?;
-            let v = env.new_string(&encrypted).map_err(|e| e.to_string())?;
-            let ed2 = env
-                .call_method(
-                    &editor,
-                    "putString",
-                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
-                    &[JValue::Object(&k), JValue::Object(&v)],
-                )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
-            let committed = env
-                .call_method(&ed2, "commit", "()Z", &[])
-                .map_err(|e| e.to_string())?
-                .z()
-                .map_err(|e| e.to_string())?;
-            if !committed {
-                return Err("Android SharedPreferences.Editor.commit() returned false".into());
-            }
-            Ok(())
+        retry_keystore_op(|| {
+            with_android_ctx(|env, app_ctx| {
+                let encrypted = encrypt_value(env, plaintext.as_bytes())?;
+                let prefs = open_prefs(env, app_ctx)?;
+                let editor = env
+                    .call_method(
+                        &prefs,
+                        "edit",
+                        "()Landroid/content/SharedPreferences$Editor;",
+                        &[],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .l()
+                    .map_err(|e| e.to_string())?;
+                let k = env.new_string(key).map_err(|e| e.to_string())?;
+                let v = env.new_string(&encrypted).map_err(|e| e.to_string())?;
+                let ed2 = env
+                    .call_method(
+                        &editor,
+                        "putString",
+                        "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
+                        &[JValue::Object(&k), JValue::Object(&v)],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .l()
+                    .map_err(|e| e.to_string())?;
+                let committed = env
+                    .call_method(&ed2, "commit", "()Z", &[])
+                    .map_err(|e| e.to_string())?
+                    .z()
+                    .map_err(|e| e.to_string())?;
+                if !committed {
+                    return Err("Android SharedPreferences.Editor.commit() returned false".into());
+                }
+                Ok(())
+            })
         })
     }
 
@@ -1936,14 +2357,148 @@ pub fn build_tray_title_runs(
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_badge {
+    use block2::RcBlock;
+    use objc2::{
+        MainThreadMarker, msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject},
+    };
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSApp: *mut AnyObject;
+    }
+
+    #[link(name = "UserNotifications", kind = "framework")]
+    unsafe extern "C" {}
+
+    static BADGE_SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn next_sync_seq() -> u64 {
+        BADGE_SYNC_SEQ
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(super) fn is_latest_seq(seq: u64) -> bool {
+        BADGE_SYNC_SEQ.load(Ordering::Acquire) == seq
+    }
+
+    pub(super) fn format_badge_count_label(unread_count: u32) -> Option<String> {
+        (unread_count > 0).then(|| unread_count.min(9999).to_string())
+    }
+
+    pub(super) fn apply_on_main_thread(unread_count: u32, seq: u64, force_redraw: bool) {
+        if !is_latest_seq(seq) {
+            return;
+        }
+        // In Headless tests (`nsh-testing`), `run_on_main_thread` executes on the
+        // engine worker thread (`MainThreadMarker::new() == None`), so bail out
+        // cleanly without touching AppKit.
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // SAFETY: `NSApp` is AppKit's global application pointer; checking for null
+        // guarantees unit tests never lazily initialize `NSApplication`.
+        let app = unsafe { NSApp };
+        if app.is_null() {
+            return;
+        }
+
+        let clamped = unread_count.min(9999);
+        let label_text = format_badge_count_label(clamped);
+
+        // 1. Update AppKit's `NSDockTile` and explicitly commit via `[tile display]`.
+        //    When `force_redraw` is requested for a positive count (e.g. after permission
+        //    recovery or lifecycle transition), clear the label first to bypass AppKit's
+        //    same-value no-op cache if the Dock process restarted.
+        unsafe {
+            let tile: Option<Retained<AnyObject>> = msg_send![app, dockTile];
+            if let Some(tile) = tile {
+                let ns_label: Option<Retained<AnyObject>> = label_text.as_deref().and_then(|s| {
+                    let cls = AnyClass::get(c"NSString")?;
+                    let c_str = CString::new(s).ok()?;
+                    msg_send![cls, stringWithUTF8String: c_str.as_ptr()]
+                });
+                if force_redraw && ns_label.is_some() {
+                    let () = msg_send![&*tile, setBadgeLabel: None::<&AnyObject>];
+                }
+                let () = msg_send![&*tile, setBadgeLabel: ns_label.as_deref()];
+                let () = msg_send![&*tile, display];
+            }
+        }
+
+        // 2. Mirror the exact count through `UNUserNotificationCenter.setBadgeCount:`
+        //    (macOS 13+) when running inside an app bundle (`bundleIdentifier != nil`)
+        //    so `usernoted` and the Dock stay synchronized under App Sandbox / modern macOS.
+        //    Never touch `currentNotificationCenter` without a bundle identifier, because
+        //    Apple's framework raises an Objective-C exception in unbundled executables.
+        unsafe {
+            let has_bundle_id = AnyClass::get(c"NSBundle")
+                .and_then(|cls| -> Option<Retained<AnyObject>> { msg_send![cls, mainBundle] })
+                .and_then(|bundle| -> Option<Retained<AnyObject>> {
+                    msg_send![&*bundle, bundleIdentifier]
+                })
+                .is_some();
+            if !has_bundle_id {
+                return;
+            }
+            let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+                return;
+            };
+            let center: Option<Retained<AnyObject>> =
+                msg_send![center_cls, currentNotificationCenter];
+            let Some(center) = center else {
+                return;
+            };
+            let responds: bool = msg_send![
+                &*center,
+                respondsToSelector: objc2::sel!(setBadgeCount:withCompletionHandler:)
+            ];
+            if !responds {
+                return;
+            }
+            let done = RcBlock::new(move |_error: *mut AnyObject| {});
+            let () = msg_send![
+                &*center,
+                setBadgeCount: clamped as isize,
+                withCompletionHandler: &*done
+            ];
+        }
+    }
+}
+
 /// Synchronizes the application's OS icon badge count through NSH's ordered
 /// notification command pipeline (`NSDockTile.badgeLabel` on macOS,
 /// `UNUserNotificationCenter.setBadgeCount:` on iOS, and badge commands on
-/// Android/Web). Routing exclusively through `nsh_core::prelude::set_badge`
-/// avoids both out-of-order Dock badge races on macOS and unpumped GCD main
-/// queue dispatches during headless test runs in downstream crates.
+/// Android/Web). On macOS, also queues a serialized `run_on_main_thread` pass
+/// immediately after the NSH batch to commit `[NSDockTile display]` and mirror
+/// the count to `UNUserNotificationCenter.setBadgeCount:` (macOS 13+) when
+/// bundled, without risking out-of-order Dock races or unpumped GCD queues in
+/// headless test runs.
 pub fn sync_app_badge(unread_count: u32) {
+    sync_app_badge_with_redraw(unread_count, false);
+}
+
+/// Like [`sync_app_badge`], with `force_redraw = true` forcing a macOS
+/// `NSDockTile` refresh even when the numeric badge value did not change
+/// (e.g. after notification permission recovery or app background/foreground transitions).
+pub fn sync_app_badge_with_redraw(unread_count: u32, force_redraw: bool) {
     nsh_core::prelude::set_badge(unread_count);
+    #[cfg(target_os = "macos")]
+    {
+        let seq = macos_badge::next_sync_seq();
+        // Dropping `OnMainThread` does not cancel the queued main-thread task.
+        drop(nsh_core::prelude::run_on_main_thread(move || {
+            macos_badge::apply_on_main_thread(unread_count, seq, force_redraw);
+        }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = force_redraw;
 }
 
 pub fn dispatch_native_notification(id: &str, title: &str, body: &str, silent: bool) {
@@ -2706,5 +3261,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_dock_badge_formatting_sequence_ordering_and_test_guard() {
+        assert_eq!(macos_badge::format_badge_count_label(0), None);
+        assert_eq!(
+            macos_badge::format_badge_count_label(1),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            macos_badge::format_badge_count_label(42),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            macos_badge::format_badge_count_label(9999),
+            Some("9999".to_string())
+        );
+        assert_eq!(
+            macos_badge::format_badge_count_label(12_345),
+            Some("9999".to_string())
+        );
+
+        let s1 = macos_badge::next_sync_seq();
+        assert!(macos_badge::is_latest_seq(s1));
+        let s2 = macos_badge::next_sync_seq();
+        assert!(!macos_badge::is_latest_seq(s1));
+        assert!(macos_badge::is_latest_seq(s2));
+
+        // Safe no-op in unit tests where `NSApp` is uninitialized (must not panic or initialize AppKit).
+        macos_badge::apply_on_main_thread(5, s2, true);
+        macos_badge::apply_on_main_thread(0, s1, false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_sandbox_data_migration_copies_missing_files_refuses_symlinks_and_is_idempotent() {
+        let root = std::env::temp_dir().join(format!(
+            "oarchat-nshm-sandbox-mig-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("sandbox");
+        let dst = root.join("unsandboxed");
+        std::fs::create_dir_all(src.join("updates")).expect("create src updates dir");
+        std::fs::write(src.join("oarchat_nsh.sqlite"), b"sqlite-db").expect("write db");
+        std::fs::write(src.join("oarchat_nsh.sqlite-wal"), b"wal-bytes").expect("write wal");
+        std::fs::write(
+            src.join("storage.json"),
+            br#"{"oarchat.locale":"zh-CN","oarchat.endpoint_region":"cn"}"#,
+        )
+        .expect("write storage.json");
+        std::fs::write(src.join("storage.log"), b"log-entry\n").expect("write storage.log");
+        std::fs::write(
+            src.join("updates").join("oarchat-updater.json"),
+            br#"{"auto_download":true,"channel":"stable"}"#,
+        )
+        .expect("write updater prefs");
+
+        // 1. First migration copies SQLite + WAL + storage.json + storage.log + updater prefs.
+        let count = migrate_sandbox_data_files(&src, &dst);
+        assert_eq!(count, 5);
+        assert_eq!(
+            std::fs::read(dst.join("oarchat_nsh.sqlite")).expect("dst db"),
+            b"sqlite-db"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("oarchat_nsh.sqlite-wal")).expect("dst wal"),
+            b"wal-bytes"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("storage.json")).expect("dst storage.json"),
+            br#"{"oarchat.locale":"zh-CN","oarchat.endpoint_region":"cn"}"#
+        );
+        assert_eq!(
+            std::fs::read(dst.join("storage.log")).expect("dst storage.log"),
+            b"log-entry\n"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("updates").join("oarchat-updater.json")).expect("dst prefs"),
+            br#"{"auto_download":true,"channel":"stable"}"#
+        );
+
+        // 2. Second run is strictly idempotent and never overwrites newer destination files.
+        std::fs::write(dst.join("oarchat_nsh.sqlite"), b"newer-db").expect("overwrite dst");
+        assert_eq!(migrate_sandbox_data_files(&src, &dst), 0);
+        assert_eq!(
+            std::fs::read(dst.join("oarchat_nsh.sqlite")).expect("dst kept newer"),
+            b"newer-db"
+        );
+
+        // 3. Symlinked source files are strictly refused.
+        #[cfg(unix)]
+        {
+            let sym_src = root.join("sym-src");
+            let sym_dst = root.join("sym-dst");
+            let secret = root.join("outside-secret");
+            std::fs::create_dir_all(&sym_src).expect("create sym_src");
+            std::fs::write(&secret, b"do-not-copy").expect("write secret");
+            std::os::unix::fs::symlink(&secret, sym_src.join("oarchat_nsh.sqlite"))
+                .expect("symlink db");
+            assert_eq!(migrate_sandbox_data_files(&sym_src, &sym_dst), 0);
+            assert!(!sym_dst.join("oarchat_nsh.sqlite").exists());
+        }
+
+        // 3b. `storage.log` is migrated even when `storage.json` is absent, and `-shm` is omitted.
+        let log_only_src = root.join("log-only-src");
+        let log_only_dst = root.join("log-only-dst");
+        std::fs::create_dir_all(&log_only_src).expect("create log_only_src");
+        std::fs::write(log_only_src.join("storage.log"), b"only-log-bytes").expect("write log");
+        std::fs::write(log_only_src.join("oarchat_nsh.sqlite"), b"db2").expect("write db2");
+        std::fs::write(log_only_src.join("oarchat_nsh.sqlite-shm"), b"shm-skip")
+            .expect("write shm");
+        assert_eq!(migrate_sandbox_data_files(&log_only_src, &log_only_dst), 2);
+        assert_eq!(
+            std::fs::read(log_only_dst.join("storage.log")).expect("dst log"),
+            b"only-log-bytes"
+        );
+        assert!(
+            !log_only_dst.join("oarchat_nsh.sqlite-shm").exists(),
+            "SQLite -shm sidecar must be omitted during sandbox migration"
+        );
+
+        // 4. Developer ID builds MUST NOT enable `com.apple.security.app-sandbox` in oarchat-nshm/Cargo.toml
+        //    because macOS App Sandbox blocks `nsh-updater` in-place replacement in `/Applications`.
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            !manifest.contains("\"com.apple.security.app-sandbox\" = true"),
+            "oarchat-nshm/Cargo.toml must not enable com.apple.security.app-sandbox on Developer ID builds"
+        );
+        assert!(
+            !manifest.contains("app_sandbox = true"),
+            "oarchat-nshm/Cargo.toml must not set app_sandbox = true on Developer ID builds"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

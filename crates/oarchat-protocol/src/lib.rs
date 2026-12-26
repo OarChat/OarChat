@@ -21,6 +21,7 @@ pub(crate) fn deserialize_double_option<
 pub mod billing;
 pub mod exports;
 pub mod imports;
+pub mod integrations;
 pub mod models;
 pub mod notebook;
 pub mod ops;
@@ -30,6 +31,7 @@ pub mod utf16;
 pub use billing::*;
 pub use exports::*;
 pub use imports::*;
+pub use integrations::*;
 pub use models::*;
 pub use notebook::*;
 pub use support::*;

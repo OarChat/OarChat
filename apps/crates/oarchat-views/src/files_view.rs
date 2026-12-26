@@ -530,10 +530,6 @@ fn render_files_header(
     compact: bool,
     touch: bool,
 ) -> View {
-    let close_files_desktop = move || {
-        store.trigger_haptic(nsh_core::Haptic::Selection);
-        store.rail_view.set(RV::Home);
-    };
     let close_files_mobile = move || {
         store.trigger_haptic(nsh_core::Haptic::Selection);
         store.pop_mobile_screen(move || store.rail_view.set(RV::Home));
@@ -649,30 +645,10 @@ fn render_files_header(
         },
     );
 
-    let close_desktop = when(
-        move || !compact,
-        move || {
-            center_v(
-                ui_pressable("files-close-button", close_files_desktop)
-                    .flex_shrink_0()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(R::SM))
-                    .hover(|s| s.bg(P::subtle()))
-                    .active(|s| s.opacity(0.75))
-                    .tooltip(oarchat_tooltip(move || {
-                        SharedString::from(store.tr("close"))
-                    })),
-            )
-            .child(tide_icon(I::Close, 16.0, P::ink2()))
-        },
-    );
-
     let right = ui_row(if compact { 4.0 } else { 6.0 })
         .flex_shrink_0()
         .child(mode_toggle)
-        .child(refresh_btn)
-        .child(close_desktop);
+        .child(refresh_btn);
 
     let hdr = ui_row(if compact { 4.0 } else { 8.0 })
         .test_id("files-pane-header")

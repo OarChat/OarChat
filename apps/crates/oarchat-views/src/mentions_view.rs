@@ -14,10 +14,7 @@ use crate::pinned_view::{render_att_thumb, resolve_pinned_sender_title};
 use crate::state::{
     ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, reactive_user_avatar,
 };
-use crate::{
-    with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback,
-    with_row_press_feedback_touch,
-};
+use crate::{with_icon_btn_feedback_store, with_row_press_feedback, with_row_press_feedback_touch};
 use chrono::{DateTime, Local, Utc};
 use nsh_core::ScrollbarSetting;
 use nsh_core::element::ElementRef;
@@ -1826,24 +1823,11 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
             .child(tm(store.tr("threadsMarkAllRead"), 12.5, P::ink2()))
         });
 
-        let mut right = ui_row(6.0)
+        let right = ui_row(6.0)
             .flex_shrink_0()
             .child(all_chip)
             .child(unread_chip)
             .child(mark_all_btn);
-        if !compact {
-            let close_btn = center_v(with_icon_btn_feedback(
-                ui_pressable("rail-pane-close", move || store.rail_view.set(RV::Home))
-                    .flex_shrink_0()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(R::SM)),
-                false,
-            ))
-            .tooltip(oarchat_tooltip(store.t("close")))
-            .child(tide_icon(I::Close, 16.0, P::ink3()));
-            right = right.child(close_btn);
-        }
 
         let bar = ui_row(if compact { 4.0 } else { 8.0 })
             .test_id("mentions-page-header")

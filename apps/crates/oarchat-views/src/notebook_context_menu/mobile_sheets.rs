@@ -135,12 +135,14 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
             let mut chips = view().w_full().flex_row().flex_wrap().gap(px(8.0));
             for (idx, tag) in applied.into_iter().enumerate() {
                 let rm_tag = tag.clone();
+                let tag_key = format!("nb-m-tag-app-{}", tag.trim_start_matches('#'));
                 let label = tag.trim_start_matches('#').to_string();
                 chips = chips.child(
                     ui_pressable(&format!("nb-m-tag-applied-{idx}"), move || {
                         notebook_api::remove_tag_from_note(store, note_id, &rm_tag);
                         store.trigger_haptic(Haptic::Impact(HapticImpact::Light));
                     })
+                    .key(tag_key)
                     .min_h(px(44.0))
                     .pl(px(12.0))
                     .pr(px(10.0))
@@ -172,6 +174,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
             }
             sections = sections.child(
                 ui_col(8.0)
+                    .key("nb-m-tags-applied-sec")
                     .w_full()
                     .child(ui_txt(
                         store.tr("notebookTagCurrentSection"),
@@ -187,6 +190,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
             let mut chips = view().w_full().flex_row().flex_wrap().gap(px(8.0));
             for (idx, tag) in suggestions.into_iter().enumerate() {
                 let add_tag = tag.clone();
+                let tag_key = format!("nb-m-tag-sug-{}", tag.trim_start_matches('#'));
                 let label = tag.trim_start_matches('#').to_string();
                 chips = chips.child(
                     ui_pressable(&format!("nb-m-tag-suggest-{idx}"), move || {
@@ -194,6 +198,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
                         notebook_api::add_tag_to_note(store, note_id, &add_tag);
                         store.trigger_haptic(Haptic::Selection);
                     })
+                    .key(tag_key)
                     .min_h(px(44.0))
                     .px(px(12.0))
                     .py(px(6.0))
@@ -223,6 +228,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
             }
             sections = sections.child(
                 ui_col(8.0)
+                    .key("nb-m-tags-suggest-sec")
                     .w_full()
                     .child(ui_txt(
                         store.tr("notebookTagExistingSection"),

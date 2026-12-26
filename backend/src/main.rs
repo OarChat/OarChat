@@ -552,6 +552,7 @@ async fn main() -> Result<()> {
     log_sweep! { email_tokens::purge_expired_email_tokens(&state.db).await => purged; "purged expired email tokens", "expired email token startup purge failed" }
     log_sweep! { oarchat_server::sso::purge_expired_sso_artifacts(&state.db).await => purged; "purged expired SSO attempts and SAML replay tokens", "expired SSO artifact startup purge failed" }
     log_sweep! { oarchat_server::guests::purge_expired_magic_links(&state.db).await => purged; "purged expired guest magic links", "expired guest magic link startup purge failed" }
+    log_sweep! { oarchat_server::slash_commands::purge_expired_response_tokens(&state.db).await => purged; "purged expired slash response tokens", "expired slash response token startup purge failed" }
     log_sweep! { oarchat_server::notebook::purge_expired_trashed_notes(&state.db, 30).await => purged; "purged expired trashed notebook notes", "expired trashed notebook notes startup purge failed" }
     log_sweep! { exports::reconcile_interrupted_exports(&state.db).await => settled; "reconciled interrupted running export jobs", "interrupted export startup reconciliation failed" }
     log_sweep! { exports::purge_expired_exports(&state).await => purged; "purged expired data export archives", "expired data export startup purge failed" }
@@ -569,6 +570,10 @@ async fn main() -> Result<()> {
 
     let lease_sweeper = files::spawn_storage_lease_sweeper(state.clone(), Duration::from_secs(60));
     let push_worker = push::spawn_push_worker_for_state(state.clone(), shutdown_rx.clone());
+    let schedules_worker = oarchat_server::schedules::spawn_scheduled_messages_worker(
+        state.clone(),
+        shutdown_rx.clone(),
+    );
     let demo_reset_worker = cfg.demo_sandbox_mode.then(|| {
         db::spawn_demo_sandbox_reset_worker(
             state.db.clone(),
@@ -594,6 +599,7 @@ async fn main() -> Result<()> {
             log_sweep! { email_tokens::purge_expired_email_tokens(&purge_state.db).await => purged; "purged expired email tokens", "expired email token purge tick failed" }
             log_sweep! { oarchat_server::sso::purge_expired_sso_artifacts(&purge_state.db).await => purged; "purged expired SSO attempts and SAML replay tokens", "expired SSO artifact purge tick failed" }
             log_sweep! { oarchat_server::guests::purge_expired_magic_links(&purge_state.db).await => purged; "purged expired guest magic links", "expired guest magic link purge tick failed" }
+            log_sweep! { oarchat_server::slash_commands::purge_expired_response_tokens(&purge_state.db).await => purged; "purged expired slash response tokens", "expired slash response token purge tick failed" }
             log_sweep! { oarchat_server::notebook::purge_expired_trashed_notes(&purge_state.db, 30).await => purged; "purged expired trashed notebook notes", "expired trashed notebook notes purge tick failed" }
             log_sweep! { exports::purge_expired_exports(&purge_state).await => purged; "purged expired data export archives", "expired data export purge tick failed" }
             log_sweep! { imports::purge_stale_staged_imports(&purge_state).await => purged; "purged stale staged import previews", "stale staged import purge tick failed" }
@@ -658,6 +664,7 @@ async fn main() -> Result<()> {
     for h in admin_handle.into_iter().chain(demo_reset_worker).chain([
         lease_sweeper,
         push_worker,
+        schedules_worker,
         purge_handle,
     ]) {
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;

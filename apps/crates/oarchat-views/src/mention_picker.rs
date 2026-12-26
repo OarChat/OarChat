@@ -639,6 +639,7 @@ pub fn desktop_mention_popover_surface(
                 P::ink2(),
             ));
             return ui_col(6.0)
+                .key("mention-desktop-empty")
                 .w_full()
                 .py(px(24.0))
                 .px(px(16.0))
@@ -669,6 +670,7 @@ pub fn desktop_mention_popover_surface(
                          pick_cb: Rc<dyn Fn(&MentionChoice)>|
          -> View {
             let choice = entry.choice.clone();
+            let row_key = format!("mention-row-{}", entry.key());
             let tid = match &choice {
                 MentionChoice::BroadcastAll { .. } => ids.all_id.to_string(),
                 MentionChoice::Member { id, .. } => format!("{}{id}", ids.member_prefix),
@@ -792,6 +794,7 @@ pub fn desktop_mention_popover_surface(
                 sel_idx.set(0);
                 pick_cb(&choice);
             })
+            .key(row_key)
             .w_full()
             .min_h(px([44.0, 48.0][touch as usize]))
             .px(px(8.0))
@@ -823,10 +826,13 @@ pub fn desktop_mention_popover_surface(
             flat_idx += 1;
         }
         if !res.in_channel.is_empty() {
-            col = col.child(section_header_row(
-                store.tr("mentionPickerSectionChannel"),
-                res.in_channel.len(),
-            ));
+            col = col.child(
+                section_header_row(
+                    store.tr("mentionPickerSectionChannel"),
+                    res.in_channel.len(),
+                )
+                .key("mention-sec-channel"),
+            );
             for entry in &res.in_channel {
                 col = col.child(build_row(flat_idx, entry, pick_list.clone()));
                 flat_idx += 1;
@@ -837,17 +843,20 @@ pub fn desktop_mention_popover_surface(
             flat_idx += 1;
         }
         if !res.outside_channel.is_empty() {
-            col = col.child(section_header_row(
-                store.tr("mentionPickerSectionWorkspace"),
-                res.outside_channel.len(),
-            ));
+            col = col.child(
+                section_header_row(
+                    store.tr("mentionPickerSectionWorkspace"),
+                    res.outside_channel.len(),
+                )
+                .key("mention-sec-workspace"),
+            );
             for entry in &res.outside_channel {
                 col = col.child(build_row(flat_idx, entry, pick_list.clone()));
                 flat_idx += 1;
             }
         }
 
-        view().w_full().child(
+        view().key("mention-desktop-list").w_full().child(
             scroll()
                 .w_full()
                 .max_h(px(268.0))
@@ -905,10 +914,10 @@ pub fn mobile_inline_mention_strip(
     let w = (profile.width - 20.0).clamp(240.0, 380.0);
     let inner = view().w_full().child(dynamic(move || {
         let Some((q, res)) = query_memo.get() else {
-            return view();
+            return view().key("mention-inline-empty");
         };
         if res.is_empty() {
-            return view();
+            return view().key("mention-inline-empty");
         }
         let q_expand = q.clone();
         let expand_cb = on_expand.clone();
@@ -969,6 +978,7 @@ pub fn mobile_inline_mention_strip(
         let mut rows = ui_col(2.0).w_full().p(px(5.0));
         for entry in res.flat.iter().take(5) {
             let choice = entry.choice.clone();
+            let row_key = format!("mention-inline-row-{}", entry.key());
             let pick_cb = on_pick.clone();
             let tid = match &choice {
                 MentionChoice::BroadcastAll { .. } => ids.all_id.to_string(),
@@ -1033,6 +1043,7 @@ pub fn mobile_inline_mention_strip(
                     let _ = for_thread;
                     pick_cb(&choice);
                 })
+                .key(row_key)
                 .w_full()
                 .min_h(px(44.0))
                 .px(px(8.0))
@@ -1048,6 +1059,7 @@ pub fn mobile_inline_mention_strip(
         }
 
         view()
+            .key("mention-inline-card")
             .test_id(ids.popup_id)
             .w(px(w))
             .rounded(px(12.0))
@@ -1342,6 +1354,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                                         v.retain(|x| x != &k_rm);
                                     });
                                 })
+                                .key(format!("mention-chip-{key}"))
                                 .min_h(px(44.0))
                                 .min_w(px(44.0))
                                 .items_center()
@@ -1387,6 +1400,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     P::ink2(),
                 ));
                 return ui_col(6.0)
+                    .key("mention-mobile-empty")
                     .w_full()
                     .py(px(32.0))
                     .px(px(20.0))
@@ -1546,6 +1560,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     }
                 };
 
+                let key_row = format!("mention-m-row-{entry_key}");
                 let key_click = entry_key;
                 let row = ui_pressable(&tid, move || {
                     if store.mention_picker_multi_select.get_untracked() {
@@ -1579,9 +1594,13 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 .child(trail);
 
                 if is_last {
-                    row
+                    row.key(key_row)
                 } else {
-                    ui_col(0.0).w_full().child(row).child(ui_divider())
+                    ui_col(0.0)
+                        .key(key_row)
+                        .w_full()
+                        .child(row)
+                        .child(ui_divider())
                 }
             };
 
@@ -1589,6 +1608,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             let mut stack_col = ui_col(8.0).w_full().px(px(12.0)).pb(px(16.0));
             if broadcast_first && let Some(ref b) = res.broadcast_all {
                 let card = view()
+                    .key("mention-m-card-broadcast")
                     .w_full()
                     .rounded(px(12.0))
                     .bg(P::surface())
@@ -1601,6 +1621,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             if !res.in_channel.is_empty() {
                 let n = res.in_channel.len();
                 let mut card = ui_col(0.0)
+                    .key("mention-m-card-channel")
                     .w_full()
                     .rounded(px(12.0))
                     .bg(P::surface())
@@ -1611,14 +1632,15 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     card = card.child(build_mobile_row(entry, i + 1 == n));
                 }
                 stack_col = stack_col
-                    .child(section_header_row(
-                        store.tr("mentionPickerSectionChannel"),
-                        n,
-                    ))
+                    .child(
+                        section_header_row(store.tr("mentionPickerSectionChannel"), n)
+                            .key("mention-m-sec-channel"),
+                    )
                     .child(card);
             }
             if !broadcast_first && let Some(ref b) = res.broadcast_all {
                 let card = view()
+                    .key("mention-m-card-broadcast")
                     .w_full()
                     .rounded(px(12.0))
                     .bg(P::surface())
@@ -1631,6 +1653,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             if !res.outside_channel.is_empty() {
                 let n = res.outside_channel.len();
                 let mut card = ui_col(0.0)
+                    .key("mention-m-card-workspace")
                     .w_full()
                     .rounded(px(12.0))
                     .bg(P::surface())
@@ -1641,14 +1664,14 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     card = card.child(build_mobile_row(entry, i + 1 == n));
                 }
                 stack_col = stack_col
-                    .child(section_header_row(
-                        store.tr("mentionPickerSectionWorkspace"),
-                        n,
-                    ))
+                    .child(
+                        section_header_row(store.tr("mentionPickerSectionWorkspace"), n)
+                            .key("mention-m-sec-workspace"),
+                    )
                     .child(card);
             }
 
-            view().size_full().child(
+            view().key("mention-mobile-list").size_full().child(
                 scroll()
                     .size_full()
                     .bounces(false)

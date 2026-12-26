@@ -35,6 +35,11 @@ pub enum ComposerBlockKind {
     Details,
     MathBlock,
     Meet,
+    Status,
+    Dnd,
+    Me,
+    Remind,
+    Note,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +82,58 @@ struct SlashSpec {
     aliases: &'static [&'static str],
 }
 
-const SLASH_MODES: [SlashSpec; 10] = [
+#[derive(Clone)]
+enum SlashNavItem {
+    Builtin(SlashSpec),
+    Custom(oarchat_protocol::CustomSlashCommandDto),
+}
+
+const SLASH_MODES: [SlashSpec; 15] = [
+    SlashSpec {
+        kind: ComposerBlockKind::Remind,
+        id: "slash-menu-item-remind",
+        icon: I::Clock,
+        tk: "slashCommandRemind",
+        dk: "slashCommandRemindDesc",
+        hint: "/remind",
+        aliases: &["remind", "reminder", "schedule", "timer", "alarm"],
+    },
+    SlashSpec {
+        kind: ComposerBlockKind::Status,
+        id: "slash-menu-item-status",
+        icon: I::Smile,
+        tk: "slashCommandStatus",
+        dk: "slashCommandStatusDesc",
+        hint: "/status",
+        aliases: &["status", "away", "busy", "focus"],
+    },
+    SlashSpec {
+        kind: ComposerBlockKind::Dnd,
+        id: "slash-menu-item-dnd",
+        icon: I::Moon,
+        tk: "slashCommandDnd",
+        dk: "slashCommandDndDesc",
+        hint: "/dnd",
+        aliases: &["dnd", "mute", "quiet", "focus", "snooze"],
+    },
+    SlashSpec {
+        kind: ComposerBlockKind::Note,
+        id: "slash-menu-item-note",
+        icon: I::Lock,
+        tk: "slashCommandNote",
+        dk: "slashCommandNoteDesc",
+        hint: "/note",
+        aliases: &["note", "internal", "private", "staff"],
+    },
+    SlashSpec {
+        kind: ComposerBlockKind::Me,
+        id: "slash-menu-item-me",
+        icon: I::Sparkles,
+        tk: "slashCommandMe",
+        dk: "slashCommandMeDesc",
+        hint: "/me",
+        aliases: &["me", "action"],
+    },
     SlashSpec {
         kind: ComposerBlockKind::Meet,
         id: "slash-menu-item-meet",
@@ -148,7 +204,7 @@ const SLASH_MODES: [SlashSpec; 10] = [
         tk: "slashCommandCallout",
         dk: "slashCommandCalloutDesc",
         hint: "[!NOTE]",
-        aliases: &["callout", "alert", "note", "tip", "warn", "warning"],
+        aliases: &["callout", "alert", "tip", "warn", "warning"],
     },
     SlashSpec {
         kind: ComposerBlockKind::Details,
@@ -231,6 +287,16 @@ comp_fns! {
             ComposerBlockKind::MathBlock => format!("{nl}$$\n{selected}\n$$"),
             ComposerBlockKind::Meet if selected.is_empty() => "/meet ".to_string(),
             ComposerBlockKind::Meet => format!("/meet {selected}"),
+            ComposerBlockKind::Status if selected.is_empty() => "/status ".to_string(),
+            ComposerBlockKind::Status => format!("/status {selected}"),
+            ComposerBlockKind::Dnd if selected.is_empty() => "/dnd 30m".to_string(),
+            ComposerBlockKind::Dnd => format!("/dnd {selected}"),
+            ComposerBlockKind::Me if selected.is_empty() => "/me ".to_string(),
+            ComposerBlockKind::Me => format!("/me {selected}"),
+            ComposerBlockKind::Remind if selected.is_empty() => "/remind 10m ".to_string(),
+            ComposerBlockKind::Remind => format!("/remind 10m {selected}"),
+            ComposerBlockKind::Note if selected.is_empty() => "/note ".to_string(),
+            ComposerBlockKind::Note => format!("/note {selected}"),
         }
     };
     pub fn apply_block_format(draft: &str, sel: (usize, usize), kind: ComposerBlockKind) -> String => {
@@ -828,33 +894,6 @@ comp_fns! {
             _ => Cand::Empty { name: f.name },
         }).collect()
     };
-    #[cfg(target_os = "ios")]
-    fn native_media_to_candidates(
-        items: Vec<oarchat_nshm::NativePickedMedia>,
-        max_upload_bytes: u64,
-    ) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
-        use crate::live_api_ext::PendingUploadCandidate as Cand;
-        items.into_iter().map(|item| match item {
-            oarchat_nshm::NativePickedMedia::TooLarge { name, size } => Cand::TooLarge {
-                name,
-                size_bytes: (size > 0).then_some(size),
-                limit_bytes: max_upload_bytes,
-            },
-            oarchat_nshm::NativePickedMedia::Read { name, mime, bytes } => {
-                if bytes.is_empty() {
-                    Cand::Empty { name }
-                } else if bytes.len() as u64 > max_upload_bytes {
-                    Cand::TooLarge {
-                        name,
-                        size_bytes: Some(bytes.len() as u64),
-                        limit_bytes: max_upload_bytes,
-                    }
-                } else {
-                    Cand::Valid { name, mime, bytes }
-                }
-            }
-        }).collect()
-    };
     #[cfg(test)]
     pub(crate) fn pasted_files_to_candidates(files: &[PastedAttachmentInput<'_>]) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         pasted_files_to_candidates_with_limit(files, crate::state::MAX_UPLOAD_BYTES)
@@ -960,7 +999,7 @@ comp_fns! {
             request_confirm_local_file_uris(store, scope, &pairs);
         }
     };
-    fn check_workspace_upload_preconditions(store: ClientStore) -> Option<u64> => {
+    pub(crate) fn check_workspace_upload_preconditions(store: ClientStore) -> Option<u64> => {
         let max_bytes = store.effective_max_upload_bytes_untracked();
         if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
             if q.is_frozen {
@@ -1047,65 +1086,39 @@ comp_fns! {
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         let filter_label = store.tr("photosAndVideos");
-        #[cfg(target_os = "ios")]
-        {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            oarchat_nshm::pick_native_media(remaining as u32, max_bytes, move |res| {
-                let _ = tx.send(res);
-            });
-            crate::live_api::spawn_app(async move {
-                let in_edit_now = || match scope {
-                    ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
-                    ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
-                };
-                match rx.await.ok().flatten() {
-                    Some(native_items) => {
-                        if in_edit_now() || !target.matches_store(store) || native_items.is_empty() { return; }
-                        crate::live_api_ext::ingest_composer_upload_candidates(
-                            store,
-                            target,
-                            native_media_to_candidates(native_items, max_bytes),
-                        );
-                    }
-                    None => {
-                        if in_edit_now() || !target.matches_store(store) { return; }
-                        let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                            .max_size(max_bytes)
-                            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
-                        let picked = nsh_core::prelude::pick_files(req).await;
-                        if in_edit_now() || !target.matches_store(store) || picked.is_empty() { return; }
-                        crate::live_api_ext::ingest_composer_upload_candidates(
-                            store,
-                            target,
-                            picked_files_to_candidates(picked, max_bytes),
-                        );
-                    }
-                }
-            });
+        // On iOS (`PHPickerViewController`) and Android (`MediaStore.ACTION_PICK_IMAGES`),
+        // launch the zero-permission native combined Photos & Videos picker and open
+        // the shared Pre-Send Media Staging Sheet with live loading/transcoding progress
+        // and Standard vs Original quality toggle.
+        if crate::media_staging::trigger_native_mobile_media_picker(
+            store,
+            scope,
+            target,
+            remaining,
+            max_bytes,
+            None,
+        ) {
+            return;
         }
-        #[cfg(not(target_os = "ios"))]
-        {
-            // Dispatch pick synchronously inside the click handler (preserves Web user activation,
-            // and on Android uses `ACTION_OPEN_DOCUMENT` with image + video filters instead of
-            // `pick_images` which hides videos).
-            let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                .max_size(max_bytes)
-                .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
-            let pick_fut = nsh_core::prelude::pick_files(req);
-            crate::live_api::spawn_app(async move {
-                let picked = pick_fut.await;
-                let in_edit_now = match scope {
-                    ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
-                    ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
-                };
-                if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-                crate::live_api_ext::ingest_composer_upload_candidates(
-                    store,
-                    target,
-                    picked_files_to_candidates(picked, max_bytes),
-                );
-            });
-        }
+        // Desktop & Web: dispatch pick synchronously inside the click handler to preserve
+        // browser user activation.
+        let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
+            .max_size(max_bytes)
+            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
+        let pick_fut = nsh_core::prelude::pick_files(req);
+        crate::live_api::spawn_app(async move {
+            let picked = pick_fut.await;
+            let in_edit_now = match scope {
+                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                store,
+                target,
+                picked_files_to_candidates(picked, max_bytes),
+            );
+        });
     };
     pub fn trigger_composer_pick_files(store: ClientStore) => {
         trigger_composer_pick_files_for_scope(store, ComposerScope::Main);
@@ -1236,6 +1249,69 @@ comp_fns! {
         SLASH_MODES.iter().copied().filter(|sp| {
             sp.aliases.iter().any(|a| a.contains(&q)) || s.tr(sp.tk).to_lowercase().contains(&q) || s.tr(sp.dk).to_lowercase().contains(&q)
         }).collect()
+    };
+    fn is_slash_action_kind(k: ComposerBlockKind) -> bool => {
+        matches!(
+            k,
+            ComposerBlockKind::Remind
+                | ComposerBlockKind::Status
+                | ComposerBlockKind::Dnd
+                | ComposerBlockKind::Note
+                | ComposerBlockKind::Me
+                | ComposerBlockKind::Meet
+        )
+    };
+    /// Unified ordered list of selectable `/` popup items matching visual display order:
+    /// 1) Built-in action commands  2) Enabled custom slash commands  3) Formatting blocks.
+    fn collect_slash_nav_items(s: ClientStore, query: &str) -> Vec<SlashNavItem> => {
+        let modes = filter_slash_modes(s, query);
+        let q_low = query.trim().to_lowercase();
+        let custom_cmds: Vec<oarchat_protocol::CustomSlashCommandDto> = s
+            .custom_slash_commands
+            .with(|list| {
+                list.iter()
+                    .filter(|c| {
+                        c.enabled
+                            && (q_low.is_empty()
+                                || c.command.to_lowercase().contains(&q_low)
+                                || c.description.to_lowercase().contains(&q_low))
+                    })
+                    .cloned()
+                    .collect()
+            });
+        let mut out = Vec::with_capacity(modes.len() + custom_cmds.len());
+        let mut added_custom = false;
+        for sp in modes {
+            if !is_slash_action_kind(sp.kind) && !added_custom {
+                added_custom = true;
+                for cc in &custom_cmds {
+                    out.push(SlashNavItem::Custom(cc.clone()));
+                }
+            }
+            out.push(SlashNavItem::Builtin(sp));
+        }
+        if !added_custom {
+            for cc in custom_cmds {
+                out.push(SlashNavItem::Custom(cc));
+            }
+        }
+        out
+    };
+    fn apply_source_custom_slash(s: ClientStore, cmd_name: &str) => {
+        let insert_txt = format!("/{cmd_name} ");
+        let cur = s.composer_draft.get_untracked();
+        let sel = s.composer_selection.get_untracked();
+        let (next, u16_caret) = if let Some((sp, cb, _)) = source_slash_query_at_caret(&cur, sel) {
+            let prefix = &cur[..sp];
+            let suffix = &cur[cb..];
+            let caret = prefix.encode_utf16().count() + insert_txt.encode_utf16().count();
+            (format!("{prefix}{insert_txt}{suffix}"), caret)
+        } else {
+            let combined = format!("{cur}{insert_txt}");
+            let caret = combined.encode_utf16().count();
+            (combined, caret)
+        };
+        apply_source_draft_update(s, next, Some((u16_caret, u16_caret)));
     };
     pub(crate) fn wrap_idx(cur: usize, len: usize, delta: i32) -> usize => {
         let c = cur.min(len - 1);
@@ -1975,7 +2051,7 @@ comp_fns! {
                     let sel = store.composer_selection.get_untracked();
                     if slash_open.get_untracked() {
                         let q = store.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(_, _, q)| q).unwrap_or_default());
-                        let ch = filter_slash_modes(store, &q);
+                        let ch = collect_slash_nav_items(store, &q);
                         if !ch.is_empty() { slash_sel.set(wrap_idx(slash_sel.get_untracked(), ch.len(), 1)); }
                     } else if ment_open.get_untracked() {
                         let q = store.mention_picker_query.get_untracked();
@@ -1988,7 +2064,7 @@ comp_fns! {
                     let sel = store.composer_selection.get_untracked();
                     if slash_open.get_untracked() {
                         let q = store.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(_, _, q)| q).unwrap_or_default());
-                        let ch = filter_slash_modes(store, &q);
+                        let ch = collect_slash_nav_items(store, &q);
                         if !ch.is_empty() { slash_sel.set(wrap_idx(slash_sel.get_untracked(), ch.len(), -1)); }
                     } else if ment_open.get_untracked() {
                         let q = store.mention_picker_query.get_untracked();
@@ -2001,13 +2077,16 @@ comp_fns! {
                     let sel = store.composer_selection.get_untracked();
                     if slash_open.get_untracked() {
                         let q = store.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(_, _, q)| q).unwrap_or_default());
-                        let ch = filter_slash_modes(store, &q);
+                        let ch = collect_slash_nav_items(store, &q);
                         if !ch.is_empty() {
-                            let k = ch[slash_sel.get_untracked().min(ch.len() - 1)].kind;
+                            let chosen = ch[slash_sel.get_untracked().min(ch.len() - 1)].clone();
                             slash_dis.set(None);
                             slash_sel.set(0);
                             slash_open.set(false);
-                            apply_source_slash_block(store, k);
+                            match chosen {
+                                SlashNavItem::Builtin(sp) => apply_source_slash_block(store, sp.kind),
+                                SlashNavItem::Custom(cc) => apply_source_custom_slash(store, &cc.command),
+                            }
                         }
                     } else if ment_open.get_untracked() {
                         let q = store.mention_picker_query.get_untracked();
@@ -2287,40 +2366,121 @@ comp_fns! {
             })
             .child(dynamic(move || {
                 let (q, _) = (q_sig.get(), s.locale.get());
-                let (choices, rh) = (filter_slash_modes(s, &q), h3.clone());
-                let hdr = view().w_full().px(px(10.0)).py(px(4.0))
-                    .child(ui_txt(s.t("slashCommandsTitle"), 11.0, FontWeight::SEMIBOLD, P::ink4()));
-                let menu = ui_col(2.0).test_id("composer-slash-menu").w(px(mw)).p(px(6.0)).rounded(px(12.0))
-                    .bg(P::menu_surface()).border_1().border_color(P::menu_border()).shadow_lg().child(hdr);
-                choices.into_iter().enumerate().fold(menu, |col, (idx, sp)| {
-                    let (kind, ph) = (sp.kind, rh.clone());
-                    let badge = view().flex_shrink_0().w(px(28.0)).h(px(28.0)).rounded(px(7.0))
-                        .bg(move || [P::subtle(), P::surface()][(sel_idx.get() == idx) as usize])
-                        .border_1().border_color(move || [P::line(), P::line_strong()][(sel_idx.get() == idx) as usize])
-                        .items_center().justify_center()
-                        .child(tide_icon(sp.icon, 14.5, move || [P::ink2(), P::accent()][(sel_idx.get() == idx) as usize]));
-                    let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
-                        .child(ui_txt(sp.hint, 10.5, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
-                    let info = ui_col(1.0).flex_1().min_w(px(0.0))
-                        .child(ui_txt(s.t(sp.tk), 13.0, FontWeight::SEMIBOLD, P::ink()).truncate())
-                        .child(text(s.t(sp.dk)).truncate().text_size(px(11.0)).text_color(P::ink3()));
-                    col.child(ui_pressable(sp.id, move || {
-                        dis_at.set(None);
-                        sel_idx.set(0);
-                        manual_open.set(false);
-                        open.set(false);
-                        s.trigger_haptic(nsh_core::Haptic::Selection);
-                        if s.markdown_source_mode.get_untracked() {
-                            apply_source_slash_block(s, kind);
-                        } else {
-                            ph.apply_block(kind, s);
+                let (items, rh) = (collect_slash_nav_items(s, &q), h3.clone());
+                let mut inner = ui_col(2.0).w_full();
+                let mut wrote_cmd_hdr = false;
+                let mut wrote_fmt_hdr = false;
+                for (idx, item) in items.into_iter().enumerate() {
+                    match item {
+                        SlashNavItem::Builtin(sp) => {
+                            if is_slash_action_kind(sp.kind) && !wrote_cmd_hdr {
+                                wrote_cmd_hdr = true;
+                                inner = inner.child(
+                                    view().key("slash-grp-cmd").w_full().px(px(10.0)).py(px(4.0))
+                                        .child(ui_txt(s.t("slashGroupCommands"), 11.0, FontWeight::SEMIBOLD, P::ink4())),
+                                );
+                            } else if !is_slash_action_kind(sp.kind) && !wrote_fmt_hdr {
+                                wrote_fmt_hdr = true;
+                                inner = inner.child(
+                                    view().key("slash-grp-fmt").w_full().px(px(10.0)).pt(px(8.0)).pb(px(4.0))
+                                        .child(ui_txt(s.t("slashGroupFormatting"), 11.0, FontWeight::SEMIBOLD, P::ink4())),
+                                );
+                            }
+                            let (kind, ph) = (sp.kind, rh.clone());
+                            let badge = view().flex_shrink_0().w(px(28.0)).h(px(28.0)).rounded(px(7.0))
+                                .bg(move || [P::subtle(), P::surface()][(sel_idx.get() == idx) as usize])
+                                .border_1().border_color(move || [P::line(), P::line_strong()][(sel_idx.get() == idx) as usize])
+                                .items_center().justify_center()
+                                .child(tide_icon(sp.icon, 14.5, move || [P::ink2(), P::accent()][(sel_idx.get() == idx) as usize]));
+                            let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
+                                .child(ui_txt(sp.hint, 10.5, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
+                            let info = ui_col(1.0).flex_1().min_w(px(0.0))
+                                .child(ui_txt(s.t(sp.tk), 13.0, FontWeight::SEMIBOLD, P::ink()).truncate())
+                                .child(text(s.t(sp.dk)).truncate().text_size(px(11.0)).text_color(P::ink3()));
+                            inner = inner.child(ui_pressable(sp.id, move || {
+                                dis_at.set(None);
+                                sel_idx.set(0);
+                                manual_open.set(false);
+                                open.set(false);
+                                s.trigger_haptic(nsh_core::Haptic::Selection);
+                                if s.markdown_source_mode.get_untracked() {
+                                    apply_source_slash_block(s, kind);
+                                } else {
+                                    ph.apply_block(kind, s);
+                                }
+                            }).key(sp.id).w_full().min_h(px([38.0, 44.0][touch as usize])).px(px(8.0)).py(px(6.0)).rounded(px(8.0))
+                              .bg(move || [P::transparent(), P::subtle()][(sel_idx.get() == idx) as usize])
+                              .hover(|st| st.bg(P::subtle())).flex_row().items_center().gap(px(10.0))
+                              .on_mouse_enter(move |_: &MouseEvent| sel_idx.set(idx))
+                              .child(badge).child(info).child(hint));
                         }
-                    }).w_full().min_h(px([38.0, 44.0][touch as usize])).px(px(8.0)).py(px(6.0)).rounded(px(8.0))
-                      .bg(move || [P::transparent(), P::subtle()][(sel_idx.get() == idx) as usize])
-                      .hover(|st| st.bg(P::subtle())).flex_row().items_center().gap(px(10.0))
-                      .on_mouse_enter(move |_: &MouseEvent| sel_idx.set(idx))
-                      .child(badge).child(info).child(hint))
-                })
+                        SlashNavItem::Custom(cc) => {
+                            if !wrote_cmd_hdr {
+                                wrote_cmd_hdr = true;
+                                inner = inner.child(
+                                    view().key("slash-grp-cmd").w_full().px(px(10.0)).py(px(4.0))
+                                        .child(ui_txt(s.t("slashGroupCommands"), 11.0, FontWeight::SEMIBOLD, P::ink4())),
+                                );
+                            }
+                            let cmd_name = cc.command.clone();
+                            let cmd_hint = format!("/{cmd_name}");
+                            let cmd_desc = if cc.description.trim().is_empty() {
+                                cc.usage_hint.clone()
+                            } else {
+                                cc.description.clone()
+                            };
+                            let ph_c = rh.clone();
+                            let cid_key = format!("slash-custom-{}", cc.id);
+                            let badge = view().flex_shrink_0().w(px(28.0)).h(px(28.0)).rounded(px(7.0))
+                                .bg(move || [P::accent_soft(), P::surface()][(sel_idx.get() == idx) as usize])
+                                .border_1().border_color(move || [P::accent_border(), P::selection_border()][(sel_idx.get() == idx) as usize])
+                                .items_center().justify_center()
+                                .child(tide_icon(I::Code, 14.0, P::accent()));
+                            let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
+                                .child(ui_txt(s.t("slashCommandCustomTag"), 10.0, FontWeight::SEMIBOLD, P::accent()));
+                            let info = ui_col(1.0).flex_1().min_w(px(0.0))
+                                .child(ui_txt(cmd_hint, 13.0, FontWeight::SEMIBOLD, P::ink()).font_family(TideFontFamilies::MONO).truncate())
+                                .child(text(cmd_desc).truncate().text_size(px(11.0)).text_color(P::ink3()));
+                            let insert_txt = format!("/{cmd_name} ");
+                            inner = inner.child(
+                                ui_pressable(&cid_key, move || {
+                                    dis_at.set(None);
+                                    sel_idx.set(0);
+                                    manual_open.set(false);
+                                    open.set(false);
+                                    s.trigger_haptic(nsh_core::Haptic::Selection);
+                                    if s.markdown_source_mode.get_untracked() {
+                                        apply_source_custom_slash(s, &cmd_name);
+                                    } else {
+                                        ph_c.replace_slash_query_with_text(&insert_txt, s);
+                                    }
+                                })
+                                .key(cid_key)
+                                .w_full()
+                                .min_h(px([38.0, 44.0][touch as usize]))
+                                .px(px(8.0)).py(px(6.0)).rounded(px(8.0))
+                                .bg(move || [P::transparent(), P::subtle()][(sel_idx.get() == idx) as usize])
+                                .hover(|st| st.bg(P::subtle()))
+                                .flex_row().items_center().gap(px(10.0))
+                                .on_mouse_enter(move |_: &MouseEvent| sel_idx.set(idx))
+                                .child(badge).child(info).child(hint),
+                            );
+                        }
+                    }
+                }
+                scroll()
+                    .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .test_id("composer-slash-menu")
+                    .w(px(mw))
+                    .max_h(px(340.0))
+                    .p(px(6.0))
+                    .rounded(px(12.0))
+                    .bg(P::menu_surface())
+                    .border_1()
+                    .border_color(P::menu_border())
+                    .shadow_lg()
+                    .child(inner)
             }))
     });
     #[allow(clippy::too_many_arguments)]
@@ -2798,7 +2958,7 @@ comp_fns! {
         bind_composer_rich_lifecycle(store, rh.clone(), slash_open, ment_open, move |ev| match ev {
             ComposerPluginEvent::SlashMove(d) => {
                 let q = ph.active_slash_query_at_caret().map(|(_, _, q)| q).unwrap_or_default();
-                let ch = filter_slash_modes(store, &q);
+                let ch = collect_slash_nav_items(store, &q);
                 if !ch.is_empty() { slash_sel.set(wrap_idx(slash_sel.get(), ch.len(), d)); }
             }
             ComposerPluginEvent::SlashClose => {
@@ -2809,14 +2969,19 @@ comp_fns! {
             }
             ComposerPluginEvent::SlashConfirm => {
                 let q = ph.active_slash_query_at_caret().map(|(_, _, q)| q).unwrap_or_default();
-                let ch = filter_slash_modes(store, &q);
+                let ch = collect_slash_nav_items(store, &q);
                 if !ch.is_empty() {
-                    let k = ch[slash_sel.get().min(ch.len() - 1)].kind;
+                    let chosen = ch[slash_sel.get().min(ch.len() - 1)].clone();
                     slash_dis.set(None);
                     slash_sel.set(0);
                     slash_manual.set(false);
                     slash_open.set(false);
-                    ph.apply_block(k, store);
+                    match chosen {
+                        SlashNavItem::Builtin(sp) => ph.apply_block(sp.kind, store),
+                        SlashNavItem::Custom(cc) => {
+                            ph.replace_slash_query_with_text(&format!("/{} ", cc.command), store);
+                        }
+                    }
                 }
             }
             ComposerPluginEvent::MentionMove(d) => {
@@ -2906,17 +3071,31 @@ comp_fns! {
                 }
                 return;
             }
+            let has_slash_match = |q: &str| {
+                if !filter_slash_modes(store, q).is_empty() {
+                    return true;
+                }
+                let ql = q.trim().to_lowercase();
+                store.custom_slash_commands.with(|list| {
+                    list.iter().any(|c| {
+                        c.enabled
+                            && (ql.is_empty()
+                                || c.command.to_lowercase().contains(&ql)
+                                || c.description.to_lowercase().contains(&ql))
+                    })
+                })
+            };
             let (open, q) = if slash_manual.get() {
                 (true, String::new())
             } else if store.markdown_source_mode.get() {
                 let sel = store.composer_selection.get();
                 match store.composer_draft.with(|d| source_slash_query_at_caret(d, sel)) {
-                    Some((sp, _, q)) if slash_dis.get() != Some(sp) && !filter_slash_modes(store, &q).is_empty() => (true, q),
+                    Some((sp, _, q)) if slash_dis.get() != Some(sp) && has_slash_match(&q) => (true, q),
                     _ => (false, String::new()),
                 }
             } else {
                 match sh.active_slash_query_at_caret() {
-                    Some((sp, _, q)) if slash_dis.get() != Some(sp) && !filter_slash_modes(store, &q).is_empty() => (true, q),
+                    Some((sp, _, q)) if slash_dis.get() != Some(sp) && has_slash_match(&q) => (true, q),
                     _ => (false, String::new()),
                 }
             };
@@ -3022,6 +3201,168 @@ comp_fns! {
         let slash_pop = render_slash_popup(store, rh.clone(), box_ref, profile, compact, touch, slash_open, slash_manual, slash_q, slash_sel, slash_dis);
         let ment_pop = render_mention_popup(store, box_ref, profile, compact, ment_open, inline_ment_memo, ment_sel, ment_dis);
         let plus_pop = render_desktop_plus_popover(store, box_ref, profile, compact, composer_surface_active);
+        let sched_rh = rh.clone();
+        let ime_sched_pending: Stored<bool> = stored(false);
+        let schedule_pop = when(move || store.composer_schedule_menu_open.get() && composer_surface_active.get(), move || {
+            let sched_rh_preset = sched_rh.clone();
+            let sched_rh_custom = sched_rh.clone();
+            let run_preset = std::rc::Rc::new(move |preset: u8| {
+                store.composer_schedule_menu_open.set(false);
+                let ch_id = store.active_channel_id.get_untracked();
+                if ch_id.is_nil() {
+                    return;
+                }
+                if store.is_live_restoring_untracked() {
+                    store.toast_warn("errOfflineCached");
+                    return;
+                }
+                let is_src = store.markdown_source_mode.get_untracked();
+                let sh = sched_rh_preset.clone();
+                let sess = (!is_src).then(|| sh.session.clone());
+                crate::composer_editor::commit_ime_and_run_inner(
+                    is_src,
+                    source_iref,
+                    sess,
+                    store.composer_composing,
+                    ime_sched_pending,
+                    move || {
+                        if !is_src {
+                            let _ = sh.sync_to_store(store);
+                        }
+                    },
+                    move || store.active_channel_id.get_untracked() == ch_id,
+                    move || {
+                        let draft = store.composer_draft.get_untracked().trim().to_string();
+                        let (when, rec) = crate::integrations_api::preset_schedule_time(preset);
+                        if draft.is_empty() {
+                            store.schedule_draft_text.set(String::new());
+                            store.schedule_draft_when.set(
+                                when.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string(),
+                            );
+                            store.schedule_draft_recurrence.set(rec.to_string());
+                            store.schedule_draft_ephemeral.set(false);
+                            store.overlay.set(Some(ActiveOverlay::ScheduleComposer {
+                                channel_id: ch_id,
+                                parent_id: None,
+                            }));
+                            return;
+                        }
+                        crate::integrations_api::create_scheduled_message_with_origin(
+                            store,
+                            ch_id,
+                            None,
+                            draft,
+                            when,
+                            rec.to_string(),
+                            false,
+                            false,
+                            crate::integrations_api::ScheduleCreateOrigin::MainComposerDraft,
+                        );
+                    },
+                );
+            });
+            let open_custom = move || {
+                store.composer_schedule_menu_open.set(false);
+                let ch_id = store.active_channel_id.get_untracked();
+                if ch_id.is_nil() {
+                    return;
+                }
+                let is_src = store.markdown_source_mode.get_untracked();
+                let sh = sched_rh_custom.clone();
+                let sess = (!is_src).then(|| sh.session.clone());
+                crate::composer_editor::commit_ime_and_run_inner(
+                    is_src,
+                    source_iref,
+                    sess,
+                    store.composer_composing,
+                    ime_sched_pending,
+                    move || {
+                        if !is_src {
+                            let _ = sh.sync_to_store(store);
+                        }
+                    },
+                    move || store.active_channel_id.get_untracked() == ch_id,
+                    move || {
+                        let (when, _) = crate::integrations_api::preset_schedule_time(1);
+                        store
+                            .schedule_draft_text
+                            .set(store.composer_draft.get_untracked().trim().to_string());
+                        store.schedule_draft_when.set(
+                            when.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string(),
+                        );
+                        store.schedule_draft_recurrence.set("none".to_string());
+                        store.schedule_draft_ephemeral.set(false);
+                        store.overlay.set(Some(ActiveOverlay::ScheduleComposer {
+                            channel_id: ch_id,
+                            parent_id: None,
+                        }));
+                    },
+                );
+            };
+            let item_h = [36.0, 44.0][touch as usize];
+            let mk_item = move |id: &'static str, key: &'static str, cb: Box<dyn Fn()>| {
+                ui_pressable(id, cb)
+                    .w_full()
+                    .min_h(px(item_h))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .hover(|s| s.bg(P::subtle()))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(tide_icon(I::Clock, 14.0, P::ink3()))
+                    .child(ui_txt(store.t(key), 13.0, FontWeight::MEDIUM, P::ink()).truncate())
+            };
+            let card = ui_col(2.0)
+                .test_id("composer-schedule-popover")
+                .w(px(248.0))
+                .p(px(6.0))
+                .rounded(px(12.0))
+                .bg(P::menu_surface())
+                .border_1()
+                .border_color(P::menu_border())
+                .shadow_lg()
+                .child(
+                    view().px(px(10.0)).py(px(4.0))
+                        .child(ui_txt(store.t("scheduleMenuTitle"), 11.0, FontWeight::SEMIBOLD, P::ink4())),
+                )
+                .child(mk_item("schedule-preset-tonight", "schedulePresetTonight", {
+                    let rp = run_preset.clone();
+                    Box::new(move || rp(0))
+                }))
+                .child(mk_item("schedule-preset-tomorrow", "schedulePresetTomorrow", {
+                    let rp = run_preset.clone();
+                    Box::new(move || rp(1))
+                }))
+                .child(mk_item("schedule-preset-weekdays", "schedulePresetWeekdays", {
+                    let rp = run_preset.clone();
+                    Box::new(move || rp(2))
+                }))
+                .child(view().w_full().h(px(1.0)).my(px(4.0)).bg(P::line()))
+                .child(mk_item("schedule-preset-custom", "schedulePresetCustom", Box::new(open_custom)))
+                .child(mk_item("schedule-open-manager", "scheduleBannerManage", Box::new(move || {
+                    store.composer_schedule_menu_open.set(false);
+                    crate::integrations_api::load_scheduled_messages(store);
+                    store.overlay.set(Some(ActiveOverlay::ScheduledMessages));
+                })));
+            overlay()
+                .anchor(&box_ref)
+                .placement(Placement::Top)
+                .align(Align::End)
+                .offset(Points(8.0))
+                .margin(Points(12.0))
+                .on_press_outside(move |_: &Point<Points>| store.composer_schedule_menu_open.set(false))
+                .on_cancel(move |_: &()| {
+                    store.mark_escape_consumed();
+                    store.composer_schedule_menu_open.set(false);
+                })
+                .child(enter_popover(card, profile.reduce_motion))
+        });
         let emoji_pop = when(move || !compact && store.composer_emoji_open.get() && composer_surface_active.get(), move || {
             overlay().anchor(&box_ref).placement(Placement::Top).align(Align::Start).offset(Points(8.0)).margin(Points(12.0))
                 .on_press_outside(move |_: &Point<Points>| store.composer_emoji_open.set(false))
@@ -3127,6 +3468,11 @@ comp_fns! {
                 }))
                 .child(when(move || !is_editing(), move || {
                     mobile_thumb_icon_btn("composer-image-btn", I::Image, 17.0, "photosAndVideos", store, move || trigger_composer_pick_media_for_scope(store, ComposerScope::Main))
+                }))
+                .child(when(move || !is_editing(), move || {
+                    mobile_thumb_icon_btn("composer-schedule-btn", I::Clock, 17.0, "scheduleSendTooltip", store, move || {
+                        store.composer_schedule_menu_open.set(!store.composer_schedule_menu_open.get_untracked());
+                    })
                 }));
             let send_btn = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, true, trigger_send);
             ui_row(0.0).w_full().pl(px(7.0)).pr(px(4.0)).pb(px(4.0)).justify_between()
@@ -3282,9 +3628,27 @@ comp_fns! {
                 };
                 text(txt).text_size(px(11.0)).text_color(P::ink3()).into_element()
             });
+            let sched_btn = when(move || !is_editing(), move || {
+                ui_pressable("composer-schedule-btn", move || {
+                    store.composer_emoji_open.set(false);
+                    store.composer_plus_menu_open.set(false);
+                    store.composer_schedule_menu_open.set(!store.composer_schedule_menu_open.get_untracked());
+                })
+                .w(px(if touch { 44.0 } else { 28.0 }))
+                .h(px(if touch { 44.0 } else { 28.0 }))
+                .rounded(px(if touch { 10.0 } else { 7.0 }))
+                .bg(move || [P::subtle(), P::accent_soft()][store.composer_schedule_menu_open.get() as usize])
+                .border_1()
+                .border_color(move || [P::line(), P::accent_border()][store.composer_schedule_menu_open.get() as usize])
+                .hover(|s| s.border_color(P::line_strong()))
+                .tooltip(oarchat_tooltip(move || SharedString::from(store.tr("scheduleSendTooltip"))))
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::Clock, 14.0, move || [P::ink2(), P::accent()][store.composer_schedule_menu_open.get() as usize]))
+            });
             let send = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, touch, trigger_send);
             ui_row(0.0).w_full().pl(px(if touch { 6.0 } else { 10.0 })).pr(px(8.0)).pt(px(2.0)).pb(px(if touch { 6.0 } else { 8.0 })).justify_between()
-                .child(left).child(ui_row(10.0).child(right_status).child(send))
+                .child(left).child(ui_row(8.0).child(right_status).child(sched_btn).child(send))
         };
 
         let drop_zone = view().test_id("composer-drop-zone").element_ref(&box_ref).w_full().rounded(px(14.0))
@@ -3297,11 +3661,11 @@ comp_fns! {
                     let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
                     px(if kb > 0.0 { kb + 8.0 } else { 10.0 + sb })
                 }).flex_col()
-                .child(slash_pop).child(ment_pop).child(banner).child(large_paste_banner).child(tray)
+                .child(slash_pop).child(ment_pop).child(schedule_pop).child(banner).child(large_paste_banner).child(tray)
                 .child(drop_zone.on_file_drop(move |ev: &FileDropEvent| handle_file_drop(store, ev)).bg(P::subtle()).child(code_bar).child(tbl_bar).child(draft_in).child(m_fmt).child(toolbar))
         } else {
             view().w_full().px(px(20.0)).pt(px(6.0)).pb(px(14.0))
-                .child(slash_pop).child(ment_pop).child(plus_pop).child(emoji_pop)
+                .child(slash_pop).child(ment_pop).child(plus_pop).child(emoji_pop).child(schedule_pop)
                 .child(drop_zone.bg(P::surface()).shadow_sm().child(banner).child(large_paste_banner).child(d_fmt).child(code_bar).child(tbl_bar).child(tray).child(draft_in).child(toolbar))
         }
     };

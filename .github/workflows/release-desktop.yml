@@ -331,6 +331,18 @@ jobs:
             ARGS+=(--sign "${MACOS_SIGN_IDENTITY}")
           fi
           nsh package "${ARGS[@]}" .
+          if [ "${MATRIX_TARGET}" = "macos" ]; then
+            CODESIGN_INFO="$(codesign -dvvv "${OUT_DIR}/OarChat.app" 2>&1)"
+            if ! grep -q "flags=.*runtime" <<< "${CODESIGN_INFO}"; then
+              echo "::error::macOS release bundle is missing Hardened Runtime flag (required for Apple notarization)."
+              exit 1
+            fi
+            ENTITLEMENTS_XML="$(codesign -d --entitlements - --xml "${OUT_DIR}/OarChat.app" 2>&1)"
+            if grep -q "com.apple.security.app-sandbox" <<< "${ENTITLEMENTS_XML}"; then
+              echo "::error::macOS Developer ID release bundle must NOT embed com.apple.security.app-sandbox (it blocks in-place nsh-updater self-updates in /Applications)."
+              exit 1
+            fi
+          fi
           ls -la "${OUT_DIR}"
 
       - name: Notarize and staple macOS app bundle

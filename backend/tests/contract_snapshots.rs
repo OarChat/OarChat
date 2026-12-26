@@ -148,6 +148,16 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
             direct_mentions: vec![user2],
             parent_reply_count: None,
         },
+        WsServerEvent::MessageEphemeral {
+            id: msg_id,
+            channel_id: channel,
+            target_user_id: user1,
+            sender_name: "OarChat".to_string(),
+            icon_emoji: Some("⚡".to_string()),
+            text: "仅你可见的临时回执".to_string(),
+            card: None,
+            created_at: ts,
+        },
         WsServerEvent::MessageUpdated {
             channel_id: channel,
             message: Box::new(edited_msg),
@@ -337,6 +347,8 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
                 reply_to_message_id: None,
                 meeting: None,
                 notebook_card: None,
+                card: None,
+                internal_only: false,
             },
         },
         WsClientMessage::TypingStart {

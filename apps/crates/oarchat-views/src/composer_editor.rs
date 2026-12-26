@@ -670,6 +670,26 @@ ce_fns! {
                 ComposerBlockKind::MathBlock => {
                     self.run_named("setCodeBlock", json!({ "language": "math" }));
                 }
+                ComposerBlockKind::Meet
+                | ComposerBlockKind::Status
+                | ComposerBlockKind::Dnd
+                | ComposerBlockKind::Me
+                | ComposerBlockKind::Remind
+                | ComposerBlockKind::Note => {
+                    let prefix = match kind {
+                        ComposerBlockKind::Meet => "/meet ",
+                        ComposerBlockKind::Status => "/status ",
+                        ComposerBlockKind::Dnd => "/dnd 30m",
+                        ComposerBlockKind::Me => "/me ",
+                        ComposerBlockKind::Remind => "/remind 10m ",
+                        ComposerBlockKind::Note => "/note ",
+                        _ => "",
+                    };
+                    let mut tr = self.session.state().tr();
+                    tr.insert_text(prefix, None, None);
+                    tr.scroll_into_view();
+                    let _ = self.session.dispatch(tr);
+                }
                 _ => {}
             }
             self.session.focus();
@@ -678,6 +698,34 @@ ce_fns! {
         pub fn insert_text_at_caret(&self, text: &str, store: ClientStore) => {
             let mut tr = self.session.state().tr();
             tr.insert_text(text, None, None);
+            tr.scroll_into_view();
+            let _ = self.session.dispatch(tr);
+            self.session.focus();
+            self.sync_to_store(store);
+        };
+        pub fn replace_slash_query_with_text(&self, text: &str, store: ClientStore) => {
+            let st = self.session.state();
+            let mut tr = st.tr();
+            if let Some((sf, ct, _)) = self.active_slash_query_at_caret() {
+                if tr.delete(sf, ct).is_ok() {
+                    tr.insert_text(text, Some(sf), Some(sf));
+                } else {
+                    tr.insert_text(text, None, None);
+                }
+            } else {
+                let from = st.selection().resolved_from();
+                if from.parent().is_textblock() && from.parent().text_content().trim() == "/" {
+                    let start = from.start(from.depth);
+                    let end = from.end(from.depth);
+                    if tr.delete(start, end).is_ok() {
+                        tr.insert_text(text, Some(start), Some(start));
+                    } else {
+                        tr.insert_text(text, None, None);
+                    }
+                } else {
+                    tr.insert_text(text, None, None);
+                }
+            }
             tr.scroll_into_view();
             let _ = self.session.dispatch(tr);
             self.session.focus();

@@ -1772,7 +1772,6 @@ pub(super) fn create_encrypted_note_with_target(
         nb.bump_structure();
     });
     nb.index_decrypted_note_async(&note);
-    touch_auto_lock_timer(store);
 
     if !store.live_mode.get_untracked() {
         nb.sync_status.set(NotebookSyncStatus::Synced);
@@ -3195,7 +3194,6 @@ pub fn schedule_note_save(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
     nb.mark_note_content_edited(note_id);
     nb.sync_status.set(NotebookSyncStatus::Syncing);
-    touch_auto_lock_timer(store);
 
     let save_gen = nb.save_debounce_gen.with(|m| {
         let e = m.entry(note_id).or_insert(0);

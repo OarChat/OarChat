@@ -566,21 +566,6 @@ pub fn saved_pane_view(store: ClientStore) -> View {
             .child(leading)
             .child(title_group);
 
-        let mut right = ui_row(4.0).flex_shrink_0();
-        if !compact {
-            let close_btn = center_v(with_icon_btn_feedback(
-                ui_pressable("rail-pane-close", move || store.rail_view.set(RV::Home))
-                    .flex_shrink_0()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(R::SM)),
-                false,
-            ))
-            .tooltip(oarchat_tooltip(store.t("close")))
-            .child(tide_icon(I::Close, 16.0, P::ink3()));
-            right = right.child(close_btn);
-        }
-
         let bar = ui_row(if compact { 4.0 } else { 8.0 })
             .test_id("saved-page-header")
             .flex_shrink_0()
@@ -590,8 +575,7 @@ pub fn saved_pane_view(store: ClientStore) -> View {
             .border_color(P::line())
             .justify_between()
             .overflow_hidden()
-            .child(left)
-            .child(right);
+            .child(left);
         if compact {
             bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
                 .pt(move || px(store.viewport_chrome_memo.get().safe_top))

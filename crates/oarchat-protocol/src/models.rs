@@ -300,6 +300,8 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] client_msg_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")] meeting: Option<MeetingCardDto>,
         #[serde(default, skip_serializing_if = "Option::is_none")] notebook_card: Option<crate::NotebookCardDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] card: Option<crate::StructuredCardDto>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] internal_only: bool,
     }
     struct PresignFileRequest {
         name: String, mime: String, size: i64, #[serde(skip_serializing_if = "Option::is_none")] workspace_id: Option<Uuid>,
@@ -330,7 +332,7 @@ dto! {
     struct FileDownloadUrlResponse [PartialEq] {
         file_id: Uuid, fallback_url: String, #[serde(default, skip_serializing_if = "Option::is_none")] direct_url: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] expires_at: Option<DateTime<Utc>>,
     }
-    struct CreateChannelRequest { name: String, #[serde(skip_serializing_if = "Option::is_none")] topic: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] kind: Option<String> }
+    struct CreateChannelRequest { name: String, #[serde(skip_serializing_if = "Option::is_none")] topic: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] kind: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] member_ids: Vec<Uuid> }
     struct CreateDirectChannelRequest { workspace_id: Uuid, user_ids: Vec<Uuid> }
     struct PatchChannelRequest {
         #[serde(skip_serializing_if = "Option::is_none")] name: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] topic: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] kind: Option<String>,
@@ -373,6 +375,8 @@ dto! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] mention_all: bool, #[serde(default, skip_serializing_if = "Option::is_none")] reply_to_message_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")] meeting: Option<MeetingCardDto>,
         #[serde(default, skip_serializing_if = "Option::is_none")] notebook_card: Option<crate::NotebookCardDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] card: Option<crate::StructuredCardDto>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] internal_only: bool,
     }
 }
 
@@ -428,6 +432,18 @@ ws_server_events! {
     "hello" => Hello { user_id: Uuid, channels: Vec<Uuid> },
     "message.ack" => MessageAck { client_msg_id: Uuid, message_id: Uuid, channel_id: Uuid, seq: i64, created_at: DateTime<Utc>, #[serde(default, skip_serializing_if = "Option::is_none")] parent_reply_count: Option<i64> },
     "message.created" => MessageCreated { channel_id: Uuid, message: Box<MessageDto>, #[serde(default)] direct_mentions: Vec<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] parent_reply_count: Option<i64> },
+    "message.ephemeral" => MessageEphemeral {
+        id: Uuid,
+        channel_id: Uuid,
+        target_user_id: Uuid,
+        sender_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_emoji: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<Box<crate::StructuredCardDto>>,
+        created_at: DateTime<Utc>,
+    },
     "message.updated" => MessageUpdated { channel_id: Uuid, message: Box<MessageDto> },
     "message.deleted" => MessageDeleted { channel_id: Uuid, message_id: Uuid, parent_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] parent_reply_count: Option<i64> },
     "reaction.updated" => ReactionUpdated { channel_id: Uuid, message_id: Uuid, reactions: Vec<ReactionDto>, user_id: Uuid, emoji: String, active: bool },
@@ -480,5 +496,35 @@ mod tests {
 
         let from_empty: ClientConfigResponse = serde_json::from_str(r#"{}"#).expect("default");
         assert_eq!(from_empty.min_client_protocol, "1.0.0");
+    }
+
+    #[test]
+    fn create_channel_request_preserves_v1_wire_compat_and_roundtrips_member_ids() {
+        let v1_json = r#"{"name":"design","topic":"UI","kind":"private"}"#;
+        let parsed: CreateChannelRequest =
+            serde_json::from_str(v1_json).expect("v1 CreateChannelRequest without member_ids");
+        assert_eq!(parsed.name, "design");
+        assert_eq!(parsed.topic.as_deref(), Some("UI"));
+        assert_eq!(parsed.kind.as_deref(), Some("private"));
+        assert!(parsed.member_ids.is_empty());
+
+        let reencoded = serde_json::to_string(&parsed).expect("serialize empty member_ids");
+        assert!(
+            !reencoded.contains("member_ids"),
+            "empty member_ids must be omitted for v1 byte compatibility: {reencoded}"
+        );
+
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let with_members = CreateChannelRequest {
+            name: "finance".into(),
+            topic: None,
+            kind: Some("private".into()),
+            member_ids: vec![u1, u2],
+        };
+        let encoded = serde_json::to_string(&with_members).expect("serialize with member_ids");
+        let roundtrip: CreateChannelRequest =
+            serde_json::from_str(&encoded).expect("roundtrip member_ids");
+        assert_eq!(roundtrip.member_ids, vec![u1, u2]);
     }
 }

@@ -1148,7 +1148,10 @@ cfg_items! {
                     std::process::id()
                 ));
                 #[cfg(not(test))]
-                let dir = oarchat_nshm::platform_app_data_dir()?;
+                let dir = {
+                    oarchat_nshm::migrate_macos_sandbox_data_if_needed();
+                    oarchat_nshm::platform_app_data_dir()?
+                };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -1201,7 +1204,11 @@ cfg_items! {
                 f(&db, io)
             }).await.unwrap_or_default()
         }
-        fn item_to_dto(channel_id: Uuid, m: ChatMessageItem) -> MessageDto {
+        fn item_to_dto(
+            channel_id: Uuid,
+            m: ChatMessageItem,
+            preserved_body: Option<&serde_json::Value>,
+        ) -> MessageDto {
             let atts: Vec<_> = m.attachments.iter().map(|a| {
                 let mut obj = json!({ "file_id": a.id, "name": a.name, "mime": a.mime, "size": a.size_bytes, "thumbhash": a.thumbhash });
                 if let (Some(w), Some(h), Some(map)) = (a.width, a.height, obj.as_object_mut()) {
@@ -1211,8 +1218,26 @@ cfg_items! {
                 obj
             }).collect();
             let mut body = json!({ "text": m.body, "attachments": atts });
-            if let (Some(q), Some(map)) = (&m.reply_to, body.as_object_mut()) {
-                map.insert("reply_to".into(), json!({ "message_id": q.message_id, "sender_id": q.sender_id, "sender_name": q.sender_name, "text": q.text, "attachment_count": q.attachment_count }));
+            if let Some(map) = body.as_object_mut() {
+                if let Some(q) = &m.reply_to {
+                    map.insert("reply_to".into(), json!({ "message_id": q.message_id, "sender_id": q.sender_id, "sender_name": q.sender_name, "text": q.text, "attachment_count": q.attachment_count }));
+                }
+                if let Some(prev) = preserved_body.and_then(|v| v.as_object()) {
+                    for key in [
+                        "card",
+                        "email_meta",
+                        "internal_only",
+                        "only_visible_to_user_id",
+                        "icon_emoji",
+                        "meeting",
+                        "notebook_card",
+                        "blocks",
+                    ] {
+                        if let Some(val) = prev.get(key) {
+                            map.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
             }
             let reactions = m.reactions.into_iter().map(|r| ReactionDto { emoji: r.emoji, count: r.count as i64, mine: r.mine }).collect();
             MessageDto {
@@ -4952,7 +4977,20 @@ pub fn cache_channel_messages(channel_id: Uuid, items: Vec<ChatMessageItem>) {
         cache_write! {
             owner: None,
             native |db, io| {
-                let dtos: Vec<_> = items.into_iter().filter(|m| !m.pending_outbox).map(|m| item_to_dto(channel_id, m)).collect();
+                let prev_bodies: std::collections::HashMap<Uuid, serde_json::Value> = db
+                    .list_channel_messages(channel_id, 200)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.id, d.body))
+                    .collect();
+                let dtos: Vec<_> = items
+                    .into_iter()
+                    .filter(|m| !m.pending_outbox)
+                    .map(|m| {
+                        let prev = prev_bodies.get(&m.id);
+                        item_to_dto(channel_id, m, prev)
+                    })
+                    .collect();
                 let _ = apply_native_messages_upsert(io, db, channel_id, &dtos, seq);
             },
             web |c| {
@@ -5168,7 +5206,9 @@ compact_items! {
                 drop(guard);
                 let now = Utc::now();
                 let tombstone_vec: Vec<Uuid> = tombstones.into_iter().collect();
-                (dtos.iter().map(|d| message_from_dto_at(d, locale, now)).collect::<Vec<_>>(), outbox, tombstone_vec)
+                let mapped: Vec<ChatMessageItem> =
+                    dtos.iter().map(|d| message_from_dto_at(d, locale, now)).collect();
+                (mapped, outbox, tombstone_vec, dtos)
             },
             web |c| {
                 let msgs: Vec<ChatMessageItem> = c
@@ -5182,23 +5222,37 @@ compact_items! {
                             && !m.parent_id.is_some_and(|p| c.deleted_message_ids.contains(&p))
                     })
                     .collect();
+                let dtos: Vec<MessageDto> = c
+                    .channel_dtos
+                    .get(&channel_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| {
+                        !c.deleted_message_ids.contains(&m.id)
+                            && !m.parent_id.is_some_and(|p| c.deleted_message_ids.contains(&p))
+                    })
+                    .collect();
                 let pending = c.outbox.iter().filter(|e| e.channel_id == channel_id && uid.is_some() && e.user_id == uid).cloned().collect::<Vec<_>>();
                 let tombstone_vec: Vec<Uuid> = c.deleted_message_ids.iter().copied().collect();
-                (msgs, pending, tombstone_vec)
+                (msgs, pending, tombstone_vec, dtos)
             },
-            then |triple| {
+            then |quad| {
                 if store.current_user_id.get_untracked() == uid
                     && store.active_channel_id.get_untracked() == channel_id
                     && store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
                 {
-                    if !triple.2.is_empty() {
+                    if !quad.2.is_empty() {
                         store.recently_deleted_message_ids.with(|set| {
-                            for id in triple.2 {
+                            for id in quad.2 {
                                 set.insert(id);
                             }
                         });
                     }
-                    apply_hydrated_messages(store, channel_id, triple.0, triple.1);
+                    if !quad.3.is_empty() {
+                        crate::live_api::hydrate_meeting_cards_from_dtos(store, &quad.3);
+                    }
+                    apply_hydrated_messages(store, channel_id, quad.0, quad.1);
                 }
             }
         }
@@ -5268,6 +5322,7 @@ compact_items! {
                 {
                     return;
                 }
+                crate::live_api::hydrate_meeting_cards_from_dtos(store, &dtos);
                 WEB_CACHE.with(|cell| {
                     let mut c = cell.borrow_mut();
                     c.insert_channel_messages(channel_id, items.clone(), req_seq);
@@ -5355,6 +5410,8 @@ compact_items! {
             client_msg_id: Some(entry.client_msg_id),
             meeting: None,
             notebook_card: None,
+            card: None,
+            internal_only: false,
         };
         let req_seq = next_cache_op_seq();
         let ws_id = store.channels.with_untracked(|chs| {
@@ -6056,49 +6113,146 @@ compact_items! {
             web => {}
         }
     }
+    const PENDING_REFRESH_ATTEMPT_KEY: &str = "oarchat.auth.pending_refresh_attempt.v1";
+
+    fn refresh_token_sha256_hex(refresh_token: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(refresh_token.trim().as_bytes());
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Returns a durable idempotency `attempt_id` bound to `sha256(refresh_token)`.
+    ///
+    /// Persisted in `Storage` BEFORE issuing `POST /v1/auth/refresh` (storing ONLY
+    /// the SHA-256 hash and UUID, never the raw token) and cleared ONLY AFTER the
+    /// rotated refresh token is durably committed to OS Keychain/KeyStore. If a
+    /// mobile network drop, timeout, background suspension, or app update kills the
+    /// process mid-refresh, the next retry or post-update boot replays the EXACT
+    /// same `attempt_id`, allowing the backend's 24-hour encrypted idempotency cache
+    /// to return the rotated token safely instead of triggering `ReuseDetected`.
+    pub fn get_or_create_refresh_attempt_id(refresh_token: &str) -> String {
+        let rt_hash = refresh_token_sha256_hex(refresh_token);
+        if let Some(raw) = nsh_core::storage::Storage::get_item(PENDING_REFRESH_ATTEMPT_KEY)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val.get("rt_hash").and_then(serde_json::Value::as_str) == Some(rt_hash.as_str())
+            && let Some(existing) = val
+                .get("attempt_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+        {
+            return existing.to_string();
+        }
+        let fresh = Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "rt_hash": rt_hash,
+            "attempt_id": fresh,
+        });
+        let _ = nsh_core::storage::Storage::set_item(
+            PENDING_REFRESH_ATTEMPT_KEY,
+            payload.to_string(),
+        );
+        fresh
+    }
+
+    /// Clears the persisted pending refresh `attempt_id` unconditionally (logout / full wipe).
+    pub fn clear_refresh_attempt_id() {
+        nsh_core::storage::Storage::remove_item(PENDING_REFRESH_ATTEMPT_KEY);
+    }
+
+    /// Clears `PENDING_REFRESH_ATTEMPT_KEY` after `saved_refresh_token` has been durably
+    /// committed to OS Keychain/KeyStore, UNLESS a newer in-flight refresh is already
+    /// rotating `saved_refresh_token` itself (`stored.rt_hash == sha256(saved_refresh_token)`).
+    /// Prevents a delayed dirty-credential retry from wiping the next refresh's idempotency key.
+    pub fn clear_refresh_attempt_id_for_committed_token(saved_refresh_token: &str) {
+        let saved_hash = refresh_token_sha256_hex(saved_refresh_token);
+        if let Some(raw) = nsh_core::storage::Storage::get_item(PENDING_REFRESH_ATTEMPT_KEY)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val.get("rt_hash").and_then(serde_json::Value::as_str) == Some(saved_hash.as_str())
+        {
+            return;
+        }
+        nsh_core::storage::Storage::remove_item(PENDING_REFRESH_ATTEMPT_KEY);
+    }
+
+    /// Persists rotated credentials to the OS Keychain/KeyStore and awaits completion,
+    /// returning `true` iff the write committed durably for `sgen`. On failure, keeps
+    /// `dirty_creds` + retry backoff + `pending_refresh_attempt` intact so a subsequent
+    /// retry or post-update boot can recover via backend idempotency replay.
+    pub async fn save_credentials_and_wait(
+        sgen: u64,
+        creds: oarchat_core::StoredCredentials,
+    ) -> bool {
+        let saved_rt = creds.refresh_token.clone();
+        dual_target! {
+            native => {
+                let (saved, needs_retry) = nsh_core::prelude::blocking(move || {
+                    let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
+                    if sgen >= st.last_applied_gen && sgen == current_session_generation() {
+                        st.last_applied_gen = sgen;
+                        st.last_saved_gen = sgen;
+                        match oarchat_nshm::global_credential_store().save(&creds) {
+                            Ok(()) => {
+                                st.dirty_creds = None;
+                                persist_unsynced_cred_marker(false);
+                                (true, false)
+                            }
+                            Err(_) => {
+                                st.dirty_creds = Some((sgen, creds));
+                                persist_unsynced_cred_marker(true);
+                                if !st.retry_scheduled {
+                                    st.retry_scheduled = true;
+                                    (false, true)
+                                } else {
+                                    (false, false)
+                                }
+                            }
+                        }
+                    } else {
+                        (false, false)
+                    }
+                })
+                .await
+                .unwrap_or((false, false));
+                if saved {
+                    clear_refresh_attempt_id_for_committed_token(&saved_rt);
+                } else if needs_retry {
+                    retry_dirty_credentials_async(sgen);
+                }
+                saved
+            },
+            web => {
+                if sgen == current_session_generation() {
+                    let ok = oarchat_nshm::global_credential_store().save(&creds).is_ok();
+                    if ok {
+                        clear_refresh_attempt_id_for_committed_token(&saved_rt);
+                    }
+                    ok
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub fn save_credentials_async(creds: oarchat_core::StoredCredentials) {
         let sgen = current_session_generation();
         dual_target! {
             native => {
                 spawn_app(async move {
-                    let needs_retry = nsh_core::prelude::blocking(move || {
-                        let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
-                        if sgen >= st.last_applied_gen && sgen == current_session_generation() {
-                            st.last_applied_gen = sgen;
-                            st.last_saved_gen = sgen;
-                            match oarchat_nshm::global_credential_store().save(&creds) {
-                                Ok(()) => {
-                                    st.dirty_creds = None;
-                                    persist_unsynced_cred_marker(false);
-                                    false
-                                }
-                                Err(_) => {
-                                    // Preserve dirty credentials for retry AND persist a non-secret
-                                    // marker in local SQLite so if the app exits before the retry
-                                    // succeeds, a subsequent boot 401 on the stale refresh token
-                                    // triggers re-auth WITHOUT wiping offline drafts/outbox.
-                                    st.dirty_creds = Some((sgen, creds));
-                                    persist_unsynced_cred_marker(true);
-                                    if !st.retry_scheduled {
-                                        st.retry_scheduled = true;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            }
-                        } else {
-                            false
-                        }
-                    }).await.unwrap_or(false);
-                    if needs_retry {
-                        retry_dirty_credentials_async(sgen);
-                    }
+                    let _ = save_credentials_and_wait(sgen, creds).await;
                 });
             },
             web => {
                 if sgen == current_session_generation() {
+                    let saved_rt = creds.refresh_token.clone();
                     let _ = oarchat_nshm::global_credential_store().save(&creds);
+                    clear_refresh_attempt_id_for_committed_token(&saved_rt);
                 }
             }
         }
@@ -6112,32 +6266,35 @@ compact_items! {
                 let delay_secs = BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)];
                 attempt = attempt.saturating_add(1);
                 nsh_core::prelude::timer(std::time::Duration::from_secs(delay_secs)).await;
-                let done = nsh_core::prelude::blocking(move || {
+                let (done, saved_rt) = nsh_core::prelude::blocking(move || {
                     let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
                     if current_session_generation() != sgen {
                         st.dirty_creds = None;
                         st.retry_scheduled = false;
-                        return true;
+                        return (true, None);
                     }
                     let Some((dirty_gen, creds)) = st.dirty_creds.clone() else {
                         st.retry_scheduled = false;
-                        return true;
+                        return (true, None);
                     };
                     if dirty_gen != sgen {
                         st.retry_scheduled = false;
-                        return true;
+                        return (true, None);
                     }
                     if oarchat_nshm::global_credential_store().save(&creds).is_ok() {
                         st.dirty_creds = None;
                         st.retry_scheduled = false;
                         persist_unsynced_cred_marker(false);
-                        true
+                        (true, Some(creds.refresh_token))
                     } else {
-                        false
+                        (false, None)
                     }
                 })
                 .await
-                .unwrap_or(true);
+                .unwrap_or((true, None));
+                if let Some(rt) = saved_rt {
+                    clear_refresh_attempt_id_for_committed_token(&rt);
+                }
                 if done {
                     return;
                 }
@@ -6170,7 +6327,8 @@ compact_items! {
         dual_target! {
             native => {
                 let sgen = current_session_generation();
-                let _ = nsh_core::prelude::blocking(move || {
+                let saved_rt = nsh_core::prelude::blocking(move || {
+                    let mut saved = None;
                     {
                         let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
                         if let Some((dirty_gen, creds)) = st.dirty_creds.clone()
@@ -6180,14 +6338,20 @@ compact_items! {
                         {
                             st.dirty_creds = None;
                             persist_unsynced_cred_marker(false);
+                            saved = Some(creds.refresh_token);
                         }
                     }
                     let _io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
                     if let Some(db) = native_store() {
                         let _ = db.checkpoint_wal(true);
                     }
+                    saved
                 })
-                .await;
+                .await
+                .unwrap_or(None);
+                if let Some(rt) = saved_rt {
+                    clear_refresh_attempt_id_for_committed_token(&rt);
+                }
             },
             web => {}
         }
@@ -6197,23 +6361,28 @@ compact_items! {
             native => {
                 let sgen = current_session_generation();
                 spawn_app(async move {
-                    let _ = nsh_core::prelude::blocking(move || {
+                    let saved_rt = nsh_core::prelude::blocking(move || {
                         let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
-                        let Some((dirty_gen, creds)) = st.dirty_creds.clone() else {
-                            return;
-                        };
+                        let (dirty_gen, creds) = st.dirty_creds.clone()?;
                         if dirty_gen != sgen || current_session_generation() != sgen {
                             if dirty_gen < current_session_generation() {
                                 st.dirty_creds = None;
                             }
-                            return;
+                            return None;
                         }
                         if oarchat_nshm::global_credential_store().save(&creds).is_ok() {
                             st.dirty_creds = None;
                             persist_unsynced_cred_marker(false);
+                            Some(creds.refresh_token)
+                        } else {
+                            None
                         }
                     })
-                    .await;
+                    .await
+                    .unwrap_or(None);
+                    if let Some(rt) = saved_rt {
+                        clear_refresh_attempt_id_for_committed_token(&rt);
+                    }
                 });
             },
             web => {}
@@ -6235,6 +6404,7 @@ compact_items! {
         }
     }
     pub fn clear_credentials_async() {
+        clear_refresh_attempt_id();
         let sgen = current_session_generation();
         dual_target! {
             native => {
@@ -6261,6 +6431,7 @@ compact_items! {
         }
     }
     pub async fn clear_credentials_and_wait(sgen: u64) -> bool {
+        clear_refresh_attempt_id();
         dual_target! {
             native => {
                 nsh_core::prelude::blocking(move || {
@@ -8447,13 +8618,21 @@ mod tests {
         let ch_keep = Uuid::from_u128(0xDD42);
         let ch_dm = Uuid::from_u128(0xDD43);
         let ch_priv = Uuid::from_u128(0xDD44);
-        assert!(prepare_native_session_io(
+        let bind = DesiredCacheBinding {
+            sgen: 1,
+            owner: Some(uid),
+            origin: Some("https://api.oarchat.test".into()),
+        };
+        assert!(prepare_session_io_with_origin(
             &mut io,
             &db,
             1,
             Some(uid),
             Some("https://api.oarchat.test"),
             true,
+            || 1,
+            || 0,
+            || bind.clone(),
         ));
         let mut dm_dto = sample_channel(ws, ch_dm, "Bob");
         dm_dto.kind = "direct".into();

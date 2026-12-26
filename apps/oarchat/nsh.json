@@ -15,8 +15,10 @@
   "ios": {
     "infoPlist": {
       "CADisableMinimumFrameDurationOnPhone": true,
+      "NSCameraUsageDescription": "OarChat uses the camera so you can take photos and record videos to share in chats.",
       "NSFaceIDUsageDescription": "OarChat uses Face ID to quickly unlock your end-to-end encrypted Notebook.",
       "NSLocalNetworkUsageDescription": "OarChat connects to self-hosted OarChat servers on your local network.",
+      "NSMicrophoneUsageDescription": "OarChat uses the microphone when recording videos with audio to share in chats.",
       "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library.",
       "UIBackgroundModes": [
         "remote-notification"
@@ -31,16 +33,24 @@
     },
     "infoPlistStrings": {
       "zh-Hans": {
+        "NSCameraUsageDescription": "OarChat 需要访问相机，以便您在聊天中直接拍照或录制视频发送。",
         "NSFaceIDUsageDescription": "OarChat 使用面容 ID 快速解锁您的端到端加密笔记本。",
         "NSLocalNetworkUsageDescription": "OarChat 需要访问局域网以连接您自建的 OarChat 服务器。",
+        "NSMicrophoneUsageDescription": "OarChat 需要在录制视频时访问麦克风，以便为您录制的视频同步采集声音。",
         "NSPhotoLibraryAddUsageDescription": "OarChat 需要相册写入权限，以便将图片和视频保存到您的系统相册。"
       }
     }
   },
   "android": {
     "minSdk": 26,
+    "allowBackup": false,
     "permissions": [
       "android.permission.REQUEST_INSTALL_PACKAGES"
+    ],
+    "queries": [
+      "<intent><action android:name=\"android.media.action.IMAGE_CAPTURE\" /></intent>",
+      "<intent><action android:name=\"android.media.action.VIDEO_CAPTURE\" /></intent>",
+      "<intent><action android:name=\"android.provider.action.PICK_IMAGES\" /></intent>"
     ]
   },
   "window": {

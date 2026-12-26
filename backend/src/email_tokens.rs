@@ -185,11 +185,31 @@ impl Default for MailDeliveryPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MailExtraHeaders {
+    pub reply_to: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+}
+
 #[async_trait]
 pub trait Mailer: Send + Sync {
     async fn send(&self, to: &str, subject: &str, body: &str) -> ARes;
     async fn send_html(&self, to: &str, s: &str, t: &str, _h: &str) -> ARes {
         self.send(to, s, t).await
+    }
+    async fn send_with_headers(
+        &self,
+        to: &str,
+        s: &str,
+        t: &str,
+        h: Option<&str>,
+        _extra: &MailExtraHeaders,
+    ) -> ARes {
+        match h {
+            Some(html) => self.send_html(to, s, t, html).await,
+            None => self.send(to, s, t).await,
+        }
     }
     fn is_ready(&self) -> bool {
         true
@@ -236,10 +256,20 @@ macro_rules! impl_http_mailer {
         #[async_trait]
         impl Mailer for $t {
             async fn send(&self, to: &str, s: &str, b: &str) -> ARes {
-                self.post(to, s, b, None).await
+                self.post(to, s, b, None, None).await
             }
             async fn send_html(&self, to: &str, s: &str, t: &str, h: &str) -> ARes {
-                self.post(to, s, t, Some(h)).await
+                self.post(to, s, t, Some(h), None).await
+            }
+            async fn send_with_headers(
+                &self,
+                to: &str,
+                s: &str,
+                t: &str,
+                h: Option<&str>,
+                extra: &MailExtraHeaders,
+            ) -> ARes {
+                self.post(to, s, t, h, Some(extra)).await
             }
             fn is_ready(&self) -> bool {
                 self.client.is_ok()
@@ -266,14 +296,22 @@ impl WebhookMailer {
             Self { url, from, allow_loopback, allow_private_lan, client }
         };
     }
-    async fn post(&self, to: &str, s: &str, t: &str, h: Option<&str>) -> ARes {
+    async fn post(
+        &self,
+        to: &str,
+        s: &str,
+        t: &str,
+        h: Option<&str>,
+        extra: Option<&MailExtraHeaders>,
+    ) -> ARes {
         let client = self
             .client
             .as_ref()
             .map_err(|e| anyhow::anyhow!("SSRF-safe mail HTTP client unavailable: {e}"))?;
         validate_mailer_target_url(&self.url, self.allow_loopback, self.allow_private_lan)
             .map_err(|e| anyhow::anyhow!("mail webhook URL rejected by SSRF policy: {e}"))?;
-        let pay = mail_json(&self.from, json!(to), s, t, h);
+        let mut pay = mail_json(&self.from, json!(to), s, t, h);
+        attach_extra_mail_headers(&mut pay, extra);
         let st = client.post(&self.url).json(&pay).send().await?.status();
         anyhow::ensure!(st.is_success(), "mail webhook returned {st}");
         Ok(())
@@ -307,14 +345,22 @@ impl ResendMailer {
             Self { endpoint, api_key, from, allow_loopback, client }
         };
     }
-    async fn post(&self, to: &str, s: &str, t: &str, h: Option<&str>) -> ARes {
+    async fn post(
+        &self,
+        to: &str,
+        s: &str,
+        t: &str,
+        h: Option<&str>,
+        extra: Option<&MailExtraHeaders>,
+    ) -> ARes {
         let client = self
             .client
             .as_ref()
             .map_err(|e| anyhow::anyhow!("SSRF-safe mail HTTP client unavailable: {e}"))?;
         validate_mailer_target_url(&self.endpoint, self.allow_loopback, false)
             .map_err(|e| anyhow::anyhow!("Resend endpoint rejected by SSRF policy: {e}"))?;
-        let pay = mail_json(&self.from, json!([to]), s, t, h);
+        let mut pay = mail_json(&self.from, json!([to]), s, t, h);
+        attach_extra_mail_headers(&mut pay, extra);
         let req = client.post(&self.endpoint).bearer_auth(&self.api_key);
         let r = req.json(&pay).send().await?;
         let st = r.status();
@@ -452,6 +498,23 @@ fwd! {
     pub fn format_mail_subject(pfx: &str, subj: &str) -> String => { let (p, s) = (sanitize_mail_header_text(pfx), sanitize_mail_header_text(subj)); if p.is_empty() || s.starts_with(&p) || p.strip_suffix(']').is_some_and(|x| !x.is_empty() && s.starts_with(x)) { s } else { format!("{p} {s}") } };
     pub fn extract_raw_or_url_token(inp: &str) -> String => { let t = inp.trim(); t.find("token=").map(|i| t[i + 6..].split(['&', '#', ' ', '\n', '\r', '\t']).next().unwrap_or("").trim()).filter(|p| !p.is_empty()).unwrap_or(t).into() };
     fn mail_json(from: &str, to: Value, subj: &str, txt: &str, html: Option<&str>) -> Value => { let clean_subj = sanitize_mail_header_text(subj); let mut o = json!({ "from": sanitize_mail_header_text(from), "to": to, "subject": clean_subj, "text": txt }); if let Some(h) = html { o["html"] = Value::String(h.into()); } o };
+    fn attach_extra_mail_headers(pay: &mut Value, extra: Option<&MailExtraHeaders>) => {
+        if let (Some(ex), Some(obj)) = (extra, pay.as_object_mut()) {
+            if let Some(rt) = ex.reply_to.as_deref().map(sanitize_mail_header_text).filter(|s| !s.is_empty()) {
+                obj.insert("reply_to".into(), Value::String(rt));
+            }
+            let mut hdrs = serde_json::Map::new();
+            if let Some(irt) = ex.in_reply_to.as_deref().map(sanitize_mail_header_text).filter(|s| !s.is_empty()) {
+                hdrs.insert("In-Reply-To".into(), Value::String(irt));
+            }
+            if let Some(refs) = ex.references.as_deref().map(sanitize_mail_header_text).filter(|s| !s.is_empty()) {
+                hdrs.insert("References".into(), Value::String(refs));
+            }
+            if !hdrs.is_empty() {
+                obj.insert("headers".into(), Value::Object(hdrs));
+            }
+        }
+    };
     pub fn mail_webhook_allow_private() -> bool => std::env::var("MAIL_WEBHOOK_ALLOW_PRIVATE").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     fn validate_mailer_target_url(raw_url: &str, allow_loopback: bool, allow_private_lan: bool) -> Result<(), String> => {
         let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("invalid mail endpoint URL: {e}"))?;
@@ -1794,6 +1857,114 @@ async fn send_push_relay_quota_notice(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_channel_email_reply_in_tx(
+    tx: &mut Tx<'_>,
+    to_email: &str,
+    base_url: &str,
+    subject: &str,
+    text_body: &str,
+    reply_to_address: &str,
+    in_reply_to: Option<&str>,
+    sender_name: &str,
+    max_pending: i64,
+) -> Res<Uuid> {
+    if purge_count_outbox(tx).await? >= max_pending.clamp(100, 500_000) {
+        return ebad(E_Q_FULL);
+    }
+    let id = Uuid::new_v4();
+    let payload = json!({
+        "subject": subject,
+        "text": text_body,
+        "reply_to": reply_to_address,
+        "in_reply_to": in_reply_to,
+        "sender_name": sender_name,
+    });
+    qexec!(
+        &mut **tx,
+        "INSERT INTO mail_outbox (id, kind, email, user_id, base_url, payload)
+         VALUES ($1, 'channel_email_reply', $2, NULL, $3, $4)",
+        id,
+        to_email.trim(),
+        base_url,
+        payload
+    )?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_channel_email_reply(
+    pool: &Pool,
+    to_email: &str,
+    base_url: &str,
+    subject: &str,
+    text_body: &str,
+    reply_to_address: &str,
+    in_reply_to: Option<&str>,
+    sender_name: &str,
+    max_pending: i64,
+) -> Res<Uuid> {
+    let mut tx = pool.begin().await?;
+    let id = enqueue_channel_email_reply_in_tx(
+        &mut tx,
+        to_email,
+        base_url,
+        subject,
+        text_body,
+        reply_to_address,
+        in_reply_to,
+        sender_name,
+        max_pending,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn send_channel_email_reply_mail(
+    m: &dyn Mailer,
+    email_opt: Option<&str>,
+    payload: Option<Value>,
+) -> anyhow::Result<()> {
+    let Some(target_email) = email_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let payload = payload.unwrap_or_else(|| json!({}));
+    let subject = payload
+        .get("subject")
+        .and_then(Value::as_str)
+        .unwrap_or("Re: OarChat Conversation");
+    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let sender_name = payload
+        .get("sender_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let final_text = if let Some(name) = sender_name {
+        format!("{text}\n\n— {name}")
+    } else {
+        text.to_string()
+    };
+    let in_reply_to = payload
+        .get("in_reply_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let extra = MailExtraHeaders {
+        reply_to: payload
+            .get("reply_to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        in_reply_to: in_reply_to.clone(),
+        references: in_reply_to,
+    };
+    m.send_with_headers(target_email, subject, &final_text, None, &extra)
+        .await
+}
+
 async fn send_guest_magic_link_mail(
     m: &dyn Mailer,
     email: Option<&str>,
@@ -2246,6 +2417,9 @@ pub async fn process_mail_outbox_batch_with_crypto(
             ("license_issued", em_opt, _) => send_license_issued_mail(m, em_opt, &b, pay).await,
             ("support_offline_reply", em_opt, _) => {
                 send_support_offline_reply_mail(p, m, em_opt, &b, pay).await
+            }
+            ("channel_email_reply", em_opt, _) => {
+                send_channel_email_reply_mail(m, em_opt, pay).await
             }
             _ => Ok(()),
         };

@@ -232,7 +232,7 @@ pub(super) fn render_vault_gate_surface(
                     )
                     .child(quiet_e2ee_chip),
             )
-            .child(desktop_rail_close_btn(store))
+            .child(desktop_win_caption_spacer(store))
     };
 
     let card_body: View = match stage {

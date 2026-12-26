@@ -44,7 +44,7 @@ fn bump_vault_op_gen(nb: NotebookClientState) -> u64 {
 
 /// Completes a vault unlock / recovery step after `nb.secrets` is installed,
 /// re-reading the CURRENT active workspace so switching workspaces mid-unlock
-/// never strands `VaultSecrets` in RAM without an active auto-lock timer (#055),
+/// transitions cleanly into `Unlocked` and hydrates the active workspace (#055),
 /// and optionally marking `hydrated_workspace` + triggering a live hydration
 /// after initial setup/reset so offline queues flush cleanly (#019).
 fn finish_vault_unlock_transition(
@@ -71,7 +71,6 @@ fn finish_vault_unlock_transition(
             nb.failed_attempts.set(0);
             nb.bump_structure();
         });
-        touch_auto_lock_timer(store);
         if live && has_live_session(store) {
             hydrate_notebook(store);
         } else if !cur_ws_id.is_nil() {
@@ -82,17 +81,14 @@ fn finish_vault_unlock_transition(
         return;
     }
 
-    // Even on the normal non-switched path, transition to `Unlocked` and start
-    // the auto-lock timer immediately once `nb.secrets` is installed so a
-    // workspace switch during async decryption can never strand `VaultSecrets`
-    // in RAM without an active auto-lock timer (W3-F4).
+    // Transition to `Unlocked` immediately once `nb.secrets` is installed so a
+    // workspace switch during async decryption converges cleanly (W3-F4).
     batch(|| {
         nb.vault_stage.set(NotebookVaultStage::Unlocked);
         nb.busy.set(false);
         nb.error_text.set(None);
         nb.failed_attempts.set(0);
     });
-    touch_auto_lock_timer(store);
 
     let raw = nb.raw_encrypted_notes.with(|r| r.clone());
     let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
@@ -119,16 +115,6 @@ pub fn set_touch_id_enabled(store: ClientStore, enabled: bool) {
     }
 }
 
-pub fn set_auto_lock_minutes(store: ClientStore, mins: u32) {
-    let nb = store.notebook;
-    nb.persist_auto_lock_pref(mins);
-    if mins == 0 {
-        nb.auto_lock_deadline_ms.replace(0);
-    } else {
-        touch_auto_lock_timer(store);
-    }
-}
-
 pub fn reset_notebook_vault(store: ClientStore) {
     let nb = store.notebook;
     let uid = store.current_user_id.get_untracked();
@@ -151,72 +137,6 @@ pub fn reset_notebook_vault(store: ClientStore) {
         store.close_notebook_overlays();
     });
     store.show_toast(store.tr("notebookForgotResetBtn"), OpsToastTone::Info);
-}
-
-pub(super) fn now_epoch_ms() -> u64 {
-    Utc::now().timestamp_millis().max(0) as u64
-}
-
-/// Single reusable auto-lock watcher: updates the deadline timestamp in O(1)
-/// instead of spawning a new 5-minute timer task on every keystroke, and tracks
-/// `(worker_id, session_generation)` so an exiting worker from a prior login
-/// session can never clear the active worker slot of a new login session.
-pub fn touch_auto_lock_timer(store: ClientStore) {
-    let nb = store.notebook;
-    if !nb.is_unlocked_untracked() {
-        return;
-    }
-    let mins = nb.auto_lock_minutes.get_untracked();
-    if mins == 0 {
-        nb.auto_lock_deadline_ms.replace(0);
-        return;
-    }
-    let clamped = mins.clamp(1, 60) as u64;
-    let deadline = now_epoch_ms().saturating_add(clamped.saturating_mul(60_000));
-    nb.auto_lock_deadline_ms.replace(deadline);
-
-    let sgen = store.session_generation.get_untracked();
-    if nb.auto_lock_worker_id.get() != 0 && nb.auto_lock_worker_session.get() == Some(sgen) {
-        return;
-    }
-    let my_worker_id = nb.auto_lock_gen.with(|g| {
-        *g = g.wrapping_add(1).max(1);
-        *g
-    });
-    nb.auto_lock_worker_id.replace(my_worker_id);
-    nb.auto_lock_worker_session.replace(Some(sgen));
-    spawn_app(async move {
-        loop {
-            let target = nb.auto_lock_deadline_ms.get();
-            if target == 0
-                || nb.auto_lock_worker_id.get() != my_worker_id
-                || store.session_generation.get_untracked() != sgen
-                || !nb.is_unlocked_untracked()
-            {
-                if nb.auto_lock_worker_id.get() == my_worker_id {
-                    nb.auto_lock_worker_id.replace(0);
-                    nb.auto_lock_worker_session.replace(None);
-                }
-                return;
-            }
-            let now = now_epoch_ms();
-            if now >= target {
-                if nb.auto_lock_worker_id.get() == my_worker_id {
-                    nb.auto_lock_worker_id.replace(0);
-                    nb.auto_lock_worker_session.replace(None);
-                    nb.auto_lock_deadline_ms.replace(0);
-                    if store.session_generation.get_untracked() == sgen
-                        && nb.is_unlocked_untracked()
-                    {
-                        lock_vault_now(store);
-                    }
-                }
-                return;
-            }
-            let wait_ms = (target - now).clamp(500, 60_000);
-            nsh_core::prelude::timer(std::time::Duration::from_millis(wait_ms)).await;
-        }
-    });
 }
 
 pub fn lock_vault_now(store: ClientStore) {
@@ -477,7 +397,6 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
                                     nb.hydrated_workspace.replace(Some(cur_ws_id));
                                 }
                                 nb.vault_stage.set(NotebookVaultStage::Unlocked);
-                                touch_auto_lock_timer(store);
                                 if has_live_session(store) {
                                     hydrate_notebook(store);
                                 }
@@ -543,7 +462,6 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
             nb.hydrated_workspace.replace(Some(cur_ws_id));
         }
         nb.vault_stage.set(NotebookVaultStage::Unlocked);
-        touch_auto_lock_timer(store);
         if live && has_live_session(store) {
             hydrate_notebook(store);
         }

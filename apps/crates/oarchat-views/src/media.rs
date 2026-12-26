@@ -1057,6 +1057,56 @@ pub fn compute_avatar_crop_preview_layout(
     }
 }
 
+/// Converts a direct-manipulation screen drag delta `(dx, dy)` (in points on the
+/// `frame_sz × frame_sz` crop stage) into updated normalized `(pan_x, pan_y)` in `[-1.0, 1.0]`
+/// so the image tracks the user's finger or pointer 1:1 across all aspect ratios, zoom levels,
+/// and 90° rotations while staying consistent with `crop_avatar_to_png`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_avatar_crop_screen_pan(
+    src_dims: Option<(u32, u32)>,
+    frame_sz: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    quarter_turns: i32,
+    dx: f32,
+    dy: f32,
+) -> (f32, f32) {
+    let cur_x = if pan_x.is_finite() {
+        pan_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let cur_y = if pan_y.is_finite() {
+        pan_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if !dx.is_finite() || !dy.is_finite() || !frame_sz.is_finite() || frame_sz <= 1.0 {
+        return (cur_x, cur_y);
+    }
+    let (iw, ih) = src_dims
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((1024, 1024));
+    let Some(crop) = compute_rotated_crop_box(iw, ih, zoom, cur_x, cur_y, quarter_turns) else {
+        return (cur_x, cur_y);
+    };
+    let scale = frame_sz / crop.side;
+    let max_pan_px_x = ((crop.sw - crop.side) * 0.5 * scale).max(0.0);
+    let max_pan_px_y = ((crop.sh - crop.side) * 0.5 * scale).max(0.0);
+    let next_x = if max_pan_px_x > 0.5 {
+        (cur_x - dx / max_pan_px_x).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let next_y = if max_pan_px_y > 0.5 {
+        (cur_y - dy / max_pan_px_y).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (next_x, next_y)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn compute_rotated_crop_source_rect(
     iw: u32,
@@ -2632,6 +2682,62 @@ mod tests {
             check_wasm_sync_fallback_bounds(&oversized),
             None,
             "payload > 4 MiB must be rejected on wasm sync fallback path"
+        );
+    }
+
+    #[test]
+    fn avatar_crop_screen_pan_matches_preview_layout_pixels_one_to_one() {
+        let frame_sz = 160.0f32;
+        for (dims, zoom, turns) in [
+            ((1000u32, 1000u32), 2.0f32, 0i32),
+            ((1600u32, 800u32), 1.5f32, 0i32),
+            ((1600u32, 800u32), 1.5f32, 1i32),
+            ((800u32, 1600u32), 2.5f32, 3i32),
+        ] {
+            let before =
+                compute_avatar_crop_preview_layout(Some(dims), frame_sz, zoom, 0.0, 0.0, turns);
+            let (nx, ny) = apply_avatar_crop_screen_pan(
+                Some(dims),
+                frame_sz,
+                zoom,
+                0.0,
+                0.0,
+                turns,
+                24.0,
+                -18.0,
+            );
+            let after =
+                compute_avatar_crop_preview_layout(Some(dims), frame_sz, zoom, nx, ny, turns);
+            assert!(
+                ((after.left - before.left) - 24.0).abs() < 0.05,
+                "horizontal drag must track finger 1:1 for dims={dims:?} zoom={zoom} turns={turns}: before={} after={}",
+                before.left,
+                after.left
+            );
+            assert!(
+                ((after.top - before.top) - (-18.0)).abs() < 0.05,
+                "vertical drag must track finger 1:1 for dims={dims:?} zoom={zoom} turns={turns}: before={} after={}",
+                before.top,
+                after.top
+            );
+        }
+        // Square at zoom=1.0 has no pan slack and must remain centered; non-finite input is ignored.
+        assert_eq!(
+            apply_avatar_crop_screen_pan(Some((800, 800)), frame_sz, 1.0, 0.0, 0.0, 0, 40.0, -40.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            apply_avatar_crop_screen_pan(
+                Some((1000, 1000)),
+                frame_sz,
+                2.0,
+                0.2,
+                -0.3,
+                0,
+                f32::NAN,
+                f32::INFINITY
+            ),
+            (0.2, -0.3)
         );
     }
 }
