@@ -634,8 +634,19 @@ compact_items! {
             text: o.get("text").and_then(Value::as_str).unwrap_or("").into(),
             attachment_count: o.get("attachment_count").and_then(Value::as_u64).unwrap_or(0) as u32,
         }));
+        let bot_avatar_url = if dto.webhook {
+            dto.body
+                .get("avatar_file_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+                .map(|fid| format!("file:{fid}"))
+        } else {
+            None
+        };
         ChatMessageItem {
-            seq: dto.seq, parent_id: dto.parent_id, is_webhook: dto.webhook, reply_to,
+            seq: dto.seq, parent_id: dto.parent_id, is_webhook: dto.webhook,
+            sender_avatar_url: bot_avatar_url, reply_to,
             edited: dto.edited_at.is_some(), edited_at: dto.edited_at, pinned: dto.pinned, saved: dto.saved,
             reply_count: dto.reply_count.max(0) as u32, reactions, attachments,
             ..ChatMessageItem::new_base(
@@ -5585,6 +5596,8 @@ compact_items! {
         let mut parsed_em: Vec<(Uuid, Uuid, oarchat_protocol::EmailMessageMetaDto)> = Vec::new();
         let mut parsed_internal: Vec<(Uuid, Uuid)> = Vec::new();
         let mut parsed_icons: Vec<(Uuid, Uuid, String)> = Vec::new();
+        let mut parsed_an: Vec<(Uuid, Uuid, oarchat_protocol::AnalyticsCardDto)> = Vec::new();
+        let mut parsed_mon: Vec<(Uuid, Uuid, oarchat_protocol::MonitorCardDto)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -5615,6 +5628,18 @@ compact_items! {
             if let Some(em) = dto.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 parsed_icons.push((dto.id, dto.client_msg_id, em.to_string()));
             }
+            if let Some(val) = dto.body.get("analytics_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(val.clone())
+            {
+                parsed_an.push((dto.id, dto.client_msg_id, card));
+            }
+            if let Some(val) = dto.body.get("monitor_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::MonitorCardDto>(val.clone())
+            {
+                parsed_mon.push((dto.id, dto.client_msg_id, card));
+            }
         }
         if !parsed.is_empty() {
             store.meeting_cards.update(|m| {
@@ -5639,6 +5664,26 @@ compact_items! {
         if !parsed_sc.is_empty() {
             store.structured_cards.update(|m| {
                 for (id, cid, card) in parsed_sc {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_an.is_empty() {
+            store.analytics_cards.update(|m| {
+                for (id, cid, card) in parsed_an {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_mon.is_empty() {
+            store.monitor_cards.update(|m| {
+                for (id, cid, card) in parsed_mon {
                     if !cid.is_nil() {
                         m.insert(cid, card.clone());
                     }
@@ -5755,6 +5800,36 @@ compact_items! {
                                 let ckey = confirmed.stable_key();
                                 let sid = dto.id;
                                 store.notebook_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            if let Some(an_val) = dto.body.get("analytics_card")
+                                && let Ok(card) = serde_json::from_value::<
+                                    oarchat_protocol::AnalyticsCardDto,
+                                >(an_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.analytics_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            if let Some(mon_val) = dto.body.get("monitor_card")
+                                && let Ok(card) = serde_json::from_value::<
+                                    oarchat_protocol::MonitorCardDto,
+                                >(mon_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.monitor_cards.update(|m| {
                                     m.insert(ckey, card.clone());
                                     m.insert(sid, card.clone());
                                     if !optimistic_id.is_nil() {

@@ -8,7 +8,7 @@
 FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /usr/src/oarchat
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock THIRD_PARTY_NOTICES ./
 COPY crates ./crates
 COPY apps/Cargo.toml ./apps/Cargo.toml
 COPY apps/Cargo.lock ./apps/Cargo.lock
@@ -27,6 +27,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/usr/src/oarchat/target,sharing=locked \
     cargo run --locked -p xtask -- ops-verify backend/assets/ops_console_dist \
+    && cargo run --locked -p xtask -- analytics-sdk-verify backend/assets/analytics_sdk \
     && ( [ ! -d backend/assets/web_client_dist ] || cargo run --locked -p xtask -- web-verify backend/assets/web_client_dist ) \
     && cargo build --release --locked -p oarchat-server --bin oarchat-server --features require-ops-dist \
     && cp /usr/src/oarchat/target/release/oarchat-server /usr/local/bin/oarchat-server \
@@ -52,6 +53,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=builder /usr/local/bin/oarchat-server /usr/local/bin/oarchat-server
 COPY --from=builder /usr/local/share/oarchat/web_client_dist /app/web_client_dist
+COPY --from=builder /usr/src/oarchat/THIRD_PARTY_NOTICES /app/THIRD_PARTY_NOTICES
 
 USER oarchat
 ENV PORT=8091 \

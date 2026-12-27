@@ -72,6 +72,7 @@ jobs:
             backend:
               - 'backend/**'
               - 'crates/oarchat-protocol/**'
+              - 'crates/oarchat-agent/**'
               - 'crates/oarchat-license/**'
               - 'crates/oarchat-push-relay/**'
               - 'crates/oarchat-design-guard/**'
@@ -219,12 +220,12 @@ jobs:
 
       - name: Run Clippy across root workspace (unified require-ops-dist feature)
         run: |
-          cargo clippy --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay -p oarchat-design-guard -p xtask --all-targets -- -D warnings
+          cargo clippy --locked -p oarchat-protocol -p oarchat-agent -p oarchat-license -p oarchat-push-relay -p oarchat-design-guard -p xtask --all-targets -- -D warnings
           cargo clippy --locked -p oarchat-server --features require-ops-dist --all-targets -- -D warnings
 
-      - name: Run protocol, license, push-relay, contract snapshot & backend unit tests
+      - name: Run protocol, agent, license, push-relay, contract snapshot & backend unit tests
         run: |
-          cargo nextest run --profile ci --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay
+          cargo nextest run --profile ci --locked -p oarchat-protocol -p oarchat-agent -p oarchat-license -p oarchat-push-relay
           cargo nextest run --profile ci --locked -p oarchat-server --features require-ops-dist --test contract_snapshots
           cargo nextest run --profile ci --locked -p oarchat-server --features require-ops-dist --lib -E 'not test(integration_tests)'
 

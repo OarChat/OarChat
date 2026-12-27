@@ -478,6 +478,7 @@ pub async fn create_or_invite_guest(
 
     let mut active_existing_guest_uid: Option<Uuid> = None;
     let mut removed_channels_for_active_guest: Vec<Uuid> = Vec::new();
+    let mut unlinked_analytics_sites: Vec<String> = Vec::new();
     if let Some((uid, user_deact_hint)) = existing_user_hint {
         // 2. Lock `memberships` BEFORE `users`.
         let existing_role: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -508,6 +509,15 @@ pub async fn create_or_invite_guest(
                 .await?;
                 if !channel_ids.is_empty() {
                     sqlx::query(
+                        "SELECT id FROM channels
+                         WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind IN ('public', 'private')
+                         ORDER BY id ASC FOR UPDATE",
+                    )
+                    .bind(workspace_id)
+                    .bind(&channel_ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    sqlx::query(
                         "INSERT INTO channel_members (channel_id, user_id)
                          SELECT cid, $2
                          FROM (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req
@@ -517,6 +527,23 @@ pub async fn create_or_invite_guest(
                     .bind(&channel_ids)
                     .bind(uid)
                     .execute(&mut *tx)
+                    .await?;
+                    // Unlink Beacon & Pulse auto-alert channels if a Guest joins so alerts can never leak (Item #43 & Round-2 High #6).
+                    crate::monitor::unbind_alert_channels_in_tx(
+                        &mut tx,
+                        workspace_id,
+                        &channel_ids,
+                    )
+                    .await?;
+                    unlinked_analytics_sites = sqlx::query_scalar(
+                        "UPDATE analytics_sites
+                         SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
+                         WHERE workspace_id = $1 AND linked_channel_id = ANY($2::uuid[]) AND deleted_at IS NULL
+                         RETURNING id",
+                    )
+                    .bind(workspace_id)
+                    .bind(&channel_ids)
+                    .fetch_all(&mut *tx)
                     .await?;
                 }
                 removed_channels_for_active_guest = sqlx::query_scalar(
@@ -621,6 +648,9 @@ pub async fn create_or_invite_guest(
     .await?;
 
     tx.commit().await?;
+    for sid in &unlinked_analytics_sites {
+        st.analytics.invalidate_site_cache(sid);
+    }
     // Security (F-7dbc75f5a9): Immediately broadcast `channel.revoked` events for any channels
     // removed when re-inviting an active guest so live WebSocket clients drop stale access.
     if let Some(uid) = active_existing_guest_uid {
@@ -784,7 +814,17 @@ pub async fn update_guest_channels(
         .filter(|id| !prev_set.contains(id))
         .collect();
 
+    let mut unlinked_analytics_sites: Vec<String> = Vec::new();
     if !added.is_empty() {
+        sqlx::query(
+            "SELECT id FROM channels
+             WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind IN ('public', 'private')
+             ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(workspace_id)
+        .bind(&added)
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO channel_members (channel_id, user_id)
              SELECT cid, $2
@@ -795,6 +835,17 @@ pub async fn update_guest_channels(
         .bind(&added)
         .bind(guest_user_id)
         .execute(&mut *tx)
+        .await?;
+        crate::monitor::unbind_alert_channels_in_tx(&mut tx, workspace_id, &added).await?;
+        unlinked_analytics_sites = sqlx::query_scalar(
+            "UPDATE analytics_sites
+             SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
+             WHERE workspace_id = $1 AND linked_channel_id = ANY($2::uuid[]) AND deleted_at IS NULL
+             RETURNING id",
+        )
+        .bind(workspace_id)
+        .bind(&added)
+        .fetch_all(&mut *tx)
         .await?;
     }
     if !removed.is_empty() {
@@ -841,6 +892,9 @@ pub async fn update_guest_channels(
     .await?;
 
     tx.commit().await?;
+    for sid in &unlinked_analytics_sites {
+        st.analytics.invalidate_site_cache(sid);
+    }
     let dto = load_guest_dto(&st.db, workspace_id, guest_user_id).await?;
     Ok((dto, added, removed))
 }
@@ -1447,8 +1501,21 @@ pub async fn redeem_magic_link(
 
     // Sync guest channel memberships ONLY for admin-issued links (`created_by IS NOT NULL`);
     // self-service login links never modify channel grants (already revalidated above).
+    let mut unlinked_analytics_sites: Vec<String> = Vec::new();
     if link_created_by.is_some() {
         if !ch_ids.is_empty() {
+            // Lock target channels `FOR UPDATE` BEFORE `channel_members` / `analytics_sites` so
+            // reactivating a deactivated guest with existing `channel_members` rows serializes
+            // cleanly with concurrent Pulse `update_site` (Round-3 High #2).
+            sqlx::query(
+                "SELECT id FROM channels
+                 WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind IN ('public', 'private')
+                 ORDER BY id ASC FOR UPDATE",
+            )
+            .bind(workspace_id)
+            .bind(&ch_ids)
+            .fetch_all(&mut *tx)
+            .await?;
             sqlx::query(
                 "INSERT INTO channel_members (channel_id, user_id)
                  SELECT c.id, $2
@@ -1462,6 +1529,17 @@ pub async fn redeem_magic_link(
             .bind(user_id)
             .bind(workspace_id)
             .execute(&mut *tx)
+            .await?;
+            crate::monitor::unbind_alert_channels_in_tx(&mut tx, workspace_id, &ch_ids).await?;
+            unlinked_analytics_sites = sqlx::query_scalar(
+                "UPDATE analytics_sites
+                 SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
+                 WHERE workspace_id = $1 AND linked_channel_id = ANY($2::uuid[]) AND deleted_at IS NULL
+                 RETURNING id",
+            )
+            .bind(workspace_id)
+            .bind(&ch_ids)
+            .fetch_all(&mut *tx)
             .await?;
         }
         sqlx::query(
@@ -1490,6 +1568,9 @@ pub async fn redeem_magic_link(
         profile_version,
     };
     tx.commit().await?;
+    for sid in &unlinked_analytics_sites {
+        st.analytics.invalidate_site_cache(sid);
+    }
 
     let issued = create_session_for_state(st, user.id, token_version, meta).await?;
     let workspaces = db::workspaces_for_user(&st.db, user.id).await?;

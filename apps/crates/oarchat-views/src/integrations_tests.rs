@@ -428,11 +428,34 @@ fn integrations_all_seven_capabilities_desktop_e2e() {
     app.press("id:schedules-close-btn")
         .expect("close schedules manager");
 
-    // Verify Developer & Automation Settings (Bots defaulting to 0 channels + Custom Slash Commands)
+    // Verify Developer & Automation Settings (Option B: 2-tab underline bar, Human & AI docs drawer,
+    // form validation, one-time credentials with signing secret, and Custom Slash Commands)
     app.press("id:btn-open-dev")
         .expect("open developer settings");
     app.wait_for("id:settings-section-developer")
         .expect("developer section mounted");
+    app.wait_for("id:dev-copy-ai-header-btn")
+        .expect("header Copy for AI button visible");
+    app.wait_for("id:dev-open-docs-header-btn")
+        .expect("header Docs button visible");
+
+    // Open Desktop Right Slide-Over Docs & AI Spec Drawer and verify Human <-> AI (.md) modes
+    app.press("id:dev-open-docs-header-btn")
+        .expect("open desktop docs drawer");
+    app.wait_for("id:dev-docs-drawer")
+        .expect("docs slide-over drawer mounted");
+    app.press("id:dev-docs-mode-ai")
+        .expect("switch docs drawer to AI Markdown mode");
+    app.wait_for("id:dev-docs-ai-markdown")
+        .expect("AI Markdown llms.txt preview rendered");
+    let ai_md_texts = app.screen().texts().join(" ");
+    assert!(
+        ai_md_texts.contains("OARCHAT_BOT_TOKEN") && ai_md_texts.contains("X-OarChat-Signature"),
+        "AI spec preview must contain redacted env var guidance and HMAC signature header"
+    );
+    app.press("id:dev-docs-drawer-close")
+        .expect("close desktop docs drawer");
+
     app.wait_for("id:dev-create-bot-btn")
         .expect("new bot CTA visible");
     app.press("id:dev-create-bot-btn")
@@ -443,12 +466,43 @@ fn integrations_all_seven_capabilities_desktop_e2e() {
         oarchat_i18n::t_args(Locale::ZhCn, "devBotChannelsLabel", &[("count", "0")]);
     app.wait_for(&expected_zero_ch)
         .expect("bot channel allowlist defaults to 0 selected");
+    // Verify Quiet Precision Bot Avatar & Emoji Picker: select Emoji -> Clear button appears ->
+    // 1-click Reset removes Emoji cleanly (fixes un-deletable raw emoji input bug!)
+    app.wait_for("id:bot-avatar-preview")
+        .expect("bot avatar preview tile visible");
+    app.wait_for("id:bot-avatar-upload-btn")
+        .expect("bot avatar upload button visible");
+    app.press("id:bot-avatar-emoji-toggle")
+        .expect("open inline bot emoji picker");
+    app.wait_for("id:bot-emoji-picker-panel")
+        .expect("bot emoji picker panel expanded");
+    app.press("id:bot-emoji-opt-0")
+        .expect("select first curated bot emoji");
+    app.wait_for("id:bot-avatar-clear-btn")
+        .expect("1-click clear/reset button must appear after selecting emoji");
+    app.press("id:bot-avatar-clear-btn")
+        .expect("click 1-click reset button to remove bot emoji");
+    assert!(
+        app.screen()
+            .layout("id:bot-avatar-clear-btn")
+            .expect("query clear btn after reset")
+            .is_none(),
+        "clear button must disappear after resetting bot avatar to default"
+    );
+    // Empty submit must show inline validation error rather than silently doing nothing
+    app.press("id:create-bot-submit")
+        .expect("submit empty bot form to trigger validation");
+    let expected_bot_err = oarchat_i18n::t(Locale::ZhCn, "devErrBotNameRequired");
+    app.wait_for(expected_bot_err)
+        .expect("inline bot name validation error must appear");
     app.press("id:create-bot-cancel")
         .expect("close create bot dialog");
     app.press("id:dev-tab-slash")
         .expect("switch to custom slash commands tab");
     app.wait_for("/deploy")
         .expect("registered custom slash command rendered");
+    app.wait_for("id:dev-slash-hmac-box")
+        .expect("HMAC-SHA256 verification reference visible on slash commands tab");
 
     // Verify Edit Slash Command dialog + destructive Rotate Secret confirmation dialog
     let deploy_cmd_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
@@ -565,7 +619,7 @@ fn integrations_mobile_320px_130pct_english_zero_cjk_and_touch_targets() {
         "English mobile Developer & Automation view must contain zero CJK text; got: {dev_text}"
     );
 
-    // Assert >= 44pt mobile touch targets on Developer tabs
+    // Assert >= 44pt mobile touch targets on Developer tabs & open Mobile Docs & AI Spec screen
     let tab_b = app
         .screen()
         .layout("id:dev-tab-bots")
@@ -577,6 +631,82 @@ fn integrations_mobile_320px_130pct_english_zero_cjk_and_touch_targets() {
         "mobile dev-tab-bots must be >= 44pt tall, got {}",
         tab_b.size.height.0
     );
+    app.press("id:dev-mobile-docs-btn")
+        .expect("open mobile fullscreen docs & AI spec screen");
+    app.wait_for("id:dev-mobile-docs-screen")
+        .expect("mobile developer docs screen rendered");
+    let docs_text = app.screen().texts().join(" ");
+    assert!(
+        !has_cjk(&docs_text),
+        "English mobile Developer Docs screen must contain zero CJK text; got: {docs_text}"
+    );
+    app.press("id:dev-docs-mode-ai")
+        .expect("switch mobile docs to AI Markdown preview");
+    app.wait_for("id:dev-docs-ai-markdown")
+        .expect("mobile AI Markdown preview visible");
+    app.press("id:dev-mobile-docs-back")
+        .expect("pop mobile developer docs screen");
+    app.wait_for("id:settings-section-developer")
+        .expect("returned cleanly to Developer settings detail");
+
+    // Verify Mobile 320px @ 130% Create Bot Avatar & Emoji Picker (zero CJK + >= 44pt touch targets)
+    app.press("id:dev-create-bot-btn")
+        .expect("open mobile create bot dialog");
+    app.wait_for("id:dialog-create-bot")
+        .expect("mobile create bot dialog mounted");
+    let bot_dlg_text = app.screen().texts().join(" ");
+    assert!(
+        !has_cjk(&bot_dlg_text),
+        "English mobile Create Bot dialog must contain zero CJK text; got: {bot_dlg_text}"
+    );
+    for btn_id in ["id:bot-avatar-emoji-toggle", "id:bot-avatar-upload-btn"] {
+        let b = app
+            .screen()
+            .layout(btn_id)
+            .expect("bot avatar btn layout")
+            .expect("bot avatar btn present")
+            .bounds;
+        assert!(
+            b.size.height.0 >= 44.0,
+            "mobile {btn_id} must be >= 44pt tall, got {}",
+            b.size.height.0
+        );
+    }
+    app.press("id:bot-avatar-emoji-toggle")
+        .expect("open mobile bot emoji picker");
+    app.wait_for("id:bot-emoji-picker-panel")
+        .expect("mobile bot emoji picker visible");
+    let em_cell_b = app
+        .screen()
+        .layout("id:bot-emoji-opt-0")
+        .expect("emoji cell layout")
+        .expect("emoji cell present")
+        .bounds;
+    assert!(
+        em_cell_b.size.height.0 >= 44.0 && em_cell_b.size.width.0 >= 44.0,
+        "mobile bot emoji cell must be >= 44x44pt, got {}x{}",
+        em_cell_b.size.width.0,
+        em_cell_b.size.height.0
+    );
+    app.press("id:bot-emoji-opt-0")
+        .expect("select mobile bot emoji");
+    app.wait_for("id:bot-avatar-clear-btn")
+        .expect("mobile clear button visible");
+    let clear_b = app
+        .screen()
+        .layout("id:bot-avatar-clear-btn")
+        .expect("clear btn layout")
+        .expect("clear btn present")
+        .bounds;
+    assert!(
+        clear_b.size.height.0 >= 44.0,
+        "mobile bot-avatar-clear-btn must be >= 44pt tall, got {}",
+        clear_b.size.height.0
+    );
+    app.press("id:bot-avatar-clear-btn")
+        .expect("reset mobile bot emoji");
+    app.press("id:create-bot-cancel")
+        .expect("close mobile create bot dialog");
 
     // Switch to Channel Integrations modal at 320px and assert zero CJK & >= 44pt tabs
     app.press("id:mob-open-hooks").expect("open hooks modal");

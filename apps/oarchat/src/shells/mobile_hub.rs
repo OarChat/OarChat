@@ -22,14 +22,16 @@ use oarchat_ui::{
 use oarchat_views::{
     ActiveOverlay as AO, ClientStore, MobileTab, NotebookClientState, NotebookEditorMode,
     NotebookFolderId, NotebookVaultStage, RailView, RightPanel, SettingsSection, ThemePreference,
+    WorkspaceAppId, apps_mobile_center_screen, apps_mobile_detail_screen,
     attachments::is_audio_attachment, channel_notify_menu_overlay, command_palette_overlay,
-    mobile_channel_chat_page_view, mobile_dms_list_view, mobile_home_hub_view,
-    mobile_profile_tab_view, mobile_settings_detail_view, mobile_settings_index_view,
-    mobile_threads_list_view, mobile_workspace_subview, mobile_workspace_switcher_sheet,
-    notebook_context_menu_host_view, notebook_mobile_detail_screen, notebook_mobile_folder_screen,
-    notebook_mobile_folders_screen, notebook_mobile_reorder_screen, notebook_mobile_root_screen,
-    rail_workspace_view, right_inspector_panel, support_mobile_chat_screen,
-    support_mobile_queue_screen, wire_settings_hydration,
+    mobile_channel_chat_page_view, mobile_developer_docs_screen, mobile_dms_list_view,
+    mobile_home_hub_view, mobile_profile_tab_view, mobile_settings_detail_view,
+    mobile_settings_index_view, mobile_threads_list_view, mobile_workspace_subview,
+    mobile_workspace_switcher_sheet, monitor_mobile_node_screen, notebook_context_menu_host_view,
+    notebook_mobile_detail_screen, notebook_mobile_folder_screen, notebook_mobile_folders_screen,
+    notebook_mobile_reorder_screen, notebook_mobile_root_screen, rail_workspace_view,
+    right_inspector_panel, support_mobile_chat_screen, support_mobile_queue_screen,
+    wire_settings_hydration,
 };
 
 macro_rules! st {
@@ -142,6 +144,8 @@ fn tab_index(tab: MobileTab) -> usize {
 enum MobileRoute {
     Hub,
     Rail,
+    AppsDetail,
+    BeaconNode,
     SupportChat,
     NotebookFolders,
     NotebookFolder(NotebookFolderId),
@@ -152,10 +156,11 @@ enum MobileRoute {
     SettingsIndex,
     SettingsDetail,
     WorkspaceSubView,
+    DeveloperDocs,
     Search,
 }
 
-fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
+pub(crate) fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
     let vp_w = store.viewport.get().width;
     let is_compact = store.viewport_flags_memo.get().is_compact_shell;
     store.overlay.with(Option::is_some)
@@ -171,6 +176,8 @@ fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
         || store.thread_emoji_open.get()
         || store.reaction_picker_anchor.get() != oarchat_views::ReactionPickerAnchor::None
         || store.notebook.has_open_popover_or_menu()
+        || store.has_mounted_beacon_modal()
+        || store.has_mounted_pulse_modal()
         || (store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
             && (!is_compact || store.mobile_settings_detail_open.get())
@@ -224,6 +231,12 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.notebook.panel_editing.set(false);
             store.right_panel.set(RightPanel::None);
             store.rail_view.set(RailView::Home);
+            store.active_workspace_app.set(None);
+            store.monitor.mobile_node_open.set(false);
+            store.monitor.close_modal();
+            store.monitor.dismiss_popovers();
+            store.analytics.dismiss_active_modal();
+            store.analytics.more_menu_open.set(false);
             store.notebook.reset_mobile_nav();
             store.support.mobile_chat_open.set(false);
             store.support.dismiss_all_popovers();
@@ -533,6 +546,8 @@ fn render_duo_outer_vertical_bar(
             && store.notebook.step_back_mobile()
         {
             // Stepped back one Notebook sub-level (Reorder -> Detail -> Folder -> All Folders -> List).
+        } else if store.step_back_workspace_app() {
+            // Stepped back from Level-3 Workspace App Detail to Level-2 Apps Center.
         } else if store.rail_view.get_untracked() == RailView::Support
             && store.support.mobile_chat_open.get_untracked()
         {
@@ -542,6 +557,12 @@ fn render_duo_outer_vertical_bar(
             store.notebook.reset_mobile_nav();
             store.support.dismiss_all_popovers();
             store.support.mobile_chat_open.set(false);
+            store.monitor.mobile_node_open.set(false);
+            store.monitor.close_modal();
+            store.monitor.dismiss_popovers();
+            store.analytics.dismiss_active_modal();
+            store.analytics.more_menu_open.set(false);
+            store.active_workspace_app.set(None);
             store.rail_view.set(RailView::Home);
         } else if store.right_panel.get_untracked() != RightPanel::None {
             store.notebook.panel_editing.set(false);
@@ -695,6 +716,12 @@ fn render_duo_outer_vertical_bar(
                         store.notebook.panel_editing.set(false);
                         store.right_panel.set(RightPanel::None);
                         store.rail_view.set(RailView::Home);
+                        store.active_workspace_app.set(None);
+                        store.monitor.mobile_node_open.set(false);
+                        store.monitor.close_modal();
+                        store.monitor.dismiss_popovers();
+                        store.analytics.dismiss_active_modal();
+                        store.analytics.more_menu_open.set(false);
                         store.notebook.reset_mobile_nav();
                         store.support.mobile_chat_open.set(false);
                         store.support.dismiss_all_popovers();
@@ -785,6 +812,14 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
         let rv = store.rail_view.get();
         if rv != RailView::Home {
             r.push(MobileRoute::Rail);
+            if rv == RailView::Apps && store.active_workspace_app.get().is_some() {
+                r.push(MobileRoute::AppsDetail);
+                if store.active_workspace_app.get() == Some(WorkspaceAppId::Beacon)
+                    && store.monitor.mobile_node_open.get()
+                {
+                    r.push(MobileRoute::BeaconNode);
+                }
+            }
             if rv == RailView::Support && store.support.mobile_chat_open.get() {
                 r.push(MobileRoute::SupportChat);
             }
@@ -824,6 +859,11 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                     && store.workspace_subview.get().is_some()
                 {
                     r.push(MobileRoute::WorkspaceSubView);
+                }
+                if store.settings_section.get() == SettingsSection::Developer
+                    && store.developer_docs_open.get()
+                {
+                    r.push(MobileRoute::DeveloperDocs);
                 }
             } else {
                 r.push(MobileRoute::SettingsIndex);
@@ -885,6 +925,12 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         store.notebook.reset_mobile_nav();
                         store.support.mobile_chat_open.set(false);
                         store.support.dismiss_all_popovers();
+                        store.monitor.mobile_node_open.set(false);
+                        store.monitor.close_modal();
+                        store.monitor.dismiss_popovers();
+                        store.analytics.dismiss_active_modal();
+                        store.analytics.more_menu_open.set(false);
+                        store.active_workspace_app.set(None);
                         store.rail_view.set(RailView::Home);
                     })
                     .child(view().size_full().bg(P::canvas()).child(dynamic(move || {
@@ -893,10 +939,41 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                             notebook_mobile_root_screen(store).key("mobile-screen-nb-root")
                         } else if rv == RailView::Support {
                             support_mobile_queue_screen(store).key("mobile-screen-support-queue")
+                        } else if rv == RailView::Apps {
+                            apps_mobile_center_screen(store).key("mobile-screen-apps-center")
                         } else {
                             rail_workspace_view(store).key("mobile-screen-rail")
                         }
                     }))),
+                MobileRoute::AppsDetail => {
+                    screen()
+                        .header_visible(false)
+                        .status_bar(media_status_bar)
+                        .animation(anim)
+                        .pop_on_swipe(can_pop)
+                        .pop_on_back(can_pop)
+                        .on_dismiss(move |_: &()| {
+                            store.dismiss_workspace_app_transient_overlays(true);
+                            store.active_workspace_app.set(None);
+                        })
+                        .child(view().size_full().bg(P::surface()).child(
+                            apps_mobile_detail_screen(store).key("mobile-screen-apps-detail"),
+                        ))
+                }
+                MobileRoute::BeaconNode => {
+                    screen()
+                        .header_visible(false)
+                        .status_bar(media_status_bar)
+                        .animation(anim)
+                        .pop_on_swipe(can_pop)
+                        .pop_on_back(can_pop)
+                        .on_dismiss(move |_: &()| {
+                            store.dismiss_workspace_app_transient_overlays(true);
+                        })
+                        .child(view().size_full().bg(P::canvas()).child(
+                            monitor_mobile_node_screen(store).key("mobile-screen-beacon-node"),
+                        ))
+                }
                 MobileRoute::SupportChat => screen()
                     .header_visible(false)
                     .status_bar(media_status_bar)
@@ -1051,6 +1128,16 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                             mobile_workspace_subview(store).key("mobile-screen-workspace-subview"),
                         )
                 }
+                MobileRoute::DeveloperDocs => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.developer_docs_open.set(false);
+                    })
+                    .child(mobile_developer_docs_screen(store).key("mobile-screen-dev-docs")),
                 MobileRoute::Search => screen()
                     .header_visible(false)
                     .status_bar(media_status_bar)

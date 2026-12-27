@@ -604,8 +604,26 @@ mod tests {
                 "Dockerfile must run `{required_copy}` before `web-verify`"
             );
         }
+        let analytics_verify_pos = dockerfile
+            .find("analytics-sdk-verify")
+            .expect("Dockerfile must run xtask analytics-sdk-verify");
+        let notices_copy = "COPY Cargo.toml Cargo.lock THIRD_PARTY_NOTICES ./";
+        let notices_pos = dockerfile
+            .find(notices_copy)
+            .expect("Dockerfile must copy THIRD_PARTY_NOTICES for analytics-sdk-verify");
+        assert!(
+            notices_pos < analytics_verify_pos,
+            "Dockerfile must copy THIRD_PARTY_NOTICES before analytics-sdk-verify"
+        );
+        assert!(
+            dockerfile.contains(
+                "COPY --from=builder /usr/src/oarchat/THIRD_PARTY_NOTICES /app/THIRD_PARTY_NOTICES"
+            ),
+            "runtime image must include THIRD_PARTY_NOTICES for MIT attribution compliance"
+        );
         let dockerignore = include_str!("../../.dockerignore");
         for line in [
+            "!THIRD_PARTY_NOTICES",
             "!apps/Cargo.toml",
             "!apps/Cargo.lock",
             "!apps/crates/",
@@ -615,7 +633,7 @@ mod tests {
         ] {
             assert!(
                 dockerignore.lines().any(|l| l.trim() == line),
-                "root .dockerignore must allowlist {line} for Docker web-verify"
+                "root .dockerignore must allowlist {line} for Docker build verification"
             );
         }
     }

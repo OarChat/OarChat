@@ -1,4 +1,4 @@
-.PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android package-android-play test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
+.PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android package-android-play test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify analytics-sdk-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
 
 NSH_CLI_VERSION ?= 0.11.0
 
@@ -98,7 +98,7 @@ fmt-check:
 	cargo fmt --all --check
 	cargo fmt --manifest-path apps/Cargo.toml --all --check
 
-lint: ops-verify
+lint: ops-verify analytics-sdk-verify
 	@test ! -d backend/assets/web_client_dist || cargo run -p xtask -- web-verify backend/assets/web_client_dist
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --manifest-path apps/Cargo.toml --workspace --all-targets -- -D warnings
@@ -133,6 +133,9 @@ web-build: nsh-version-check
 
 web-verify:
 	cargo run -p xtask -- web-verify backend/assets/web_client_dist
+
+analytics-sdk-verify:
+	cargo run -p xtask -- analytics-sdk-verify backend/assets/analytics_sdk
 
 site-build:
 	cargo run -p xtask -- site-build

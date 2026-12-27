@@ -69,6 +69,7 @@ define_config_struct! {
     config_master_key: [u8; 32] => redact, admin_bootstrap_email: Option<String> => show,
     admin_bootstrap_password: Option<String> => redact_opt, admin_bootstrap_name: String => show,
     billing_seed: Option<WaffoBillingSeed> => show,
+    analytics: crate::analytics::config::AnalyticsConfig => show,
 }
 
 /// Strictly validates `APP_ENV` so unset values fail closed to `production` and typos
@@ -254,6 +255,13 @@ impl Config {
             env::var("DEMO_SANDBOX_MODE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
         let demo_reset_interval_hours =
             parse_num_env::<u64>("DEMO_RESET_INTERVAL_HOURS", "4")?.clamp(1, 168);
+        let public_api_base_url = non_empty_env("PUBLIC_API_BASE_URL")
+            .map(|v| validate_base_url(&v, "PUBLIC_API_BASE_URL", &app_env))
+            .transpose()?;
+        let analytics = crate::analytics::config::AnalyticsConfig::from_env(
+            &app_base_url,
+            public_api_base_url.as_deref(),
+        )?;
         Ok(build_struct! { Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             redis_url: non_empty_env("REDIS_URL").filter(|v| !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("memory")),
@@ -263,7 +271,7 @@ impl Config {
             web_client_dir: non_empty_env("WEB_CLIENT_DIR").map(PathBuf::from),
             s3, cn_route_secret, cn_s3, oauth: OAuthConfig::from_env(),
             db_max_connections: parse_num_env("DATABASE_MAX_CONNECTIONS", "30")?, app_base_url, app_base_url_explicit,
-            public_api_base_url: non_empty_env("PUBLIC_API_BASE_URL").map(|v| validate_base_url(&v, "PUBLIC_API_BASE_URL", &app_env)).transpose()?,
+            public_api_base_url,
             trust_proxy_headers, trusted_proxy_cidrs,
             app_env, mail_transport, mail_from, admin_bind: resolve_admin_bind(rv("OARCHAT_ADMIN_BIND").as_deref()),
             metrics_bearer_token: non_empty_env("METRICS_BEARER_TOKEN"),
@@ -271,6 +279,7 @@ impl Config {
             admin_bootstrap_password: rv("ADMIN_BOOTSTRAP_PASSWORD").filter(|v| !v.trim().is_empty()),
             admin_bootstrap_name: non_empty_env("ADMIN_BOOTSTRAP_NAME").unwrap_or_else(|| "Official Super Admin".into()),
             billing_seed: load_waffo_billing_seed_from_env()?,
+            analytics,
         } })
     }
 }
@@ -776,6 +785,7 @@ mod tests {
                 config: BillingDomainConfig::default(),
                 private_key: Some("super-secret-waffo-rsa-private-key".to_string()),
             }),
+            analytics: crate::analytics::config::AnalyticsConfig::default(),
         };
         let rendered = format!("{cfg:?}");
         for secret in [

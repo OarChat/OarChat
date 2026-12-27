@@ -25500,12 +25500,12 @@ async fn integrations_p0_action_card_security_signature_strip_guest_block_and_to
         "card_callback_url_forbidden"
     );
 
-    // 2. Create Bot scoped to fx.channel and post a legitimate action_card
-    let bot_created: serde_json::Value = http
+    // 2a. Bot with ONLY `messages:write` MUST be rejected (403 bot_scope_required) when posting an action_card!
+    let limited_bot: serde_json::Value = http
         .post(format!("http://{addr}/v1/workspaces/{}/bots", fx.workspace))
         .bearer_auth(&tok1)
         .json(&json!({
-            "name": "Deploy Bot",
+            "name": "Text Only Bot",
             "channel_ids": [fx.channel],
             "scopes": ["messages:write"]
         }))
@@ -25515,7 +25515,53 @@ async fn integrations_p0_action_card_security_signature_strip_guest_block_and_to
         .json()
         .await
         .unwrap();
+    let limited_tok = limited_bot["token"].as_str().unwrap().to_string();
+    let denied_action_card = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&limited_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "text": "Unauthorized action card",
+            "card": {
+                "template": "action_card",
+                "title": "Blocked",
+                "callback_url": cb_url,
+                "actions": [{ "id": "ok", "label": "OK", "style": "primary" }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_action_card.status(), 403);
+    assert_eq!(
+        denied_action_card
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["code"],
+        "bot_scope_required"
+    );
+
+    // 2b. Create Bot scoped to fx.channel with `cards:action` and post a legitimate action_card
+    let bot_created: serde_json::Value = http
+        .post(format!("http://{addr}/v1/workspaces/{}/bots", fx.workspace))
+        .bearer_auth(&tok1)
+        .json(&json!({
+            "name": "Deploy Bot",
+            "channel_ids": [fx.channel],
+            "scopes": ["messages:write", "cards:action"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let bot_tok = bot_created["token"].as_str().unwrap().to_string();
+    let bot_signing_secret = bot_created["signing_secret"]
+        .as_str()
+        .expect("newly created Bot must return one-time signing_secret")
+        .to_string();
+    assert!(bot_signing_secret.starts_with("oar_whsec_"));
 
     let posted = http
         .post(format!("http://{addr}/v1/bot/messages"))
@@ -25603,15 +25649,209 @@ async fn integrations_p0_action_card_security_signature_strip_guest_block_and_to
         "external callback must fire EXACTLY once under concurrent double-approval race"
     );
 
-    // 6. Verify HMAC signature uses server-keyed secret (unforgeable from public workspace_id + message_id)
+    // 6. Verify HMAC signature uses the Bot's verifiable `signing_secret` (`oar_whsec_...`)
     let captured = mock.captured.lock().await;
     assert_eq!(captured.len(), 1);
     let (ref sig, ref ts_str, ref raw_body) = captured[0];
     let ts: i64 = ts_str.parse().unwrap();
-    let expected_secret =
-        crate::slash_commands::derive_card_action_secret(&secret, fx.workspace, msg_id);
-    let expected_sig = crate::slash_commands::sign_oarchat_webhook(&expected_secret, ts, raw_body);
+    let expected_sig =
+        crate::slash_commands::sign_oarchat_webhook(&bot_signing_secret, ts, raw_body);
     assert_eq!(sig, &expected_sig);
+
+    // 7. Verify Bot custom `avatar_file_id` validation, message stamping, reference protection,
+    //    and tri-state PATCH preserve vs explicit null clear.
+    let bot_id = Uuid::parse_str(bot_created["bot"]["id"].as_str().unwrap()).unwrap();
+    let invalid_av = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": Uuid::new_v4() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_av.status(), 400);
+
+    let av_file_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO files
+         (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, purpose, uploaded_at)
+         VALUES ($1, $2, $3, $4, 'bot-avatar.png', 'image/png', 1024, 'botavsha', 'avatar', now())",
+    )
+    .bind(av_file_id)
+    .bind(fx.workspace)
+    .bind(fx.user1)
+    .bind(format!("test/bot-avatar-{av_file_id}.png"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let patched_av: serde_json::Value = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": av_file_id, "icon_emoji": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_av["avatar_file_id"].as_str(),
+        Some(av_file_id.to_string().as_str())
+    );
+    assert!(patched_av["icon_emoji"].is_null());
+
+    // Omitting `avatar_file_id` in PATCH preserves it
+    let preserved_av: serde_json::Value = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "description": "Updated desc" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        preserved_av["avatar_file_id"].as_str(),
+        Some(av_file_id.to_string().as_str())
+    );
+
+    // Messages posted by this Bot carry `body.avatar_file_id`
+    let av_msg: serde_json::Value = http
+        .post(format!("http://{addr}/v1/bot/messages"))
+        .bearer_auth(&bot_tok)
+        .json(&json!({
+            "channel_id": fx.channel,
+            "text": "Bot with custom avatar"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        av_msg["message"]["body"]["avatar_file_id"].as_str(),
+        Some(av_file_id.to_string().as_str())
+    );
+
+    // 7a. H2 security regression: cannot bind another user's private image, non-avatar attachment,
+    //     or SVG file as a Bot avatar (prevents widening file visibility across the workspace).
+    let user2_private_img = Uuid::new_v4();
+    let user1_attachment_img = Uuid::new_v4();
+    let user1_svg_av = Uuid::new_v4();
+    for (fid, uploader, mime, purpose) in [
+        (user2_private_img, fx.user2, "image/png", "avatar"),
+        (user1_attachment_img, fx.user1, "image/png", "attachment"),
+        (user1_svg_av, fx.user1, "image/svg+xml", "avatar"),
+    ] {
+        sqlx::query(
+            "INSERT INTO files
+             (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, purpose, uploaded_at)
+             VALUES ($1, $2, $3, $4, 'img.png', $5, 1024, 'sha', $6, now())",
+        )
+        .bind(fid)
+        .bind(fx.workspace)
+        .bind(uploader)
+        .bind(format!("test/h2-{fid}"))
+        .bind(mime)
+        .bind(purpose)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let stolen_av = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": user2_private_img }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stolen_av.status(),
+        403,
+        "cannot bind another user's file as bot avatar"
+    );
+
+    let att_av = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": user1_attachment_img }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        att_av.status(),
+        400,
+        "cannot promote regular attachment to bot avatar"
+    );
+
+    let svg_av = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": user1_svg_av }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_av.status(), 400, "cannot bind SVG as bot avatar");
+
+    // Promote user2 to admin and verify user2 can edit the bot while preserving user1's existing avatar
+    sqlx::query("UPDATE memberships SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2")
+        .bind(fx.workspace)
+        .bind(fx.user2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admin2_preserve = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok2)
+        .json(&json!({ "description": "Edited by second admin", "avatar_file_id": av_file_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin2_preserve.status(), 200);
+    let admin2_json: serde_json::Value = admin2_preserve.json().await.unwrap();
+    assert_eq!(
+        admin2_json["avatar_file_id"].as_str(),
+        Some(av_file_id.to_string().as_str())
+    );
+
+    // Explicit `avatar_file_id: null` clears it cleanly
+    let cleared_av: serde_json::Value = http
+        .patch(format!(
+            "http://{addr}/v1/workspaces/{}/bots/{bot_id}",
+            fx.workspace
+        ))
+        .bearer_auth(&tok1)
+        .json(&json!({ "avatar_file_id": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared_av["avatar_file_id"].is_null());
 
     server.abort();
     cb_server.abort();

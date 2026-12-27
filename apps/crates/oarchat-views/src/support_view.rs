@@ -1450,6 +1450,127 @@ pub fn mobile_hub_support_card(store: ClientStore) -> If {
     )
 }
 
+/// Compact grouped-row variant of the Live Support entry for Mobile Hub's
+/// `Workspace Apps` ceramic card below Channels (`min_h >= 54pt`, `ChevronRight`).
+pub(crate) fn mobile_hub_support_group_row(store: ClientStore) -> If {
+    when(
+        move || store.support.is_entry_visible(),
+        move || {
+            let duty_on = move || {
+                store
+                    .support
+                    .config
+                    .with(|c| c.as_ref().is_some_and(|x| x.my_duty_online))
+            };
+            let unread = move || store.support.total_unread();
+            let unassigned = move || store.support.unassigned_count();
+
+            let icon_box = center_v(
+                view()
+                    .flex_shrink_0()
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded(px(R::SM))
+                    .bg(P::accent_soft())
+                    .border_1()
+                    .border_color(P::accent_border()),
+            )
+            .child(tide_icon(I::Headset, 16.0, P::accent()));
+
+            let title_row = ui_row(6.0)
+                .items_center()
+                .child(tsb(
+                    move || store.tr("railLiveSupport"),
+                    T::SUBHEAD,
+                    P::ink(),
+                ))
+                .child(when(
+                    move || {
+                        store
+                            .support
+                            .config
+                            .with(|c| c.as_ref().is_some_and(|x| x.is_agent))
+                    },
+                    move || {
+                        dynamic(move || {
+                            let on = duty_on();
+                            pill_badge(
+                                if on {
+                                    store.t("supportDutyOnline").to_string()
+                                } else {
+                                    store.t("supportDutyPaused").to_string()
+                                },
+                                if on { P::green_soft() } else { P::well() },
+                                if on { P::green_text() } else { P::ink3() },
+                            )
+                        })
+                    },
+                ));
+
+            let sub = tc(
+                move || {
+                    let u = unassigned();
+                    if u > 0 {
+                        store.tr_args("supportHubCardUnassigned", &[("count", &u.to_string())])
+                    } else {
+                        store.tr("supportHubCardSub")
+                    }
+                },
+                T::CAPTION,
+                P::ink3(),
+            )
+            .truncate();
+
+            let trailing = ui_row(6.0)
+                .flex_shrink_0()
+                .items_center()
+                .child(when(
+                    move || unread() > 0,
+                    move || oarchat_badge(move || unread().to_string(), true),
+                ))
+                .child(tide_icon(I::ChevronRight, 15.0, P::ink4()));
+
+            let divider = view()
+                .w_full()
+                .pl(px(56.0))
+                .child(view().w_full().h(px(1.0)).bg(P::line()));
+
+            let row = ui_pressable("mobile-home-live-support-card", move || {
+                store.support.mobile_chat_open.set(false);
+                store.rail_view.set(RailView::Support);
+                fetch_support_sessions(store);
+            })
+            .w_full()
+            .min_h(px(54.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .hover(|s| s.bg(row_hover_wash()))
+            .active(|s| s.bg(row_press_wash()))
+            .child(
+                ui_row(10.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .child(icon_box)
+                    .child(
+                        ui_col(2.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(title_row)
+                            .child(sub),
+                    ),
+            )
+            .child(trailing);
+
+            view().w_full().flex_col().child(divider).child(row)
+        },
+    )
+}
+
 // ============================================================================
 // 3. Shared Support Queue + Conversation + Visitor Inspector Workbench
 // ============================================================================
@@ -3473,8 +3594,7 @@ pub fn support_mobile_chat_screen(store: ClientStore) -> View {
         .child(chat_column_view(store, true))
 }
 
-/// Unified Support Workbench rendered inside `rail_workspace_view` on Desktop & Medium/Foldable.
-pub fn support_pane_view(store: ClientStore) -> View {
+fn hydrate_support_workbench_if_needed(store: ClientStore) {
     let sup = store.support;
     let is_compact_init = store.viewport_flags_memo.get_untracked().is_compact_shell;
     let sessions_empty = sup.sessions.with_untracked(Vec::is_empty);
@@ -3492,6 +3612,212 @@ pub fn support_pane_view(store: ClientStore) -> View {
     if (sessions_empty || needs_desktop_hydrate) && !sup.loading_sessions.get_untracked() {
         fetch_support_sessions(store);
     }
+}
+
+fn render_support_queue_sidebar(
+    store: ClientStore,
+    docked_on_canvas: bool,
+    top_inset: f32,
+) -> View {
+    let sup = store.support;
+    let touch = store.viewport.get_untracked().is_touch;
+    let queue_sidebar_w = move || {
+        let w = store.viewport.get().width;
+        px(if w < 840.0 {
+            224.0
+        } else if w < 1024.0 {
+            252.0
+        } else {
+            276.0
+        })
+    };
+    let header_row = ui_row(8.0)
+        .w_full()
+        .px(px(4.0))
+        .min_h(px(if docked_on_canvas { 44.0 } else { 36.0 }))
+        .items_center()
+        .justify_between()
+        .window_drag(docked_on_canvas && !touch)
+        .child(tsb(move || store.tr("railLiveSupport"), T::TITLE, P::ink()))
+        .child(
+            ui_row(4.0)
+                .items_center()
+                .child(
+                    ui_pressable("support-desktop-refresh-btn", move || {
+                        fetch_support_sessions(store);
+                    })
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(R::SM))
+                    .items_center()
+                    .justify_center()
+                    .hover(|st| st.bg(row_hover_wash()))
+                    .tooltip(oarchat_tooltip(store.t("supportRefreshBtn")))
+                    .child(tide_icon(I::RefreshCw, 13.0, P::ink2())),
+                )
+                .child(duty_toggle_chip(store, "support-desktop-duty-chip")),
+        );
+
+    let footer_row = ui_row(8.0)
+        .w_full()
+        .pt(px(8.0))
+        .px(px(4.0))
+        .border_t_1()
+        .border_color(P::line())
+        .items_center()
+        .justify_between()
+        .child(tc(
+            move || {
+                let cnt = sup
+                    .config
+                    .with(|c| c.as_ref().map_or(0, |x| x.agents.len()));
+                store.tr_args("supportAgentsCount", &[("count", &cnt.to_string())])
+            },
+            T::CAPTION,
+            P::ink3(),
+        ))
+        .child(when(
+            move || {
+                sup.config
+                    .with(|c| c.as_ref().is_some_and(|x| x.can_manage))
+            },
+            move || {
+                ui_pressable("support-open-settings-btn", move || {
+                    store.open_settings_section_direct(SettingsSection::LiveSupport);
+                })
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(R::SM))
+                .hover(|s| s.bg(row_hover_wash()))
+                .child(tm(
+                    move || store.tr("supportConfigureBtn"),
+                    T::CAPTION,
+                    P::ink2(),
+                ))
+            },
+        ));
+
+    let base = ui_col(0.0)
+        .test_id("support-desktop-queue-sidebar")
+        .flex_shrink_0()
+        .w(queue_sidebar_w)
+        .h_full()
+        .gap(px(8.0));
+    let styled = if docked_on_canvas {
+        // Rests seamlessly on the outer `P::canvas()` beside the Left Icon Rail
+        // (matching Home's Channel Sidebar) so the white chat Floating Island sits
+        // cleanly to its right with zero hollow canvas-on-canvas corner border.
+        base.bg(P::canvas())
+            .pt(px(top_inset))
+            .pl(px(4.0))
+            .pr(px(10.0))
+            .pb(px(10.0))
+    } else {
+        base.border_r_1()
+            .border_color(P::line())
+            .bg(P::sheet_bg())
+            .p(px(10.0))
+    };
+
+    styled
+        .child(header_row)
+        .child(queue_filter_bar(store))
+        .child(queue_list_view(store, false))
+        .child(footer_row)
+}
+
+fn render_support_inspector_col(store: ClientStore) -> impl IntoElement {
+    let sup = store.support;
+    when(
+        move || {
+            sup.inspector_open.get()
+                && store.viewport.get().width >= 1180.0
+                && sup.active_session_id.get().is_some()
+        },
+        move || {
+            let content = dynamic(move || {
+                let active_id = sup.active_session_id.get();
+                let session = active_id.and_then(|id| {
+                    sup.sessions
+                        .with(|list| list.iter().find(|s| s.id == id).cloned())
+                });
+                match session {
+                    Some(s) => visitor_inspector_body(store, &s),
+                    None => view(),
+                }
+            });
+            ui_col(0.0)
+                .flex_shrink_0()
+                .w(px(292.0))
+                .h_full()
+                .border_l_1()
+                .border_color(P::line())
+                .bg(P::surface())
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .min_h(px(54.0))
+                        .px(px(14.0))
+                        .border_b_1()
+                        .border_color(P::line())
+                        .items_center()
+                        .justify_between()
+                        .child(tsb(
+                            move || store.tr("supportInspectorTitle"),
+                            T::SUBHEAD,
+                            P::ink(),
+                        ))
+                        .child(
+                            ui_pressable("support-inspector-close-btn", move || {
+                                sup.inspector_open.set(false);
+                            })
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(R::SM))
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(row_hover_wash()))
+                            .child(tide_icon(
+                                I::Close,
+                                14.0,
+                                P::ink3(),
+                            )),
+                        ),
+                )
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .bounces(false)
+                        .child(view().p(px(14.0)).child(content)),
+                )
+        },
+    )
+}
+
+/// Borderless canvas queue sidebar mounted beside the Left Icon Rail on Desktop
+/// Flat Floating Island shell (matching Home's `workspace_channel_sidebar`).
+pub fn support_desktop_queue_sidebar(store: ClientStore, top_inset: f32) -> View {
+    render_support_queue_sidebar(store, true, top_inset)
+}
+
+/// Pure ceramic-surface (`P::surface()`) chat + visitor inspector hosted inside
+/// `desktop-floating-island` when `support_desktop_queue_sidebar` is docked beside it.
+pub fn support_desktop_chat_island(store: ClientStore) -> View {
+    hydrate_support_workbench_if_needed(store);
+    ui_row(0.0)
+        .key("support-desktop-workbench")
+        .size_full()
+        .bg(P::surface())
+        .child(chat_column_view(store, false))
+        .child(render_support_inspector_col(store))
+}
+
+/// Unified Support Workbench rendered inside `rail_workspace_view` on Compact / Book / Tabletop.
+pub fn support_pane_view(store: ClientStore) -> View {
+    let sup = store.support;
+    hydrate_support_workbench_if_needed(store);
 
     view().size_full().child(dynamic(move || {
         if store.viewport_flags_memo.get().is_compact_shell {
@@ -3501,173 +3827,13 @@ pub fn support_pane_view(store: ClientStore) -> View {
             return support_mobile_queue_screen(store).key("support-compact-queue");
         }
 
-        let queue_sidebar_w = move || {
-            let w = store.viewport.get().width;
-            px(if w < 840.0 {
-                224.0
-            } else if w < 1024.0 {
-                252.0
-            } else {
-                276.0
-            })
-        };
-        let queue_sidebar = ui_col(0.0)
-            .flex_shrink_0()
-            .w(queue_sidebar_w)
-            .h_full()
-            .border_r_1()
-            .border_color(P::line())
-            .bg(P::canvas())
-            .p(px(10.0))
-            .gap(px(8.0))
-            .child(
-                ui_row(8.0)
-                    .w_full()
-                    .px(px(4.0))
-                    .min_h(px(36.0))
-                    .items_center()
-                    .justify_between()
-                    .child(tsb(move || store.tr("railLiveSupport"), T::TITLE, P::ink()))
-                    .child(
-                        ui_row(4.0)
-                            .items_center()
-                            .child(
-                                ui_pressable("support-desktop-refresh-btn", move || {
-                                    fetch_support_sessions(store);
-                                })
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(R::SM))
-                                .items_center()
-                                .justify_center()
-                                .hover(|st| st.bg(row_hover_wash()))
-                                .tooltip(oarchat_tooltip(store.t("supportRefreshBtn")))
-                                .child(tide_icon(
-                                    I::RefreshCw,
-                                    13.0,
-                                    P::ink2(),
-                                )),
-                            )
-                            .child(duty_toggle_chip(store, "support-desktop-duty-chip")),
-                    ),
-            )
-            .child(queue_filter_bar(store))
-            .child(queue_list_view(store, false))
-            .child(
-                ui_row(8.0)
-                    .w_full()
-                    .pt(px(8.0))
-                    .px(px(4.0))
-                    .border_t_1()
-                    .border_color(P::line())
-                    .items_center()
-                    .justify_between()
-                    .child(tc(
-                        move || {
-                            let cnt = sup
-                                .config
-                                .with(|c| c.as_ref().map_or(0, |x| x.agents.len()));
-                            store.tr_args("supportAgentsCount", &[("count", &cnt.to_string())])
-                        },
-                        T::CAPTION,
-                        P::ink3(),
-                    ))
-                    .child(when(
-                        move || {
-                            sup.config
-                                .with(|c| c.as_ref().is_some_and(|x| x.can_manage))
-                        },
-                        move || {
-                            ui_pressable("support-open-settings-btn", move || {
-                                store.open_settings_section_direct(SettingsSection::LiveSupport);
-                            })
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(R::SM))
-                            .hover(|s| s.bg(row_hover_wash()))
-                            .child(tm(
-                                move || store.tr("supportConfigureBtn"),
-                                T::CAPTION,
-                                P::ink2(),
-                            ))
-                        },
-                    )),
-            );
-
-        let inspector_col = when(
-            move || {
-                sup.inspector_open.get()
-                    && store.viewport.get().width >= 1180.0
-                    && sup.active_session_id.get().is_some()
-            },
-            move || {
-                let content = dynamic(move || {
-                    let active_id = sup.active_session_id.get();
-                    let session = active_id.and_then(|id| {
-                        sup.sessions
-                            .with(|list| list.iter().find(|s| s.id == id).cloned())
-                    });
-                    match session {
-                        Some(s) => visitor_inspector_body(store, &s),
-                        None => view(),
-                    }
-                });
-                ui_col(0.0)
-                    .flex_shrink_0()
-                    .w(px(292.0))
-                    .h_full()
-                    .border_l_1()
-                    .border_color(P::line())
-                    .bg(P::surface())
-                    .child(
-                        ui_row(8.0)
-                            .w_full()
-                            .min_h(px(54.0))
-                            .px(px(14.0))
-                            .border_b_1()
-                            .border_color(P::line())
-                            .items_center()
-                            .justify_between()
-                            .child(tsb(
-                                move || store.tr("supportInspectorTitle"),
-                                T::SUBHEAD,
-                                P::ink(),
-                            ))
-                            .child(
-                                ui_pressable("support-inspector-close-btn", move || {
-                                    sup.inspector_open.set(false);
-                                })
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(R::SM))
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(row_hover_wash()))
-                                .child(tide_icon(
-                                    I::Close,
-                                    14.0,
-                                    P::ink3(),
-                                )),
-                            ),
-                    )
-                    .child(
-                        scroll()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .bounces(false)
-                            .child(view().p(px(14.0)).child(content)),
-                    )
-            },
-        );
-
         ui_row(0.0)
             .key("support-desktop-workbench")
             .size_full()
             .bg(P::surface())
-            .child(queue_sidebar)
+            .child(render_support_queue_sidebar(store, false, 0.0))
             .child(chat_column_view(store, false))
-            .child(inspector_col)
+            .child(render_support_inspector_col(store))
     }))
 }
 

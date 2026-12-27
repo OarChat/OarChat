@@ -297,8 +297,10 @@ fn show_and_focus_window(win: &nsh_core::element::desktop::WindowRef) {
 struct DesktopMenuSnapshot {
     locale: oarchat_i18n::Locale,
     authenticated: bool,
+    is_workspace_guest: bool,
     updater_label: String,
     rail_view: RailView,
+    active_workspace_app: Option<oarchat_views::WorkspaceAppId>,
     settings_open: bool,
     focus_active: bool,
     has_unread: bool,
@@ -362,13 +364,34 @@ fn sync_desktop_application_menu(
     };
     let rail_item = |k: &str, sc: &str, target: RailView| {
         let w = show_win.clone();
-        let active = authed && !snap.settings_open && snap.rail_view == target;
+        let blocked_guest =
+            (target == RailView::Analytics || target == RailView::Apps) && snap.is_workspace_guest;
+        let active = authed
+            && !blocked_guest
+            && !snap.settings_open
+            && match target {
+                RailView::Analytics => {
+                    snap.rail_view == RailView::Analytics
+                        || (snap.rail_view == RailView::Apps
+                            && snap.active_workspace_app
+                                == Some(oarchat_views::WorkspaceAppId::Pulse))
+                }
+                RailView::Apps => {
+                    snap.rail_view == RailView::Apps && snap.active_workspace_app.is_none()
+                }
+                _ => snap.rail_view == target,
+            };
         MI::new(store.tr(k))
             .shortcut(sc)
-            .disabled(!authed)
+            .disabled(!authed || blocked_guest)
             .checked(active)
             .on_select(move || {
                 if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    if (target == RailView::Analytics || target == RailView::Apps)
+                        && store.is_workspace_guest_untracked()
+                    {
+                        return;
+                    }
                     show_and_focus_window(&w);
                     if store.settings_open.get_untracked() {
                         store.close_settings();
@@ -382,7 +405,20 @@ fn sync_desktop_application_menu(
                         store.support.dismiss_all_popovers();
                         store.support.mobile_chat_open.set(false);
                     }
-                    store.rail_view.set(target);
+                    if target == RailView::Apps {
+                        store.open_apps_hub();
+                    } else if target == RailView::Analytics {
+                        store.open_workspace_app(oarchat_views::WorkspaceAppId::Pulse);
+                    } else {
+                        if store.rail_view.get_untracked() == RailView::Apps {
+                            store.monitor.close_modal();
+                            store.monitor.dismiss_popovers();
+                            store.monitor.mobile_node_open.set(false);
+                            store.analytics.dismiss_active_modal();
+                            store.analytics.more_menu_open.set(false);
+                        }
+                        store.rail_view.set(target);
+                    }
                 }
             })
     };
@@ -446,14 +482,11 @@ fn sync_desktop_application_menu(
 
     let toggle_focus_win = win.clone();
     let view_menu = vec![
-        authed_item("sidebarToggleTooltip", &sc_sidebar, |s| {
-            if s.rail_view.get_untracked() == RailView::Notebook {
-                let next = !s.notebook.focus_mode.get_untracked();
-                s.notebook.focus_mode.set(next);
-            } else {
-                s.toggle_channel_sidebar();
-            }
-        }),
+        authed_item(
+            "sidebarToggleTooltip",
+            &sc_sidebar,
+            handle_shortcut_toggle_sidebar,
+        ),
         MI::new(store.tr("menuToggleTheme"))
             .shortcut("mod+shift+l")
             .on_select(move || store.toggle_quick_theme()),
@@ -484,6 +517,8 @@ fn sync_desktop_application_menu(
         rail_item("railFiles", "mod+5", RailView::Files),
         rail_item("railSaved", "mod+6", RailView::Saved),
         rail_item("railNotebook", "mod+7", RailView::Notebook),
+        rail_item("railApps", "mod+8", RailView::Apps),
+        rail_item("railAnalytics", "mod+shift+8", RailView::Analytics),
     ];
 
     let show_from_win_menu = win.clone();
@@ -1367,10 +1402,12 @@ fn wire_live_runtime(
 
         let menu_snap = computed(move || {
             let authenticated = store.auth_stage.get() == AuthStage::Authenticated;
+            let is_workspace_guest = authenticated && store.is_workspace_guest();
             let locale = store.locale.get();
             let _ = store.desktop_update_state.get();
             let updater_label = oarchat_views::desktop_updater::desktop_updater_menu_label(store);
             let rail_view = store.rail_view.get();
+            let active_workspace_app = store.active_workspace_app.get();
             let settings_open = store.settings_open.get();
             let focus_active = store.focus_mode.with(|f| f.active);
             let has_unread = authenticated && store.desktop_badge_count() > 0;
@@ -1378,8 +1415,10 @@ fn wire_live_runtime(
             DesktopMenuSnapshot {
                 locale,
                 authenticated,
+                is_workspace_guest,
                 updater_label,
                 rail_view,
+                active_workspace_app,
                 settings_open,
                 focus_active,
                 has_unread,
@@ -1686,6 +1725,20 @@ fn handle_shortcut_cmd_n(s: ClientStore) {
     }
 }
 
+fn handle_shortcut_toggle_sidebar(s: ClientStore) {
+    if s.rail_view.get_untracked() == RailView::Notebook {
+        let next = !s.notebook.focus_mode.get_untracked();
+        s.notebook.focus_mode.set(next);
+    } else if s.rail_view.get_untracked() == RailView::Apps {
+        if !s.viewport_flags_memo.get_untracked().sidebar_as_drawer {
+            let next = !s.apps_sidebar_collapsed.get_untracked();
+            s.apps_sidebar_collapsed.set(next);
+        }
+    } else {
+        s.toggle_channel_sidebar();
+    }
+}
+
 fn can_trigger_composer_upload_shortcut(s: ClientStore) -> bool {
     !s.viewport_flags_memo.get_untracked().is_compact_shell
         && s.rail_view.get_untracked() == RailView::Home
@@ -1783,6 +1836,23 @@ fn handle_global_escape(store: ClientStore) {
         },
         store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
         store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
+        store.has_mounted_beacon_modal_untracked() => {
+            store.mark_escape_consumed();
+            store.monitor.close_modal();
+        },
+        store.has_mounted_pulse_modal_untracked() => {
+            store.mark_escape_consumed();
+            let _ = store.analytics.dismiss_active_modal();
+        },
+        store.settings_open.get()
+            && store.settings_section.get() == oarchat_views::SettingsSection::Developer
+            && (!store.viewport_flags_memo.get_untracked().is_compact_shell
+                || store.mobile_settings_detail_open.get_untracked())
+            && store.developer_docs_open.get_untracked() =>
+        {
+            store.mark_escape_consumed();
+            store.developer_docs_open.set(false);
+        },
         store.settings_open.get() => {
             let vf = store.viewport_flags_memo.get_untracked();
             let single_col = vf.is_compact_shell
@@ -1804,6 +1874,8 @@ fn handle_global_escape(store: ClientStore) {
         is_notebook_compact_layout(store)
             && store.rail_view.get() == RailView::Notebook
             && store.notebook.step_back_mobile() => {},
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.step_back_workspace_app() => {},
         store.viewport_flags_memo.get_untracked().is_compact_shell
             && store.rail_view.get() == RailView::Support
             && store.support.mobile_chat_open.get_untracked() =>
@@ -1894,6 +1966,22 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.notebook.close_popovers();
         return true;
     }
+    if store.has_mounted_beacon_modal_untracked() {
+        store.monitor.close_modal();
+        return true;
+    }
+    if store.has_mounted_pulse_modal_untracked() {
+        let _ = store.analytics.dismiss_active_modal();
+        return true;
+    }
+    if !compact_shell
+        && store.settings_open.get_untracked()
+        && store.settings_section.get_untracked() == oarchat_views::SettingsSection::Developer
+        && store.developer_docs_open.get_untracked()
+    {
+        store.developer_docs_open.set(false);
+        return true;
+    }
     let is_compact = store.viewport_flags_memo.get_untracked().is_compact_shell;
     let vp_w = store.viewport.get_untracked().width;
     if store.settings_open.get_untracked()
@@ -1915,6 +2003,120 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
     false
 }
 
+fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
+    let vp_w = store.viewport.get().width;
+    store.overlay.with(Option::is_some)
+        || store.workspace_menu_open.get()
+        || store.pad_sidebar_drawer_open.get()
+        || store.channel_notify_menu_open.get()
+        || store.image_context_menu_key.with(Option::is_some)
+        || store.link_context_menu_key.with(Option::is_some)
+        || store.context_menu_message_id.with(Option::is_some)
+        || store.command_palette_filter_menu_open.get() != 0
+        || store.composer_plus_menu_open.get()
+        || store.composer_emoji_open.get()
+        || store.thread_emoji_open.get()
+        || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
+        || store.notebook.has_open_popover_or_menu()
+        || store.has_mounted_beacon_modal()
+        || store.has_mounted_pulse_modal()
+        || (!is_compact
+            && store.settings_open.get()
+            && store.settings_section.get() == oarchat_views::SettingsSection::Developer
+            && store.developer_docs_open.get())
+        || (store.settings_open.get()
+            && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
+            && (!is_compact || store.mobile_settings_detail_open.get())
+            && store.support.rotate_hmac_confirm_open.get())
+        || (!store.settings_open.get()
+            && store.rail_view.get() == RailView::Support
+            && store
+                .support
+                .has_mounted_workbench_popover(vp_w, is_compact))
+        || (!is_compact && store.command_palette_open.get())
+}
+
+fn handle_aux_back_button(store: ClientStore) {
+    first_if!(
+        store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
+        store.command_palette_open.get_untracked() => store.close_command_palette(),
+        store.has_mounted_beacon_modal_untracked() => {
+            store.monitor.close_modal();
+        },
+        store.has_mounted_pulse_modal_untracked() => {
+            let _ = store.analytics.dismiss_active_modal();
+        },
+        store.settings_open.get_untracked()
+            && store.settings_section.get_untracked() == oarchat_views::SettingsSection::LiveSupport
+            && (!store.viewport_flags_memo.get_untracked().is_compact_shell
+                || store.mobile_settings_detail_open.get_untracked())
+            && store.support.rotate_hmac_confirm_open.get_untracked() =>
+        {
+            store.support.rotate_hmac_confirm_open.set(false);
+        },
+        !store.settings_open.get_untracked()
+            && store.rail_view.get_untracked() == RailView::Support
+            && store.support.has_mounted_workbench_popover_untracked(
+                store.viewport.get_untracked().width,
+                store.viewport_flags_memo.get_untracked().is_compact_shell,
+            ) =>
+        {
+            let _ = store.support.dismiss_top_mounted_workbench_popover(
+                store.viewport.get_untracked().width,
+                store.viewport_flags_memo.get_untracked().is_compact_shell,
+            );
+        },
+        store.settings_open.get_untracked()
+            && store.settings_section.get_untracked() == oarchat_views::SettingsSection::Developer
+            && (!store.viewport_flags_memo.get_untracked().is_compact_shell
+                || store.mobile_settings_detail_open.get_untracked())
+            && store.developer_docs_open.get_untracked() =>
+        {
+            store.developer_docs_open.set(false);
+        },
+        store.settings_open.get_untracked() => {
+            let vf = store.viewport_flags_memo.get_untracked();
+            let single_col = vf.is_compact_shell
+                || (vf.is_touch
+                    && vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
+                    && store.viewport.get_untracked().width
+                        < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
+            if single_col && store.mobile_settings_detail_open.get_untracked() {
+                store.back_from_mobile_settings_detail();
+            } else {
+                store.close_settings();
+            }
+        },
+        store.pad_sidebar_drawer_open.get_untracked() => store.close_pad_sidebar_drawer(),
+        store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
+        is_notebook_compact_layout(store)
+            && store.rail_view.get_untracked() == RailView::Notebook
+            && store.notebook.step_back_mobile() => {},
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.step_back_workspace_app() => {},
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.rail_view.get_untracked() == RailView::Support
+            && store.support.mobile_chat_open.get_untracked() =>
+        {
+            store.support.dismiss_all_popovers();
+            store.support.mobile_chat_open.set(false);
+        },
+        store.rail_view.get_untracked() != RailView::Home => {
+            store.notebook.reset_mobile_nav();
+            store.support.mobile_chat_open.set(false);
+            store.support.dismiss_all_popovers();
+            store.dismiss_workspace_app_transient_overlays(true);
+            store.active_workspace_app.set(None);
+            store.rail_view.set(RailView::Home);
+        },
+        store.right_panel.get_untracked() != RightPanel::None => {
+            store.notebook.panel_editing.set(false);
+            store.right_panel.set(RightPanel::None);
+        },
+        store.mobile_chat_open.get_untracked() => store.mobile_chat_open.set(false),
+    );
+}
+
 fn bind_global_shortcuts(store: ClientStore) {
     // Re-bind customizable global shortcuts reactively whenever the user records
     // new bindings via NSH 0.11 `ShortcutInput` in Settings -> Keyboard Shortcuts.
@@ -1925,17 +2127,9 @@ fn bind_global_shortcuts(store: ClientStore) {
         let custom = store.custom_shortcuts.get();
         let os = nsh_core::prelude::os();
         let apple = nsh_core::prelude::apple_keys();
-        let toggle_sidebar = |s: ClientStore| {
-            if s.rail_view.get_untracked() == RailView::Notebook {
-                let next = !s.notebook.focus_mode.get_untracked();
-                s.notebook.focus_mode.set(next);
-            } else {
-                s.toggle_channel_sidebar();
-            }
-        };
         let specs: [(Slot, fn(ClientStore)); 4] = [
             (Slot::QuickSwitcher, handle_shortcut_cmd_k),
-            (Slot::ToggleSidebar, toggle_sidebar),
+            (Slot::ToggleSidebar, handle_shortcut_toggle_sidebar),
             (Slot::OpenSettings, handle_shortcut_cmd_comma),
             (Slot::NewChannel, handle_shortcut_cmd_n),
         ];
@@ -2486,95 +2680,11 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     };
     let on_back = move |ev: &AuxClickEvent| {
         if ev.button == nsh_core::AuxClickButton::Back {
-            first_if!(
-                store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
-                store.command_palette_open.get() => store.close_command_palette(),
-                store.settings_open.get()
-                    && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
-                    && (!store.viewport_flags_memo.get_untracked().is_compact_shell
-                        || store.mobile_settings_detail_open.get_untracked())
-                    && store.support.rotate_hmac_confirm_open.get_untracked() =>
-                {
-                    store.support.rotate_hmac_confirm_open.set(false);
-                },
-                !store.settings_open.get()
-                    && store.rail_view.get() == RailView::Support
-                    && store.support.has_mounted_workbench_popover_untracked(
-                        store.viewport.get_untracked().width,
-                        store.viewport_flags_memo.get_untracked().is_compact_shell,
-                    ) =>
-                {
-                    let _ = store.support.dismiss_top_mounted_workbench_popover(
-                        store.viewport.get_untracked().width,
-                        store.viewport_flags_memo.get_untracked().is_compact_shell,
-                    );
-                },
-                store.settings_open.get() => {
-                    let vf = store.viewport_flags_memo.get_untracked();
-                    let single_col = vf.is_compact_shell
-                        || (vf.is_touch
-                            && vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
-                            && store.viewport.get_untracked().width
-                                < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
-                    if single_col && store.mobile_settings_detail_open.get() {
-                        store.back_from_mobile_settings_detail();
-                    } else {
-                        store.close_settings();
-                    }
-                },
-                store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
-                store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
-                is_notebook_compact_layout(store)
-                    && store.rail_view.get() == RailView::Notebook
-                    && store.notebook.step_back_mobile() => {},
-                store.viewport_flags_memo.get_untracked().is_compact_shell
-                    && store.rail_view.get() == RailView::Support
-                    && store.support.mobile_chat_open.get_untracked() =>
-                {
-                    store.support.dismiss_all_popovers();
-                    store.support.mobile_chat_open.set(false);
-                },
-                store.rail_view.get() != RailView::Home => {
-                    store.notebook.reset_mobile_nav();
-                    store.support.mobile_chat_open.set(false);
-                    store.support.dismiss_all_popovers();
-                    store.rail_view.set(RailView::Home);
-                },
-                store.right_panel.get() != RightPanel::None => {
-                    store.notebook.panel_editing.set(false);
-                    store.right_panel.set(RightPanel::None);
-                },
-                store.mobile_chat_open.get() => store.mobile_chat_open.set(false),
-            );
+            handle_aux_back_button(store);
         }
     };
-    let has_modal_back_trap = computed(move || {
-        let vp_w = store.viewport.get().width;
-        let is_compact = compact_shell.get();
-        store.overlay.with(Option::is_some)
-            || store.workspace_menu_open.get()
-            || store.pad_sidebar_drawer_open.get()
-            || store.channel_notify_menu_open.get()
-            || store.image_context_menu_key.with(Option::is_some)
-            || store.link_context_menu_key.with(Option::is_some)
-            || store.context_menu_message_id.with(Option::is_some)
-            || store.command_palette_filter_menu_open.get() != 0
-            || store.composer_plus_menu_open.get()
-            || store.composer_emoji_open.get()
-            || store.thread_emoji_open.get()
-            || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
-            || store.notebook.has_open_popover_or_menu()
-            || (store.settings_open.get()
-                && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
-                && (!is_compact || store.mobile_settings_detail_open.get())
-                && store.support.rotate_hmac_confirm_open.get())
-            || (!store.settings_open.get()
-                && store.rail_view.get() == RailView::Support
-                && store
-                    .support
-                    .has_mounted_workbench_popover(vp_w, is_compact))
-            || (!is_compact && store.command_palette_open.get())
-    });
+    let has_modal_back_trap =
+        computed(move || has_modal_back_trap_for_shell(store, compact_shell.get()));
     let modal_back_handler = when(
         move || has_modal_back_trap.get(),
         move || {
@@ -11675,8 +11785,10 @@ mod tests {
             let unauth_menu = DesktopMenuSnapshot {
                 locale: oarchat_i18n::Locale::ZhCn,
                 authenticated: false,
+                is_workspace_guest: false,
                 updater_label: oarchat_views::desktop_updater::desktop_updater_menu_label(store),
                 rail_view: RailView::Home,
+                active_workspace_app: None,
                 settings_open: false,
                 focus_active: false,
                 has_unread: false,
@@ -12246,15 +12358,31 @@ mod tests {
         mcfg.viewport = Size::new(Points(320.0), Points(640.0));
         let mut mapp = Headless::start(mcfg).expect("start MobileNotebook320EnFixture");
 
-        // Verify 2x2 ceramic shortcut grid fits inside 320px with >= 44pt touch height
+        // Verify Option A horizontal ceramic triage strip fits within 320px and every
+        // moved Home tile meets >= 44pt touch targets, while Workspace Apps card below
+        // Channels hosts Notebook cleanly within 320px width.
+        mapp.wait_for("id:mobile-home-triage-strip")
+            .expect("mobile horizontal triage strip missing");
+        let strip_b = mapp
+            .screen()
+            .layout("id:mobile-home-triage-strip")
+            .unwrap()
+            .expect("layout missing for mobile-home-triage-strip")
+            .bounds;
+        assert!(
+            strip_b.origin.x.0 + strip_b.size.width.0 <= 320.5,
+            "horizontal triage strip container must fit within 320px viewport (got {strip_b:?})"
+        );
+        let mut prev_x = f32::NEG_INFINITY;
         for qid in [
-            "id:mobile-quick-notebook",
-            "id:mobile-quick-files",
+            "id:mobile-quick-mentions",
             "id:mobile-quick-later",
+            "id:mobile-quick-threads",
+            "id:mobile-quick-files",
             "id:mobile-quick-saved",
         ] {
             mapp.wait_for(qid)
-                .unwrap_or_else(|e| panic!("mobile hub 2x2 tile {qid} missing: {e}"));
+                .unwrap_or_else(|e| panic!("mobile hub triage tile {qid} missing: {e}"));
             let b = mapp
                 .screen()
                 .layout(qid)
@@ -12262,14 +12390,32 @@ mod tests {
                 .unwrap_or_else(|| panic!("layout missing for {qid}"))
                 .bounds;
             assert!(
-                b.size.height.0 >= 44.0,
-                "mobile tile {qid} must satisfy >=44pt touch height (got {b:?})"
+                b.size.height.0 >= 44.0 && b.size.width.0 >= 44.0,
+                "mobile triage tile {qid} must satisfy >=44x44pt touch target (got {b:?})"
             );
             assert!(
-                b.origin.x.0 + b.size.width.0 <= 320.5,
-                "mobile tile {qid} must not overflow 320px viewport (got {b:?})"
+                b.origin.x.0 > prev_x,
+                "mobile triage tiles must lay out left-to-right ({qid} x={} <= prev {prev_x})",
+                b.origin.x.0
             );
+            prev_x = b.origin.x.0;
         }
+        mapp.wait_for("id:mobile-quick-notebook")
+            .expect("mobile workspace apps Notebook row missing");
+        let nb_b = mapp
+            .screen()
+            .layout("id:mobile-quick-notebook")
+            .unwrap()
+            .expect("layout missing for mobile-quick-notebook")
+            .bounds;
+        assert!(
+            nb_b.size.height.0 >= 44.0 && nb_b.origin.x.0 + nb_b.size.width.0 <= 320.5,
+            "mobile Notebook row must satisfy >=44pt touch height and fit within 320px (got {nb_b:?})"
+        );
+        assert!(
+            nb_b.origin.y.0 > strip_b.origin.y.0 + strip_b.size.height.0,
+            "Workspace Apps Notebook row must sit below triage strip and Channels"
+        );
 
         // Enter Mobile Notebook List -> tap note -> Detail -> Back to List -> Back to Hub
         mapp.press("id:mobile-quick-notebook")
@@ -12843,5 +12989,783 @@ mod tests {
                 .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
             "English mobile Create Channel dialog must not leak raw CJK: {texts:?}"
         );
+    }
+
+    #[test]
+    fn home_triage_option_a_desktop_sidebar_stays_docked_and_mobile_strip_navigates() {
+        // 1. Desktop (1280x800): all 5 moved Home views keep `desktop-channel-sidebar`
+        //    docked with zero layout jump, while L1 modules (`Notebook` / `Analytics`)
+        //    unmount the channel sidebar cleanly.
+        #[component]
+        fn DesktopHomeClusterFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopHomeClusterFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopHomeClusterFixture");
+        dapp.wait_for("id:desktop-channel-sidebar")
+            .expect("initial desktop Home sidebar mounted");
+        let initial_sb = dapp
+            .screen()
+            .layout("id:desktop-channel-sidebar")
+            .unwrap()
+            .expect("initial sidebar bounds")
+            .bounds;
+
+        for (btn_id, header_id) in [
+            ("id:rail-nav-mentions", "id:mentions-page-header"),
+            ("id:rail-nav-later", "id:later-page-header"),
+            ("id:rail-nav-threads", "id:threads-desktop-header"),
+            ("id:rail-nav-files", "id:files-pane-header"),
+            ("id:rail-nav-saved", "id:saved-page-header"),
+        ] {
+            dapp.press(btn_id)
+                .unwrap_or_else(|e| panic!("press {btn_id} failed: {e}"));
+            dapp.wait_for(header_id)
+                .unwrap_or_else(|e| panic!("{header_id} missing after {btn_id}: {e}"));
+            let cur_sb = dapp
+                .screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("{btn_id}: Home sidebar must stay docked across all 5 Home views")
+                })
+                .bounds;
+            assert!(
+                (cur_sb.size.width.0 - initial_sb.size.width.0).abs() <= 0.5,
+                "{btn_id}: Home sidebar width must not jump ({cur_sb:?} vs {initial_sb:?})"
+            );
+        }
+
+        // Switching to L1 Notebook module must unmount the Home channel sidebar.
+        dapp.press("id:rail-nav-notebook")
+            .expect("switch to L1 Notebook");
+        dapp.wait_for("id:notebook-dir-pane")
+            .expect("Notebook workspace mounted");
+        assert!(
+            dapp.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "L1 Notebook module must hide the Home channel sidebar"
+        );
+
+        // Clicking rail-nav-home returns to Home chat and restores the Home sidebar.
+        dapp.press("id:rail-nav-home")
+            .expect("return to Home from Notebook");
+        dapp.wait_for("id:desktop-channel-sidebar")
+            .expect("Home sidebar restored");
+
+        // Live Support on desktop mounts its queue sidebar on P::canvas() outside the
+        // white Floating Island (1:1 matching Home's sidebar, zero canvas-on-canvas corner box).
+        #[component]
+        fn DesktopSupportIslandFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+            store.rail_view.set(RailView::Support);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut scfg = EngineConfig::new(windowed_root::<DesktopSupportIslandFixture>());
+        scfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut sapp = Headless::start(scfg).expect("start DesktopSupportIslandFixture");
+        sapp.wait_for("id:support-desktop-queue-sidebar")
+            .expect("Live Support canvas queue sidebar mounted");
+        let qsb = sapp
+            .screen()
+            .layout("id:support-desktop-queue-sidebar")
+            .unwrap()
+            .expect("support queue sidebar bounds")
+            .bounds;
+        let isl = sapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("support chat floating island bounds")
+            .bounds;
+        assert!(
+            qsb.origin.x.0 + qsb.size.width.0 <= isl.origin.x.0 + 0.5,
+            "Support queue sidebar must sit on canvas to the left of desktop-floating-island (qsb={qsb:?}, isl={isl:?})"
+        );
+
+        // 2. Mobile (390x844): all 5 moved Home views sit in the top horizontal strip
+        //    above Channels, Workspace Apps sits below Channels, and every item pushes
+        //    and pops cleanly on native NavStack.
+        #[component]
+        fn MobileHomeOptionAFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(844.0);
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHomeOptionAFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileHomeOptionAFixture");
+        mapp.wait_for("id:mobile-home-triage-strip")
+            .expect("mobile triage strip mounted");
+
+        let strip_b = mapp
+            .screen()
+            .layout("id:mobile-home-triage-strip")
+            .unwrap()
+            .expect("strip bounds")
+            .bounds;
+        let first_ch_b = mapp
+            .screen()
+            .layout("id:mobile-ch-产品设计")
+            .unwrap()
+            .expect("first channel bounds")
+            .bounds;
+        let apps_b = mapp
+            .screen()
+            .layout("id:mobile-hub-workspace-apps")
+            .unwrap()
+            .expect("workspace apps card bounds")
+            .bounds;
+        assert!(
+            strip_b.origin.y.0 + strip_b.size.height.0 <= first_ch_b.origin.y.0 + 1.0,
+            "triage strip must sit above Channels (strip={strip_b:?}, ch={first_ch_b:?})"
+        );
+        assert!(
+            first_ch_b.origin.y.0 + first_ch_b.size.height.0 <= apps_b.origin.y.0 + 1.0,
+            "Workspace Apps card must sit below Channels (ch={first_ch_b:?}, apps={apps_b:?})"
+        );
+
+        for (tile_id, hdr_id) in [
+            ("id:mobile-quick-mentions", "id:mentions-page-header"),
+            ("id:mobile-quick-later", "id:later-page-header"),
+            ("id:mobile-quick-threads", "id:threads-desktop-header"),
+            ("id:mobile-quick-files", "id:files-pane-header"),
+            ("id:mobile-quick-saved", "id:saved-page-header"),
+            ("id:mobile-quick-notebook", "id:notebook-page-header"),
+        ] {
+            mapp.press(tile_id)
+                .unwrap_or_else(|e| panic!("mobile press {tile_id} failed: {e}"));
+            mapp.wait_for(hdr_id)
+                .unwrap_or_else(|e| panic!("mobile header {hdr_id} missing after {tile_id}: {e}"));
+            mapp.wait_for("id:rail-mobile-back")
+                .expect("mobile rail back button mounted");
+            mapp.back()
+                .unwrap_or_else(|e| panic!("mobile back from {tile_id} failed: {e}"));
+            mapp.wait_for("id:mobile-home-triage-strip")
+                .expect("returned to Mobile Home Hub");
+        }
+    }
+
+    #[test]
+    fn apps_module_option_a_desktop_dual_pane_pin_and_mobile_three_level_nav_work() {
+        use oarchat_views::LocalePreference;
+
+        // 1. Desktop (1280x800): Left Rail hosts `rail-nav-apps`, mounts borderless
+        //    `apps-desktop-sidebar` on P::canvas() outside `desktop-floating-island`,
+        //    opens Pulse inside the floating island, supports sidebar collapse/reopen,
+        //    and dynamically pins/unpins Pulse onto the Left Rail.
+        #[component]
+        fn DesktopAppsOptionAFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppsOptionAFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopAppsOptionAFixture");
+        dapp.wait_for("id:rail-nav-apps")
+            .expect("Apps entry icon in Left Rail");
+        assert!(
+            dapp.screen()
+                .layout("id:rail-pinned-app-pulse")
+                .unwrap()
+                .is_none(),
+            "Pulse must not be pinned to Left Rail by default"
+        );
+
+        // Open Apps Hub from Left Rail.
+        dapp.press("id:rail-nav-apps").expect("open Apps Hub");
+        dapp.wait_for("id:apps-desktop-sidebar")
+            .expect("Apps canvas sidebar mounted");
+        dapp.wait_for("id:apps-hub-page")
+            .expect("Apps Directory Hub mounted inside floating island");
+        dapp.wait_for("id:apps-hub-card-pulse")
+            .expect("Pulse app card visible in Apps Hub");
+
+        let sb_b = dapp
+            .screen()
+            .layout("id:apps-desktop-sidebar")
+            .unwrap()
+            .expect("apps sidebar bounds")
+            .bounds;
+        let isl_b = dapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("apps floating island bounds")
+            .bounds;
+        let rail_b = dapp
+            .screen()
+            .layout("id:desktop-workspace-rail")
+            .unwrap()
+            .expect("rail bounds")
+            .bounds;
+        assert!(
+            sb_b.origin.x.0 + sb_b.size.width.0 <= isl_b.origin.x.0 + 0.5,
+            "Apps sidebar must sit on canvas to the left of desktop-floating-island (sb={sb_b:?}, isl={isl_b:?})"
+        );
+
+        // Pin Pulse from Hub card -> mounts `rail-pinned-app-pulse` inside Left Rail.
+        dapp.press("id:apps-card-pin-pulse")
+            .expect("pin Pulse to Left Rail");
+        dapp.wait_for("id:rail-pinned-app-pulse")
+            .expect("pinned Pulse button mounted on Left Rail");
+        let pin_b = dapp
+            .screen()
+            .layout("id:rail-pinned-app-pulse")
+            .unwrap()
+            .expect("pinned Pulse bounds")
+            .bounds;
+        assert!(
+            pin_b.origin.x.0 >= rail_b.origin.x.0 - 0.5
+                && pin_b.origin.x.0 + pin_b.size.width.0
+                    <= rail_b.origin.x.0 + rail_b.size.width.0 + 0.5,
+            "pinned Pulse icon must sit inside desktop-workspace-rail (pin={pin_b:?}, rail={rail_b:?})"
+        );
+
+        // Open Pulse from Apps Hub card.
+        dapp.press("id:apps-card-open-pulse")
+            .expect("open Pulse from Hub");
+        dapp.wait_for("id:pulse-analytics-pane")
+            .expect("Pulse Analytics mounted inside Apps island");
+
+        // Collapse Apps sidebar -> expands Floating Island and shows reopen button in Pulse header.
+        dapp.press("id:apps-sidebar-collapse-btn")
+            .expect("collapse Apps sidebar");
+        dapp.wait_for("id:apps-reopen-sidebar-btn")
+            .expect("reopen Apps sidebar button exposed in Pulse header");
+        assert!(
+            dapp.screen()
+                .layout("id:apps-desktop-sidebar")
+                .unwrap()
+                .is_none(),
+            "Apps sidebar must be hidden while collapsed"
+        );
+        let wide_isl_b = dapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("expanded island bounds")
+            .bounds;
+        assert!(
+            wide_isl_b.size.width.0 > isl_b.size.width.0 + 180.0,
+            "collapsing Apps sidebar must expand Floating Island width (before={isl_b:?}, after={wide_isl_b:?})"
+        );
+
+        // Reopen Apps sidebar & unpin Pulse via header pin toggle.
+        dapp.press("id:apps-reopen-sidebar-btn")
+            .expect("reopen Apps sidebar");
+        dapp.wait_for("id:apps-desktop-sidebar")
+            .expect("Apps sidebar restored");
+        dapp.press("id:apps-header-pin-btn")
+            .expect("unpin Pulse from header");
+        assert!(
+            dapp.screen()
+                .layout("id:rail-pinned-app-pulse")
+                .unwrap()
+                .is_none(),
+            "unpinning Pulse must remove rail-pinned-app-pulse"
+        );
+
+        // Clicking All Apps in sidebar returns to Apps Directory Hub.
+        dapp.press("id:apps-sidebar-all")
+            .expect("return to All Apps");
+        dapp.wait_for("id:apps-hub-page")
+            .expect("Apps Directory Hub restored");
+
+        // 2. Guest isolation: external Guest sees neither `rail-nav-apps` nor Pulse.
+        #[component]
+        fn DesktopGuestAppsFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let ws_id = store.active_workspace_id.get_untracked();
+            store.workspaces.update(|ws| {
+                for w in ws.iter_mut() {
+                    if w.id == ws_id {
+                        w.role = "guest".to_string();
+                    }
+                }
+            });
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+            desktop_island_shell(store)
+        }
+        let mut gcfg = EngineConfig::new(windowed_root::<DesktopGuestAppsFixture>());
+        gcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut gapp = Headless::start(gcfg).expect("start DesktopGuestAppsFixture");
+        gapp.wait_for("id:rail-nav-home")
+            .expect("Guest Home rail mounted");
+        assert!(
+            gapp.screen().layout("id:rail-nav-apps").unwrap().is_none(),
+            "Guest must not see Apps rail icon when all registered apps are restricted"
+        );
+
+        // 3. Mobile (390x844): 3-Level native NavStack:
+        //    Home Hub (`mobile-quick-apps`) -> Level-2 Mobile Apps Center (`rail-mobile-back`)
+        //    -> Level-3 Pulse Analytics (`pulse-mobile-back`) -> back -> L2 -> back -> Hub.
+        #[component]
+        fn MobileApps3LevelFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(844.0);
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileApps3LevelFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileApps3LevelFixture");
+        mapp.wait_for("id:mobile-quick-apps")
+            .expect("Apps row mounted inside mobile-hub-workspace-apps");
+
+        // L1 -> L2 Mobile Apps Center
+        mapp.press("id:mobile-quick-apps")
+            .expect("tap Apps row on Mobile Home");
+        mapp.wait_for("id:apps-mobile-center")
+            .expect("Level-2 Mobile Apps Center pushed");
+        mapp.wait_for("id:mobile-app-row-pulse")
+            .expect("Pulse row mounted in Mobile Apps Center");
+
+        // L2 -> L3 Pulse Detail
+        mapp.press("id:mobile-app-row-pulse")
+            .expect("tap Pulse inside Mobile Apps Center");
+        mapp.wait_for("id:pulse-analytics-pane")
+            .expect("Level-3 Pulse Analytics pushed");
+        mapp.wait_for("id:pulse-mobile-back")
+            .expect("Pulse mobile back button visible");
+
+        // First back pops L3 -> L2 Mobile Apps Center (NOT directly to Home Hub!)
+        mapp.back().expect("pop L3 Pulse back to L2 Apps Center");
+        mapp.wait_for("id:apps-mobile-center")
+            .expect("returned cleanly to Level-2 Mobile Apps Center");
+
+        // Second back pops L2 -> L1 Home Hub
+        mapp.back().expect("pop L2 Apps Center back to Home Hub");
+        mapp.wait_for("id:mobile-quick-apps")
+            .expect("returned cleanly to Level-1 Mobile Home Hub");
+
+        // 4. Mobile 320px @ 130% English zero-CJK & touch target audit on Level-2 Apps Center.
+        #[component]
+        fn MobileApps320EnFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.set_locale_preference(LocalePreference::En);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(640.0);
+            store.open_apps_hub();
+            mobile_hub_shell(store)
+        }
+        let mut ecfg = EngineConfig::new(windowed_root::<MobileApps320EnFixture>());
+        ecfg.environment.os = nsh_core::platform::Os::Ios;
+        ecfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut eapp = Headless::start(ecfg).expect("start MobileApps320EnFixture");
+        eapp.wait_for("id:mobile-app-row-pulse")
+            .expect("Mobile Apps Center rendered at 320px @ 130%");
+        let pulse_row_b = eapp
+            .screen()
+            .layout("id:mobile-app-row-pulse")
+            .unwrap()
+            .expect("pulse row bounds")
+            .bounds;
+        assert!(
+            pulse_row_b.size.height.0 >= 44.0
+                && pulse_row_b.origin.x.0 + pulse_row_b.size.width.0 <= 320.5,
+            "mobile-app-row-pulse must be >= 44pt tall and fit 320px width (got {pulse_row_b:?})"
+        );
+        let texts: Vec<String> = eapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let cjk: Vec<&String> = texts
+            .iter()
+            .filter(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)))
+            .collect();
+        assert!(
+            cjk.is_empty(),
+            "English Mobile Apps Center leaked CJK: {cjk:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_app_modals_gate_back_trap_swipe_guard_and_mobile_apps_dismiss_cleanup() {
+        use crate::shells::mobile_hub::has_blocking_modal_or_sheet;
+        use oarchat_views::{AnalyticsModal, MonitorModal, WorkspaceAppId};
+
+        #[component]
+        fn WorkspaceModalBackGateFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+
+            // 1. Unmounted Beacon & Pulse modals (e.g. on Home) must NOT trap Back, swipe-back,
+            //    aux-back, or Escape.
+            store.rail_view.set(RailView::Home);
+            store.active_workspace_app.set(None);
+            store.monitor.modal.set(MonitorModal::AddNode);
+            store.analytics.modal.set(AnalyticsModal::CreateSite);
+            assert!(!has_modal_back_trap_for_shell(store, false));
+            assert!(!has_modal_back_trap_for_shell(store, true));
+            assert!(!has_blocking_modal_or_sheet(store));
+            assert!(!handle_modal_back_press(store, false));
+            assert!(!handle_modal_back_press(store, true));
+
+            // 2. Mounted Beacon modal traps Back & swipe-back, and dismisses cleanly via
+            //    handle_modal_back_press, handle_aux_back_button, and handle_global_escape.
+            store.open_workspace_app(WorkspaceAppId::Beacon);
+            store.monitor.modal.set(MonitorModal::AddNode);
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(has_blocking_modal_or_sheet(store));
+
+            // Higher-priority overlays (command_palette_open & settings_open) are never shadowed.
+            store.command_palette_open.set(true);
+            assert!(
+                !has_blocking_modal_or_sheet(store),
+                "Mobile Search above AppsDetail must not have swipe-back locked by hidden Beacon modal"
+            );
+            assert!(handle_modal_back_press(store, false));
+            assert!(
+                !store.command_palette_open.get_untracked(),
+                "Desktop Back must close Command Palette before background Beacon modal"
+            );
+            assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::AddNode);
+
+            store.settings_open.set(true);
+            assert!(!has_modal_back_trap_for_shell(store, true));
+            assert!(!has_blocking_modal_or_sheet(store));
+            handle_aux_back_button(store);
+            assert!(
+                !store.settings_open.get_untracked(),
+                "Aux Back must close Settings instead of hidden background Beacon modal"
+            );
+            assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::AddNode);
+
+            // Now with Beacon directly visible, Back & Aux Back both close MonitorModal.
+            assert!(handle_modal_back_press(store, true));
+            assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+            assert!(!has_modal_back_trap_for_shell(store, true));
+
+            store.monitor.modal.set(MonitorModal::AddNode);
+            handle_aux_back_button(store);
+            assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+            assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+
+            // 3. Mounted Pulse modal (all 10 AnalyticsModal variants) traps Back & swipe-back,
+            //    and dismisses cleanly via dismiss_active_modal().
+            store.open_workspace_app(WorkspaceAppId::Pulse);
+            store.analytics.modal.set(AnalyticsModal::CreateSite);
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(has_blocking_modal_or_sheet(store));
+            assert!(handle_modal_back_press(store, true));
+            assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+            assert!(!has_blocking_modal_or_sheet(store));
+
+            store.analytics.modal.set(AnalyticsModal::ApiTokens);
+            handle_aux_back_button(store);
+            assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+            assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+
+            // 4. Compact-shell Developer Docs Aux Back requires mobile_settings_detail_open.
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.settings_open.set(true);
+            store.settings_section.set(SettingsSection::Developer);
+            store.developer_docs_open.set(true);
+            store.mobile_settings_detail_open.set(false);
+            handle_aux_back_button(store);
+            assert!(
+                !store.settings_open.get_untracked(),
+                "Compact SettingsIndex Aux Back must close Settings rather than hidden developer_docs_open"
+            );
+
+            store.settings_open.set(true);
+            store.settings_section.set(SettingsSection::Developer);
+            store.developer_docs_open.set(true);
+            store.mobile_settings_detail_open.set(true);
+            handle_aux_back_button(store);
+            assert!(
+                !store.developer_docs_open.get_untracked() && store.settings_open.get_untracked(),
+                "Compact SettingsDetail Aux Back must close visible Developer Docs first"
+            );
+            store.close_settings();
+
+            // 5. Escape steps run across separate UI event ticks so `mark_escape_consumed` resets
+            //    naturally between presses just like real keyboard input.
+            let esc_step = signal(0u8);
+            let bg_msg_id = store
+                .messages
+                .with_untracked(|ms| ms.first().map(|m| m.id))
+                .expect("seed message exists");
+            let run_esc_step = oarchat_ui::ui_pressable("run-esc-step", move || {
+                match esc_step.get_untracked() {
+                    0 => {
+                        // Beacon modal Escape closes modal without wiping background draft edit.
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 1280.0,
+                            is_touch: false,
+                            text_scale: 1.0,
+                            reduce_motion: true,
+                            chrome: oarchat_ui::WindowChromeInsets::default(),
+                        });
+                        store.open_workspace_app(WorkspaceAppId::Beacon);
+                        store.editing_message_id.set(Some(bg_msg_id));
+                        store.monitor.modal.set(MonitorModal::AddNode);
+                        handle_global_escape(store);
+                        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+                        assert_eq!(
+                            store.editing_message_id.get_untracked(),
+                            Some(bg_msg_id),
+                            "Escape on mounted Beacon modal must not wipe background Home draft edit"
+                        );
+                        store.editing_message_id.set(None);
+                        esc_step.set(1);
+                    }
+                    1 => {
+                        // Pulse modal Escape closes modal while staying inside Pulse.
+                        store.open_workspace_app(WorkspaceAppId::Pulse);
+                        store.analytics.modal.set(AnalyticsModal::Embed);
+                        handle_global_escape(store);
+                        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+                        assert_eq!(
+                            store.active_workspace_app.get_untracked(),
+                            Some(WorkspaceAppId::Pulse)
+                        );
+                        esc_step.set(2);
+                    }
+                    2 => {
+                        // Compact SettingsIndex Escape closes Settings, not hidden developer_docs_open.
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 390.0,
+                            is_touch: true,
+                            text_scale: 1.0,
+                            reduce_motion: true,
+                            chrome: oarchat_ui::WindowChromeInsets::default(),
+                        });
+                        store.settings_open.set(true);
+                        store.settings_section.set(SettingsSection::Developer);
+                        store.developer_docs_open.set(true);
+                        store.mobile_settings_detail_open.set(false);
+                        handle_global_escape(store);
+                        assert!(
+                            !store.settings_open.get_untracked(),
+                            "Compact SettingsIndex Escape must close Settings rather than hidden developer_docs_open"
+                        );
+                        esc_step.set(3);
+                    }
+                    3 => {
+                        // Compact SettingsDetail Escape closes visible Developer Docs first.
+                        store.settings_open.set(true);
+                        store.settings_section.set(SettingsSection::Developer);
+                        store.developer_docs_open.set(true);
+                        store.mobile_settings_detail_open.set(true);
+                        handle_global_escape(store);
+                        assert!(
+                            !store.developer_docs_open.get_untracked()
+                                && store.settings_open.get_untracked(),
+                            "Compact SettingsDetail Escape must close visible Developer Docs first"
+                        );
+                        store.close_settings();
+                        // Guest downgrade suppresses Beacon & Pulse modal back traps immediately.
+                        let ws_id = store.active_workspace_id.get_untracked();
+                        store.workspaces.update(|ws| {
+                            for w in ws.iter_mut() {
+                                if w.id == ws_id {
+                                    w.role = "guest".to_string();
+                                }
+                            }
+                        });
+                        if let Some(uid) = store.current_user_id.get_untracked() {
+                            store.members.update(|ms| {
+                                for m in ms.iter_mut() {
+                                    if m.id == uid {
+                                        m.role = "guest".to_string();
+                                    }
+                                }
+                            });
+                        }
+                        store.rail_view.set(RailView::Apps);
+                        store.active_workspace_app.set(Some(WorkspaceAppId::Pulse));
+                        store.analytics.modal.set(AnalyticsModal::Settings);
+                        assert!(!has_modal_back_trap_for_shell(store, false));
+                        assert!(!has_modal_back_trap_for_shell(store, true));
+                        assert!(!has_blocking_modal_or_sheet(store));
+                        assert!(!handle_modal_back_press(store, true));
+                        let _ = store.analytics.dismiss_active_modal();
+                        esc_step.set(4);
+                    }
+                    _ => {}
+                }
+            })
+            .w(px(40.0))
+            .h(px(40.0));
+
+            view().flex_col().child(run_esc_step).child(text(move || {
+                format!("workspace-modal-back-gate step={}", esc_step.get())
+            }))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<WorkspaceModalBackGateFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start WorkspaceModalBackGateFixture");
+        app.wait_for("workspace-modal-back-gate step=0")
+            .expect("sync back-trap, swipe-guard, and aux-back assertions must pass");
+        for expected in 1..=4 {
+            app.press("id:run-esc-step")
+                .expect("press run-esc-step button");
+            app.wait_for(&format!("workspace-modal-back-gate step={expected}"))
+                .expect("escape step assertion must pass");
+        }
+
+        // 6. Real Mobile NavStack end-to-end: Pulse modal traps first Back press (not popping
+        //    AppsDetail), and popping AppsDetail via second Back clears Pulse/Beacon popovers.
+        #[component]
+        fn MobileAppsDetailDismissCleanupFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(844.0);
+            store.open_workspace_app(WorkspaceAppId::Pulse);
+            store.analytics.modal.set(AnalyticsModal::CreateSite);
+            store.analytics.more_menu_open.set(true);
+            store.monitor.more_menu_open.set(true);
+
+            let has_trap = computed(move || has_modal_back_trap_for_shell(store, true));
+            let modal_back_handler = when(
+                move || has_trap.get(),
+                move || {
+                    nsh_core::element::on_back_press(move || handle_modal_back_press(store, true));
+                    view().w(px(0.0)).h(px(0.0))
+                },
+            );
+            let status = view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .child(text(move || {
+                    format!(
+                        "pulse-state modal={} an_more={} mon_more={} app={:?}",
+                        store.analytics.modal.get() != AnalyticsModal::None,
+                        store.analytics.more_menu_open.get(),
+                        store.monitor.more_menu_open.get(),
+                        store.active_workspace_app.get(),
+                    )
+                }));
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(modal_back_handler)
+                .child(status)
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileAppsDetailDismissCleanupFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileAppsDetailDismissCleanupFixture");
+        mapp.wait_for("pulse-state modal=true an_more=true mon_more=true app=Some(Pulse)")
+            .expect("initial Pulse detail + modal + popovers mounted");
+
+        // First Back press dismisses the mounted Pulse modal while staying on AppsDetail.
+        mapp.back().expect("first back closes Pulse modal");
+        mapp.wait_for("pulse-state modal=false an_more=true mon_more=true app=Some(Pulse)")
+            .expect("first back must dismiss Pulse modal without popping AppsDetail");
+
+        // Second Back press pops MobileRoute::AppsDetail -> on_dismiss clears Pulse & Beacon popovers.
+        mapp.back()
+            .expect("second back pops AppsDetail to Apps Hub");
+        mapp.wait_for("pulse-state modal=false an_more=false mon_more=false app=None")
+            .expect(
+                "MobileRoute::AppsDetail::on_dismiss must clear Pulse & Beacon popovers and app",
+            );
     }
 }

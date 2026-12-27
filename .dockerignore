@@ -1,12 +1,15 @@
 *
 !Cargo.toml
 !Cargo.lock
+!THIRD_PARTY_NOTICES
 !rust-toolchain.toml
 !backend/
 !backend/**
 !crates/
 !crates/oarchat-protocol/
 !crates/oarchat-protocol/**
+!crates/oarchat-agent/
+!crates/oarchat-agent/**
 !crates/oarchat-license/
 !crates/oarchat-license/**
 !crates/oarchat-push-relay/

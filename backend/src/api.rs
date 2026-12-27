@@ -344,6 +344,44 @@ pub fn router(state: AppState) -> Router {
         "/v1/workspaces/{workspace_id}/support/sessions" => get(list_workspace_support_sessions_ep),
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}" => patch(update_workspace_support_session_ep),
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/messages" => get(get_workspace_support_messages_ep).post(send_workspace_support_message_ep),
+        // OarChat Pulse Native Web Analytics (Strict 4-Role RBAC; Guests blocked with 403)
+        "/v1/workspaces/{workspace_id}/analytics/sites" => get(crate::analytics::api::list_workspace_sites).post(crate::analytics::api::create_workspace_site),
+        "/v1/workspaces/{workspace_id}/analytics/ranking" => get(crate::analytics::api::get_workspace_multisite_ranking),
+        "/v1/workspaces/{workspace_id}/analytics/tokens" => get(crate::analytics::api::list_workspace_api_tokens).post(crate::analytics::api::create_workspace_api_token),
+        "/v1/workspaces/{workspace_id}/analytics/tokens/{token_id}" => delete(crate::analytics::api::revoke_workspace_api_token),
+        "/v1/analytics/sites/{site_id}" => patch(crate::analytics::api::update_site).delete(crate::analytics::api::delete_site),
+        "/v1/analytics/sites/{site_id}/settings" => get(crate::analytics::api::get_site_settings),
+        "/v1/analytics/sites/{site_id}/rotate-proxy-secret" => post(crate::analytics::api::rotate_proxy_secret),
+        "/v1/analytics/sites/{site_id}/public-share" => put(crate::analytics::api::update_public_share),
+        "/v1/analytics/sites/{site_id}/overview" => get(crate::analytics::api::get_site_overview),
+        "/v1/analytics/sites/{site_id}/breakdown" => get(crate::analytics::api::get_site_breakdown),
+        "/v1/analytics/sites/{site_id}/quality" => get(crate::analytics::api::get_site_quality),
+        "/v1/analytics/sites/{site_id}/adguard" => get(crate::analytics::api::get_site_adguard),
+        "/v1/analytics/sites/{site_id}/vitals" => get(crate::analytics::api::get_site_vitals),
+        "/v1/analytics/sites/{site_id}/visitors" => get(crate::analytics::api::get_site_visitors),
+        "/v1/analytics/sites/{site_id}/visitors/{visitor_id}" => get(crate::analytics::api::get_site_visitor_detail),
+        "/v1/analytics/sites/{site_id}/funnels" => get(crate::analytics::api::list_site_funnels).post(crate::analytics::api::create_site_funnel),
+        "/v1/analytics/sites/{site_id}/funnels/evaluate" => post(crate::analytics::api::evaluate_site_funnel),
+        "/v1/analytics/sites/{site_id}/funnels/{funnel_id}" => delete(crate::analytics::api::delete_site_funnel),
+        "/v1/analytics/sites/{site_id}/blocklist" => get(crate::analytics::api::list_site_blocklist).post(crate::analytics::api::add_site_blocklist_entry),
+        "/v1/analytics/sites/{site_id}/blocklist/{entry_id}" => delete(crate::analytics::api::remove_site_blocklist_entry),
+        "/v1/analytics/sites/{site_id}/ai-reports" => get(crate::analytics::api::list_site_ai_reports).post(crate::analytics::api::generate_site_ai_report),
+        "/v1/analytics/sites/{site_id}/self-check" => get(crate::analytics::api::get_site_self_check),
+        "/v1/analytics/sites/{site_id}/share-card" => post(crate::analytics::api::share_analytics_card_to_channel),
+        // OarChat Beacon Server Monitoring (Strict 4-Role RBAC; Guests blocked with 403; Outbound Agent Ingest)
+        "/v1/workspaces/{workspace_id}/monitor/overview" => get(crate::monitor::api::get_fleet_overview),
+        "/v1/workspaces/{workspace_id}/monitor/nodes" => post(crate::monitor::api::create_node),
+        "/v1/workspaces/{workspace_id}/monitor/alerts" => get(crate::monitor::api::list_alerts),
+        "/v1/workspaces/{workspace_id}/monitor/rules" => post(crate::monitor::api::create_alert_rule),
+        "/v1/workspaces/{workspace_id}/monitor/share-card" => post(crate::monitor::api::share_monitor_card_to_channel),
+        "/v1/monitor/nodes/{node_id}" => get(crate::monitor::api::get_node_detail).patch(crate::monitor::api::update_node).delete(crate::monitor::api::delete_node),
+        "/v1/monitor/nodes/{node_id}/rotate-token" => post(crate::monitor::api::rotate_node_token),
+        "/v1/monitor/nodes/{node_id}/probes" => post(crate::monitor::api::create_probe),
+        "/v1/monitor/probes/{probe_id}" => delete(crate::monitor::api::delete_probe),
+        "/v1/monitor/rules/{rule_id}" => patch(crate::monitor::api::update_alert_rule).delete(crate::monitor::api::delete_alert_rule),
+        "/v1/monitor/incidents/{incident_id}/action" => post(crate::monitor::api::act_on_incident),
+        "/v1/monitor/ingest" => post(crate::monitor::api::ingest_agent_telemetry),
+        "/v1/monitor/install.sh" => get(crate::monitor::api::get_agent_install_script),
     }
     app = app.route(
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/attachments",
@@ -355,6 +393,9 @@ pub fn router(state: AppState) -> Router {
             post(receive_waffo_local_webhook),
         );
     }
+    let pulse_state = state.clone();
+    let share_state = state.clone();
+    let host_guard_state = state.clone();
     let authed_router = app.layer(build_cors_layer(cors_state));
 
     // Public Live Support widget endpoints sit outside the static `CORS_ALLOWED_ORIGINS` layer
@@ -394,9 +435,29 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/support/ws", get(public_support_ws_ep));
 
     // Merge `authed_router` onto `public_support_router` so unmatched routes retain
-    // `authed_router`'s CORS-wrapped 404 fallback.
-    public_support_router
+    // `authed_router`'s CORS-wrapped 404 fallback, guard both against `ANALYTICS_PUBLIC_HOST`,
+    // and keep IM's 256KB body limit scoped away from Pulse's own 64KB ingest limit.
+    let im_router = public_support_router
         .merge(authed_router)
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            host_guard_state,
+            reject_public_share_host_on_im,
+        ))
+        .with_state(state);
+
+    // Mount Pulse public ingest (`/_pulse/*`) and Host-isolated public share (`/p/*`)
+    // OUTSIDE IM's `build_cors_layer` and 256KB body limit so external websites work on
+    // single-port PaaS without weakening IM's credentialed CORS policy (P0-2 & P1-6),
+    // while sharing global IP blacklist, forwarded-header sanitization, metrics, and tracing (Item #28).
+    Router::new()
+        .merge(crate::analytics::ingest::single_port_pulse_router(
+            pulse_state,
+        ))
+        .merge(crate::analytics::public_share::public_share_router(
+            share_state,
+        ))
+        .merge(im_router)
         .layer(axum::middleware::from_fn_with_state(
             metrics_state.clone(),
             enforce_global_ip_blacklist,
@@ -409,9 +470,46 @@ pub fn router(state: AppState) -> Router {
             metrics_state,
             http_metrics,
         ))
-        .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state)
+}
+
+/// Rejects any IM route request whose `Host` header OR HTTP/2 `:authority` / absolute URI host
+/// matches `ANALYTICS_PUBLIC_HOST` so auth/session cookies (e.g. `oarchat_web_rt`) can NEVER be
+/// issued on the isolated public analytics share origin (High #8 & Round-2 Medium #9).
+async fn reject_public_share_host_on_im(
+    State(state): St,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(pub_host) = state.analytics.config.public_share_host.as_deref() {
+        let pub_bare = pub_host.trim_matches(['[', ']']);
+        let matches_pub =
+            |h: &str| !h.is_empty() && (h == pub_host || h.trim_matches(['[', ']']) == pub_bare);
+        let header_host = req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::analytics::config::normalize_authority_host);
+        let uri_host = req
+            .uri()
+            .host()
+            .map(crate::net_guard::normalize_host)
+            .or_else(|| {
+                req.uri()
+                    .authority()
+                    .map(|a| crate::net_guard::normalize_host(a.host()))
+            });
+        if header_host.as_deref().is_some_and(matches_pub)
+            || uri_host.as_deref().is_some_and(matches_pub)
+        {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "IM routes are not served on ANALYTICS_PUBLIC_HOST",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 fn parse_strict_origin_key(raw: &str) -> Option<(String, String, u16)> {
@@ -1059,7 +1157,9 @@ async fn metrics_endpoint(
             .into_response();
         }
     }
-    ([(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], state.metrics.render()).into_response()
+    let mut body = state.metrics.render();
+    body.push_str(&state.analytics.counters.render_prometheus());
+    ([(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
 async fn http_metrics(State(state): St, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -1076,7 +1176,7 @@ struct ResolvedClientIp(String);
 #[derive(Clone, Copy, Debug)]
 struct HadProxyHopHeader(bool);
 
-async fn strip_untrusted_forwarded_headers(State(state): St, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn strip_untrusted_forwarded_headers(State(state): St, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let had_proxy_hop = ["forwarded", "via", "x-forwarded-host", "x-forwarded-proto"]
         .iter()
         .any(|h| req.headers().contains_key(*h));
@@ -1094,7 +1194,7 @@ async fn strip_untrusted_forwarded_headers(State(state): St, mut req: axum::extr
     next.run(req).await
 }
 
-async fn enforce_global_ip_blacklist(State(state): St, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn enforce_global_ip_blacklist(State(state): St, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     if matches!(req.uri().path(), "/healthz" | "/readyz" | "/metrics") {
         return next.run(req).await;
     }
@@ -4099,7 +4199,11 @@ user_ep! { channel_members(st, actor_id; Path(channel_id): Path<Uuid>) -> Json<V
 } }
 
 user_ep! { add_channel_member(st, actor_id, headers; Path((cid, target_uid)): Path<(Uuid, Uuid)>) -> Json<Value> {
-    let added = db::add_channel_member(&st.db, cid, target_uid, actor_id).await?;
+    let (added, unlinked_sites) =
+        db::add_channel_member_with_analytics_unlinks(&st.db, cid, target_uid, actor_id).await?;
+    for sid in &unlinked_sites {
+        st.analytics.invalidate_site_cache(sid);
+    }
     if added {
         let brief = db::channel_brief(&st.db, cid).await?;
         audit_log!(&st, &headers, Some(brief.workspace_id), Some(actor_id), "channel.member_added", "user", target_uid, json!({ "channel_id": cid }));
@@ -4622,7 +4726,32 @@ async fn evaluate_ws_broadcast_event(
         return WsBroadcastDecision::Continue;
     }
 
-    WsBroadcastDecision::Send(project_event_for_ws_client(&event, supports_direct_mentions))
+    let mut redact_analytics_for_guest = false;
+    if event
+        .get("message")
+        .and_then(|m| m.get("body"))
+        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some())
+        && let Some(cid) = realtime::event_channel_id(&event)
+    {
+        redact_analytics_for_guest = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM channels c
+                JOIN memberships m ON m.workspace_id = c.workspace_id
+                WHERE c.id = $1 AND m.user_id = $2 AND m.role = 'guest'
+            )",
+        )
+        .bind(cid)
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(true); // Fail closed to redacted if role lookup fails!
+    }
+
+    WsBroadcastDecision::Send(project_event_for_ws_client_with_role(
+        &event,
+        supports_direct_mentions,
+        redact_analytics_for_guest,
+    ))
 }
 
 async fn handle_ws_client_text(
@@ -4933,7 +5062,7 @@ async fn peek_rate(state: &AppState, scope: &str, id: &str, limit: u32, window_s
     }
 }
 
-async fn enforce_rate(state: &AppState, scope: &str, id: &str, limit: u32, window_secs: u64) -> ApiResult<()> {
+pub(crate) async fn enforce_rate(state: &AppState, scope: &str, id: &str, limit: u32, window_secs: u64) -> ApiResult<()> {
     let snap = state.runtime.load();
     if crate::dynamic_config::ip_matches_any_cidr(id.strip_prefix("ip:").unwrap_or(id), &snap.ratelimit.ip_whitelist) {
         return Ok(());
@@ -4972,7 +5101,7 @@ async fn enforce_rate(state: &AppState, scope: &str, id: &str, limit: u32, windo
     Ok(())
 }
 
-async fn enforce_message_rate(state: &AppState, user_id: Uuid, channel_id: Uuid) -> ApiResult<()> {
+pub(crate) async fn enforce_message_rate(state: &AppState, user_id: Uuid, channel_id: Uuid) -> ApiResult<()> {
     let snap = state.runtime.load();
     // F-90d3e56b7d: Only charge shared `message_channel` / `message_user_ws` buckets once
     // active workspace + channel membership is confirmed so non-members cannot drain a channel's
@@ -5093,14 +5222,28 @@ fn send_error(tx: &mpsc::Sender<String>, stop: &watch::Sender<bool>, code: &str,
     queue_direct(tx, stop, payload.to_string());
 }
 
+#[cfg(test)]
 fn project_event_for_ws_client(event: &Value, supports_direct_mentions: bool) -> String {
+    project_event_for_ws_client_with_role(event, supports_direct_mentions, false)
+}
+
+fn project_event_for_ws_client_with_role(
+    event: &Value,
+    supports_direct_mentions: bool,
+    is_guest: bool,
+) -> String {
     let has_internal_meta =
         event.get("_suppressed_user_ids").is_some() || event.get("_only_user_id").is_some();
     let needs_legacy_mentions = !supports_direct_mentions
         && event.get("type").and_then(Value::as_str) == Some("message.created")
         && event.get("direct_mentions").is_some()
         && event.get("message").and_then(|m| m.get("mentions")) != event.get("direct_mentions");
-    if has_internal_meta || needs_legacy_mentions {
+    let needs_guest_analytics_redaction = is_guest
+        && event
+            .get("message")
+            .and_then(|m| m.get("body"))
+            .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
+    if has_internal_meta || needs_legacy_mentions || needs_guest_analytics_redaction {
         let mut projected = event.clone();
         if let Some(root) = projected.as_object_mut() {
             root.remove("_suppressed_user_ids");
@@ -5112,9 +5255,33 @@ fn project_event_for_ws_client(event: &Value, supports_direct_mentions: bool) ->
         {
             obj.insert("mentions".to_string(), direct.clone());
         }
+        if needs_guest_analytics_redaction
+            && let Some(body) = projected
+                .get_mut("message")
+                .and_then(|m| m.get_mut("body"))
+        {
+            crate::models::redact_analytics_card_in_body(body);
+            crate::models::redact_monitor_card_in_body(body);
+        }
         return projected.to_string();
     }
     event.to_string()
+}
+
+pub(crate) async fn broadcast_server_message(state: &AppState, outcome: &messages::CreatedMessage) {
+    if outcome.created {
+        publish_message(
+            state,
+            &outcome.message,
+            &outcome.direct_mentions,
+            outcome.parent_reply_count,
+            outcome.workspace_id,
+            &outcome.channel_kind,
+            &outcome.unhidden_members,
+            &outcome.suppressed_user_ids,
+        )
+        .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5375,7 +5542,10 @@ user_ep! { deactivate_workspace_member(st, actor_id, headers; Path((ws_id, targe
 } }
 
 user_ep! { reactivate_workspace_member(st, actor_id, headers; Path((ws_id, target_uid)): Path<(Uuid, Uuid)>) -> Json<Value> {
-    let channel_ids = db::reactivate_workspace_member_with_plans(&st.db, ws_id, target_uid, actor_id, &st.runtime.load().plans).await?;
+    let (channel_ids, unlinked_sites) = db::reactivate_workspace_member_with_plans_and_analytics_unlinks(&st.db, ws_id, target_uid, actor_id, &st.runtime.load().plans).await?;
+    for sid in &unlinked_sites {
+        st.analytics.invalidate_site_cache(sid);
+    }
     publish_workspace_channel_grants(&st, ws_id, target_uid, channel_ids).await;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "workspace.member_reactivated", "user", target_uid, json!({}));
     Ok(Json(json!({ "ok": true, "deactivated": false })))
@@ -8552,14 +8722,16 @@ user_ep! { list_workspace_bots(st, actor_id; Path(ws_id): Path<Uuid>) -> Json<Ve
 user_ep! { create_workspace_bot(st, actor_id, headers; Path(ws_id): Path<Uuid>, Json(body): Json<CreateWorkspaceBotRequest>) -> (StatusCode, Json<CreatedWorkspaceBotDto>) {
     enforce_rate(&st, "bot_create", &actor_id.to_string(), 20, 3600).await?;
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let created = bots::create_workspace_bot(&st.db, ws_id, actor_id, &body).await?;
+    let max_avatar = st.runtime.load().storage.max_avatar_size_mb.clamp(1, 20) * 1024 * 1024;
+    let created = bots::create_workspace_bot(&st.db, ws_id, actor_id, &body, &st.config_crypto, max_avatar).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.created", "bot", created.bot.id, json!({ "name": created.bot.name, "scopes": created.bot.scopes, "channel_count": created.bot.channel_ids.len() }));
     Ok((StatusCode::CREATED, Json(created)))
 } }
 
 user_ep! { update_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>, Json(body): Json<UpdateWorkspaceBotRequest>) -> Json<WorkspaceBotDto> {
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let updated = bots::update_workspace_bot(&st.db, ws_id, bot_id, &body).await?;
+    let max_avatar = st.runtime.load().storage.max_avatar_size_mb.clamp(1, 20) * 1024 * 1024;
+    let updated = bots::update_workspace_bot(&st.db, ws_id, actor_id, bot_id, &body, max_avatar).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.updated", "bot", bot_id, json!({ "enabled": updated.enabled, "channel_count": updated.channel_ids.len() }));
     Ok(Json(updated))
 } }
@@ -8567,7 +8739,7 @@ user_ep! { update_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Pa
 user_ep! { rotate_workspace_bot_token(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>) -> Json<CreatedWorkspaceBotDto> {
     enforce_rate(&st, "bot_rotate", &actor_id.to_string(), 20, 3600).await?;
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let rotated = bots::rotate_bot_token(&st.db, ws_id, bot_id).await?;
+    let rotated = bots::rotate_bot_token(&st.db, ws_id, bot_id, &st.config_crypto).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.token_rotated", "bot", bot_id, json!({ "token_prefix": rotated.bot.token_prefix }));
     Ok(Json(rotated))
 } }
@@ -8586,6 +8758,14 @@ raw_ep! { bot_post_message(state, headers; Json(body): Json<BotPostMessageReques
     enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
     if !bot.allows_channel(body.channel_id) {
         return Err(ApiError::forbidden("bot_channel_forbidden", "该 Bot 未获授权向目标频道发送消息"));
+    }
+    if body
+        .card
+        .as_ref()
+        .is_some_and(oarchat_protocol::StructuredCardDto::requires_cards_action_scope)
+        && !bot.has_scope("cards:action")
+    {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 cards:action 权限"));
     }
     if let Some(ref card) = body.card
         && let Some(cb) = card.callback_url.as_deref().filter(|s| !s.trim().is_empty())
@@ -8727,12 +8907,21 @@ raw_ep! { bot_post_message(state, headers; Json(body): Json<BotPostMessageReques
     )?;
     if let Some(ref card) = body.card {
         crate::models::attach_structured_card_with_opts(&mut content, card, !state.is_deployed_env())?;
+        if card.requires_cards_action_scope() {
+            content["_card_signing_source"] = json!({
+                "kind": "bot",
+                "bot_id": bot.id,
+            });
+        }
     }
     crate::models::attach_internal_only(&mut content, body.internal_only);
     content["sender_name"] = Value::String(bot.name.chars().take(50).collect());
     content["bot_id"] = Value::String(bot.id.to_string());
     if let Some(emoji) = bot.icon_emoji.as_deref().and_then(|e| bots::normalize_bot_emoji(Some(e))) {
         content["icon_emoji"] = Value::String(emoji);
+    }
+    if let Some(av_fid) = bot.avatar_file_id {
+        content["avatar_file_id"] = Value::String(av_fid.to_string());
     }
     let outcome = messages::create_integration_message_detailed(
         &state.db,
@@ -8767,6 +8956,14 @@ raw_ep! { bot_patch_message(state, headers; Path(message_id): Path<Uuid>, Json(b
     let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
     if !bot.has_scope("messages:write") {
         return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 messages:write 权限"));
+    }
+    if body
+        .card
+        .as_ref()
+        .is_some_and(oarchat_protocol::StructuredCardDto::requires_cards_action_scope)
+        && !bot.has_scope("cards:action")
+    {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 cards:action 权限"));
     }
     enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
     if let Some(ref card) = body.card
@@ -8934,6 +9131,9 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
     content["bot_id"] = Value::String(bot.id.to_string());
     if let Some(ref emoji) = bot.icon_emoji {
         content["icon_emoji"] = Value::String(emoji.clone());
+    }
+    if let Some(av_fid) = bot.avatar_file_id {
+        content["avatar_file_id"] = Value::String(av_fid.to_string());
     }
     let outcome = messages::create_integration_message_detailed(
         &state.db,
@@ -9307,6 +9507,22 @@ user_ep! { invoke_message_card_action(st, actor_id, headers; Path(message_id): P
                             &st.config_crypto,
                             claimed.workspace_id,
                             wid,
+                        )
+                        .await
+                    {
+                        resolved_secret = sec;
+                    }
+                }
+                Some("bot") => {
+                    if let Some(bid) = src
+                        .get("bot_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        && let Ok(sec) = bots::load_bot_signing_secret(
+                            &st.db,
+                            &st.config_crypto,
+                            claimed.workspace_id,
+                            bid,
                         )
                         .await
                     {
@@ -10438,6 +10654,106 @@ mod tests {
         assert!(!wire_v2.contains("_suppressed_user_ids"));
         let wire_v1 = project_event_for_ws_client(&ev, false);
         assert!(!wire_v1.contains("_suppressed_user_ids"));
+    }
+
+    #[test]
+    fn ws_projection_redacts_analytics_card_for_guest_and_preserves_for_member() {
+        let ev = json!({
+            "type": "message.created",
+            "channel_id": Uuid::new_v4(),
+            "message": {
+                "id": Uuid::new_v4(),
+                "mentions": [],
+                "body": {
+                    "text": "",
+                    "analytics_card": {
+                        "redacted": false,
+                        "site_id": "oarchat-web",
+                        "site_name": "oarchat.com",
+                        "card_kind": "alert",
+                        "title": "Secret Traffic Surge",
+                        "summary": "ASN 16509 42% IVT · Revenue $99,999"
+                    }
+                }
+            },
+            "direct_mentions": []
+        });
+
+        let member_wire: Value =
+            serde_json::from_str(&project_event_for_ws_client_with_role(&ev, true, false)).unwrap();
+        assert_eq!(
+            member_wire["message"]["body"]["analytics_card"]["redacted"],
+            json!(false)
+        );
+        assert_eq!(
+            member_wire["message"]["body"]["analytics_card"]["title"],
+            json!("Secret Traffic Surge")
+        );
+
+        let guest_wire_raw = project_event_for_ws_client_with_role(&ev, true, true);
+        assert!(!guest_wire_raw.contains("Secret Traffic Surge"));
+        assert!(!guest_wire_raw.contains("Revenue $99,999"));
+        assert!(!guest_wire_raw.contains("oarchat-web"));
+        let guest_wire: Value = serde_json::from_str(&guest_wire_raw).unwrap();
+        assert_eq!(
+            guest_wire["message"]["body"]["analytics_card"]["redacted"],
+            json!(true)
+        );
+        assert_eq!(
+            guest_wire["message"]["body"]["analytics_card"]["card_kind"],
+            json!("redacted")
+        );
+    }
+
+    #[test]
+    fn ws_projection_redacts_monitor_card_for_guest_and_preserves_for_member() {
+        let ev = json!({
+            "type": "message.created",
+            "channel_id": Uuid::new_v4(),
+            "message": {
+                "id": Uuid::new_v4(),
+                "mentions": [],
+                "body": {
+                    "text": "",
+                    "monitor_card": {
+                        "redacted": false,
+                        "node_id": "node-prod-db-01",
+                        "node_name": "prod-db-tokyo-01",
+                        "region": "Tokyo",
+                        "card_kind": "alert",
+                        "severity": "crit",
+                        "title": "Primary DB Disk 92%",
+                        "summary": "10.24.0.12 PostgreSQL NVMe nearly full"
+                    }
+                }
+            },
+            "direct_mentions": []
+        });
+
+        let member_wire: Value =
+            serde_json::from_str(&project_event_for_ws_client_with_role(&ev, true, false)).unwrap();
+        assert_eq!(
+            member_wire["message"]["body"]["monitor_card"]["redacted"],
+            json!(false)
+        );
+        assert_eq!(
+            member_wire["message"]["body"]["monitor_card"]["node_name"],
+            json!("prod-db-tokyo-01")
+        );
+
+        let guest_wire_raw = project_event_for_ws_client_with_role(&ev, true, true);
+        assert!(!guest_wire_raw.contains("prod-db-tokyo-01"));
+        assert!(!guest_wire_raw.contains("10.24.0.12"));
+        assert!(!guest_wire_raw.contains("Primary DB Disk 92%"));
+        let guest_wire: Value = serde_json::from_str(&guest_wire_raw).unwrap();
+        assert_eq!(
+            guest_wire["message"]["body"]["monitor_card"]["redacted"],
+            json!(true)
+        );
+        assert_eq!(
+            guest_wire["message"]["body"]["monitor_card"]["card_kind"],
+            json!("redacted")
+        );
     }
 
     #[test]

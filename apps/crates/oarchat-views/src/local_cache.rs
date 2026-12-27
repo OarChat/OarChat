@@ -1229,8 +1229,11 @@ cfg_items! {
                         "internal_only",
                         "only_visible_to_user_id",
                         "icon_emoji",
+                        "avatar_file_id",
                         "meeting",
                         "notebook_card",
+                        "analytics_card",
+                        "monitor_card",
                         "blocks",
                     ] {
                         if let Some(val) = prev.get(key) {
@@ -7498,6 +7501,64 @@ compact_items! {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn item_to_dto_preserves_analytics_card_and_monitor_card() {
+        let ch_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+        let item = ChatMessageItem {
+            id: msg_id,
+            client_key: Some(msg_id),
+            seq: 42,
+            channel_id: ch_id,
+            parent_id: None,
+            sender_id: None,
+            sender_name: "OarChat Beacon".to_string(),
+            sender_title: None,
+            sender_avatar_url: None,
+            is_webhook: true,
+            reply_to: None,
+            body: "Telemetry snapshot".to_string(),
+            created_at: now,
+            date_group: "Today".to_string(),
+            edited: false,
+            edited_at: None,
+            pinned: false,
+            saved: false,
+            pending_outbox: false,
+            reply_count: 0,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let preserved = json!({
+            "text": "old text",
+            "analytics_card": {
+                "site_id": "oarchat-web",
+                "title": "Daily Pulse Snapshot"
+            },
+            "monitor_card": {
+                "node_id": "node-prod-db-01",
+                "title": "Disk alert 86%"
+            },
+            "transient_unlisted": "drop-me"
+        });
+        let dto = item_to_dto(ch_id, item, Some(&preserved));
+        assert_eq!(
+            dto.body.get("analytics_card"),
+            preserved.get("analytics_card"),
+            "local cache item_to_dto must preserve analytics_card"
+        );
+        assert_eq!(
+            dto.body.get("monitor_card"),
+            preserved.get("monitor_card"),
+            "local cache item_to_dto must preserve monitor_card"
+        );
+        assert!(
+            dto.body.get("transient_unlisted").is_none(),
+            "non-allowlisted body fields must not leak through"
+        );
+    }
 
     fn sample_channel(ws: Uuid, id: Uuid, name: &str) -> ChannelDto {
         ChannelDto {

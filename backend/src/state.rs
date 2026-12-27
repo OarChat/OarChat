@@ -316,6 +316,7 @@ pub_structs! {
         pub ws_token_recheck_interval: Duration,
         pub upload_lease_heartbeat_interval: Duration, pub gc_claim_heartbeat_interval: Duration,
         pub http: reqwest::Client, pub push_wakeup: Arc<Notify>, pub shutdown: watch::Receiver<bool>,
+        pub analytics: crate::analytics::AnalyticsRuntime,
         _shutdown_tx: Option<Arc<watch::Sender<bool>>>,
     }
 }
@@ -372,6 +373,7 @@ impl AppState {
             let import_parse_slots = std::env::var("OARCHAT_IMPORT_MAX_CONCURRENT_PARSE").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(2);
             let export_mem_bytes = std::env::var("OARCHAT_EXPORT_MEMORY_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(512 * 1024 * 1024, |mb| mb.saturating_mul(1024 * 1024));
             let export_slots = std::env::var("OARCHAT_EXPORT_MAX_CONCURRENT").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(2);
+            let (analytics, _unused_rx) = crate::analytics::AnalyticsRuntime::for_shared_pool(db.clone());
             build_struct! { Self {
                 db, redis, memory: Arc::new(InMemoryRuntime::default()), jwt_secret: Arc::new(jwt_secret),
                 hub, storage, cn_route_secret: None, cn_storage: None, files_dir: PathBuf::from(".data/files"),
@@ -390,7 +392,7 @@ impl AppState {
                 demo_sandbox_mode: false, demo_reset_interval_hours: 4,
                 ws_token_recheck_interval: Duration::from_secs(60), upload_lease_heartbeat_interval: Duration::from_secs(60),
                 gc_claim_heartbeat_interval: Duration::from_secs(60), http, push_wakeup: Arc::new(Notify::new()),
-                shutdown, _shutdown_tx: None,
+                shutdown, analytics, _shutdown_tx: None,
             } }
         }
         pub fn with_public_api_base_url(mut self, url: String) -> Self => {
@@ -438,6 +440,7 @@ impl AppState {
         #[allow(dead_code)] with_gc_claim_heartbeat_interval(gc_claim_heartbeat_interval: Duration),
         with_files_dir(files_dir: PathBuf),
         with_web_client(web_client: Option<Arc<crate::web_client::WebClientBundle>>),
+        with_analytics(analytics: crate::analytics::AnalyticsRuntime),
     }
 
     pub async fn reload_runtime_from_db(&self) -> anyhow::Result<bool> {

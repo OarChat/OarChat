@@ -1,4 +1,92 @@
 {
+  "analytics_card": {
+    "badge": "Human 83.1%",
+    "card_kind": "snapshot",
+    "generated_at": "2026-12-06T12:00:00Z",
+    "redacted": false,
+    "site_id": "oarchat-web",
+    "site_name": "oarchat.com",
+    "summary": "4,120 clean UV · 12,200 clean PV",
+    "target_section": "overview",
+    "title": "oarchat.com · 7d snapshot"
+  },
+  "analytics_card_redacted": {
+    "card_kind": "redacted",
+    "redacted": true,
+    "summary": "",
+    "title": ""
+  },
+  "analytics_overview": {
+    "avg_engaged_ms": 84000,
+    "avg_visit_ms": 84000,
+    "bot_pv": 920,
+    "bounce_engaged_ratio": 0.34,
+    "bounce_single_page_ratio": 0.42,
+    "clean_pages_per_visitor": 2.9611650485436893,
+    "clean_pv": 12200,
+    "clean_ratio": 0.8310626702997275,
+    "conversions": 164,
+    "crawler_pv": 580,
+    "dc_count": 1380,
+    "fake_search_count": 180,
+    "online_now": 12,
+    "period": "7d",
+    "pv": 14680,
+    "revenue_cents": 311600,
+    "risk_ratio": 0.12942779291553133,
+    "rt_pv_30m": 48,
+    "rt_spark": [
+      4,
+      6,
+      8
+    ],
+    "sampled": false,
+    "search_pv": 4390,
+    "series": [
+      {
+        "bucket_start": "2026-12-06T12:00:00Z",
+        "clean_pv": 12200,
+        "label": "12-06",
+        "partial": false,
+        "pv": 14680,
+        "risk_pv": 1900,
+        "sessions": 5100,
+        "uv": 4120
+      }
+    ],
+    "sessions": 5100,
+    "site_id": "oarchat-web",
+    "suspect_pv": 980,
+    "uv": 4120,
+    "zero_interaction_count": 720
+  },
+  "analytics_site": {
+    "adguard_mode": "balanced",
+    "alert_count": 0,
+    "allowed_domains": [
+      "oarchat.com"
+    ],
+    "clean_ratio_today": 0.831,
+    "consent_free": false,
+    "created_at": "2026-12-06T12:00:00Z",
+    "engaged_threshold_sec": 15,
+    "has_data": true,
+    "has_proxy_secret": true,
+    "id": "oarchat-web",
+    "linked_channel_id": "44444444-4444-4444-8444-444444444444",
+    "name": "oarchat.com",
+    "online_now": 12,
+    "proxy_token_preview": "prx_abc123••••••••",
+    "public_host_configured": false,
+    "public_share_enabled": false,
+    "push_alerts_enabled": true,
+    "pv_today": 14680,
+    "shadow_days_remaining": 5,
+    "shadow_until": "2026-12-06T12:00:00Z",
+    "timezone": "UTC",
+    "updated_at": "2026-12-06T12:00:00Z",
+    "workspace_id": "33333333-3333-4333-8333-333333333333"
+  },
   "auth_response": {
     "expires_at": "2026-12-06T13:00:00Z",
     "refresh_expires_at": "2027-01-05T12:00:00Z",

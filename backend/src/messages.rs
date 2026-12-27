@@ -1345,9 +1345,13 @@ async fn resolve_reply_to(
             "只能引用当前会话中的消息",
         ));
     }
-    let target_sender_id: Uuid = row.get("sender_id");
-    let target_sender_name: String = row.get("sender_name");
     let target_body: Value = row.get("body");
+    let target_sender_id: Uuid = if target_body.get("system_source").is_some() {
+        Uuid::nil()
+    } else {
+        row.get("sender_id")
+    };
+    let target_sender_name: String = row.get("sender_name");
     let target_internal_only = target_body
         .get("internal_only")
         .and_then(Value::as_bool)
@@ -2432,9 +2436,14 @@ pub(crate) async fn create_integration_message_detailed_in_tx(
     };
 
     let client_body = sanitized_message_body_for_client(&body);
+    let public_sender_id = if body.get("system_source").is_some() {
+        Uuid::nil()
+    } else {
+        actor_user_id
+    };
     let event_payload = json!({
         "message_id": message_id,
-        "sender_id": actor_user_id,
+        "sender_id": public_sender_id,
         "parent_id": parent_id,
         "body": client_body,
     });
@@ -2463,7 +2472,7 @@ pub(crate) async fn create_integration_message_detailed_in_tx(
             id: message_id,
             channel_id,
             parent_id,
-            sender_id: actor_user_id,
+            sender_id: public_sender_id,
             sender_name,
             webhook: mark_as_webhook,
             seq,
@@ -2573,6 +2582,12 @@ pub async fn edit_bot_message(
     }
     if let Some(new_card) = card {
         crate::models::attach_structured_card_with_opts(&mut body, new_card, allow_http_local)?;
+        if new_card.requires_cards_action_scope() {
+            body["_card_signing_source"] = json!({
+                "kind": "bot",
+                "bot_id": bot_id,
+            });
+        }
     } else {
         refresh_message_search_text(&mut body);
     }
@@ -3419,6 +3434,9 @@ pub async fn edit_message_detailed_with_limit(
     let stored_explicit_ids: Vec<Uuid> = row.get("explicit_mention_ids");
     let stored_explicit_all: Option<bool> = row.get("explicit_mention_all");
     let mut original_body: Value = row.get("body");
+    if original_body.get("system_source").is_some() {
+        return Err(ApiError::Forbidden);
+    }
     let previous_text = message_search_text(&original_body).to_string();
     let has_attachments = original_body
         .get("attachments")
@@ -3431,7 +3449,19 @@ pub async fn edit_message_detailed_with_limit(
     let has_notebook_card = original_body
         .get("notebook_card")
         .is_some_and(|v| !v.is_null());
-    if raw_text.is_empty() && !has_attachments && !has_blocks && !has_notebook_card {
+    let has_analytics_card = original_body
+        .get("analytics_card")
+        .is_some_and(|v| !v.is_null());
+    let has_monitor_card = original_body
+        .get("monitor_card")
+        .is_some_and(|v| !v.is_null());
+    if raw_text.is_empty()
+        && !has_attachments
+        && !has_blocks
+        && !has_notebook_card
+        && !has_analytics_card
+        && !has_monitor_card
+    {
         return Err(ApiError::bad_request("message_empty", "消息不能为空"));
     }
     if original_body.is_object() {
@@ -3746,6 +3776,9 @@ pub async fn delete_message_with_files(
     }
     let visibility_seq = parent_seq_opt.unwrap_or(msg_seq);
     let body: Value = row.get("body");
+    if body.get("system_source").is_some() {
+        return Err(ApiError::Forbidden);
+    }
     let mut candidate_file_ids = Vec::new();
     extract_attachment_file_ids(&body, &mut candidate_file_ids);
 
@@ -4174,7 +4207,7 @@ pub async fn search_messages_filtered_with_limits(
              AND w.suspended_at IS NULL
              AND ($2::uuid IS NULL OR c.workspace_id = $2)
              AND ($3::uuid IS NULL OR m.channel_id = $3)
-             AND ($4::uuid IS NULL OR m.sender_id = $4)
+             AND ($4::uuid IS NULL OR (m.sender_id = $4 AND NOT (m.body ? 'system_source')))
              AND m.deleted_at IS NULL
              AND {GUEST_INTERNAL_NOTE_CLAUSE}
              AND m.seq > cm.cleared_before_seq
@@ -4203,7 +4236,7 @@ pub async fn search_messages_filtered_with_limits(
              AND w.suspended_at IS NULL
              AND ($2::uuid IS NULL OR c.workspace_id = $2)
              AND ($3::uuid IS NULL OR m.channel_id = $3)
-             AND ($4::uuid IS NULL OR m.sender_id = $4)
+             AND ($4::uuid IS NULL OR (m.sender_id = $4 AND NOT (m.body ? 'system_source')))
              AND m.deleted_at IS NULL
              AND {GUEST_INTERNAL_NOTE_CLAUSE}
              AND m.seq > cm.cleared_before_seq
@@ -4279,7 +4312,7 @@ pub async fn search_messages_filtered_with_limits(
          AND w.suspended_at IS NULL
          AND ($4::uuid IS NULL OR c.workspace_id = $4)
          AND ($5::uuid IS NULL OR m.channel_id = $5)
-         AND ($10::uuid IS NULL OR m.sender_id = $10)
+         AND ($10::uuid IS NULL OR (m.sender_id = $10 AND NOT (m.body ? 'system_source')))
          AND m.deleted_at IS NULL
          AND {GUEST_INTERNAL_NOTE_CLAUSE}
          AND m.seq > cm.cleared_before_seq
@@ -4315,7 +4348,7 @@ pub async fn search_messages_filtered_with_limits(
          AND w.suspended_at IS NULL
          AND ($2::uuid IS NULL OR c.workspace_id = $2)
          AND ($3::uuid IS NULL OR m.channel_id = $3)
-         AND ($6::uuid IS NULL OR m.sender_id = $6)
+         AND ($6::uuid IS NULL OR (m.sender_id = $6 AND NOT (m.body ? 'system_source')))
          AND m.deleted_at IS NULL
          AND {GUEST_INTERNAL_NOTE_CLAUSE}
          AND m.seq > cm.cleared_before_seq
@@ -5313,8 +5346,14 @@ async fn hydrate_messages_with_conn(
     }
 
     let mut messages = Vec::with_capacity(rows.len());
+    let mut analytics_channel_ids: HashSet<Uuid> = HashSet::new();
     for row in rows {
         let mut message = message_from_row(&row);
+        if message.body.get("analytics_card").is_some()
+            || message.body.get("monitor_card").is_some()
+        {
+            analytics_channel_ids.insert(message.channel_id);
+        }
         message.reactions = grouped
             .remove(&message.id)
             .unwrap_or_default()
@@ -5326,6 +5365,31 @@ async fn hydrate_messages_with_conn(
         message.saved = saved_ids.contains(&message.id);
         messages.push(message);
     }
+
+    // Strict Guest Redaction (P0-1): redact any `analytics_card` payload before returning
+    // over REST history, replies, search, mentions, later, pinned, saved, or threads.
+    if !analytics_channel_ids.is_empty() {
+        let ch_vec: Vec<Uuid> = analytics_channel_ids.into_iter().collect();
+        let guest_channels: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id
+             FROM channels c
+             JOIN memberships m ON m.workspace_id = c.workspace_id
+             WHERE c.id = ANY($1) AND m.user_id = $2 AND m.role = 'guest'",
+        )
+        .bind(&ch_vec)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if !guest_channels.is_empty() {
+            let guest_set: HashSet<Uuid> = guest_channels.into_iter().collect();
+            for msg in &mut messages {
+                if guest_set.contains(&msg.channel_id) {
+                    crate::models::redact_analytics_card_in_body(&mut msg.body);
+                    crate::models::redact_monitor_card_in_body(&mut msg.body);
+                }
+            }
+        }
+    }
     Ok(messages)
 }
 
@@ -5336,11 +5400,16 @@ fn message_from_row(row: &PgRow) -> MessageDto {
     // channel unread query uses the same marker to exclude the creator's own
     // webhook posts from being treated as read.
     let webhook = body.get("sender_name").is_some();
+    let is_system = body.get("system_source").is_some();
     MessageDto {
         id: row.get("id"),
         channel_id: row.get("channel_id"),
         parent_id: row.get("parent_id"),
-        sender_id: row.get("sender_id"),
+        sender_id: if is_system {
+            Uuid::nil()
+        } else {
+            row.get("sender_id")
+        },
         sender_name: row.get("sender_name"),
         webhook,
         seq: row.get("seq"),

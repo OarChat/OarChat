@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod api;
 pub mod audit;
 pub mod auth;
@@ -22,6 +23,7 @@ pub mod mail_templates;
 pub mod messages;
 pub mod metrics;
 pub mod models;
+pub mod monitor;
 pub mod net_guard;
 pub mod notebook;
 pub mod oauth;

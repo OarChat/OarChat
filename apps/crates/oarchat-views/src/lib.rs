@@ -2,6 +2,10 @@
 //! macOS, Windows, Linux, iOS, Android, and Web (`>= 92%` shared client code).
 
 pub mod account_dialogs;
+pub mod analytics_api;
+pub mod analytics_state;
+pub mod analytics_view;
+pub mod apps_view;
 pub mod attachments;
 pub mod audit_view;
 pub mod auth;
@@ -24,6 +28,9 @@ pub mod members_view;
 pub mod mention_picker;
 pub mod mentions_view;
 pub mod message_stream;
+pub mod monitor_api;
+pub mod monitor_state;
+pub mod monitor_view;
 pub mod notebook_api;
 pub mod notebook_context_menu;
 pub mod notebook_state;
@@ -42,6 +49,15 @@ pub mod threads_view;
 pub mod workspace_chrome;
 pub mod workspace_enterprise;
 
+pub use analytics_state::{
+    AnalyticsChartMetric, AnalyticsClientState, AnalyticsModal, AnalyticsSection,
+    AnalyticsSettingsDraft,
+};
+pub use analytics_view::analytics_pane_view;
+pub use apps_view::{
+    apps_desktop_island, apps_desktop_sidebar, apps_mobile_center_screen,
+    apps_mobile_detail_screen, apps_pane_view,
+};
 pub use attachments::WorkspaceFileCategory;
 pub use auth::auth_screen;
 pub use billing_view::workspace_lifecycle_banner;
@@ -49,7 +65,13 @@ pub use composer::{
     channel_file_drop_overlay, handle_file_drop_for_scope, message_composer,
     trigger_composer_pick_files,
 };
+pub use developer_view::mobile_developer_docs_screen;
 pub use message_stream::message_stream;
+pub use monitor_state::{
+    MonitorClientState, MonitorFleetViewMode, MonitorGroupFilter, MonitorInstallPlatform,
+    MonitorModal, MonitorNodeSubTab, MonitorSection, MonitorSortOrder,
+};
+pub use monitor_view::{monitor_mobile_node_screen, monitor_pane_view};
 pub use notebook_state::{
     NotebookClientState, NotebookEditorMode, NotebookScopeFilter, NotebookSyncStatus,
     NotebookVaultStage,
@@ -74,12 +96,12 @@ pub use state::{
     MembersFilter, MentionMeta, MessageDensity, MobileMessagesSegment, MobileTab,
     PendingPostAuthAction, PinnedMeta, RailView, ReactionItem, ReactionPickerAnchor, RightPanel,
     SavedMeta, SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
-    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView,
-    wire_system_locale_sync,
+    WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceFileItem,
+    WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView, wire_system_locale_sync,
 };
 pub use support_view::{
-    mobile_hub_support_card, support_mobile_chat_screen, support_mobile_queue_screen,
-    support_pane_view,
+    mobile_hub_support_card, support_desktop_chat_island, support_desktop_queue_sidebar,
+    support_mobile_chat_screen, support_mobile_queue_screen, support_pane_view,
 };
 pub use workspace_chrome::{
     SidebarChromeLayout, channel_island_header, channel_notify_menu_overlay,
@@ -3743,7 +3765,8 @@ mod tests {
             "Files rail icon must never show total file count badge: {texts:?}"
         );
 
-        // Sidebar must NOT render duplicate Inbox/Later rows; Left Rail keeps all icons with Later directly below @
+        // Home triage/utility views live at the top of the Home Channel Sidebar (Option A),
+        // while the Left Rail is purified to top-level L1 workspace modules.
         assert!(
             app.screen()
                 .layout("id:sidebar-inbox-row")
@@ -3758,33 +3781,93 @@ mod tests {
                 .is_none(),
             "sidebar must not render redundant later row"
         );
-        let y_of = |tid: &str| {
+        let bounds_of = |tid: &str| {
             app.screen()
                 .layout(tid)
                 .unwrap()
-                .unwrap_or_else(|| panic!("expected left rail icon {tid}"))
+                .unwrap_or_else(|| panic!("expected navigation item {tid}"))
                 .bounds
-                .origin
-                .y
-                .0
         };
-        let (y_home, y_men, y_lat, y_thr, y_files, y_saved) = (
-            y_of("id:rail-nav-home"),
-            y_of("id:rail-nav-mentions"),
-            y_of("id:rail-nav-later"),
-            y_of("id:rail-nav-threads"),
-            y_of("id:rail-nav-files"),
-            y_of("id:rail-nav-saved"),
+        let (b_home, b_nb, b_apps) = (
+            bounds_of("id:rail-nav-home"),
+            bounds_of("id:rail-nav-notebook"),
+            bounds_of("id:rail-nav-apps"),
+        );
+        for (lbl, b) in [("home", b_home), ("notebook", b_nb), ("apps", b_apps)] {
+            assert!(
+                b.origin.x.0 >= rail_bounds.origin.x.0 - 0.5
+                    && b.origin.x.0 + b.size.width.0
+                        <= rail_bounds.origin.x.0 + rail_bounds.size.width.0 + 0.5,
+                "L1 rail icon {lbl} must sit inside desktop-workspace-rail (got {b:?}, rail={rail_bounds:?})"
+            );
+        }
+        assert!(
+            b_home.origin.y.0 < b_nb.origin.y.0 && b_nb.origin.y.0 < b_apps.origin.y.0,
+            "left rail must order Home < Notebook < Apps (y={:?})",
+            (b_home.origin.y.0, b_nb.origin.y.0, b_apps.origin.y.0)
+        );
+
+        let (b_men, b_lat, b_thr, b_files, b_saved) = (
+            bounds_of("id:rail-nav-mentions"),
+            bounds_of("id:rail-nav-later"),
+            bounds_of("id:rail-nav-threads"),
+            bounds_of("id:rail-nav-files"),
+            bounds_of("id:rail-nav-saved"),
+        );
+        for (lbl, b) in [
+            ("mentions", b_men),
+            ("later", b_lat),
+            ("threads", b_thr),
+            ("files", b_files),
+            ("saved", b_saved),
+        ] {
+            assert!(
+                b.origin.x.0 >= sidebar_bounds.origin.x.0 - 0.5
+                    && b.origin.x.0 + b.size.width.0
+                        <= sidebar_bounds.origin.x.0 + sidebar_bounds.size.width.0 + 0.5,
+                "Home view row {lbl} must sit inside desktop-channel-sidebar (got {b:?}, sidebar={sidebar_bounds:?})"
+            );
+        }
+        assert!(
+            b_men.origin.y.0 < b_lat.origin.y.0
+                && b_lat.origin.y.0 < b_thr.origin.y.0
+                && b_thr.origin.y.0 < b_files.origin.y.0
+                && b_files.origin.y.0 < b_saved.origin.y.0,
+            "Home sidebar views must order @ < Later < Threads < Files < Saved (y={:?})",
+            (
+                b_men.origin.y.0,
+                b_lat.origin.y.0,
+                b_thr.origin.y.0,
+                b_files.origin.y.0,
+                b_saved.origin.y.0,
+            )
+        );
+
+        // Low-frequency fold toggle hides Files & Saved while keeping @, Later, Threads visible.
+        app.press("id:home-views-fold-toggle")
+            .expect("fold low-frequency home views");
+        assert!(
+            app.screen().layout("id:rail-nav-files").unwrap().is_none()
+                && app.screen().layout("id:rail-nav-saved").unwrap().is_none(),
+            "folding home views must collapse Files & Saved"
         );
         assert!(
-            y_home < y_men
-                && y_men < y_lat
-                && y_lat < y_thr
-                && y_thr < y_files
-                && y_files < y_saved,
-            "left rail must order Home < @ < Later < Threads < Files < Saved (y={:?})",
-            (y_home, y_men, y_lat, y_thr, y_files, y_saved)
+            app.screen()
+                .layout("id:rail-nav-mentions")
+                .unwrap()
+                .is_some()
+                && app.screen().layout("id:rail-nav-later").unwrap().is_some()
+                && app
+                    .screen()
+                    .layout("id:rail-nav-threads")
+                    .unwrap()
+                    .is_some(),
+            "folding home views must keep @, Later, and Threads pinned"
         );
+        app.press("id:home-views-fold-toggle")
+            .expect("restore low-frequency home views");
+        app.wait_for("id:rail-nav-saved")
+            .expect("Saved row restored after expanding home views");
 
         // Clicking the right-side company title must NEVER open the workspace switcher popover;
         // ONLY the left-rail workspace monogram opens it.

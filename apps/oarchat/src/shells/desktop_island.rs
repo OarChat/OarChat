@@ -16,9 +16,10 @@ use oarchat_ui::{
 };
 use oarchat_views::{
     ClientStore, ComposerScope, RailView, RightPanel, SidebarChromeLayout, ThemePreference,
-    channel_file_drop_overlay, channel_island_header, channel_notify_menu_overlay,
-    handle_file_drop_for_scope, message_composer, message_stream, rail_workspace_view,
-    right_inspector_panel, workspace_channel_sidebar, workspace_channel_sidebar_book,
+    apps_desktop_island, apps_desktop_sidebar, channel_file_drop_overlay, channel_island_header,
+    channel_notify_menu_overlay, handle_file_drop_for_scope, message_composer, message_stream,
+    rail_workspace_view, right_inspector_panel, support_desktop_chat_island,
+    support_desktop_queue_sidebar, workspace_channel_sidebar, workspace_channel_sidebar_book,
     workspace_channel_sidebar_drawer, workspace_icon_rail, workspace_lifecycle_banner,
     workspace_menu_overlay,
 };
@@ -177,7 +178,8 @@ fn resolve_floating_right_width(store: ClientStore, book_pane: bool) -> f32 {
 
 fn render_main_island(
     store: ClientStore,
-    is_home: Memo<bool>,
+    is_home_chat: Memo<bool>,
+    in_home_cluster: Memo<bool>,
     has_right: Memo<bool>,
     book_pane: bool,
 ) -> View {
@@ -190,7 +192,7 @@ fn render_main_island(
             changed
         });
         let rm = store.viewport.get_untracked().reduce_motion;
-        let inner = if is_home.get() {
+        let inner = if is_home_chat.get() {
             st!(view(); key("island-body-home"), relative, flex_1, size_full, flex_col,
                 on_file_drag_enter(move |_: &FileDragEvent| {
                     if store.editing_message_id.get_untracked().is_none() {
@@ -207,6 +209,10 @@ fn render_main_island(
                 child(message_stream(store)),
                 child(message_composer(store)),
                 child(channel_file_drop_overlay(store)))
+        } else if !book_pane && cur == RailView::Support {
+            support_desktop_chat_island(store).key("island-body-support-chat")
+        } else if !book_pane && cur == RailView::Apps {
+            apps_desktop_island(store).key("island-body-apps")
         } else {
             rail_workspace_view(store).key("island-body-rail")
         };
@@ -221,7 +227,7 @@ fn render_main_island(
     let sidebar_veil = when(
         move || {
             !book_pane
-                && is_home.get()
+                && in_home_cluster.get()
                 && store.viewport_flags_memo.get().sidebar_as_drawer
                 && store.pad_sidebar_drawer_open.get()
         },
@@ -321,10 +327,11 @@ fn render_floating_right_sheet(store: ClientStore, has_right: Memo<bool>, book_p
 fn render_flat_island_row(
     store: ClientStore,
     layout: Memo<SidebarChromeLayout>,
-    is_home: Memo<bool>,
+    is_home_chat: Memo<bool>,
+    in_home_cluster: Memo<bool>,
     has_right: Memo<bool>,
 ) -> View {
-    let main = render_main_island(store, is_home, has_right, false);
+    let main = render_main_island(store, is_home_chat, in_home_cluster, has_right, false);
 
     // Expanded (>= 1024pt): right inspector docks side-by-side beside the main island.
     let docked_right = when(
@@ -346,10 +353,11 @@ fn render_flat_island_row(
     // Medium / FoldableDualPane (520..1023pt): right inspector floats cleanly over the island with warm veil.
     let floating_right = render_floating_right_sheet(store, has_right, false);
 
-    // Expanded, Desktop 900..1023pt, & FoldableDualPane: inline collapsible channel sidebar.
+    // Expanded, Desktop 900..1023pt, & FoldableDualPane: inline collapsible Home sidebar
+    // (stays docked across Channel Chat + all 5 Home triage/utility views).
     let docked_sidebar = when(
         move || {
-            is_home.get()
+            in_home_cluster.get()
                 && !store.viewport_flags_memo.get().sidebar_as_drawer
                 && !store.sidebar_collapsed_desktop.get()
         },
@@ -361,11 +369,40 @@ fn render_flat_island_row(
         },
     );
 
+    // Live Support queue sidebar sits directly on `P::canvas()` beside the Left Icon Rail
+    // (1:1 matching Home's Channel Sidebar) so the white chat Floating Island has clean
+    // 14pt ceramic corners with zero hollow canvas-on-canvas top-left border artifact.
+    let docked_support_sidebar = when(
+        move || store.rail_view.get() == RailView::Support,
+        move || {
+            dynamic(move || {
+                let l = layout.get();
+                support_desktop_queue_sidebar(store, l.header_top_inset)
+            })
+        },
+    );
+
+    // Apps module sidebar sits directly on `P::canvas()` beside the Left Icon Rail
+    // (collapsible for widescreen charts, 1:1 matching Home & Live Support).
+    let docked_apps_sidebar = when(
+        move || {
+            store.rail_view.get() == RailView::Apps
+                && !store.apps_sidebar_collapsed.get()
+                && !store.viewport_flags_memo.get().sidebar_as_drawer
+        },
+        move || {
+            dynamic(move || {
+                let l = layout.get();
+                apps_desktop_sidebar(store, l.header_top_inset)
+            })
+        },
+    );
+
     // Seamless unified canvas sidebar overlay anchored flush beside the Left Icon Rail
     // (top 0..bottom 0, P::canvas(), zero muddy dark fog, exact Rail baseline alignment).
     let pad_sidebar_drawer = when(
         move || {
-            is_home.get()
+            in_home_cluster.get()
                 && store.viewport_flags_memo.get().sidebar_as_drawer
                 && store.pad_sidebar_drawer_open.get()
         },
@@ -435,6 +472,8 @@ fn render_flat_island_row(
         flex_row,
         child(icon_rail),
         child(docked_sidebar),
+        child(docked_support_sidebar),
+        child(docked_apps_sidebar),
         child(center),
         child(pad_sidebar_drawer)
     )
@@ -447,7 +486,8 @@ fn render_flat_island_row(
 fn render_book_vertical_row(
     store: ClientStore,
     layout: Memo<SidebarChromeLayout>,
-    is_home: Memo<bool>,
+    is_home_chat: Memo<bool>,
+    in_home_cluster: Memo<bool>,
     has_right: Memo<bool>,
 ) -> View {
     let icon_rail = dynamic(move || {
@@ -494,7 +534,7 @@ fn render_book_vertical_row(
             }
         })
     );
-    let main = render_main_island(store, is_home, has_right, true);
+    let main = render_main_island(store, is_home_chat, in_home_cluster, has_right, true);
     let floating_right = render_floating_right_sheet(store, has_right, true);
     let right_pane = st!(
         view();
@@ -811,7 +851,8 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
 
 pub fn desktop_island_shell(store: ClientStore) -> View {
     let layout = computed(move || SidebarChromeLayout::resolve(&store.viewport.get()));
-    let is_home = computed(move || store.rail_view.get() == RailView::Home);
+    let is_home_chat = computed(move || store.rail_view.get() == RailView::Home);
+    let in_home_cluster = computed(move || store.rail_view.get().is_home_cluster());
     let has_right = computed(move || store.right_panel.get() != RightPanel::None);
     let fold_kind = computed(move || store.viewport_flags_memo.get().fold_kind);
 
@@ -858,10 +899,14 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
 
     let posture_body = dynamic(move || match fold_kind.get() {
         FoldPostureKind::BookVertical => {
-            render_book_vertical_row(store, layout, is_home, has_right)
+            render_book_vertical_row(store, layout, is_home_chat, in_home_cluster, has_right)
         }
-        FoldPostureKind::TabletopHorizontal => render_tabletop_column(store, is_home, has_right),
-        FoldPostureKind::Flat => render_flat_island_row(store, layout, is_home, has_right),
+        FoldPostureKind::TabletopHorizontal => {
+            render_tabletop_column(store, is_home_chat, has_right)
+        }
+        FoldPostureKind::Flat => {
+            render_flat_island_row(store, layout, is_home_chat, in_home_cluster, has_right)
+        }
     });
 
     st!(
