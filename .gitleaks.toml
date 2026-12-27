@@ -49,6 +49,16 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Synthetic jwt.io RFC 7519 documentation example token in analytics URL PII scrubbing unit test"
+rules = ["jwt"]
+paths = [
+    '''^backend/src/analytics/scoring\.rs$''',
+]
+regexes = [
+    '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+]
+
+[[allowlists]]
 description = "Known non-secret config field names, public IndexNow verification key, i18n keys, and synthetic test placeholders"
 stopwords = [
     "ci-dummy-",
