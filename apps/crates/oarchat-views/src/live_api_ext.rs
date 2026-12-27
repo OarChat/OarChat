@@ -9077,6 +9077,256 @@ compact_items! {
         });
     }
 
+    pub fn pick_and_upload_bot_avatar(store: ClientStore) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BotAvatarOrigin {
+            CreateBot,
+            EditBot(Uuid),
+        }
+
+        if store.bot_form_avatar_uploading.get_untracked() || store.bot_form_busy.get_untracked() {
+            return;
+        }
+        let origin = match store.overlay.get_untracked() {
+            Some(ActiveOverlay::CreateBot) => BotAvatarOrigin::CreateBot,
+            Some(ActiveOverlay::EditBot { bot_id }) => BotAvatarOrigin::EditBot(bot_id),
+            _ => return,
+        };
+        let upload_seq = store.bump_bot_form_avatar_upload_seq();
+        let sgen = current_session_generation();
+        let ws_id = store.active_workspace_id.get_untracked();
+        let target_ws_id = (!ws_id.is_nil()).then_some(ws_id);
+        batch(|| {
+            store.bot_form_avatar_uploading.set(true);
+            store.bot_form_error.set(None);
+            store.bot_emoji_picker_open.set(false);
+        });
+        let mut pick_req = nsh_core::picker::PickRequest::default();
+        pick_req.max_dimension = Some(nsh_core::prelude::DevicePixels(1024));
+        let pick_fut = nsh_core::prelude::pick_images(pick_req);
+        let is_current_seq = move || store.current_bot_form_avatar_upload_seq() == upload_seq;
+        let clear_uploading_if_current = move || {
+            if is_current_seq() {
+                store.bot_form_avatar_uploading.set(false);
+            }
+        };
+        let dialog_valid = move || {
+            let overlay_matches = store.overlay.with_untracked(|ov| match (origin, ov) {
+                (BotAvatarOrigin::CreateBot, Some(ActiveOverlay::CreateBot)) => true,
+                (BotAvatarOrigin::EditBot(id), Some(ActiveOverlay::EditBot { bot_id })) => {
+                    *bot_id == id
+                }
+                _ => false,
+            });
+            is_current_seq()
+                && current_session_generation() == sgen
+                && (ws_id.is_nil() || store.active_workspace_id.get_untracked() == ws_id)
+                && overlay_matches
+        };
+        spawn_app(async move {
+            let picked = pick_fut.await;
+            if !dialog_valid() {
+                clear_uploading_if_current();
+                return;
+            }
+            let Some(img) = picked.into_iter().next() else {
+                clear_uploading_if_current();
+                return;
+            };
+            if img.status == nsh_core::picker::PickedStatus::TooLarge {
+                let lim = format_upload_limit_label(crate::state::MAX_AVATAR_SOURCE_BYTES);
+                batch(|| {
+                    clear_uploading_if_current();
+                    store
+                        .bot_form_error
+                        .set(Some(store.tr_args("fileTooLarge", &[("limit", &lim)])));
+                });
+                return;
+            }
+            if img.status != nsh_core::picker::PickedStatus::Read {
+                clear_uploading_if_current();
+                return;
+            }
+            let raw = img.data.bytes().to_vec();
+            if raw.len() as u64 > crate::state::MAX_AVATAR_SOURCE_BYTES {
+                let lim = format_upload_limit_label(crate::state::MAX_AVATAR_SOURCE_BYTES);
+                batch(|| {
+                    clear_uploading_if_current();
+                    store
+                        .bot_form_error
+                        .set(Some(store.tr_args("fileTooLarge", &[("limit", &lim)])));
+                });
+                return;
+            }
+            let cropped = crate::media::crop_avatar_to_png_async(raw, 1.0, 0.0, 0.0, 0, 256).await;
+            if !dialog_valid() {
+                clear_uploading_if_current();
+                return;
+            }
+            let Some(final_bytes) = cropped.filter(|b| !b.is_empty()) else {
+                batch(|| {
+                    clear_uploading_if_current();
+                    store.bot_form_error.set(Some(store.tr("avatarDecodeFailed")));
+                });
+                return;
+            };
+            let final_len = final_bytes.len() as u64;
+            if final_len > crate::state::MAX_AVATAR_UPLOAD_BYTES {
+                let lim = format_upload_limit_label(crate::state::MAX_AVATAR_UPLOAD_BYTES);
+                batch(|| {
+                    clear_uploading_if_current();
+                    store
+                        .bot_form_error
+                        .set(Some(store.tr_args("fileTooLarge", &[("limit", &lim)])));
+                });
+                return;
+            }
+            let final_mime = "image/png".to_string();
+            let preview = local_image_preview_uri(&final_mime, &final_bytes).await;
+            if !dialog_valid() {
+                if let Some((ref uri, _, _)) = preview {
+                    crate::state::revoke_blob_url_if_needed(uri.as_str());
+                }
+                clear_uploading_if_current();
+                return;
+            }
+            if !store.is_live_connected_untracked() {
+                let fid = Uuid::new_v4();
+                if let Some((uri, len, variant)) = preview {
+                    store.insert_resolved_avatar_url_with_bytes(fid, uri.clone(), len);
+                    store.insert_resolved_file_url_with_bytes(fid, variant, uri, len);
+                }
+                batch(|| {
+                    store.bot_form_avatar_file_id.set(Some(fid));
+                    store.bot_form_emoji.set(String::new());
+                    clear_uploading_if_current();
+                    store.bot_form_error.set(None);
+                });
+                store.toast_ok("devBotAvatarUpdatedToast");
+                return;
+            }
+            if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
+                if q.is_frozen {
+                    if let Some((ref uri, _, _)) = preview {
+                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+                    }
+                    batch(|| {
+                        clear_uploading_if_current();
+                        store
+                            .bot_form_error
+                            .set(Some(store.tr("uploadQuotaSubFrozen")));
+                    });
+                    return;
+                }
+                if q.quota_bytes > 0
+                    && final_len > q.remaining_bytes
+                    && !target_ws_id
+                        .is_some_and(|ws| store.is_known_workspace_file_bytes(ws, &final_bytes))
+                {
+                    if let Some((ref uri, _, _)) = preview {
+                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+                    }
+                    batch(|| {
+                        clear_uploading_if_current();
+                        store.bot_form_error.set(Some(
+                            oarchat_i18n::api_error_text::api_error_text(
+                                store.locale.get_untracked(),
+                                "storage_quota_exceeded",
+                                None,
+                            ),
+                        ));
+                    });
+                    return;
+                }
+            }
+            let upload_name = match img.name.rsplit_once('.') {
+                Some((stem, _)) if !stem.trim().is_empty() => format!("{}.png", stem.trim()),
+                _ => "bot-avatar.png".to_string(),
+            };
+            let bytes_for_cache = final_bytes.clone();
+            let live_valid = move || store.is_live_connected_untracked() && dialog_valid();
+            match execute_3step_file_upload(
+                store,
+                upload_name,
+                final_mime,
+                final_bytes,
+                target_ws_id,
+                Some("avatar".into()),
+                live_valid,
+            )
+            .await
+            {
+                UploadStepOutcome::Completed(meta) => {
+                    let fid = meta.file_id;
+                    if !live_valid() {
+                        schedule_orphan_file_delete(store, fid, sgen);
+                        if let Some((ref uri, _, _)) = preview {
+                            crate::state::revoke_blob_url_if_needed(uri.as_str());
+                        }
+                        clear_uploading_if_current();
+                        return;
+                    }
+                    let uploaded_len = bytes_for_cache.len();
+                    persist_uploaded_avatar_bytes(store, fid, "image/png", bytes_for_cache).await;
+                    if !live_valid() {
+                        schedule_orphan_file_delete(store, fid, sgen);
+                        if let Some((ref uri, _, _)) = preview {
+                            crate::state::revoke_blob_url_if_needed(uri.as_str());
+                        }
+                        clear_uploading_if_current();
+                        return;
+                    }
+                    if let Some(ws) = target_ws_id
+                        && !meta.checksum.is_empty()
+                    {
+                        store.remember_workspace_file_hash(
+                            ws,
+                            &meta.checksum,
+                            uploaded_len as u64,
+                        );
+                    }
+                    if let Some((uri, len, variant)) = preview {
+                        store.insert_resolved_avatar_url_with_bytes(fid, uri.clone(), len);
+                        store.insert_resolved_file_url_with_bytes(fid, variant, uri, len);
+                    }
+                    if !meta.instant_reused
+                        && let Ok(delta) = i64::try_from(uploaded_len)
+                    {
+                        store.adjust_local_storage_used_bytes(delta);
+                    }
+                    batch(|| {
+                        store.bot_form_avatar_file_id.set(Some(fid));
+                        store.bot_form_emoji.set(String::new());
+                        clear_uploading_if_current();
+                        store.bot_form_error.set(None);
+                    });
+                    store.toast_ok("devBotAvatarUpdatedToast");
+                }
+                UploadStepOutcome::AbortedStale => {
+                    if let Some((ref uri, _, _)) = preview {
+                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+                    }
+                    clear_uploading_if_current();
+                }
+                UploadStepOutcome::Failed(e) => {
+                    if let Some((ref uri, _, _)) = preview {
+                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+                    }
+                    if dialog_valid() {
+                        batch(|| {
+                            clear_uploading_if_current();
+                            store
+                                .bot_form_error
+                                .set(Some(e.localized(store.locale.get_untracked())));
+                        });
+                    } else {
+                        clear_uploading_if_current();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn fetch_file_text_preview(store: ClientStore, file_id: Uuid, name: String, mime: String) {
         let req_id = store.begin_file_preview_request();
         if !store.is_live_connected() {

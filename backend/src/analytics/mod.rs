@@ -20,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -210,6 +210,15 @@ impl AnalyticsCounters {
 struct TokenBucket {
     tokens: f64,
     last: Instant,
+    rate: f64,
+    burst: f64,
+}
+
+impl TokenBucket {
+    fn is_refilled(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens + elapsed * self.rate >= self.burst
+    }
 }
 
 #[derive(Debug)]
@@ -241,59 +250,66 @@ impl PerSiteTokenBuckets {
     }
 
     /// Consumes `cost` tokens (clamped to `>= 1`) for `site_id`, with throttled pruning and
-    /// eviction of full/LRU buckets when at capacity so legitimate sites are never locked out (Round-2 High #3).
+    /// eviction evaluated using each bucket's own `rate`/`burst` so legitimate sites are never
+    /// locked out or prematurely evicted (Round-2 High #3).
     pub fn allow_n(&self, site_id: &str, rps: u32, cost: u32) -> bool {
         let rate = f64::from(rps.max(1));
         let burst = (rate * 3.0).max(30.0);
         let need = f64::from(cost.max(1));
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.map.len() >= MAX_TOKEN_BUCKETS && now.duration_since(st.last_prune) >= PRUNE_INTERVAL
+        if st.map.len() >= MAX_TOKEN_BUCKETS
+            && now.saturating_duration_since(st.last_prune) >= PRUNE_INTERVAL
         {
-            st.map
-                .retain(|_, b| now.duration_since(b.last) < Duration::from_secs(120));
-            st.last_prune = now;
-        }
-        if !st.map.contains_key(site_id) && st.map.len() >= MAX_TOKEN_BUCKETS {
-            // Reclaim idle/refilled buckets first, then fall back to evicting the single
-            // least-recently-used bucket so active legitimate sites cannot be starved globally.
             st.map.retain(|_, b| {
-                let idle = now.duration_since(b.last);
+                let idle = now.saturating_duration_since(b.last);
                 if idle >= Duration::from_secs(120) {
                     return false;
                 }
-                let refilled = b.tokens + idle.as_secs_f64() * rate;
-                !(refilled >= burst && idle >= Duration::from_secs(5))
+                !(b.is_refilled(now) && idle >= Duration::from_secs(5))
             });
             st.last_prune = now;
-            if st.map.len() >= MAX_TOKEN_BUCKETS
-                && let Some(evict_key) = st
-                    .map
-                    .iter()
-                    .min_by_key(|(_, b)| {
-                        let refilled =
-                            (b.tokens + now.duration_since(b.last).as_secs_f64() * rate) >= burst;
-                        // Prefer evicting refilled (inactive) buckets before actively throttled ones,
-                        // breaking ties by oldest `last` timestamp.
-                        (!refilled, b.last)
-                    })
-                    .map(|(k, _)| k.clone())
+        }
+        if !st.map.contains_key(site_id) && st.map.len() >= MAX_TOKEN_BUCKETS {
+            // Reclaim a single bucket when strictly at capacity without repeating an unthrottled
+            // full-table `retain`, evaluating each bucket against its OWN `rate`/`burst` so
+            // actively throttled high-RPS sites are not misclassified as refilled by low-RPS callers.
+            if let Some(evict_key) = st
+                .map
+                .iter()
+                .min_by_key(|(_, b)| (!b.is_refilled(now), b.last))
+                .map(|(k, _)| k.clone())
             {
                 st.map.remove(&evict_key);
             }
         }
-        let b = st.map.entry(site_id.to_string()).or_insert(TokenBucket {
-            tokens: burst,
-            last: now,
-        });
-        let elapsed = now.duration_since(b.last).as_secs_f64();
-        b.tokens = (b.tokens + elapsed * rate).min(burst);
-        b.last = now;
-        if b.tokens >= need {
-            b.tokens -= need;
-            true
+        if let Some(b) = st.map.get_mut(site_id) {
+            let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+            b.rate = rate;
+            b.burst = burst;
+            b.tokens = (b.tokens + elapsed * rate).min(burst);
+            b.last = now;
+            if b.tokens >= need {
+                b.tokens -= need;
+                true
+            } else {
+                false
+            }
         } else {
-            false
+            let mut b = TokenBucket {
+                tokens: burst,
+                last: now,
+                rate,
+                burst,
+            };
+            let allowed = if b.tokens >= need {
+                b.tokens -= need;
+                true
+            } else {
+                false
+            };
+            st.map.insert(site_id.to_string(), b);
+            allowed
         }
     }
 }
@@ -445,7 +461,9 @@ impl PublicShareCache {
 }
 
 type RealtimeSiteVisitors = HashMap<String, (i64, String)>;
-type CompositeBlocklistMap = HashMap<(String, String, String), DateTime<Utc>>;
+/// Nested composite blocklist map: `site_id -> ip_subnet_hash -> fp_hash -> expires_at`.
+/// Enables zero-allocation `&str` lookups and O(1) per-site clears under the global lock.
+type CompositeBlocklistMap = HashMap<String, HashMap<String, HashMap<String, DateTime<Utc>>>>;
 
 const MAX_REALTIME_SITES: usize = 2048;
 const MAX_REALTIME_VISITORS_PER_SITE: usize = 4096;
@@ -466,12 +484,30 @@ impl Default for RealtimeVisitorsState {
     }
 }
 
+#[derive(Debug)]
+struct RealtimeMinutePvState {
+    /// site_id -> (latest_bucket_min, minute_bucket_ts -> pv_count)
+    sites: HashMap<String, (i64, HashMap<i64, i64>)>,
+    last_site_prune: Instant,
+    last_prune_bucket: i64,
+}
+
+impl Default for RealtimeMinutePvState {
+    fn default() -> Self {
+        Self {
+            sites: HashMap::new(),
+            last_site_prune: Instant::now(),
+            last_prune_bucket: i64::MIN,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InMemoryRealtime {
     /// site_id -> (last_prune, visitor_id -> (unix_ts, last_path))
     visitors: Mutex<RealtimeVisitorsState>,
-    /// site_id -> minute_bucket_ts -> pv_count (30-min sparkline)
-    minute_pv: Mutex<HashMap<String, HashMap<i64, i64>>>,
+    /// site_id -> (latest_bucket_min, minute_bucket_ts -> pv_count) (30-min sparkline)
+    minute_pv: Mutex<RealtimeMinutePvState>,
 }
 
 impl InMemoryRealtime {
@@ -517,13 +553,36 @@ impl InMemoryRealtime {
         }
         if is_pageview {
             let bucket = now_ts / 60;
-            let mut m = self.minute_pv.lock().unwrap_or_else(|e| e.into_inner());
-            if m.contains_key(site_id) || m.len() < MAX_REALTIME_SITES {
-                let sm = m.entry(site_id.to_string()).or_default();
+            let stale_cutoff = bucket - 30;
+            let mut st = self.minute_pv.lock().unwrap_or_else(|e| e.into_inner());
+            let should_prune = st.sites.len() >= MAX_REALTIME_SITES
+                && (now.saturating_duration_since(st.last_site_prune) >= PRUNE_INTERVAL
+                    || (!st.sites.contains_key(site_id) && st.last_prune_bucket != bucket));
+            if should_prune {
+                // Reclaim stale site entries whose latest minute bucket is older than 30 minutes
+                // so new sites are never permanently starved of 30m sparklines.
+                st.sites.retain(|_, (latest_bucket, sm)| {
+                    if *latest_bucket < stale_cutoff {
+                        return false;
+                    }
+                    sm.retain(|&b, _| b >= stale_cutoff);
+                    !sm.is_empty()
+                });
+                st.last_site_prune = now;
+                st.last_prune_bucket = bucket;
+            }
+            if let Some((latest_bucket, sm)) = st.sites.get_mut(site_id) {
+                if bucket > *latest_bucket {
+                    *latest_bucket = bucket;
+                }
                 if sm.len() > 45 {
-                    sm.retain(|&b, _| b >= bucket - 30);
+                    sm.retain(|&b, _| b >= stale_cutoff);
                 }
                 *sm.entry(bucket).or_insert(0) += 1;
+            } else if st.sites.len() < MAX_REALTIME_SITES {
+                let mut sm = HashMap::new();
+                sm.insert(bucket, 1);
+                st.sites.insert(site_id.to_string(), (bucket, sm));
             }
         }
     }
@@ -540,8 +599,8 @@ impl InMemoryRealtime {
 
     pub fn spark_30m(&self, site_id: &str, now_ts: i64) -> (i64, Vec<i64>) {
         let cur_bucket = now_ts / 60;
-        let m = self.minute_pv.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sm) = m.get(site_id) else {
+        let st = self.minute_pv.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, sm)) = st.sites.get(site_id) else {
             return (0, vec![0; 30]);
         };
         let mut spark = Vec::with_capacity(30);
@@ -563,6 +622,7 @@ impl InMemoryRealtime {
         self.minute_pv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .sites
             .remove(site_id);
     }
 }
@@ -573,6 +633,11 @@ struct SiteCacheState {
     /// Bounded short-TTL negative cache for unknown/deleted `site_id`s to prevent unauthenticated
     /// random `site_id` floods from exhausting `query_pool` (High #11).
     negative: HashMap<String, Instant>,
+    /// Single-flight in-flight refresh set so at most ONE concurrent request refreshes a stale
+    /// cached site from DB while concurrent callers immediately receive `stale_positive`.
+    refreshing: HashSet<String>,
+    /// Per-site timestamp of last stale refresh attempt to rate-limit retries on DB failure.
+    last_refresh_attempt: HashMap<String, Instant>,
     last_prune: Instant,
 }
 
@@ -581,14 +646,31 @@ impl Default for SiteCacheState {
         Self {
             positive: HashMap::new(),
             negative: HashMap::new(),
+            refreshing: HashSet::new(),
+            last_refresh_attempt: HashMap::new(),
             last_prune: Instant::now(),
         }
+    }
+}
+
+/// RAII guard ensuring a per-site in-flight refresh flag is ALWAYS cleared on completion,
+/// error, cancellation, or panic.
+struct SiteRefreshGuard {
+    site_cache: Arc<Mutex<SiteCacheState>>,
+    site_id: String,
+}
+
+impl Drop for SiteRefreshGuard {
+    fn drop(&mut self) {
+        let mut st = self.site_cache.lock().unwrap_or_else(|e| e.into_inner());
+        st.refreshing.remove(&self.site_id);
     }
 }
 
 #[derive(Debug)]
 struct BlocklistCacheState {
     map: CompositeBlocklistMap,
+    total_entries: usize,
     last_prune: Instant,
 }
 
@@ -596,6 +678,7 @@ impl Default for BlocklistCacheState {
     fn default() -> Self {
         Self {
             map: HashMap::new(),
+            total_entries: 0,
             last_prune: Instant::now(),
         }
     }
@@ -605,6 +688,7 @@ const MAX_SITE_POS_CACHE: usize = 2048;
 const MAX_SITE_NEG_CACHE: usize = 4096;
 const SITE_POS_FRESH_TTL: Duration = Duration::from_secs(30);
 const SITE_POS_STALE_TTL: Duration = Duration::from_secs(600);
+const SITE_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 const SITE_NEG_TTL: Duration = Duration::from_secs(10);
 
 /// Result of a public-endpoint site lookup guarded by in-memory cache + pre-DB miss rate limiting
@@ -628,8 +712,13 @@ pub struct AnalyticsRuntime {
     pub ingest_tx: mpsc::Sender<QueuedAnalyticsEvent>,
     /// Concurrency cap on public ingest handlers so burst traffic stays isolated from IM.
     pub ingest_semaphore: Arc<Semaphore>,
+    /// Dedicated bounded concurrency cap for public read-only share slow paths (`/p/{site_id}/{token}`)
+    /// so public share DB queries and singleflight waits NEVER contend with `/in` or `/v`.
+    pub public_share_semaphore: Arc<Semaphore>,
     /// Bounded concurrency cap on best-effort Redis realtime ZSET updates (High #10).
     pub redis_rt_semaphore: Arc<Semaphore>,
+    /// Bounded concurrency cap on throttled `analytics_api_tokens.last_used_at` updates.
+    pub api_token_touch_semaphore: Arc<Semaphore>,
     pub rate_limiter: Arc<PerSiteTokenBuckets>,
     pub burst_tracker: Arc<SubnetBurstTracker>,
     pub geoip: Arc<GeoIpResolver>,
@@ -661,7 +750,9 @@ impl AnalyticsRuntime {
             query_pool,
             ingest_tx,
             ingest_semaphore: Arc::new(Semaphore::new(256)),
+            public_share_semaphore: Arc::new(Semaphore::new(64)),
             redis_rt_semaphore: Arc::new(Semaphore::new(32)),
+            api_token_touch_semaphore: Arc::new(Semaphore::new(16)),
             rate_limiter: Arc::new(PerSiteTokenBuckets::default()),
             burst_tracker: Arc::new(SubnetBurstTracker::default()),
             geoip,
@@ -683,6 +774,7 @@ impl AnalyticsRuntime {
         let mut st = self.site_cache.lock().unwrap_or_else(|e| e.into_inner());
         st.positive.remove(site_id);
         st.negative.remove(site_id);
+        st.last_refresh_attempt.remove(site_id);
         drop(st);
         self.public_share_cache.invalidate_site(site_id);
     }
@@ -696,7 +788,10 @@ impl AnalyticsRuntime {
             .blocklist_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        bl.map.retain(|(sid, _, _), _| sid != site_id);
+        if let Some(by_sub) = bl.map.remove(site_id) {
+            let removed: usize = by_sub.values().map(HashMap::len).sum();
+            bl.total_entries = bl.total_entries.saturating_sub(removed);
+        }
     }
 
     pub fn cache_blocklist_entry(
@@ -711,16 +806,42 @@ impl AnalyticsRuntime {
             .blocklist_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if st.map.len() >= MAX_BLOCKLIST_CACHE
-            && now_inst.duration_since(st.last_prune) >= PRUNE_INTERVAL
+        if st.total_entries >= MAX_BLOCKLIST_CACHE
+            && now_inst.saturating_duration_since(st.last_prune) >= PRUNE_INTERVAL
         {
             let now = Utc::now();
-            st.map.retain(|_, exp| *exp > now);
+            st.map.retain(|_, by_sub| {
+                by_sub.retain(|_, by_fp| {
+                    by_fp.retain(|_, exp| *exp > now);
+                    !by_fp.is_empty()
+                });
+                !by_sub.is_empty()
+            });
+            st.total_entries = st
+                .map
+                .values()
+                .flat_map(|by_sub| by_sub.values())
+                .map(HashMap::len)
+                .sum();
             st.last_prune = now_inst;
         }
-        let key = (site_id.to_string(), ip_subnet_hash, fp_hash);
-        if st.map.contains_key(&key) || st.map.len() < MAX_BLOCKLIST_CACHE {
-            st.map.insert(key, expires_at);
+        if let Some(existing) = st
+            .map
+            .get_mut(site_id)
+            .and_then(|by_sub| by_sub.get_mut(&ip_subnet_hash))
+            .and_then(|by_fp| by_fp.get_mut(&fp_hash))
+        {
+            *existing = expires_at;
+            return;
+        }
+        if st.total_entries < MAX_BLOCKLIST_CACHE {
+            st.map
+                .entry(site_id.to_string())
+                .or_default()
+                .entry(ip_subnet_hash)
+                .or_default()
+                .insert(fp_hash, expires_at);
+            st.total_entries += 1;
         }
     }
 
@@ -729,14 +850,31 @@ impl AnalyticsRuntime {
             .blocklist_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.map.remove(&(
-            site_id.to_string(),
-            ip_subnet_hash.to_string(),
-            fp_hash.to_string(),
-        ));
+        let mut remove_site = false;
+        let mut removed_one = false;
+        if let Some(by_sub) = st.map.get_mut(site_id) {
+            let mut remove_sub = false;
+            if let Some(by_fp) = by_sub.get_mut(ip_subnet_hash) {
+                if by_fp.remove(fp_hash).is_some() {
+                    removed_one = true;
+                }
+                remove_sub = by_fp.is_empty();
+            }
+            if remove_sub {
+                by_sub.remove(ip_subnet_hash);
+            }
+            remove_site = by_sub.is_empty();
+        }
+        if remove_site {
+            st.map.remove(site_id);
+        }
+        if removed_one {
+            st.total_entries = st.total_entries.saturating_sub(1);
+        }
     }
 
-    /// Checks composite blocklist `(site_id, ip_subnet_hash, fp_hash)` or `(site_id, ip_subnet_hash, "*")`.
+    /// Checks composite blocklist `(site_id, ip_subnet_hash, fp_hash)` or `(site_id, ip_subnet_hash, "*")`
+    /// with ZERO heap allocations under the global lock.
     /// NEVER matches on standalone `fp_hash` without server-observed `ip_subnet_hash` (P0-3).
     pub fn is_composite_blocklisted(
         &self,
@@ -752,17 +890,18 @@ impl AnalyticsRuntime {
             .blocklist_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let Some(by_sub) = st.map.get(site_id) else {
+            return false;
+        };
+        let Some(by_fp) = by_sub.get(sub) else {
+            return false;
+        };
         if let Some(fp) = fp_hash.filter(|s| !s.is_empty())
-            && st
-                .map
-                .get(&(site_id.to_string(), sub.to_string(), fp.to_string()))
-                .is_some_and(|exp| *exp > now)
+            && by_fp.get(fp).is_some_and(|exp| *exp > now)
         {
             return true;
         }
-        st.map
-            .get(&(site_id.to_string(), sub.to_string(), "*".to_string()))
-            .is_some_and(|exp| *exp > now)
+        by_fp.get("*").is_some_and(|exp| *exp > now)
     }
 
     pub async fn sync_blocklist_from_db(&self) -> usize {
@@ -786,15 +925,25 @@ impl AnalyticsRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.map.clear();
+        st.total_entries = 0;
         st.last_prune = Instant::now();
         for row in rows {
             let sid: String = row.get("site_id");
             let sub: String = row.get("ip_subnet_hash");
             let fp: String = row.get("fp_hash");
             let exp: DateTime<Utc> = row.get("expires_at");
-            st.map.insert((sid, sub, fp), exp);
+            let prev = st
+                .map
+                .entry(sid)
+                .or_default()
+                .entry(sub)
+                .or_default()
+                .insert(fp, exp);
+            if prev.is_none() {
+                st.total_entries += 1;
+            }
         }
-        st.map.len()
+        st.total_entries
     }
 
     async fn fetch_site_meta_from_db(
@@ -932,10 +1081,52 @@ impl AnalyticsRuntime {
             .flatten()
     }
 
+    fn try_claim_stale_refresh(
+        &self,
+        site_id: &str,
+    ) -> (Option<SiteRuntimeMeta>, Option<SiteRefreshGuard>, bool) {
+        let now = Instant::now();
+        let mut st = self.site_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = st.positive.get(site_id) {
+            let age = now.saturating_duration_since(meta.cached_at);
+            if age < SITE_POS_FRESH_TTL {
+                return (Some(meta.clone()), None, false);
+            }
+            if age < SITE_POS_STALE_TTL {
+                let meta_clone = meta.clone();
+                let recently_attempted = st
+                    .last_refresh_attempt
+                    .get(site_id)
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) < SITE_REFRESH_COOLDOWN);
+                let guard = if !st.refreshing.contains(site_id) && !recently_attempted {
+                    st.refreshing.insert(site_id.to_string());
+                    if st.last_refresh_attempt.len() >= MAX_SITE_POS_CACHE {
+                        st.last_refresh_attempt.retain(|_, ts| {
+                            now.saturating_duration_since(*ts) < SITE_POS_STALE_TTL
+                        });
+                    }
+                    st.last_refresh_attempt.insert(site_id.to_string(), now);
+                    Some(SiteRefreshGuard {
+                        site_cache: Arc::clone(&self.site_cache),
+                        site_id: site_id.to_string(),
+                    })
+                } else {
+                    None
+                };
+                return (Some(meta_clone), guard, false);
+            }
+        } else if let Some(miss_at) = st.negative.get(site_id)
+            && now.saturating_duration_since(*miss_at) < SITE_NEG_TTL
+        {
+            return (None, None, true);
+        }
+        (None, None, false)
+    }
+
     /// Public-endpoint site lookup guarded by in-memory positive/negative cache + pre-DB cold-miss
     /// rate limiting (`"__site_miss__"`) so unauthenticated random `site_id` floods NEVER exhaust
-    /// `query_pool`, while previously-known sites refresh via an isolated channel with stale fallback
-    /// so legitimate traffic is never starved (Round-3 High #1).
+    /// `query_pool`, while previously-known sites refresh single-flight (at most ONE concurrent DB
+    /// refresh per site) with immediate stale fallback so legitimate traffic is never starved.
     pub async fn get_site_meta_public(
         &self,
         site_id: &str,
@@ -944,24 +1135,7 @@ impl AnalyticsRuntime {
         unknown_rps: u32,
         cost: u32,
     ) -> PublicSiteLookup {
-        let mut stale_positive: Option<SiteRuntimeMeta> = None;
-        let mut neg_hit = false;
-        {
-            let st = self.site_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(meta) = st.positive.get(site_id) {
-                let age = meta.cached_at.elapsed();
-                if age < SITE_POS_FRESH_TTL {
-                    return PublicSiteLookup::Found(Box::new(meta.clone()));
-                }
-                if age < SITE_POS_STALE_TTL {
-                    stale_positive = Some(meta.clone());
-                }
-            } else if let Some(miss_at) = st.negative.get(site_id)
-                && miss_at.elapsed() < SITE_NEG_TTL
-            {
-                neg_hit = true;
-            }
-        }
+        let (cached_positive, refresh_guard, neg_hit) = self.try_claim_stale_refresh(site_id);
 
         if neg_hit {
             return if self.rate_limiter.allow_n(unknown_bucket, unknown_rps, cost) {
@@ -971,13 +1145,14 @@ impl AnalyticsRuntime {
             };
         }
 
-        // Known previously-valid site whose 30s TTL expired: refresh on an isolated per-site
-        // channel so random-ID cold-miss floods on `"__site_miss__"` can never starve it.
-        if let Some(stale) = stale_positive {
-            let refresh_key = format!("__refresh__:{site_id}");
-            if !self.rate_limiter.allow(&refresh_key, 2) {
-                return PublicSiteLookup::Found(Box::new(stale));
-            }
+        // Fresh hit OR stale hit where another request is already refreshing (or within cooldown):
+        // return immediately without touching `query_pool`.
+        if let Some(meta) = cached_positive {
+            let Some(_guard) = refresh_guard else {
+                return PublicSiteLookup::Found(Box::new(meta));
+            };
+            // Single-flight leader refreshing this stale site from DB; `_guard` clears the
+            // in-flight flag automatically on completion, error, cancellation, or panic.
             return match self.fetch_site_meta_from_db(site_id, crypto).await {
                 Ok(Some(fresh)) => PublicSiteLookup::Found(Box::new(fresh)),
                 Ok(None) => {
@@ -987,7 +1162,7 @@ impl AnalyticsRuntime {
                         PublicSiteLookup::RateLimited
                     }
                 }
-                Err(()) => PublicSiteLookup::Found(Box::new(stale)),
+                Err(()) => PublicSiteLookup::Found(Box::new(meta)),
             };
         }
 
@@ -1005,6 +1180,13 @@ impl AnalyticsRuntime {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_site_meta_for_test(&self, meta: SiteRuntimeMeta) {
+        let mut st = self.site_cache.lock().unwrap_or_else(|e| e.into_inner());
+        st.negative.remove(&meta.id);
+        st.positive.insert(meta.id.clone(), meta);
     }
 
     pub fn geoip_attribution(&self) -> Option<String> {
@@ -1051,6 +1233,193 @@ mod tests {
             buckets.allow("legit-new-site", 200),
             "new legitimate site must not be globally locked out when bucket table reaches cap"
         );
+    }
+
+    #[test]
+    fn per_site_token_buckets_evaluates_eviction_with_each_buckets_own_rate_and_burst() {
+        let buckets = PerSiteTokenBuckets::default();
+        let now = Instant::now();
+        {
+            let mut st = buckets.state.lock().unwrap();
+            // Actively-throttled high-RPS site: burst=600, tokens=100 (NOT refilled under its own
+            // burst=600, even though 100 >= 30 for a low-RPS caller!). Oldest timestamp.
+            st.map.insert(
+                "high-rps-throttled".to_string(),
+                TokenBucket {
+                    tokens: 100.0,
+                    last: now - Duration::from_secs(10),
+                    rate: 1.0, // slow refill so 100 + 10*1 = 110 < 600
+                    burst: 600.0,
+                },
+            );
+            // Genuinely refilled (idle) low-RPS site: burst=30, tokens=30, slightly newer timestamp.
+            st.map.insert(
+                "idle-refilled".to_string(),
+                TokenBucket {
+                    tokens: 30.0,
+                    last: now - Duration::from_secs(2),
+                    rate: 1.0,
+                    burst: 30.0,
+                },
+            );
+            // Fill remaining slots with active non-refilled buckets at `now`.
+            for i in 0..(MAX_TOKEN_BUCKETS - 2) {
+                st.map.insert(
+                    format!("active-{i}"),
+                    TokenBucket {
+                        tokens: 0.0,
+                        last: now,
+                        rate: 10.0,
+                        burst: 30.0,
+                    },
+                );
+            }
+            st.last_prune = now;
+        }
+
+        // Low-RPS caller (rps=1, burst=30) triggers single-entry eviction at capacity:
+        // must evict `idle-refilled` rather than misclassifying `high-rps-throttled` as refilled.
+        assert!(buckets.allow("new-low-rps-caller", 1));
+        let st = buckets.state.lock().unwrap();
+        assert!(
+            st.map.contains_key("high-rps-throttled"),
+            "actively throttled high-burst bucket must not be misclassified as refilled by low-RPS caller"
+        );
+        assert!(
+            !st.map.contains_key("idle-refilled"),
+            "genuinely refilled bucket should be evicted before actively throttled buckets"
+        );
+    }
+
+    #[test]
+    fn realtime_minute_pv_prunes_stale_sites_at_capacity() {
+        let rt = InMemoryRealtime::default();
+        let t0 = 1_700_000_000i64;
+        for i in 0..MAX_REALTIME_SITES {
+            rt.touch(&format!("stale-site-{i}"), "v1", "/", t0, true);
+        }
+        // 35 minutes later, all earlier sites are older than 30 minutes and MUST be pruned
+        // so a new site is never permanently starved of 30m sparklines.
+        let t1 = t0 + 35 * 60;
+        rt.touch("fresh-site", "v2", "/pricing", t1, true);
+        let (total, spark) = rt.spark_30m("fresh-site", t1);
+        assert_eq!(
+            total, 1,
+            "new site must record sparkline after stale sites expire"
+        );
+        assert_eq!(spark.last().copied(), Some(1));
+    }
+
+    #[test]
+    fn composite_blocklist_nested_map_lookup_removal_and_site_clear() {
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt_tokio.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (analytics, _rx) = AnalyticsRuntime::for_shared_pool(pool);
+        let future = Utc::now() + chrono::Duration::hours(2);
+        let past = Utc::now() - chrono::Duration::minutes(5);
+
+        analytics.cache_blocklist_entry("site-a", "sub1".into(), "fp1".into(), future);
+        analytics.cache_blocklist_entry("site-a", "sub2".into(), "*".into(), future);
+        analytics.cache_blocklist_entry("site-a", "sub3".into(), "fp_exp".into(), past);
+        analytics.cache_blocklist_entry("site-b", "sub1".into(), "fp1".into(), future);
+
+        assert!(analytics.is_composite_blocklisted("site-a", Some("sub1"), Some("fp1")));
+        assert!(!analytics.is_composite_blocklisted("site-a", Some("sub1"), Some("fp_other")));
+        assert!(!analytics.is_composite_blocklisted("site-a", None, Some("fp1")));
+        assert!(analytics.is_composite_blocklisted("site-a", Some("sub2"), Some("any_fp")));
+        assert!(!analytics.is_composite_blocklisted("site-a", Some("sub3"), Some("fp_exp")));
+
+        analytics.remove_blocklist_entry("site-a", "sub1", "fp1");
+        assert!(!analytics.is_composite_blocklisted("site-a", Some("sub1"), Some("fp1")));
+        assert!(analytics.is_composite_blocklisted("site-b", Some("sub1"), Some("fp1")));
+
+        analytics.clear_site_runtime_state("site-a");
+        assert!(!analytics.is_composite_blocklisted("site-a", Some("sub2"), Some("any_fp")));
+        assert!(analytics.is_composite_blocklisted("site-b", Some("sub1"), Some("fp1")));
+        let bl = analytics.blocklist_cache.lock().unwrap();
+        assert_eq!(bl.total_entries, 1);
+    }
+
+    #[test]
+    fn stale_site_cache_refresh_allows_at_most_one_concurrent_leader_and_recovers_on_drop() {
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt_tokio.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (analytics, _rx) = AnalyticsRuntime::for_shared_pool(pool);
+        let stale_meta = SiteRuntimeMeta {
+            id: "site-stale".to_string(),
+            workspace_id: Uuid::new_v4(),
+            name: "Stale Site".to_string(),
+            allowed_domains: vec!["example.com".to_string()],
+            proxy_secret: "prx_secret".to_string(),
+            site_pepper: vec![1u8; 32],
+            adguard_mode: AdGuardMode::Balanced,
+            shadow_until: None,
+            consent_free: false,
+            honeypot_enabled: true,
+            android_sensors_enabled: true,
+            env_corroboration_enabled: true,
+            clean_max_score: 29,
+            suspect_max_score: 69,
+            raw_retain_days: 90,
+            public_token_hash: None,
+            linked_channel_id: None,
+            cached_at: Instant::now() - Duration::from_secs(45),
+        };
+        analytics.insert_site_meta_for_test(stale_meta);
+
+        // First caller claims the single-flight refresh guard.
+        let (meta1, guard1, neg1) = analytics.try_claim_stale_refresh("site-stale");
+        assert!(meta1.is_some());
+        assert!(
+            guard1.is_some(),
+            "first stale caller must become refresh leader"
+        );
+        assert!(!neg1);
+
+        // All subsequent concurrent callers immediately get stale positive WITHOUT a guard.
+        for _ in 0..30 {
+            let (meta_n, guard_n, neg_n) = analytics.try_claim_stale_refresh("site-stale");
+            assert!(meta_n.is_some());
+            assert!(
+                guard_n.is_none(),
+                "concurrent stale callers must NOT trigger parallel DB refreshes"
+            );
+            assert!(!neg_n);
+        }
+
+        // Dropping the guard (e.g. on error, cancellation, or panic) clears `refreshing`.
+        drop(guard1);
+        {
+            let st = analytics.site_cache.lock().unwrap();
+            assert!(!st.refreshing.contains("site-stale"));
+        }
+
+        // Within `SITE_REFRESH_COOLDOWN`, another attempt still returns stale without hammering DB.
+        let (meta_cd, guard_cd, _) = analytics.try_claim_stale_refresh("site-stale");
+        assert!(meta_cd.is_some());
+        assert!(
+            guard_cd.is_none(),
+            "cooldown must throttle immediate retry after error"
+        );
+
+        // Once cooldown elapses, a single new refresh leader can proceed again.
+        {
+            let mut st = analytics.site_cache.lock().unwrap();
+            st.last_refresh_attempt.insert(
+                "site-stale".to_string(),
+                Instant::now() - SITE_REFRESH_COOLDOWN - Duration::from_secs(1),
+            );
+        }
+        let (_, guard_after, _) = analytics.try_claim_stale_refresh("site-stale");
+        assert!(guard_after.is_some());
     }
 
     #[tokio::test]

@@ -28,7 +28,10 @@ use uuid::Uuid;
 
 fn show_api_err(store: ClientStore, code: &str, msg: &str) {
     let loc = store.locale.get_untracked();
-    store.show_toast(api_error_text(loc, code, Some(msg)), OpsToastTone::Error);
+    store.show_toast(
+        api_error_text(loc, code, (!msg.trim().is_empty()).then_some(msg)),
+        OpsToastTone::Error,
+    );
 }
 
 fn active_ws(store: ClientStore) -> Uuid {
@@ -1150,6 +1153,47 @@ pub fn delete_scheduled_message(store: ClientStore, schedule_id: Uuid) {
 
 // ── Workspace Bots ───────────────────────────────────────────────────────────
 
+const RESERVED_BUILTIN_SLASH_COMMANDS: &[&str] =
+    &["meet", "status", "dnd", "me", "remind", "note", "help"];
+
+fn is_valid_slash_command_name(cmd: &str) -> bool {
+    let len = cmd.len();
+    if len == 0 || len > 32 {
+        return false;
+    }
+    let mut chars = cmd.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
+fn is_plausible_callback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, host, _port)) = crate::live_api_ext::parse_scheme_host_port(trimmed) else {
+        return false;
+    };
+    let clean_host = host.trim_end_matches('.');
+    if clean_host.is_empty() || clean_host.starts_with('.') {
+        return false;
+    }
+    match scheme.as_str() {
+        "https" => true,
+        "http" => {
+            clean_host == "localhost"
+                || clean_host == "[::1]"
+                || clean_host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
 pub fn load_workspace_bots(store: ClientStore) {
     let ws_id = active_ws(store);
     if ws_id.is_nil() || !store.is_live_connected() {
@@ -1157,6 +1201,7 @@ pub fn load_workspace_bots(store: ClientStore) {
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
     store.workspace_bots_loading.set(true);
+    store.workspace_bots_error.set(None);
     spawn_app(async move {
         let res = authed_request_typed::<Vec<WorkspaceBotDto>>(
             store,
@@ -1169,19 +1214,42 @@ pub fn load_workspace_bots(store: ClientStore) {
             return;
         }
         store.workspace_bots_loading.set(false);
-        if let Ok(list) = res {
-            store.workspace_bots.set(list);
+        match res {
+            Ok(list) => {
+                for b in &list {
+                    if let Some(fid) = b.avatar_file_id {
+                        crate::live_api::resolve_avatar_media_url(store, fid);
+                    }
+                }
+                store.workspace_bots_error.set(None);
+                store.workspace_bots.set(list);
+            }
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.workspace_bots_error.set(Some(msg));
+            }
         }
     });
 }
 
 pub fn create_workspace_bot(store: ClientStore) {
-    let ws_id = active_ws(store);
-    let name = store.bot_form_name.get_untracked().trim().to_string();
-    if name.is_empty() || store.bot_form_busy.get_untracked() {
+    if store.bot_form_busy.get_untracked() || store.bot_form_avatar_uploading.get_untracked() {
         return;
     }
-    let emoji = {
+    let ws_id = active_ws(store);
+    let name = store.bot_form_name.get_untracked().trim().to_string();
+    let name_len = name.chars().count();
+    if name_len == 0 || name_len > 60 {
+        store
+            .bot_form_error
+            .set(Some(store.tr("devErrBotNameRequired")));
+        return;
+    }
+    store.bot_form_error.set(None);
+    let avatar_file_id = store.bot_form_avatar_file_id.get_untracked();
+    let emoji = if avatar_file_id.is_some() {
+        None
+    } else {
         let e = store.bot_form_emoji.get_untracked().trim().to_string();
         (!e.is_empty()).then_some(e)
     };
@@ -1197,23 +1265,29 @@ pub fn create_workspace_bot(store: ClientStore) {
     if !store.is_live_connected() {
         let id = Uuid::new_v4();
         let token = format!("oar_bot_live_{}", id.simple());
+        let signing_secret = format!("oar_whsec_{}", Uuid::new_v4().simple());
         let dto = WorkspaceBotDto {
             id,
             workspace_id: ws_id,
             name: name.clone(),
             icon_emoji: emoji,
+            avatar_file_id,
             description,
             token_prefix: token.chars().take(19).collect(),
             channel_ids,
             scopes,
             enabled: true,
+            has_signing_secret: true,
             last_used_at: None,
             created_at: Utc::now(),
         };
         store.workspace_bots.update(|list| list.insert(0, dto));
-        store
-            .overlay
-            .set(Some(ActiveOverlay::BotTokenOnce { name, token }));
+        store.bot_emoji_picker_open.set(false);
+        store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
+            name,
+            token,
+            signing_secret: Some(signing_secret),
+        }));
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1221,6 +1295,7 @@ pub fn create_workspace_bot(store: ClientStore) {
     let req = CreateWorkspaceBotRequest {
         name,
         icon_emoji: emoji,
+        avatar_file_id,
         description,
         channel_ids,
         scopes,
@@ -1239,27 +1314,49 @@ pub fn create_workspace_bot(store: ClientStore) {
         store.bot_form_busy.set(false);
         match res {
             Ok(created) => {
+                if let Some(fid) = created.bot.avatar_file_id {
+                    crate::live_api::resolve_avatar_media_url(store, fid);
+                }
                 let bot_name = created.bot.name.clone();
                 store
                     .workspace_bots
                     .update(|list| list.insert(0, created.bot));
+                store.bot_emoji_picker_open.set(false);
                 store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
                     name: bot_name,
                     token: created.token,
+                    signing_secret: created.signing_secret,
                 }));
             }
-            Err(err) => show_api_err(store, &err.code, &err.message),
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.bot_form_error.set(Some(msg.clone()));
+                store.show_toast(msg, OpsToastTone::Error);
+            }
         }
     });
 }
 
 pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
-    let ws_id = active_ws(store);
-    let name = store.bot_form_name.get_untracked().trim().to_string();
-    if name.is_empty() || store.bot_form_busy.get_untracked() {
+    if store.bot_form_busy.get_untracked() || store.bot_form_avatar_uploading.get_untracked() {
         return;
     }
-    let emoji = store.bot_form_emoji.get_untracked().trim().to_string();
+    let ws_id = active_ws(store);
+    let name = store.bot_form_name.get_untracked().trim().to_string();
+    let name_len = name.chars().count();
+    if name_len == 0 || name_len > 60 {
+        store
+            .bot_form_error
+            .set(Some(store.tr("devErrBotNameRequired")));
+        return;
+    }
+    store.bot_form_error.set(None);
+    let avatar_file_id = store.bot_form_avatar_file_id.get_untracked();
+    let emoji = if avatar_file_id.is_some() {
+        String::new()
+    } else {
+        store.bot_form_emoji.get_untracked().trim().to_string()
+    };
     let description = store.bot_form_desc.get_untracked().trim().to_string();
     let scopes = {
         let mut s = store.bot_form_scopes.get_untracked();
@@ -1275,12 +1372,14 @@ pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
             if let Some(b) = list.iter_mut().find(|x| x.id == bot_id) {
                 b.name = name;
                 b.icon_emoji = (!emoji.is_empty()).then_some(emoji);
+                b.avatar_file_id = avatar_file_id;
                 b.description = description;
                 b.scopes = scopes;
                 b.channel_ids = channel_ids;
                 b.enabled = enabled;
             }
         });
+        store.bot_emoji_picker_open.set(false);
         store.overlay.set(None);
         store.show_toast(store.tr("devBotSavedToast"), OpsToastTone::Success);
         return;
@@ -1290,6 +1389,7 @@ pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
     let req = UpdateWorkspaceBotRequest {
         name: Some(name),
         icon_emoji: Some(emoji),
+        avatar_file_id: Some(avatar_file_id),
         description: Some(description),
         channel_ids: Some(channel_ids),
         scopes: Some(scopes),
@@ -1309,6 +1409,9 @@ pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
         store.bot_form_busy.set(false);
         match res {
             Ok(updated) => {
+                if let Some(fid) = updated.avatar_file_id {
+                    crate::live_api::resolve_avatar_media_url(store, fid);
+                }
                 store.workspace_bots.update(|list| {
                     if let Some(slot) = list.iter_mut().find(|x| x.id == bot_id) {
                         *slot = updated;
@@ -1318,11 +1421,16 @@ pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
                     store.overlay.get_untracked(),
                     Some(ActiveOverlay::EditBot { bot_id: id }) if id == bot_id
                 ) {
+                    store.bot_emoji_picker_open.set(false);
                     store.overlay.set(None);
                 }
                 store.show_toast(store.tr("devBotSavedToast"), OpsToastTone::Success);
             }
-            Err(err) => show_api_err(store, &err.code, &err.message),
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.bot_form_error.set(Some(msg.clone()));
+                store.show_toast(msg, OpsToastTone::Error);
+            }
         }
     });
 }
@@ -1331,17 +1439,20 @@ pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
     let ws_id = active_ws(store);
     if !store.is_live_connected() {
         let new_tok = format!("oar_bot_live_{}", Uuid::new_v4().simple());
+        let new_sec = format!("oar_whsec_{}", Uuid::new_v4().simple());
         let pfx: String = new_tok.chars().take(19).collect();
         let mut name = "Bot".to_string();
         store.workspace_bots.update(|list| {
             if let Some(b) = list.iter_mut().find(|x| x.id == bot_id) {
                 b.token_prefix = pfx;
+                b.has_signing_secret = true;
                 name = b.name.clone();
             }
         });
         store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
             name,
             token: new_tok,
+            signing_secret: Some(new_sec),
         }));
         return;
     }
@@ -1368,6 +1479,7 @@ pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
                 store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
                     name,
                     token: rot.token,
+                    signing_secret: rot.signing_secret,
                 }));
             }
             Err(err) => show_api_err(store, &err.code, &err.message),
@@ -1381,6 +1493,7 @@ pub fn revoke_workspace_bot(store: ClientStore, bot_id: Uuid) {
         store
             .workspace_bots
             .update(|list| list.retain(|b| b.id != bot_id));
+        store.show_toast(store.tr("devBotRevokedToast"), OpsToastTone::Success);
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1400,6 +1513,7 @@ pub fn revoke_workspace_bot(store: ClientStore, bot_id: Uuid) {
                 store
                     .workspace_bots
                     .update(|list| list.retain(|b| b.id != bot_id));
+                store.show_toast(store.tr("devBotRevokedToast"), OpsToastTone::Success);
             }
             Err(err) => show_api_err(store, &err.code, &err.message),
         }
@@ -1415,6 +1529,7 @@ pub fn load_custom_slash_commands(store: ClientStore) {
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
     store.custom_slash_commands_loading.set(true);
+    store.custom_slash_commands_error.set(None);
     spawn_app(async move {
         let res = authed_request_typed::<Vec<CustomSlashCommandDto>>(
             store,
@@ -1427,13 +1542,23 @@ pub fn load_custom_slash_commands(store: ClientStore) {
             return;
         }
         store.custom_slash_commands_loading.set(false);
-        if let Ok(list) = res {
-            store.custom_slash_commands.set(list);
+        match res {
+            Ok(list) => {
+                store.custom_slash_commands_error.set(None);
+                store.custom_slash_commands.set(list);
+            }
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.custom_slash_commands_error.set(Some(msg));
+            }
         }
     });
 }
 
 pub fn create_custom_slash_command(store: ClientStore) {
+    if store.slash_form_busy.get_untracked() {
+        return;
+    }
     let ws_id = active_ws(store);
     let command = store
         .slash_form_cmd
@@ -1441,10 +1566,26 @@ pub fn create_custom_slash_command(store: ClientStore) {
         .trim()
         .trim_start_matches('/')
         .to_ascii_lowercase();
-    let callback_url = store.slash_form_url.get_untracked().trim().to_string();
-    if command.is_empty() || callback_url.is_empty() || store.slash_form_busy.get_untracked() {
+    if !is_valid_slash_command_name(&command) {
+        store
+            .slash_form_error
+            .set(Some(store.tr("devErrSlashCmdRequired")));
         return;
     }
+    if RESERVED_BUILTIN_SLASH_COMMANDS.contains(&command.as_str()) {
+        store.slash_form_error.set(Some(
+            store.tr_args("devErrSlashCmdReserved", &[("command", &command)]),
+        ));
+        return;
+    }
+    let callback_url = store.slash_form_url.get_untracked().trim().to_string();
+    if !is_plausible_callback_url(&callback_url) {
+        store
+            .slash_form_error
+            .set(Some(store.tr("devErrSlashUrlRequired")));
+        return;
+    }
+    store.slash_form_error.set(None);
     let description = store.slash_form_desc.get_untracked().trim().to_string();
     let usage_hint = store.slash_form_hint.get_untracked().trim().to_string();
     let default_ephemeral = store.slash_form_ephemeral.get_untracked();
@@ -1508,17 +1649,28 @@ pub fn create_custom_slash_command(store: ClientStore) {
                     secret: created.signing_secret,
                 }));
             }
-            Err(err) => show_api_err(store, &err.code, &err.message),
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.slash_form_error.set(Some(msg.clone()));
+                store.show_toast(msg, OpsToastTone::Error);
+            }
         }
     });
 }
 
 pub fn update_custom_slash_command(store: ClientStore, command_id: Uuid) {
-    let ws_id = active_ws(store);
-    let url = store.slash_form_url.get_untracked().trim().to_string();
-    if url.is_empty() || store.slash_form_busy.get_untracked() {
+    if store.slash_form_busy.get_untracked() {
         return;
     }
+    let ws_id = active_ws(store);
+    let url = store.slash_form_url.get_untracked().trim().to_string();
+    if !is_plausible_callback_url(&url) {
+        store
+            .slash_form_error
+            .set(Some(store.tr("devErrSlashUrlRequired")));
+        return;
+    }
+    store.slash_form_error.set(None);
     let desc = store.slash_form_desc.get_untracked().trim().to_string();
     let hint = store.slash_form_hint.get_untracked().trim().to_string();
     let default_ephemeral = store.slash_form_ephemeral.get_untracked();
@@ -1573,7 +1725,11 @@ pub fn update_custom_slash_command(store: ClientStore, command_id: Uuid) {
                 }
                 store.show_toast(store.tr("devSlashSavedToast"), OpsToastTone::Success);
             }
-            Err(err) => show_api_err(store, &err.code, &err.message),
+            Err(err) => {
+                let msg = err.localized(store.locale.get_untracked());
+                store.slash_form_error.set(Some(msg.clone()));
+                store.show_toast(msg, OpsToastTone::Error);
+            }
         }
     });
 }
@@ -1608,8 +1764,14 @@ pub fn rotate_slash_command_secret(store: ClientStore, command_id: Uuid) {
         }
         match res {
             Ok(rot) => {
+                let cmd_name = rot.command.command.clone();
+                store.custom_slash_commands.update(|list| {
+                    if let Some(slot) = list.iter_mut().find(|x| x.id == command_id) {
+                        *slot = rot.command;
+                    }
+                });
                 store.overlay.set(Some(ActiveOverlay::SlashSecretOnce {
-                    command: rot.command.command,
+                    command: cmd_name,
                     secret: rot.signing_secret,
                 }));
             }
@@ -1624,6 +1786,7 @@ pub fn delete_custom_slash_command(store: ClientStore, command_id: Uuid) {
         store
             .custom_slash_commands
             .update(|list| list.retain(|c| c.id != command_id));
+        store.show_toast(store.tr("devSlashDeletedToast"), OpsToastTone::Success);
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1643,6 +1806,7 @@ pub fn delete_custom_slash_command(store: ClientStore, command_id: Uuid) {
                 store
                     .custom_slash_commands
                     .update(|list| list.retain(|c| c.id != command_id));
+                store.show_toast(store.tr("devSlashDeletedToast"), OpsToastTone::Success);
             }
             Err(err) => show_api_err(store, &err.code, &err.message),
         }
@@ -2173,5 +2337,35 @@ mod tests {
             .expect("email inbox sync assertions completed");
         // Explicitly drop Headless so Runtime::free_all() runs before detached executor tasks drop.
         drop(app);
+    }
+
+    #[test]
+    fn callback_url_validation_accepts_loopback_and_https_rejects_spoofed() {
+        assert!(is_plausible_callback_url(
+            "https://ops.example.com/slash/deploy"
+        ));
+        assert!(is_plausible_callback_url(
+            "https://example.com:8443/hook?x=1"
+        ));
+        assert!(is_plausible_callback_url("http://localhost:8080/callback"));
+        assert!(is_plausible_callback_url("http://localhost/callback"));
+        assert!(is_plausible_callback_url("http://127.0.0.1:3000/hook"));
+        assert!(is_plausible_callback_url("http://127.0.0.1/hook"));
+        assert!(is_plausible_callback_url("http://[::1]:8080/callback"));
+
+        assert!(!is_plausible_callback_url(""));
+        assert!(!is_plausible_callback_url("http://example.com/callback"));
+        assert!(!is_plausible_callback_url(
+            "http://localhost.evil.com/callback"
+        ));
+        assert!(!is_plausible_callback_url(
+            "http://127.0.0.1.evil.com/callback"
+        ));
+        assert!(!is_plausible_callback_url("http://localhost:0/callback"));
+        assert!(!is_plausible_callback_url(
+            "http://localhost:99999/callback"
+        ));
+        assert!(!is_plausible_callback_url("https://:8080/callback"));
+        assert!(!is_plausible_callback_url("javascript:alert(1)"));
     }
 }

@@ -3372,7 +3372,7 @@ async fn load_channel_messages(
          LIMIT {PAGE_SIZE}"
     );
     let fetch_sql = format!(
-        "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name, 'Member') AS sender_name, m.seq, m.body, m.created_at, m.edited_at
+        "SELECT m.id, m.channel_id, m.parent_id, CASE WHEN m.body ? 'system_source' THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE m.sender_id END AS sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name, 'Member') AS sender_name, m.seq, m.body, m.created_at, m.edited_at
          FROM messages m
          LEFT JOIN users u ON u.id = m.sender_id
          WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND m.seq <= $5 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause_fetch}{internal_clause}{only_user_clause_fetch}
@@ -3427,6 +3427,7 @@ async fn load_channel_messages(
             crate::messages::sanitize_message_body_for_client(&mut body);
             if redact_analytics_cards {
                 crate::models::redact_analytics_card_in_body(&mut body);
+                crate::models::redact_monitor_card_in_body(&mut body);
             }
             let est_row = estimate_json_bytes(&body)
                 .saturating_add(sender_name.len())
@@ -3745,9 +3746,10 @@ async fn run_workspace_export_job(
             if is_job_canceled(&state.db, job_id).await? {
                 return Ok(());
             }
-            let (ms, ms_reserved) =
-                load_channel_messages(&mut rtx, ch.id, since, false, 0, false, None, false, &mut mem)
-                    .await?;
+            let (ms, ms_reserved) = load_channel_messages(
+                &mut rtx, ch.id, since, false, 0, false, None, false, &mut mem,
+            )
+            .await?;
             for m in &ms {
                 exported_msg_ids.push(m.id);
             }

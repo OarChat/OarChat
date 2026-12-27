@@ -1,6 +1,8 @@
 # Local private operations & agent instructions (never commit)
 /oarchat-private-deploy/
 /AGENTS.md
+/.data/
+.zcode/
 
 # Generated store listing PNGs (60MB+) & internal design proposal HTML drafts
 /docs/store/

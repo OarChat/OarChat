@@ -368,6 +368,20 @@ pub fn router(state: AppState) -> Router {
         "/v1/analytics/sites/{site_id}/ai-reports" => get(crate::analytics::api::list_site_ai_reports).post(crate::analytics::api::generate_site_ai_report),
         "/v1/analytics/sites/{site_id}/self-check" => get(crate::analytics::api::get_site_self_check),
         "/v1/analytics/sites/{site_id}/share-card" => post(crate::analytics::api::share_analytics_card_to_channel),
+        // OarChat Beacon Server Monitoring (Strict 4-Role RBAC; Guests blocked with 403; Outbound Agent Ingest)
+        "/v1/workspaces/{workspace_id}/monitor/overview" => get(crate::monitor::api::get_fleet_overview),
+        "/v1/workspaces/{workspace_id}/monitor/nodes" => post(crate::monitor::api::create_node),
+        "/v1/workspaces/{workspace_id}/monitor/alerts" => get(crate::monitor::api::list_alerts),
+        "/v1/workspaces/{workspace_id}/monitor/rules" => post(crate::monitor::api::create_alert_rule),
+        "/v1/workspaces/{workspace_id}/monitor/share-card" => post(crate::monitor::api::share_monitor_card_to_channel),
+        "/v1/monitor/nodes/{node_id}" => get(crate::monitor::api::get_node_detail).patch(crate::monitor::api::update_node).delete(crate::monitor::api::delete_node),
+        "/v1/monitor/nodes/{node_id}/rotate-token" => post(crate::monitor::api::rotate_node_token),
+        "/v1/monitor/nodes/{node_id}/probes" => post(crate::monitor::api::create_probe),
+        "/v1/monitor/probes/{probe_id}" => delete(crate::monitor::api::delete_probe),
+        "/v1/monitor/rules/{rule_id}" => patch(crate::monitor::api::update_alert_rule).delete(crate::monitor::api::delete_alert_rule),
+        "/v1/monitor/incidents/{incident_id}/action" => post(crate::monitor::api::act_on_incident),
+        "/v1/monitor/ingest" => post(crate::monitor::api::ingest_agent_telemetry),
+        "/v1/monitor/install.sh" => get(crate::monitor::api::get_agent_install_script),
     }
     app = app.route(
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/attachments",
@@ -4716,8 +4730,7 @@ async fn evaluate_ws_broadcast_event(
     if event
         .get("message")
         .and_then(|m| m.get("body"))
-        .and_then(|b| b.get("analytics_card"))
-        .is_some()
+        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some())
         && let Some(cid) = realtime::event_channel_id(&event)
     {
         redact_analytics_for_guest = sqlx::query_scalar::<_, bool>(
@@ -5229,8 +5242,7 @@ fn project_event_for_ws_client_with_role(
         && event
             .get("message")
             .and_then(|m| m.get("body"))
-            .and_then(|b| b.get("analytics_card"))
-            .is_some();
+            .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
     if has_internal_meta || needs_legacy_mentions || needs_guest_analytics_redaction {
         let mut projected = event.clone();
         if let Some(root) = projected.as_object_mut() {
@@ -5249,6 +5261,7 @@ fn project_event_for_ws_client_with_role(
                 .and_then(|m| m.get_mut("body"))
         {
             crate::models::redact_analytics_card_in_body(body);
+            crate::models::redact_monitor_card_in_body(body);
         }
         return projected.to_string();
     }
@@ -8709,14 +8722,16 @@ user_ep! { list_workspace_bots(st, actor_id; Path(ws_id): Path<Uuid>) -> Json<Ve
 user_ep! { create_workspace_bot(st, actor_id, headers; Path(ws_id): Path<Uuid>, Json(body): Json<CreateWorkspaceBotRequest>) -> (StatusCode, Json<CreatedWorkspaceBotDto>) {
     enforce_rate(&st, "bot_create", &actor_id.to_string(), 20, 3600).await?;
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let created = bots::create_workspace_bot(&st.db, ws_id, actor_id, &body).await?;
+    let max_avatar = st.runtime.load().storage.max_avatar_size_mb.clamp(1, 20) * 1024 * 1024;
+    let created = bots::create_workspace_bot(&st.db, ws_id, actor_id, &body, &st.config_crypto, max_avatar).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.created", "bot", created.bot.id, json!({ "name": created.bot.name, "scopes": created.bot.scopes, "channel_count": created.bot.channel_ids.len() }));
     Ok((StatusCode::CREATED, Json(created)))
 } }
 
 user_ep! { update_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>, Json(body): Json<UpdateWorkspaceBotRequest>) -> Json<WorkspaceBotDto> {
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let updated = bots::update_workspace_bot(&st.db, ws_id, bot_id, &body).await?;
+    let max_avatar = st.runtime.load().storage.max_avatar_size_mb.clamp(1, 20) * 1024 * 1024;
+    let updated = bots::update_workspace_bot(&st.db, ws_id, actor_id, bot_id, &body, max_avatar).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.updated", "bot", bot_id, json!({ "enabled": updated.enabled, "channel_count": updated.channel_ids.len() }));
     Ok(Json(updated))
 } }
@@ -8724,7 +8739,7 @@ user_ep! { update_workspace_bot(st, actor_id, headers; Path((ws_id, bot_id)): Pa
 user_ep! { rotate_workspace_bot_token(st, actor_id, headers; Path((ws_id, bot_id)): Path<(Uuid, Uuid)>) -> Json<CreatedWorkspaceBotDto> {
     enforce_rate(&st, "bot_rotate", &actor_id.to_string(), 20, 3600).await?;
     require_workspace_admin(&st.db, ws_id, actor_id).await?;
-    let rotated = bots::rotate_bot_token(&st.db, ws_id, bot_id).await?;
+    let rotated = bots::rotate_bot_token(&st.db, ws_id, bot_id, &st.config_crypto).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "bot.token_rotated", "bot", bot_id, json!({ "token_prefix": rotated.bot.token_prefix }));
     Ok(Json(rotated))
 } }
@@ -8743,6 +8758,14 @@ raw_ep! { bot_post_message(state, headers; Json(body): Json<BotPostMessageReques
     enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
     if !bot.allows_channel(body.channel_id) {
         return Err(ApiError::forbidden("bot_channel_forbidden", "该 Bot 未获授权向目标频道发送消息"));
+    }
+    if body
+        .card
+        .as_ref()
+        .is_some_and(oarchat_protocol::StructuredCardDto::requires_cards_action_scope)
+        && !bot.has_scope("cards:action")
+    {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 cards:action 权限"));
     }
     if let Some(ref card) = body.card
         && let Some(cb) = card.callback_url.as_deref().filter(|s| !s.trim().is_empty())
@@ -8884,12 +8907,21 @@ raw_ep! { bot_post_message(state, headers; Json(body): Json<BotPostMessageReques
     )?;
     if let Some(ref card) = body.card {
         crate::models::attach_structured_card_with_opts(&mut content, card, !state.is_deployed_env())?;
+        if card.requires_cards_action_scope() {
+            content["_card_signing_source"] = json!({
+                "kind": "bot",
+                "bot_id": bot.id,
+            });
+        }
     }
     crate::models::attach_internal_only(&mut content, body.internal_only);
     content["sender_name"] = Value::String(bot.name.chars().take(50).collect());
     content["bot_id"] = Value::String(bot.id.to_string());
     if let Some(emoji) = bot.icon_emoji.as_deref().and_then(|e| bots::normalize_bot_emoji(Some(e))) {
         content["icon_emoji"] = Value::String(emoji);
+    }
+    if let Some(av_fid) = bot.avatar_file_id {
+        content["avatar_file_id"] = Value::String(av_fid.to_string());
     }
     let outcome = messages::create_integration_message_detailed(
         &state.db,
@@ -8924,6 +8956,14 @@ raw_ep! { bot_patch_message(state, headers; Path(message_id): Path<Uuid>, Json(b
     let bot = bots::authenticate_bot_bearer(&state.db, &raw_tok).await?;
     if !bot.has_scope("messages:write") {
         return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 messages:write 权限"));
+    }
+    if body
+        .card
+        .as_ref()
+        .is_some_and(oarchat_protocol::StructuredCardDto::requires_cards_action_scope)
+        && !bot.has_scope("cards:action")
+    {
+        return Err(ApiError::forbidden("bot_scope_required", "该 Bot 缺少 cards:action 权限"));
     }
     enforce_rate(&state, "bot_api", &bot.id.to_string(), 120, 60).await?;
     if let Some(ref card) = body.card
@@ -9091,6 +9131,9 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
     content["bot_id"] = Value::String(bot.id.to_string());
     if let Some(ref emoji) = bot.icon_emoji {
         content["icon_emoji"] = Value::String(emoji.clone());
+    }
+    if let Some(av_fid) = bot.avatar_file_id {
+        content["avatar_file_id"] = Value::String(av_fid.to_string());
     }
     let outcome = messages::create_integration_message_detailed(
         &state.db,
@@ -9464,6 +9507,22 @@ user_ep! { invoke_message_card_action(st, actor_id, headers; Path(message_id): P
                             &st.config_crypto,
                             claimed.workspace_id,
                             wid,
+                        )
+                        .await
+                    {
+                        resolved_secret = sec;
+                    }
+                }
+                Some("bot") => {
+                    if let Some(bid) = src
+                        .get("bot_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        && let Ok(sec) = bots::load_bot_signing_secret(
+                            &st.db,
+                            &st.config_crypto,
+                            claimed.workspace_id,
+                            bid,
                         )
                         .await
                     {
@@ -10642,6 +10701,57 @@ mod tests {
         );
         assert_eq!(
             guest_wire["message"]["body"]["analytics_card"]["card_kind"],
+            json!("redacted")
+        );
+    }
+
+    #[test]
+    fn ws_projection_redacts_monitor_card_for_guest_and_preserves_for_member() {
+        let ev = json!({
+            "type": "message.created",
+            "channel_id": Uuid::new_v4(),
+            "message": {
+                "id": Uuid::new_v4(),
+                "mentions": [],
+                "body": {
+                    "text": "",
+                    "monitor_card": {
+                        "redacted": false,
+                        "node_id": "node-prod-db-01",
+                        "node_name": "prod-db-tokyo-01",
+                        "region": "Tokyo",
+                        "card_kind": "alert",
+                        "severity": "crit",
+                        "title": "Primary DB Disk 92%",
+                        "summary": "10.24.0.12 PostgreSQL NVMe nearly full"
+                    }
+                }
+            },
+            "direct_mentions": []
+        });
+
+        let member_wire: Value =
+            serde_json::from_str(&project_event_for_ws_client_with_role(&ev, true, false)).unwrap();
+        assert_eq!(
+            member_wire["message"]["body"]["monitor_card"]["redacted"],
+            json!(false)
+        );
+        assert_eq!(
+            member_wire["message"]["body"]["monitor_card"]["node_name"],
+            json!("prod-db-tokyo-01")
+        );
+
+        let guest_wire_raw = project_event_for_ws_client_with_role(&ev, true, true);
+        assert!(!guest_wire_raw.contains("prod-db-tokyo-01"));
+        assert!(!guest_wire_raw.contains("10.24.0.12"));
+        assert!(!guest_wire_raw.contains("Primary DB Disk 92%"));
+        let guest_wire: Value = serde_json::from_str(&guest_wire_raw).unwrap();
+        assert_eq!(
+            guest_wire["message"]["body"]["monitor_card"]["redacted"],
+            json!(true)
+        );
+        assert_eq!(
+            guest_wire["message"]["body"]["monitor_card"]["card_kind"],
             json!("redacted")
         );
     }

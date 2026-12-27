@@ -323,7 +323,7 @@
     try {
       new PerformanceObserver(function (list) {
         list.getEntries().forEach(function (e) {
-          if (typeof e.duration === 'number' && e.duration > 0) {
+          if (e.interactionId && typeof e.duration === 'number' && e.duration > 0) {
             const d = Math.round(e.duration);
             if (vitals.inp === undefined || d > vitals.inp) vitals.inp = d;
           }
@@ -371,6 +371,9 @@
     }
   }
 
+  let currentPath = initialPath;
+  let currentRef = doc.referrer || '';
+
   function basePayload(kind) {
     const q = new URLSearchParams(loc.search);
     return {
@@ -378,7 +381,7 @@
       vid: vid,
       sid: getSessionId(),
       path: loc.pathname || '/',
-      ref: doc.referrer || '',
+      ref: currentRef,
       sw: screen.width || 0,
       sh: screen.height || 0,
       utm_c: q.get('utm_campaign') || '',
@@ -392,8 +395,11 @@
     };
   }
 
-  let currentPath = initialPath;
-  function sendPageview() {
+  function sendPageview(spaPrevPath) {
+    if (spa && typeof spaPrevPath === 'string') {
+      const normalizedPrev = spaPrevPath.charAt(0) === '/' ? spaPrevPath : '/' + spaPrevPath;
+      currentRef = (loc.origin || '') + normalizedPrev;
+    }
     currentPath = loc.pathname || '/';
     if (isExcluded(currentPath)) return;
     engagedMs = 0;
@@ -456,15 +462,27 @@
       const nextPath = loc.pathname || '/';
       if (nextPath !== prevPath) {
         sendLeave();
-        sendPageview();
+        sendPageview(prevPath);
+      }
+      return res;
+    };
+    const origReplace = history.replaceState;
+    history.replaceState = function () {
+      const prevPath = currentPath;
+      const res = origReplace.apply(this, arguments);
+      const nextPath = loc.pathname || '/';
+      if (nextPath !== prevPath) {
+        sendLeave();
+        sendPageview(prevPath);
       }
       return res;
     };
     win.addEventListener('popstate', function () {
+      const prevPath = currentPath;
       const nextPath = loc.pathname || '/';
-      if (nextPath !== currentPath) {
+      if (nextPath !== prevPath) {
         sendLeave();
-        sendPageview();
+        sendPageview(prevPath);
       }
     });
   }

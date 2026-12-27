@@ -108,6 +108,7 @@ pub struct AnalyticsClientState {
     pub loading: Signal<bool>,
     pub ai_generating: Signal<bool>,
     pub error_msg: Signal<Option<String>>,
+    pub settings_error: Signal<Option<String>>,
     pub more_menu_open: Signal<bool>,
     pub modal: Signal<AnalyticsModal>,
     pub last_created_token: Signal<Option<String>>,
@@ -121,6 +122,17 @@ pub struct AnalyticsClientState {
     pub settings_seq: Signal<u64>,
     pub ai_seq: Signal<u64>,
     pub tokens_seq: Signal<u64>,
+    pub proxy_secret_seq: Signal<u64>,
+    pub public_share_seq: Signal<u64>,
+    pub create_site_seq: Signal<u64>,
+    pub create_token_seq: Signal<u64>,
+    pub share_card_seq: Signal<u64>,
+    // In-flight mutation guards (disable submit buttons & block double-submits)
+    pub proxy_secret_busy: Signal<bool>,
+    pub public_share_busy: Signal<bool>,
+    pub create_site_busy: Signal<bool>,
+    pub create_token_busy: Signal<bool>,
+    pub share_card_busy: Signal<bool>,
     /// Site ID whose Settings draft inputs have been populated from matching server `/settings`
     /// (prevents concurrent Overview `/settings` from unlocking Save while inputs hold defaults — Round-2 High #7).
     pub settings_draft_loaded_site_id: Signal<Option<String>>,
@@ -143,6 +155,8 @@ pub struct AnalyticsClientState {
     pub token_name_in: Signal<String>,
     pub blocklist_ttl_in: Signal<String>,
     pub hydrated_workspace_id: Signal<Option<Uuid>>,
+    pub hydrating_workspace_id: Signal<Option<Uuid>>,
+    guest_scrubbed_seqs: Signal<[u64; 11]>,
 }
 
 impl AnalyticsClientState {
@@ -179,6 +193,7 @@ impl AnalyticsClientState {
             loading: signal(false),
             ai_generating: signal(false),
             error_msg: signal(None),
+            settings_error: signal(None),
             more_menu_open: signal(false),
             modal: signal(AnalyticsModal::None),
             last_created_token: signal(None),
@@ -189,6 +204,16 @@ impl AnalyticsClientState {
             settings_seq: signal(0),
             ai_seq: signal(0),
             tokens_seq: signal(0),
+            proxy_secret_seq: signal(0),
+            public_share_seq: signal(0),
+            create_site_seq: signal(0),
+            create_token_seq: signal(0),
+            share_card_seq: signal(0),
+            proxy_secret_busy: signal(false),
+            public_share_busy: signal(false),
+            create_site_busy: signal(false),
+            create_token_busy: signal(false),
+            share_card_busy: signal(false),
             settings_draft_loaded_site_id: signal(None),
             create_name: signal(String::new()),
             create_domains: signal(String::new()),
@@ -208,7 +233,25 @@ impl AnalyticsClientState {
             token_name_in: signal(String::new()),
             blocklist_ttl_in: signal("24".to_string()),
             hydrated_workspace_id: signal(None),
+            hydrating_workspace_id: signal(None),
+            guest_scrubbed_seqs: signal([0; 11]),
         }
+    }
+
+    fn seq_snapshot_untracked(self) -> [u64; 11] {
+        [
+            self.hydrate_seq.get_untracked(),
+            self.section_seq.get_untracked(),
+            self.visitor_seq.get_untracked(),
+            self.settings_seq.get_untracked(),
+            self.ai_seq.get_untracked(),
+            self.tokens_seq.get_untracked(),
+            self.proxy_secret_seq.get_untracked(),
+            self.public_share_seq.get_untracked(),
+            self.create_site_seq.get_untracked(),
+            self.create_token_seq.get_untracked(),
+            self.share_card_seq.get_untracked(),
+        ]
     }
 
     pub fn active_site(self) -> Option<AnalyticsSiteDto> {
@@ -232,8 +275,15 @@ impl AnalyticsClientState {
             self.visitor_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
             self.ai_seq.update(|n| *n = n.wrapping_add(1));
+            self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
+            self.public_share_seq.update(|n| *n = n.wrapping_add(1));
+            self.share_card_seq.update(|n| *n = n.wrapping_add(1));
             self.loading.set(false);
             self.ai_generating.set(false);
+            self.proxy_secret_busy.set(false);
+            self.public_share_busy.set(false);
+            self.share_card_busy.set(false);
+            self.settings_error.set(None);
             self.settings_ai_key_in.set(String::new());
             self.settings_draft_loaded_site_id.set(None);
             self.settings_draft.set(AnalyticsSettingsDraft::default());
@@ -303,6 +353,7 @@ impl AnalyticsClientState {
             if matching_st.is_none() {
                 self.site_settings.set(None);
             }
+            self.settings_error.set(None);
             self.settings_draft_loaded_site_id.set(loaded_id);
             self.settings_name_in.set(draft.name.clone());
             self.settings_domains_in.set(draft.domains_csv.clone());
@@ -335,6 +386,10 @@ impl AnalyticsClientState {
             == Some(site.id.as_str());
         let draft_matches_site = self.settings_draft.with_untracked(|d| d.site_id == site.id);
         batch(|| {
+            // Invalidate any concurrent in-flight `load_site_settings_for_modal` error response
+            // so it cannot clobber already-loaded settings in the open modal.
+            self.settings_seq.update(|n| *n = n.wrapping_add(1));
+            self.settings_error.set(None);
             self.site_settings.set(Some(st.clone()));
             if self.modal.get_untracked() == AnalyticsModal::Settings
                 && draft_matches_site
@@ -364,7 +419,121 @@ impl AnalyticsClientState {
         batch(|| {
             self.settings_ai_key_in.set(String::new());
             self.settings_draft_loaded_site_id.set(None);
+            self.settings_error.set(None);
             self.modal.set(AnalyticsModal::None);
+        });
+    }
+
+    /// Closes open modals/popovers, clears hydration/loading/busy flags, invalidates in-flight
+    /// requests via sequence bumps, and scrubs one-time plaintext secrets (`oca_live_*`,
+    /// `proxy_secret`, AI API key drafts, `public_share_url`, `proxy_token_preview`)
+    /// when the user is downgraded to an external Guest (idempotent; converges without loops).
+    pub fn clear_for_guest_downgrade(self) {
+        let cur_seqs = self.seq_snapshot_untracked();
+        let has_unscrubbed_seqs = cur_seqs != self.guest_scrubbed_seqs.get_untracked();
+        let has_site_secrets = self.sites.with_untracked(|list| {
+            list.iter()
+                .any(|s| s.public_share_url.is_some() || s.proxy_token_preview.is_some())
+        });
+        let needs_clear = self.modal.get_untracked() != AnalyticsModal::None
+            || self.more_menu_open.get_untracked()
+            || self.last_created_token.get_untracked().is_some()
+            || self.last_created_proxy_secret.get_untracked().is_some()
+            || !self.settings_ai_key_in.get_untracked().is_empty()
+            || self
+                .settings_draft
+                .with_untracked(|d| !d.ai_api_key.is_empty())
+            || self.settings_draft_loaded_site_id.get_untracked().is_some()
+            || self.settings_error.get_untracked().is_some()
+            || self.visitor_detail.get_untracked().is_some()
+            || self.hydrating_workspace_id.get_untracked().is_some()
+            || self.loading.get_untracked()
+            || self.ai_generating.get_untracked()
+            || self.proxy_secret_busy.get_untracked()
+            || self.public_share_busy.get_untracked()
+            || self.create_site_busy.get_untracked()
+            || self.create_token_busy.get_untracked()
+            || self.share_card_busy.get_untracked()
+            || has_site_secrets
+            || has_unscrubbed_seqs;
+        if !needs_clear {
+            return;
+        }
+        batch(|| {
+            if self.modal.get_untracked() != AnalyticsModal::None {
+                self.modal.set(AnalyticsModal::None);
+            }
+            if self.more_menu_open.get_untracked() {
+                self.more_menu_open.set(false);
+            }
+            if self.last_created_token.get_untracked().is_some() {
+                self.last_created_token.set(None);
+            }
+            if self.last_created_proxy_secret.get_untracked().is_some() {
+                self.last_created_proxy_secret.set(None);
+            }
+            if !self.settings_ai_key_in.get_untracked().is_empty() {
+                self.settings_ai_key_in.set(String::new());
+            }
+            if self
+                .settings_draft
+                .with_untracked(|d| !d.ai_api_key.is_empty())
+            {
+                self.settings_draft.update(|d| d.ai_api_key.clear());
+            }
+            if self.settings_draft_loaded_site_id.get_untracked().is_some() {
+                self.settings_draft_loaded_site_id.set(None);
+            }
+            if self.settings_error.get_untracked().is_some() {
+                self.settings_error.set(None);
+            }
+            if self.visitor_detail.get_untracked().is_some() {
+                self.visitor_detail.set(None);
+            }
+            if self.hydrating_workspace_id.get_untracked().is_some() {
+                self.hydrating_workspace_id.set(None);
+            }
+            if self.loading.get_untracked() {
+                self.loading.set(false);
+            }
+            if self.ai_generating.get_untracked() {
+                self.ai_generating.set(false);
+            }
+            if self.proxy_secret_busy.get_untracked() {
+                self.proxy_secret_busy.set(false);
+            }
+            if self.public_share_busy.get_untracked() {
+                self.public_share_busy.set(false);
+            }
+            if self.create_site_busy.get_untracked() {
+                self.create_site_busy.set(false);
+            }
+            if self.create_token_busy.get_untracked() {
+                self.create_token_busy.set(false);
+            }
+            if self.share_card_busy.get_untracked() {
+                self.share_card_busy.set(false);
+            }
+            if has_site_secrets {
+                self.sites.update(|list| {
+                    for s in list.iter_mut() {
+                        s.public_share_url = None;
+                        s.proxy_token_preview = None;
+                    }
+                });
+            }
+            self.hydrate_seq.update(|n| *n = n.wrapping_add(1));
+            self.section_seq.update(|n| *n = n.wrapping_add(1));
+            self.visitor_seq.update(|n| *n = n.wrapping_add(1));
+            self.settings_seq.update(|n| *n = n.wrapping_add(1));
+            self.ai_seq.update(|n| *n = n.wrapping_add(1));
+            self.tokens_seq.update(|n| *n = n.wrapping_add(1));
+            self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
+            self.public_share_seq.update(|n| *n = n.wrapping_add(1));
+            self.create_site_seq.update(|n| *n = n.wrapping_add(1));
+            self.create_token_seq.update(|n| *n = n.wrapping_add(1));
+            self.share_card_seq.update(|n| *n = n.wrapping_add(1));
+            self.guest_scrubbed_seqs.set(self.seq_snapshot_untracked());
         });
     }
 
@@ -380,6 +549,7 @@ impl AnalyticsClientState {
                 AnalyticsModal::Settings => {
                     self.settings_ai_key_in.set(String::new());
                     self.settings_draft_loaded_site_id.set(None);
+                    self.settings_error.set(None);
                 }
                 AnalyticsModal::Embed => {
                     self.last_created_proxy_secret.set(None);
@@ -408,6 +578,18 @@ impl AnalyticsClientState {
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
             self.ai_seq.update(|n| *n = n.wrapping_add(1));
             self.tokens_seq.update(|n| *n = n.wrapping_add(1));
+            self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
+            self.public_share_seq.update(|n| *n = n.wrapping_add(1));
+            self.create_site_seq.update(|n| *n = n.wrapping_add(1));
+            self.create_token_seq.update(|n| *n = n.wrapping_add(1));
+            self.share_card_seq.update(|n| *n = n.wrapping_add(1));
+            self.guest_scrubbed_seqs.set(self.seq_snapshot_untracked());
+            self.proxy_secret_busy.set(false);
+            self.public_share_busy.set(false);
+            self.create_site_busy.set(false);
+            self.create_token_busy.set(false);
+            self.share_card_busy.set(false);
+            self.settings_error.set(None);
             self.settings_draft_loaded_site_id.set(None);
             self.sites.set(Vec::new());
             self.active_site_id.set(None);
@@ -462,6 +644,7 @@ impl AnalyticsClientState {
             self.token_name_in.set(String::new());
             self.blocklist_ttl_in.set("24".to_string());
             self.hydrated_workspace_id.set(None);
+            self.hydrating_workspace_id.set(None);
         });
     }
 
@@ -573,10 +756,15 @@ impl AnalyticsClientState {
                 updated_at: now,
             },
         ];
+        let cur_id = self.active_site_id.get_untracked();
+        let next_id = cur_id
+            .filter(|id| sites.iter().any(|s| s.id == *id))
+            .or_else(|| sites.first().map(|s| s.id.clone()));
         batch(|| {
             self.sites.set(sites);
-            self.active_site_id.set(Some("oarchat-web".to_string()));
+            self.active_site_id.set(next_id);
             self.hydrated_workspace_id.set(Some(workspace_id));
+            self.hydrating_workspace_id.set(None);
             self.refresh_demo_for_active_site();
         });
     }
@@ -1208,5 +1396,112 @@ impl AnalyticsClientState {
 impl Default for AnalyticsClientState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use nsh_core::geometry::{Points, Size};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn analytics_state_guest_downgrade_idempotency_and_settings_seq_guard() {
+        #[component]
+        fn AnalyticsStateInvariantsFixture() -> impl IntoElement {
+            let an = AnalyticsClientState::new();
+            let ws_id = Uuid::new_v4();
+            an.seed_demo_data(ws_id);
+            let active_site = an.active_site_untracked().expect("demo site");
+            let demo_settings = an.site_settings.get_untracked().expect("demo settings");
+
+            // Item #14: hydrate_settings_draft_from_loaded must increment settings_seq
+            let seq_before_hydrate = an.settings_seq.get_untracked();
+            an.hydrate_settings_draft_from_loaded(&active_site, &demo_settings);
+            assert_ne!(
+                an.settings_seq.get_untracked(),
+                seq_before_hydrate,
+                "hydrate_settings_draft_from_loaded must bump settings_seq"
+            );
+
+            // Item #13: clear_for_guest_downgrade resets hydrating/loading/ai_generating/all 5 *_busy
+            // flags and bumps all 11 *_seq counters idempotently
+            an.hydrating_workspace_id.set(Some(ws_id));
+            an.loading.set(true);
+            an.ai_generating.set(true);
+            an.proxy_secret_busy.set(true);
+            an.public_share_busy.set(true);
+            an.create_site_busy.set(true);
+            an.create_token_busy.set(true);
+            an.share_card_busy.set(true);
+            an.modal.set(AnalyticsModal::ApiTokens);
+            an.more_menu_open.set(true);
+            an.last_created_token.set(Some("oca_live_secret".into()));
+            an.last_created_proxy_secret
+                .set(Some((active_site.id.clone(), "prx_secret".into())));
+            an.settings_ai_key_in.set("sk-secret".into());
+            an.settings_draft_loaded_site_id
+                .set(Some(active_site.id.clone()));
+            an.settings_error.set(Some("load err".into()));
+
+            let before = an.seq_snapshot_untracked();
+            an.clear_for_guest_downgrade();
+
+            assert_eq!(an.hydrating_workspace_id.get_untracked(), None);
+            assert!(!an.loading.get_untracked());
+            assert!(!an.ai_generating.get_untracked());
+            assert!(!an.proxy_secret_busy.get_untracked());
+            assert!(!an.public_share_busy.get_untracked());
+            assert!(!an.create_site_busy.get_untracked());
+            assert!(!an.create_token_busy.get_untracked());
+            assert!(!an.share_card_busy.get_untracked());
+            assert_eq!(an.modal.get_untracked(), AnalyticsModal::None);
+            assert!(!an.more_menu_open.get_untracked());
+            assert_eq!(an.last_created_token.get_untracked(), None);
+            assert_eq!(an.last_created_proxy_secret.get_untracked(), None);
+            assert!(an.settings_ai_key_in.get_untracked().is_empty());
+            assert_eq!(an.settings_draft_loaded_site_id.get_untracked(), None);
+            assert_eq!(an.settings_error.get_untracked(), None);
+
+            let after_first = an.seq_snapshot_untracked();
+            for (idx, (prev, next)) in before.iter().zip(after_first.iter()).enumerate() {
+                assert_ne!(prev, next, "seq[{idx}] must bump on guest downgrade");
+            }
+
+            // Second call must be a pure idempotent no-op
+            an.clear_for_guest_downgrade();
+            assert_eq!(an.seq_snapshot_untracked(), after_first);
+
+            // Reactive convergence check (no infinite loop when called inside dynamic)
+            an.create_site_busy.set(true);
+            an.hydrating_workspace_id.set(Some(ws_id));
+            an.modal.set(AnalyticsModal::CreateSite);
+            let renders = Arc::new(AtomicUsize::new(0));
+            let renders_c = Arc::clone(&renders);
+            view().child(dynamic(move || {
+                let count = renders_c.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = (
+                    an.modal.get(),
+                    an.loading.get(),
+                    an.create_site_busy.get(),
+                    an.hydrating_workspace_id.get(),
+                );
+                an.clear_for_guest_downgrade();
+                assert!(
+                    count <= 3,
+                    "clear_for_guest_downgrade must converge without reactive loop (count={count})"
+                );
+                text("analytics-state-ok")
+            }))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AnalyticsStateInvariantsFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start AnalyticsStateInvariantsFixture");
+        app.wait_for("text:analytics-state-ok")
+            .expect("analytics state invariants passed");
     }
 }

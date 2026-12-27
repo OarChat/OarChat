@@ -695,6 +695,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
         RV::Notebook => 6u8,
         RV::Support => 7u8,
         RV::Analytics => 8u8,
+        RV::Apps => 9u8,
         RV::Home => 0u8,
     });
     view()
@@ -710,6 +711,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
             6 => crate::notebook_view::notebook_pane_view(s).key("rail-view-notebook"),
             7 => crate::support_view::support_pane_view(s).key("rail-view-support"),
             8 => crate::analytics_view::analytics_pane_view(s).key("rail-view-analytics"),
+            9 => crate::apps_view::apps_pane_view(s).key("rail-view-apps"),
             _ => view().key("rail-view-none"),
         }))
 }
@@ -887,16 +889,18 @@ fn render_thread_msg_card(
                 .or_else(|| map.get(&stable_key))
                 .cloned()
         });
-        let b = boxed(R::SM, P::accent_soft(), P::accent_border()).flex_shrink_0();
-        if let Some(em) = icon_emoji {
-            b.wh(av_sz, av_sz)
-                .center()
-                .child(text(em).text_size(px(15.0)))
-                .into_element()
-        } else {
-            let z0 = ico(Ic::Bot, 15.0, P::accent());
-            b.wh(av_sz, av_sz).center().child(z0).into_element()
-        }
+        let bot_av_fid = crate::state::parse_avatar_file_id(m.sender_avatar_url.as_deref());
+        crate::developer_view::render_bot_avatar_tile(
+            s,
+            bot_av_fid,
+            icon_emoji,
+            av_sz,
+            R::SM,
+            true,
+            false,
+            true,
+        )
+        .into_element()
     } else {
         let fallback_av = m.sender_avatar_url.clone();
         let av_st = computed(move || {
@@ -1165,6 +1169,9 @@ fn render_thread_msg_card(
         s, stable_key, touch,
     ));
     col = col.child(crate::analytics_view::render_analytics_card_el(
+        s, stable_key, touch,
+    ));
+    col = col.child(crate::monitor_view::render_monitor_card_el(
         s, stable_key, touch,
     ));
     if !m.attachments.is_empty() {
@@ -15521,9 +15528,11 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
         ),
         AO::CreateBot => crate::developer_view::overlay_create_bot(s, p),
         AO::EditBot { bot_id } => crate::developer_view::overlay_edit_bot(s, bot_id, p),
-        AO::BotTokenOnce { name, token } => {
-            crate::developer_view::overlay_bot_token_once(s, name, token, p)
-        }
+        AO::BotTokenOnce {
+            name,
+            token,
+            signing_secret,
+        } => crate::developer_view::overlay_bot_token_once(s, name, token, signing_secret, p),
         AO::ConfirmRotateBotToken { bot_id, name } => {
             crate::developer_view::overlay_confirm_rotate_bot_token(s, bot_id, name, p)
         }

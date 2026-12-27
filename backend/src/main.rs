@@ -553,6 +553,8 @@ async fn main() -> Result<()> {
     );
     let analytics_jobs =
         oarchat_server::analytics::jobs::spawn_analytics_jobs(state.clone(), shutdown_rx.clone());
+    let monitor_jobs =
+        oarchat_server::monitor::jobs::spawn_monitor_jobs(state.clone(), shutdown_rx.clone());
 
     if cfg.demo_sandbox_mode {
         match db::ensure_demo_sandbox_seeded(&state.db).await {
@@ -723,6 +725,7 @@ async fn main() -> Result<()> {
         schedules_worker,
         purge_handle,
         analytics_jobs,
+        monitor_jobs,
     ]) {
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
     }

@@ -244,7 +244,9 @@ define_types! {
         ThemePreference { System, Light, Dark }
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
-        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support, Analytics }
+        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support, Analytics, Apps }
+        WorkspaceAppId { Pulse, Beacon }
+        WorkspaceAppCategory { All, Growth, Ops }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
@@ -394,7 +396,7 @@ define_types! {
             ConfirmRotateEmailInbox { channel_id: Uuid },
             CreateBot,
             EditBot { bot_id: Uuid },
-            BotTokenOnce { name: String, token: String },
+            BotTokenOnce { name: String, token: String, signing_secret: Option<String> },
             ConfirmRotateBotToken { bot_id: Uuid, name: String },
             ConfirmRevokeBot { bot_id: Uuid, name: String },
             CreateSlashCommand,
@@ -703,6 +705,90 @@ define_types! {
             is_mobile_compact_avatars: bool,
             win_trailing_controls: bool,
             text_scale_pct: i32,
+        }
+    }
+}
+
+impl RailView {
+    /// Returns `true` for Channel Chat (`Home`) and the 5 Home-scoped triage/utility
+    /// views (`Mentions`, `Later`, `Threads`, `Files`, `Saved`) hosted inside the
+    /// Home sidebar so the channel sidebar stays docked across them without layout jump.
+    pub const fn is_home_cluster(self) -> bool {
+        matches!(
+            self,
+            Self::Home | Self::Mentions | Self::Later | Self::Threads | Self::Files | Self::Saved
+        )
+    }
+}
+
+/// Maximum number of workspace apps that can be pinned to the far-left Desktop Icon Rail
+/// so the rail remains calm and compact even as many apps are added over time.
+pub const MAX_PINNED_RAIL_APPS: usize = 3;
+
+/// Extensible metadata descriptor for a built-in or workspace-installed app inside the Apps module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceAppDescriptor {
+    pub id: WorkspaceAppId,
+    pub slug: &'static str,
+    pub title_key: &'static str,
+    pub subtitle_key: &'static str,
+    pub description_key: &'static str,
+    pub category: WorkspaceAppCategory,
+    pub icon: oarchat_ui::TideIcon,
+    pub restricted_from_guests: bool,
+}
+
+impl WorkspaceAppCategory {
+    pub const ALL: &'static [WorkspaceAppCategory] = &[Self::All, Self::Growth, Self::Ops];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Growth => "growth",
+            Self::Ops => "ops",
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "appsCategoryAll",
+            Self::Growth => "appsCategoryGrowth",
+            Self::Ops => "appsCategoryOps",
+        }
+    }
+}
+
+impl WorkspaceAppId {
+    /// Ordered registry of workspace apps. Adding a future app only requires adding a variant,
+    /// registering its descriptor here, and matching it in `apps_view` — keeping the Left Rail clean.
+    pub const ALL: &'static [WorkspaceAppId] = &[Self::Pulse, Self::Beacon];
+
+    pub const fn slug(self) -> &'static str {
+        self.descriptor().slug
+    }
+
+    pub const fn descriptor(self) -> WorkspaceAppDescriptor {
+        match self {
+            Self::Pulse => WorkspaceAppDescriptor {
+                id: Self::Pulse,
+                slug: "pulse",
+                title_key: "railAnalytics",
+                subtitle_key: "pulseMobileQuickSub",
+                description_key: "appsPulseDescription",
+                category: WorkspaceAppCategory::Growth,
+                icon: oarchat_ui::TideIcon::TrendingUp,
+                restricted_from_guests: true,
+            },
+            Self::Beacon => WorkspaceAppDescriptor {
+                id: Self::Beacon,
+                slug: "beacon",
+                title_key: "appsBeaconTitle",
+                subtitle_key: "appsBeaconSubtitle",
+                description_key: "appsBeaconDescription",
+                category: WorkspaceAppCategory::Ops,
+                icon: oarchat_ui::TideIcon::Server,
+                restricted_from_guests: true,
+            },
         }
     }
 }
@@ -1462,6 +1548,8 @@ compact_items! {
         notebook: crate::notebook_state::NotebookClientState,
         analytics_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::AnalyticsCardDto>>,
         analytics: crate::analytics_state::AnalyticsClientState,
+        monitor_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>>,
+        monitor: crate::monitor_state::MonitorClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
@@ -1474,6 +1562,7 @@ compact_items! {
         has_any_structured_cards_memo: Memo<bool>,
         has_any_email_metas_memo: Memo<bool>,
         has_any_analytics_cards_memo: Memo<bool>,
+        has_any_monitor_cards_memo: Memo<bool>,
     }
 }
 
@@ -1907,17 +1996,28 @@ define_client_store! {
         schedule_draft_busy: bool,
         workspace_bots: Vec<oarchat_protocol::WorkspaceBotDto>,
         workspace_bots_loading: bool,
+        workspace_bots_error: Option<String>,
         custom_slash_commands: Vec<oarchat_protocol::CustomSlashCommandDto>,
         custom_slash_commands_loading: bool,
+        custom_slash_commands_error: Option<String>,
         developer_tab: u8,
         developer_curl_tab: u8,
+        developer_docs_open: bool,
+        developer_docs_audience: u8,
+        developer_docs_lang: u8,
+        developer_docs_mobile_acc: u8,
         bot_form_name: String,
         bot_form_emoji: String,
+        bot_form_avatar_file_id: Option<Uuid>,
+        bot_form_avatar_uploading: bool,
+        bot_emoji_picker_open: bool,
+        bot_emoji_search: String,
         bot_form_desc: String,
         bot_form_scopes: Vec<String>,
         bot_form_channel_ids: Vec<Uuid>,
         bot_form_enabled: bool,
         bot_form_busy: bool,
+        bot_form_error: Option<String>,
         slash_form_cmd: String,
         slash_form_desc: String,
         slash_form_hint: String,
@@ -1925,6 +2025,7 @@ define_client_store! {
         slash_form_ephemeral: bool,
         slash_form_enabled: bool,
         slash_form_busy: bool,
+        slash_form_error: Option<String>,
     }
     sig_true {
         channels_expanded, dms_expanded, privacy_show_online,
@@ -1999,6 +2100,7 @@ define_client_store! {
         pub unfurl_image_queue: VecDeque<(String, String, LinkPreviewItem, u64, u64, u64)>,
         pub emoji_memory_records: Vec<EmojiMemoryRecord>,
         pub emoji_memory_loaded_user: Option<Uuid>,
+        pub bot_form_avatar_upload_seq: u64,
         online_watchers: WatcherMap<Uuid, bool>,
     }
     custom {
@@ -2071,6 +2173,9 @@ define_client_store! {
         pub analytics_cards: Signal<HashMap<Uuid, oarchat_protocol::AnalyticsCardDto>> = c.analytics_cards_sig,
         pub has_any_analytics_cards_memo: Memo<bool> = c.has_any_analytics_cards_memo,
         pub analytics: crate::analytics_state::AnalyticsClientState = c.analytics,
+        pub monitor_cards: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>> = c.monitor_cards_sig,
+        pub has_any_monitor_cards_memo: Memo<bool> = c.has_any_monitor_cards_memo,
+        pub monitor: crate::monitor_state::MonitorClientState = c.monitor,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -2082,6 +2187,12 @@ define_client_store! {
         pub mobile_chat_open: Signal<bool> = signal(c.initial_mobile_chat),
         pub right_panel: Signal<RightPanel> = signal(RightPanel::None),
         pub sidebar_collapsed_desktop: Signal<bool> = signal(false),
+        pub home_views_folded: Signal<bool> = signal(false),
+        pub active_workspace_app: Signal<Option<WorkspaceAppId>> = signal(None),
+        pub pinned_rail_apps: Signal<Vec<WorkspaceAppId>> = signal(Vec::new()),
+        pub apps_sidebar_collapsed: Signal<bool> = signal(false),
+        pub apps_search_query: Signal<String> = signal(String::new()),
+        pub apps_category_filter: Signal<WorkspaceAppCategory> = signal(WorkspaceAppCategory::All),
         pub sidebar_auto_tucked: Signal<bool> = signal(false),
         pub pad_sidebar_drawer_open: Signal<bool> = signal(false),
         pub members_filter: Signal<MembersFilter> = signal(MembersFilter::All),
@@ -4372,6 +4483,8 @@ impl_store_inlines! {
         dismiss_keyboard();
         batch(|| {
             self.support.rotate_hmac_confirm_open.set(false);
+            self.developer_docs_open.set(false);
+            self.dismiss_workspace_app_transient_overlays(false);
             self.pad_sidebar_drawer_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
@@ -4403,6 +4516,8 @@ impl_store_inlines! {
         dismiss_keyboard();
         batch(|| {
             self.support.rotate_hmac_confirm_open.set(false);
+            self.developer_docs_open.set(false);
+            self.dismiss_workspace_app_transient_overlays(false);
             self.settings_section.set(section);
             self.workspace_subview.set(None);
             self.clear_workspace_subview_ephemeral();
@@ -4421,6 +4536,7 @@ impl_store_inlines! {
             self.workspace_subview.set(None);
             self.clear_workspace_subview_ephemeral();
             self.support.rotate_hmac_confirm_open.set(false);
+            self.developer_docs_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
             self.settings_open.set(false);
@@ -4478,7 +4594,9 @@ impl_store_inlines! {
     // drilled down from the index.
     pub fn back_from_mobile_settings_detail(self) {
         self.support.rotate_hmac_confirm_open.set(false);
-        if self.workspace_subview.with_untracked(Option::is_some) {
+        if self.developer_docs_open.get_untracked() {
+            self.developer_docs_open.set(false);
+        } else if self.workspace_subview.with_untracked(Option::is_some) {
             let _ = self.dismiss_workspace_subview();
         } else if self.mobile_settings_direct_detail.get_untracked() {
             self.close_settings();
@@ -5321,6 +5439,7 @@ impl_store_inlines! {
         self.pending_support_deep_link.replace(None);
         self.support.dismiss_all_popovers();
         self.support.mobile_chat_open.set(false);
+        self.dismiss_workspace_app_transient_overlays(true);
         if let Some(root_id) = parent_id {
             let need_switch = self.active_channel_id.get_untracked() != channel_id;
             batch(|| {
@@ -5486,6 +5605,7 @@ impl_store_inlines! {
             self.right_panel.set(RightPanel::None);
             self.mobile_chat_open.set(false);
             self.support.dismiss_all_popovers();
+            self.dismiss_workspace_app_transient_overlays(true);
             self.rail_view.set(RailView::Support);
         });
         crate::support_api::select_support_session(self, session_id, is_compact);
@@ -6083,6 +6203,8 @@ compact_items! {
             let email_metas_sig = signal(HashMap::new());
             let analytics_cards_sig = signal(HashMap::new());
             let analytics = crate::analytics_state::AnalyticsClientState::new();
+            let monitor_cards_sig = signal(HashMap::new());
+            let monitor = crate::monitor_state::MonitorClientState::new();
             let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
             let notebook = crate::notebook_state::NotebookClientState::new(
                 live_mode,
@@ -6336,6 +6458,7 @@ compact_items! {
             let has_any_structured_cards_memo = computed(move || structured_cards_sig.with(|m| !m.is_empty()));
             let has_any_email_metas_memo = computed(move || email_metas_sig.with(|m| !m.is_empty()));
             let has_any_analytics_cards_memo = computed(move || analytics_cards_sig.with(|m| !m.is_empty()));
+            let has_any_monitor_cards_memo = computed(move || monitor_cards_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
@@ -6346,10 +6469,12 @@ compact_items! {
                 channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
                 notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook, analytics_cards_sig, analytics,
+                monitor_cards_sig, monitor,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
                 viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
                 has_any_structured_cards_memo, has_any_email_metas_memo, has_any_analytics_cards_memo,
+                has_any_monitor_cards_memo,
             });
             store
                 .notebook
@@ -6775,7 +6900,10 @@ compact_items! {
                     }
                 }
                 ActiveOverlay::CreateBot | ActiveOverlay::EditBot { .. } => {
-                    if !self.bot_form_busy.get_untracked() {
+                    if !self.bot_form_busy.get_untracked()
+                        && !self.bot_form_avatar_uploading.get_untracked()
+                    {
+                        self.bot_emoji_picker_open.set(false);
                         self.close_overlay();
                     }
                 }
@@ -7305,6 +7433,7 @@ compact_items! {
             self.export_poll_gen.set(self.export_poll_gen.get_untracked().wrapping_add(1));
             self.import_poll_gen.set(self.import_poll_gen.get_untracked().wrapping_add(1));
             self.import_wizard_upload_seq.set(self.import_wizard_upload_seq.get_untracked().wrapping_add(1));
+            self.bump_bot_form_avatar_upload_seq();
             self.active_channel_id.set(Uuid::nil());
             self.replace_online_users(HashSet::new());
             set_defaults!(
@@ -7356,7 +7485,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards,
+                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards, self.monitor_cards,
                 self.structured_cards, self.email_metas, self.internal_only_msg_ids, self.message_icon_emojis,
                 self.ephemeral_messages, self.card_action_inflight, self.email_reply_open_msg, self.email_reply_draft,
                 self.email_reply_busy, self.channel_integrations_tab, self.channel_email_inboxes,
@@ -7364,13 +7493,23 @@ compact_items! {
                 self.scheduled_messages_loading, self.composer_schedule_menu_open, self.schedule_draft_text,
                 self.schedule_draft_when, self.schedule_draft_recurrence, self.schedule_draft_ephemeral,
                 self.schedule_draft_busy, self.workspace_bots, self.workspace_bots_loading,
-                self.custom_slash_commands, self.custom_slash_commands_loading, self.developer_tab,
-                self.developer_curl_tab, self.bot_form_name, self.bot_form_emoji, self.bot_form_desc,
-                self.bot_form_scopes, self.bot_form_channel_ids, self.bot_form_enabled, self.bot_form_busy,
-                self.slash_form_cmd, self.slash_form_desc, self.slash_form_hint, self.slash_form_url,
-                self.slash_form_ephemeral, self.slash_form_enabled, self.slash_form_busy,
+                self.workspace_bots_error, self.custom_slash_commands,
+                self.custom_slash_commands_loading, self.custom_slash_commands_error,
+                self.developer_tab, self.developer_curl_tab, self.developer_docs_open,
+                self.developer_docs_audience, self.developer_docs_lang,
+                self.developer_docs_mobile_acc, self.bot_form_name, self.bot_form_emoji,
+                self.bot_form_avatar_file_id, self.bot_form_avatar_uploading,
+                self.bot_emoji_picker_open, self.bot_emoji_search,
+                self.bot_form_desc, self.bot_form_scopes, self.bot_form_channel_ids,
+                self.bot_form_enabled, self.bot_form_busy, self.bot_form_error,
+                self.slash_form_cmd, self.slash_form_desc, self.slash_form_hint,
+                self.slash_form_url, self.slash_form_ephemeral, self.slash_form_enabled,
+                self.slash_form_busy, self.slash_form_error,
+                self.apps_search_query,
             );
+            self.apps_category_filter.set(WorkspaceAppCategory::All);
             self.analytics.reset();
+            self.monitor.reset();
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
             self.audit_time_filter.set("all".to_string());
@@ -7738,6 +7877,13 @@ compact_items! {
                 self.dm_consent_inflight_sgen.replace(None);
                 self.dm_consent_desired.replace(None);
                 self.dm_consent_confirmed.replace(None);
+                self.rail_view.set(RailView::Home);
+                self.active_workspace_app.set(None);
+                self.pinned_rail_apps.set(Vec::new());
+                self.apps_search_query.set(String::new());
+                self.apps_category_filter.set(WorkspaceAppCategory::All);
+                self.apps_sidebar_collapsed.set(false);
+                self.home_views_folded.set(false);
                 self.reset_workspace_data_and_caches_inner(None, touch_disk_caches);
                 let keep_auth_overlay = preserve_deep_link_auth
                     && matches!(
@@ -9076,6 +9222,20 @@ compact_items! {
                     }
                 });
             }
+            if let Some(mon_val) = message.body.get("monitor_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone())
+            {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.monitor_cards.update(|m| {
+                    m.insert(mkey, card.clone());
+                    m.insert(mid, card.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, card);
+                    }
+                });
+            }
             if let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
                     serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(em_val.clone())
@@ -9134,9 +9294,21 @@ compact_items! {
                 });
                 (pid, msg.body.clone(), msg.sender_name.clone(), msg.sender_id, att_kind, msg.seq, msg.id, msg.created_at)
             });
-            let (sender_name, sender_id, body_preview, msg_id, msg_seq, msg_created_at, atts) = (msg.sender_name.clone(), msg.sender_id, msg.body.clone(), msg.id, msg.seq, msg.created_at, msg.attachments.clone());
+            let (sender_name, sender_id, body_preview, msg_id, msg_seq, msg_created_at, atts, bot_avatar_fid) = (
+                msg.sender_name.clone(),
+                msg.sender_id,
+                msg.body.clone(),
+                msg.id,
+                msg.seq,
+                msg.created_at,
+                msg.attachments.clone(),
+                parse_avatar_file_id(msg.sender_avatar_url.as_deref()),
+            );
             if keep_in_ram {
                 self.reconcile_confirmed_message(client_id, msg, parent_reply_count);
+                if let Some(fid) = bot_avatar_fid {
+                    live_api::resolve_avatar_media_url(self, fid);
+                }
                 live_api::prefetch_attachments_media(self, &atts);
             }
             let next_att_kind = Self::channel_attachment_kind(&atts);
@@ -9467,6 +9639,22 @@ compact_items! {
             });
             self.analytics_cards.update(|m| {
                 if let Some(card) = parsed_analytics {
+                    m.insert(updated.id, card.clone());
+                    if let Some(ck) = updated.client_key {
+                        m.insert(ck, card);
+                    }
+                } else {
+                    m.remove(&updated.id);
+                    if let Some(ck) = updated.client_key {
+                        m.remove(&ck);
+                    }
+                }
+            });
+            let parsed_monitor = message.body.get("monitor_card").and_then(|mon_val| {
+                serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone()).ok()
+            });
+            self.monitor_cards.update(|m| {
+                if let Some(card) = parsed_monitor {
                     m.insert(updated.id, card.clone());
                     if let Some(ck) = updated.client_key {
                         m.insert(ck, card);
@@ -10152,6 +10340,7 @@ compact_items! {
                     if was_active {
                         self.clear_active_workspace_view_state();
                         self.analytics.reset();
+                        self.monitor.reset();
                         if let Some(first) = next_first {
                             self.active_workspace_id.set(first.id);
                             self.rename_workspace_input.set(first.name);
@@ -10165,15 +10354,44 @@ compact_items! {
                             {
                                 crate::notebook_api::hydrate_notebook(self);
                             }
-                            if self.rail_view.get_untracked() == RailView::Analytics {
+                            let rv_now = self.rail_view.get_untracked();
+                            let active_app_now = self.active_workspace_app.get_untracked();
+                            if rv_now == RailView::Analytics
+                                || (rv_now == RailView::Apps
+                                    && active_app_now == Some(WorkspaceAppId::Pulse))
+                            {
                                 if self.is_workspace_guest_untracked() {
-                                    self.rail_view.set(RailView::Home);
+                                    self.active_workspace_app.set(None);
+                                    if !self.has_visible_workspace_apps_untracked()
+                                        || rv_now == RailView::Analytics
+                                    {
+                                        self.rail_view.set(RailView::Home);
+                                    }
                                 } else {
                                     crate::analytics_api::hydrate_analytics(self, true);
                                 }
+                            } else if rv_now == RailView::Apps
+                                && active_app_now == Some(WorkspaceAppId::Beacon)
+                            {
+                                if self.is_workspace_guest_untracked() {
+                                    self.active_workspace_app.set(None);
+                                    if !self.has_visible_workspace_apps_untracked() {
+                                        self.rail_view.set(RailView::Home);
+                                    }
+                                } else {
+                                    crate::monitor_api::hydrate_monitor(self, true);
+                                }
+                            } else if rv_now == RailView::Apps
+                                && !self.has_visible_workspace_apps_untracked()
+                            {
+                                self.active_workspace_app.set(None);
+                                self.rail_view.set(RailView::Home);
                             }
                         } else {
                             self.active_workspace_id.set(Uuid::nil());
+                            self.active_workspace_app.set(None);
+                            self.rail_view.set(RailView::Home);
+                            self.monitor.mobile_node_open.set(false);
                             self.persist_boot_snapshot();
                         }
                     } else {
@@ -10423,6 +10641,7 @@ compact_items! {
                 self.stash_active_thread_attachments(self.active_thread_root_id.get_untracked());
                 self.support.dismiss_all_popovers();
                 self.support.mobile_chat_open.set(false);
+                self.dismiss_workspace_app_transient_overlays(true);
                 self.rail_view.set(RailView::Home);
                 self.active_channel_id.set(channel_id);
                 if self.channel_has_newer_gap.get_untracked() != Some(channel_id) {
@@ -10849,6 +11068,7 @@ compact_items! {
                     self.close_settings();
                 }
                 if was_rail {
+                    self.dismiss_workspace_app_transient_overlays(true);
                     self.rail_view.set(RailView::Home);
                 }
                 if compact && was_right_open {
@@ -12759,6 +12979,14 @@ compact_items! {
             if self.active_workspace_id.get_untracked() == workspace_id {
                 self.support.dismiss_all_popovers();
                 self.support.mobile_chat_open.set(false);
+                self.monitor.mobile_node_open.set(false);
+                self.monitor.close_modal();
+                self.monitor.dismiss_popovers();
+                self.analytics.dismiss_active_modal();
+                self.analytics.more_menu_open.set(false);
+                self.apps_search_query.set(String::new());
+                self.apps_category_filter.set(WorkspaceAppCategory::All);
+                self.active_workspace_app.set(None);
                 self.rail_view.set(RailView::Home);
                 return;
             }
@@ -12769,6 +12997,10 @@ compact_items! {
             let mut async_sidebar_miss: Option<(Uuid, String, String)> = None;
             let seeded_ch = batch(|| {
                 self.active_workspace_id.set(workspace_id);
+                self.active_workspace_app.set(None);
+                self.monitor.mobile_node_open.set(false);
+                self.apps_search_query.set(String::new());
+                self.apps_category_filter.set(WorkspaceAppCategory::All);
                 self.rail_view.set(RailView::Home);
                 self.clear_active_workspace_view_state();
                 if let Some(name) = self.workspaces.with_untracked(|ws| ws.iter().find(|w| w.id == workspace_id).map(|w| w.name.clone())) {
@@ -12993,6 +13225,7 @@ compact_items! {
             batch(|| {
                 self.support.dismiss_all_popovers();
                 self.support.mobile_chat_open.set(false);
+                self.dismiss_workspace_app_transient_overlays(true);
                 set_defaults!(
                     self.overlay, self.command_palette_open,
                     self.settings_open, self.mobile_settings_detail_open, self.mobile_settings_direct_detail,
@@ -13133,6 +13366,7 @@ compact_items! {
                 self.notebook.panel_editing.set(false);
                 self.support.dismiss_all_popovers();
                 self.support.mobile_chat_open.set(false);
+                self.dismiss_workspace_app_transient_overlays(true);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 if channel_id.is_none() {
@@ -13151,6 +13385,211 @@ compact_items! {
                 self.rail_view.set(RailView::Files);
             });
             crate::live_api::fetch_workspace_files(self, channel_id, false, scope_changed);
+        }
+        pub fn visible_workspace_apps(self) -> Vec<WorkspaceAppDescriptor> {
+            let is_guest = self.is_workspace_guest();
+            WorkspaceAppId::ALL
+                .iter()
+                .map(|id| id.descriptor())
+                .filter(|d| !d.restricted_from_guests || !is_guest)
+                .collect()
+        }
+        pub fn visible_workspace_apps_untracked(self) -> Vec<WorkspaceAppDescriptor> {
+            let is_guest = self.is_workspace_guest_untracked();
+            WorkspaceAppId::ALL
+                .iter()
+                .map(|id| id.descriptor())
+                .filter(|d| !d.restricted_from_guests || !is_guest)
+                .collect()
+        }
+        pub fn has_visible_workspace_apps(self) -> bool {
+            let is_guest = self.is_workspace_guest();
+            WorkspaceAppId::ALL
+                .iter()
+                .any(|id| !id.descriptor().restricted_from_guests || !is_guest)
+        }
+        pub fn has_visible_workspace_apps_untracked(self) -> bool {
+            let is_guest = self.is_workspace_guest_untracked();
+            WorkspaceAppId::ALL
+                .iter()
+                .any(|id| !id.descriptor().restricted_from_guests || !is_guest)
+        }
+        pub fn pinned_visible_workspace_apps(self) -> Vec<WorkspaceAppDescriptor> {
+            let is_guest = self.is_workspace_guest();
+            self.pinned_rail_apps.with(|pinned| {
+                pinned
+                    .iter()
+                    .map(|id| id.descriptor())
+                    .filter(|d| !d.restricted_from_guests || !is_guest)
+                    .collect()
+            })
+        }
+        pub fn is_workspace_app_pinned(self, app: WorkspaceAppId) -> bool {
+            self.pinned_rail_apps.with(|pinned| pinned.contains(&app))
+        }
+        pub fn toggle_pin_workspace_app(self, app: WorkspaceAppId) {
+            let desc = app.descriptor();
+            if desc.restricted_from_guests && self.is_workspace_guest_untracked() {
+                return;
+            }
+            let app_name = self.tr(desc.title_key);
+            let mut outcome = 0u8; // 0=removed, 1=added, 2=limit
+            self.pinned_rail_apps.update(|pinned| {
+                if let Some(pos) = pinned.iter().position(|id| *id == app) {
+                    pinned.remove(pos);
+                    outcome = 0;
+                } else if pinned.len() >= MAX_PINNED_RAIL_APPS {
+                    outcome = 2;
+                } else {
+                    pinned.push(app);
+                    outcome = 1;
+                }
+            });
+            match outcome {
+                0 => self.show_toast(
+                    self.tr_args("appsUnpinnedToast", &[("name", &app_name)]),
+                    OpsToastTone::Info,
+                ),
+                1 => self.show_toast(
+                    self.tr_args("appsPinnedToast", &[("name", &app_name)]),
+                    OpsToastTone::Success,
+                ),
+                _ => self.show_toast(
+                    self.tr_args(
+                        "appsPinLimitToast",
+                        &[("max", &MAX_PINNED_RAIL_APPS.to_string())],
+                    ),
+                    OpsToastTone::Warning,
+                ),
+            }
+        }
+        pub fn bump_bot_form_avatar_upload_seq(self) -> u64 {
+            self.bot_form_avatar_upload_seq.with(|seq| {
+                *seq = seq.wrapping_add(1);
+                *seq
+            })
+        }
+        pub fn current_bot_form_avatar_upload_seq(self) -> u64 {
+            self.bot_form_avatar_upload_seq.with(|seq| *seq)
+        }
+        /// Whether a Beacon modal is currently mounted and visible on the active surface
+        /// (reactive read for `computed` back traps and iOS swipe-back guards).
+        pub fn has_mounted_beacon_modal(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && self.rail_view.get() == RailView::Apps
+                && self.active_workspace_app.get() == Some(WorkspaceAppId::Beacon)
+                && !self.is_workspace_guest()
+                && self.monitor.modal.get() != crate::monitor_state::MonitorModal::None
+        }
+        /// Untracked equivalent of [`Self::has_mounted_beacon_modal`] for event/back handlers.
+        pub fn has_mounted_beacon_modal_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && self.rail_view.get_untracked() == RailView::Apps
+                && self.active_workspace_app.get_untracked() == Some(WorkspaceAppId::Beacon)
+                && !self.is_workspace_guest_untracked()
+                && self.monitor.modal.get_untracked() != crate::monitor_state::MonitorModal::None
+        }
+        /// Whether a Pulse Analytics modal is currently mounted and visible on the active surface
+        /// (reactive read for `computed` back traps and iOS swipe-back guards).
+        pub fn has_mounted_pulse_modal(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && (self.rail_view.get() == RailView::Analytics
+                    || (self.rail_view.get() == RailView::Apps
+                        && self.active_workspace_app.get() == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest()
+                && self.analytics.modal.get() != crate::analytics_state::AnalyticsModal::None
+        }
+        /// Untracked equivalent of [`Self::has_mounted_pulse_modal`] for event/back handlers.
+        pub fn has_mounted_pulse_modal_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && (self.rail_view.get_untracked() == RailView::Analytics
+                    || (self.rail_view.get_untracked() == RailView::Apps
+                        && self.active_workspace_app.get_untracked()
+                            == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest_untracked()
+                && self.analytics.modal.get_untracked()
+                    != crate::analytics_state::AnalyticsModal::None
+        }
+        /// Dismisses transient Beacon/Pulse modals and popovers across non-Rail navigation
+        /// and route dismissal, optionally resetting Beacon's Level-4 `mobile_node_open`.
+        pub fn dismiss_workspace_app_transient_overlays(self, reset_mobile_node: bool) {
+            batch(|| {
+                if reset_mobile_node {
+                    self.monitor.mobile_node_open.set(false);
+                }
+                self.monitor.close_modal();
+                self.monitor.dismiss_popovers();
+                let _ = self.analytics.dismiss_active_modal();
+                self.analytics.more_menu_open.set(false);
+            });
+        }
+        pub fn open_apps_hub(self) {
+            if !self.has_visible_workspace_apps_untracked() {
+                return;
+            }
+            batch(|| {
+                self.close_pad_sidebar_drawer();
+                self.workspace_menu_open.set(false);
+                self.user_menu_source.set(0);
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
+                self.dismiss_workspace_app_transient_overlays(true);
+                self.context_menu_message_id.set(None);
+                self.image_context_menu_key.set(None);
+                self.hover_menu_open.set(false);
+                self.hovered_message_id.set(None);
+                self.active_workspace_app.set(None);
+                self.rail_view.set(RailView::Apps);
+            });
+        }
+        pub fn open_workspace_app(self, app: WorkspaceAppId) {
+            if app.descriptor().restricted_from_guests && self.is_workspace_guest_untracked() {
+                return;
+            }
+            batch(|| {
+                self.close_pad_sidebar_drawer();
+                self.workspace_menu_open.set(false);
+                self.user_menu_source.set(0);
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
+                self.monitor.mobile_node_open.set(false);
+                if self.rail_view.get_untracked() != RailView::Apps
+                    || self.active_workspace_app.get_untracked() != Some(app)
+                {
+                    self.dismiss_workspace_app_transient_overlays(false);
+                }
+                self.context_menu_message_id.set(None);
+                self.image_context_menu_key.set(None);
+                self.hover_menu_open.set(false);
+                self.hovered_message_id.set(None);
+                self.active_workspace_app.set(Some(app));
+                self.rail_view.set(RailView::Apps);
+            });
+            match app {
+                WorkspaceAppId::Pulse => crate::analytics_api::hydrate_analytics(self, false),
+                WorkspaceAppId::Beacon => crate::monitor_api::hydrate_monitor(self, false),
+            }
+        }
+        pub fn step_back_workspace_app(self) -> bool {
+            if self.rail_view.get_untracked() == RailView::Apps
+                && let Some(app) = self.active_workspace_app.get_untracked()
+            {
+                if app == WorkspaceAppId::Beacon && self.monitor.mobile_node_open.get_untracked() {
+                    self.dismiss_workspace_app_transient_overlays(true);
+                    return true;
+                }
+                batch(|| {
+                    self.dismiss_workspace_app_transient_overlays(true);
+                    self.active_workspace_app.set(None);
+                });
+                true
+            } else {
+                false
+            }
         }
         pub fn resolve_known_file_meta(
             self,
@@ -15896,5 +16335,379 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start SidebarSnapshotPurgeScrubFixture");
         app.wait_for("sidebar-snap-purge-scrub-ok")
             .expect("sidebar snapshot cold save/load purge scrub & rejoin assertions passed");
+    }
+
+    #[component]
+    fn AppsNavigationAndAccountWipeFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+
+        // 1. step_back_workspace_app steps Level-4 BeaconNode -> Level-3 Beacon -> Level-2 Apps Hub.
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.mobile_node_open.set(true);
+        assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+        assert_eq!(
+            store.active_workspace_app.get_untracked(),
+            Some(WorkspaceAppId::Beacon)
+        );
+        assert!(store.monitor.mobile_node_open.get_untracked());
+
+        assert!(
+            store.step_back_workspace_app(),
+            "first back press from Level-4 BeaconNode must be consumed"
+        );
+        assert!(
+            !store.monitor.mobile_node_open.get_untracked(),
+            "first back press must close BeaconNode (Level-4)"
+        );
+        assert_eq!(
+            store.active_workspace_app.get_untracked(),
+            Some(WorkspaceAppId::Beacon),
+            "first back press must stay on Beacon (Level-3)"
+        );
+
+        assert!(
+            store.step_back_workspace_app(),
+            "second back press from Level-3 Beacon must be consumed"
+        );
+        assert_eq!(
+            store.active_workspace_app.get_untracked(),
+            None,
+            "second back press must return to Apps Hub (Level-2)"
+        );
+        assert!(
+            !store.step_back_workspace_app(),
+            "third back press on Apps Hub must return false so caller exits RailView::Apps"
+        );
+
+        // 2. open_apps_hub, open_workspace_app, and switch_workspace reset monitor.mobile_node_open,
+        //    and switch_workspace resets apps_search_query & apps_category_filter.
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.mobile_node_open.set(true);
+        store.open_apps_hub();
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.mobile_node_open.set(true);
+        store.open_workspace_app(WorkspaceAppId::Pulse);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+
+        let cur_ws = store.active_workspace_id.get_untracked();
+        store.apps_search_query.set("beacon".to_string());
+        store.apps_category_filter.set(WorkspaceAppCategory::Ops);
+        store.monitor.mobile_node_open.set(true);
+        store.switch_workspace(cur_ws);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert!(store.apps_search_query.get_untracked().is_empty());
+        assert_eq!(
+            store.apps_category_filter.get_untracked(),
+            WorkspaceAppCategory::All
+        );
+
+        // 3. wipe_user_scoped_memory_for_account clears all Apps & Monitor/Analytics state.
+        store.rail_view.set(RailView::Apps);
+        store.active_workspace_app.set(Some(WorkspaceAppId::Beacon));
+        store
+            .pinned_rail_apps
+            .set(vec![WorkspaceAppId::Pulse, WorkspaceAppId::Beacon]);
+        store.apps_search_query.set("pulse".to_string());
+        store.apps_category_filter.set(WorkspaceAppCategory::Growth);
+        store.apps_sidebar_collapsed.set(true);
+        store.home_views_folded.set(true);
+        store.monitor.mobile_node_open.set(true);
+        store
+            .monitor
+            .modal
+            .set(crate::monitor_state::MonitorModal::AddNode);
+        store
+            .analytics
+            .modal
+            .set(crate::analytics_state::AnalyticsModal::CreateSite);
+
+        store.wipe_user_scoped_memory_for_account(None, false, false, false);
+
+        assert_eq!(store.rail_view.get_untracked(), RailView::Home);
+        assert_eq!(store.active_workspace_app.get_untracked(), None);
+        assert!(store.pinned_rail_apps.get_untracked().is_empty());
+        assert!(store.apps_search_query.get_untracked().is_empty());
+        assert_eq!(
+            store.apps_category_filter.get_untracked(),
+            WorkspaceAppCategory::All
+        );
+        assert!(!store.apps_sidebar_collapsed.get_untracked());
+        assert!(!store.home_views_folded.get_untracked());
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(
+            store.monitor.modal.get_untracked(),
+            crate::monitor_state::MonitorModal::None
+        );
+        assert_eq!(
+            store.analytics.modal.get_untracked(),
+            crate::analytics_state::AnalyticsModal::None
+        );
+
+        // 4. WorkspaceRevoked with no remaining workspace clears active_workspace_app & rail_view.
+        let only_ws = Uuid::from_u128(0xAA01);
+        store.workspaces.set(vec![WorkspaceItem {
+            id: only_ws,
+            name: "Solo".into(),
+            slug: "solo".into(),
+            role: "owner".into(),
+            plan: "Free".into(),
+            member_count: 1,
+        }]);
+        store.active_workspace_id.set(only_ws);
+        store.rail_view.set(RailView::Apps);
+        store.active_workspace_app.set(Some(WorkspaceAppId::Beacon));
+        store.monitor.mobile_node_open.set(true);
+        store.apply_ws_event(WsServerEvent::WorkspaceRevoked {
+            workspace_id: only_ws,
+            target_user_id: Uuid::from_u128(0xAA02),
+        });
+        assert_eq!(store.active_workspace_id.get_untracked(), Uuid::nil());
+        assert_eq!(store.active_workspace_app.get_untracked(), None);
+        assert_eq!(store.rail_view.get_untracked(), RailView::Home);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+
+        view().child(text("apps-nav-wipe-ok"))
+    }
+
+    #[test]
+    fn apps_navigation_step_back_wipe_and_workspace_revoke_reset_state() {
+        let _guard = crate::tests::GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = EngineConfig::new(windowed_root::<AppsNavigationAndAccountWipeFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start AppsNavigationAndAccountWipeFixture");
+        app.wait_for("apps-nav-wipe-ok")
+            .expect("apps navigation, wipe, and workspace revoke assertions passed");
+    }
+
+    #[component]
+    fn NonRailNavigationAndMountedModalGateFixture() -> impl IntoElement {
+        use crate::analytics_state::AnalyticsModal;
+        use crate::monitor_state::MonitorModal;
+
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        let target_ch = store
+            .channels
+            .with_untracked(|chs| chs.first().map(|c| c.id))
+            .unwrap_or_else(Uuid::new_v4);
+
+        let seed_overlays = || {
+            store.open_workspace_app(WorkspaceAppId::Beacon);
+            store.monitor.mobile_node_open.set(true);
+            store.monitor.modal.set(MonitorModal::AddNode);
+            store.monitor.more_menu_open.set(true);
+            store.analytics.modal.set(AnalyticsModal::CreateSite);
+            store.analytics.more_menu_open.set(true);
+        };
+
+        // 1. open_settings_index clears Beacon/Pulse modals & popovers while staying in Apps rail.
+        seed_overlays();
+        store.open_settings_index();
+        assert!(store.settings_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+        assert!(
+            store.monitor.mobile_node_open.get_untracked(),
+            "open_settings_index does not leave Apps rail, so mobile_node_open stays intact"
+        );
+        store.close_settings();
+
+        // 2. open_settings_section_direct clears Beacon/Pulse modals & popovers.
+        seed_overlays();
+        store.open_settings_section_direct(SettingsSection::Account);
+        assert!(store.settings_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+        store.close_settings();
+
+        // 3. select_channel_internal leaves Apps and clears modals, popovers, AND mobile_node_open.
+        seed_overlays();
+        store.select_channel(target_ch);
+        assert_eq!(store.rail_view.get_untracked(), RailView::Home);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+
+        // 4. open_workspace_files leaves Apps and clears modals, popovers, AND mobile_node_open.
+        seed_overlays();
+        store.open_workspace_files(None);
+        assert_eq!(store.rail_view.get_untracked(), RailView::Files);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+
+        // 5. step_back_workspace_app clears modals, popovers, and mobile_node_open at Level-4 and Level-3.
+        seed_overlays();
+        assert!(store.step_back_workspace_app());
+        assert_eq!(
+            store.active_workspace_app.get_untracked(),
+            Some(WorkspaceAppId::Beacon)
+        );
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.more_menu_open.set(true);
+        store.analytics.modal.set(AnalyticsModal::Embed);
+        store.analytics.more_menu_open.set(true);
+        assert!(store.step_back_workspace_app());
+        assert_eq!(store.active_workspace_app.get_untracked(), None);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.more_menu_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+        assert!(!store.analytics.more_menu_open.get_untracked());
+
+        // 5b. Additional non-Rail transitions (jump_to_message same-channel, notification target,
+        // support deep link, mention_member_in_composer from rail, and re-entering same app from
+        // outside RailView::Apps) must also clear transient Beacon/Pulse overlays.
+        let active_cid = store.active_channel_id.get_untracked();
+        let sample_msg = Uuid::new_v4();
+
+        // jump_to_message (!need_switch)
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.mobile_node_open.set(true);
+        store.analytics.modal.set(AnalyticsModal::ShareChannel);
+        store.jump_to_message(active_cid, sample_msg);
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+
+        // navigate_to_notification_target
+        store.open_workspace_app(WorkspaceAppId::Pulse);
+        store.analytics.modal.set(AnalyticsModal::Embed);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.mobile_node_open.set(true);
+        store.navigate_to_notification_target(active_cid, None, Uuid::nil());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+
+        // consume_pending_support_deep_link_if_ready
+        let ws_now = store.active_workspace_id.get_untracked();
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.mobile_node_open.set(true);
+        store.analytics.modal.set(AnalyticsModal::ApiTokens);
+        store.handle_support_push_deep_link(ws_now, Uuid::new_v4());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+
+        // mention_member_in_composer (was_rail)
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.mobile_node_open.set(true);
+        store.analytics.modal.set(AnalyticsModal::Embed);
+        store.mention_member_in_composer(Uuid::new_v4(), "Alice".to_string());
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(!store.monitor.mobile_node_open.get_untracked());
+        assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+
+        // open_workspace_app re-entering same app from outside RailView::Apps
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        store.monitor.created_token_once.set(Some((
+            "srv".to_string(),
+            "ocm_live_secret".to_string(),
+            "https://example.com".to_string(),
+        )));
+        store.rail_view.set(RailView::Home);
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        assert_eq!(store.monitor.modal.get_untracked(), MonitorModal::None);
+        assert!(store.monitor.created_token_once.get_untracked().is_none());
+
+        // 6. Mounted-state modal helpers gate strictly on active surface, overlay, and non-guest role.
+        store.open_workspace_app(WorkspaceAppId::Beacon);
+        store.monitor.modal.set(MonitorModal::AddNode);
+        assert!(store.has_mounted_beacon_modal());
+        assert!(store.has_mounted_beacon_modal_untracked());
+        assert!(!store.has_mounted_pulse_modal());
+
+        store.settings_open.set(true);
+        assert!(!store.has_mounted_beacon_modal());
+        assert!(!store.has_mounted_beacon_modal_untracked());
+        store.settings_open.set(false);
+
+        store.command_palette_open.set(true);
+        assert!(!store.has_mounted_beacon_modal());
+        assert!(!store.has_mounted_beacon_modal_untracked());
+        store.command_palette_open.set(false);
+
+        store.rail_view.set(RailView::Home);
+        assert!(!store.has_mounted_beacon_modal());
+        store.rail_view.set(RailView::Apps);
+        assert!(store.has_mounted_beacon_modal());
+
+        store.open_workspace_app(WorkspaceAppId::Pulse);
+        store.analytics.modal.set(AnalyticsModal::ApiTokens);
+        assert!(store.has_mounted_pulse_modal());
+        assert!(store.has_mounted_pulse_modal_untracked());
+        assert!(!store.has_mounted_beacon_modal());
+
+        // Legacy RailView::Analytics also mounts Pulse.
+        store.rail_view.set(RailView::Analytics);
+        store.active_workspace_app.set(None);
+        assert!(store.has_mounted_pulse_modal());
+        assert!(store.has_mounted_pulse_modal_untracked());
+
+        // Guest role suppresses both Beacon and Pulse mounted checks.
+        let ws_id = store.active_workspace_id.get_untracked();
+        store.workspaces.update(|ws| {
+            for w in ws.iter_mut() {
+                if w.id == ws_id {
+                    w.role = "guest".to_string();
+                }
+            }
+        });
+        if let Some(uid) = store.current_user_id.get_untracked() {
+            store.members.update(|ms| {
+                for m in ms.iter_mut() {
+                    if m.id == uid {
+                        m.role = "guest".to_string();
+                    }
+                }
+            });
+        }
+        store.rail_view.set(RailView::Apps);
+        store.active_workspace_app.set(Some(WorkspaceAppId::Beacon));
+        store.monitor.modal.set(MonitorModal::AddNode);
+        assert!(!store.has_mounted_beacon_modal());
+        assert!(!store.has_mounted_beacon_modal_untracked());
+        store.active_workspace_app.set(Some(WorkspaceAppId::Pulse));
+        assert!(!store.has_mounted_pulse_modal());
+        assert!(!store.has_mounted_pulse_modal_untracked());
+
+        view().child(text("non-rail-nav-mounted-modal-ok"))
+    }
+
+    #[test]
+    fn non_rail_navigation_clears_workspace_app_overlays_and_gates_mounted_modals() {
+        let _guard = crate::tests::GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg =
+            EngineConfig::new(windowed_root::<NonRailNavigationAndMountedModalGateFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app =
+            Headless::start(cfg).expect("start NonRailNavigationAndMountedModalGateFixture");
+        app.wait_for("non-rail-nav-mounted-modal-ok").expect(
+            "non-rail navigation overlay clearing and mounted modal gate assertions passed",
+        );
     }
 }

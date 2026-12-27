@@ -8,8 +8,8 @@ use crate::panels::right_inspector_panel;
 use crate::state::{
     ActiveOverlay as Ov, ChannelItem, ClientStore, MemberItem, MessageDensity as MD,
     MobileMessagesSegment as MMSeg, RailView as RV, RightPanel as RP, SettingsSection as SSec,
-    SidebarDragPayload as DragP, SidebarDropTarget as DropT, ThemePreference as TP, WorkspaceItem,
-    reactive_avatar, reactive_user_avatar,
+    SidebarDragPayload as DragP, SidebarDropTarget as DropT, ThemePreference as TP,
+    WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceItem, reactive_avatar, reactive_user_avatar,
 };
 use crate::{
     icon_btn_press_wash, row_hover_wash, row_press_wash, with_icon_btn_feedback,
@@ -946,6 +946,58 @@ impl SidebarChromeLayout {
     }
 }
 
+fn navigate_rail_view(store: ClientStore, dst: RV) {
+    store.close_pad_sidebar_drawer();
+    if dst != RV::Apps && dst != RV::Analytics {
+        store.monitor.close_modal();
+        store.monitor.dismiss_popovers();
+        store.monitor.mobile_node_open.set(false);
+        store.analytics.dismiss_active_modal();
+        store.analytics.more_menu_open.set(false);
+    }
+    if dst == RV::Files {
+        store.support.dismiss_all_popovers();
+        store.support.mobile_chat_open.set(false);
+        store.open_workspace_files(None);
+        return;
+    }
+    if dst == RV::Apps {
+        store.open_apps_hub();
+        return;
+    }
+    if dst == RV::Analytics {
+        store.open_workspace_app(WorkspaceAppId::Pulse);
+        return;
+    }
+    store.workspace_menu_open.set(false);
+    store.user_menu_source.set(0);
+    if dst != RV::Support {
+        store.support.dismiss_all_popovers();
+        store.support.mobile_chat_open.set(false);
+    }
+    store.rail_view.set(dst);
+    store.context_menu_message_id.set(None);
+    store.image_context_menu_key.set(None);
+    store.hover_menu_open.set(false);
+    store.hovered_message_id.set(None);
+    if dst == RV::Mentions {
+        crate::live_api::fetch_mentions(store, None);
+    } else if dst == RV::Later {
+        crate::live_api::fetch_later_items(store);
+    } else if dst == RV::Threads {
+        crate::live_api::fetch_threads(store);
+    } else if dst == RV::Saved {
+        crate::live_api::fetch_saved_items(store);
+    } else if dst == RV::Notebook {
+        if store.right_panel.get_untracked() == RP::ChannelNotebook {
+            store.set_right_panel_adaptive(RP::None);
+        }
+        crate::notebook_api::hydrate_notebook(store);
+    } else if dst == RV::Support {
+        crate::support_api::fetch_support_sessions(store);
+    }
+}
+
 fn rail_nav_button(
     spec: (&str, I, RV, &'static str),
     store: ClientStore,
@@ -953,41 +1005,21 @@ fn rail_nav_button(
     touch: bool,
 ) -> View {
     let (id, ic, dst, tip_k) = spec;
-    let act = move || store.rail_view.get() == dst;
-    let b = ui_pressable(id, move || {
-        store.close_pad_sidebar_drawer();
-        if dst == RV::Files {
-            store.support.dismiss_all_popovers();
-            store.support.mobile_chat_open.set(false);
-            store.open_workspace_files(None);
-            return;
+    let act = move || {
+        let cur = store.rail_view.get();
+        if dst == RV::Home {
+            cur.is_home_cluster()
+        } else if dst == RV::Apps {
+            cur == RV::Apps
+                && !store
+                    .active_workspace_app
+                    .get()
+                    .is_some_and(|a| store.is_workspace_app_pinned(a))
+        } else {
+            cur == dst
         }
-        store.workspace_menu_open.set(false);
-        store.user_menu_source.set(0);
-        if dst != RV::Support {
-            store.support.dismiss_all_popovers();
-            store.support.mobile_chat_open.set(false);
-        }
-        store.rail_view.set(dst);
-        store.context_menu_message_id.set(None);
-        store.image_context_menu_key.set(None);
-        store.hover_menu_open.set(false);
-        store.hovered_message_id.set(None);
-        if dst == RV::Mentions {
-            crate::live_api::fetch_mentions(store, None);
-        } else if dst == RV::Threads {
-            crate::live_api::fetch_threads(store);
-        } else if dst == RV::Saved {
-            crate::live_api::fetch_saved_items(store);
-        } else if dst == RV::Notebook {
-            if store.right_panel.get_untracked() == RP::ChannelNotebook {
-                store.set_right_panel_adaptive(RP::None);
-            }
-            crate::notebook_api::hydrate_notebook(store);
-        } else if dst == RV::Support {
-            crate::support_api::fetch_support_sessions(store);
-        }
-    });
+    };
+    let b = ui_pressable(id, move || navigate_rail_view(store, dst));
     let btn_sz = if touch { 44.0 } else { 34.0 };
     let pill_inset = if touch { 3.0 } else { 0.0 };
     let b = b.relative().w(px(btn_sz)).h(px(btn_sz)).rounded(px(10.0));
@@ -1012,6 +1044,30 @@ fn rail_nav_button(
         },
     );
     b.child(pill).child(icon).child(bdg)
+}
+
+fn rail_pinned_app_button(desc: WorkspaceAppDescriptor, store: ClientStore, touch: bool) -> View {
+    let app_id = desc.id;
+    let act = move || {
+        store.rail_view.get() == RV::Apps && store.active_workspace_app.get() == Some(app_id)
+    };
+    let id = format!("rail-pinned-app-{}", desc.slug);
+    let b = ui_pressable(&id, move || store.open_workspace_app(app_id));
+    let btn_sz = if touch { 44.0 } else { 34.0 };
+    let pill_inset = if touch { 3.0 } else { 0.0 };
+    let b = b.relative().w(px(btn_sz)).h(px(btn_sz)).rounded(px(10.0));
+    let b = with_tip(center_v(b.bg(P::transparent())), store, desc.title_key);
+    let b = b.hover(move |s| s.bg(move || [P::subtle(), P::transparent()][act() as usize]));
+    let pill = when(act, move || {
+        let p = view().absolute().inset(px(pill_inset)).rounded(px(10.0));
+        let p = p.bg(P::active_pill()).border_1();
+        p.border_color(P::line()).shadow_2xs()
+    });
+    let ic_sz = if touch { 19.0 } else { 18.0 };
+    let icon = tide_icon(desc.icon, ic_sz, move || {
+        [P::ink3(), P::accent()][act() as usize]
+    });
+    b.child(pill).child(icon)
 }
 
 fn header_tool_btn(
@@ -1080,45 +1136,29 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
     let zero_u = |_: ClientStore| 0u32;
     let nav = |id, ic, rv, k, f| rail_nav_button((id, ic, rv, k), store, f, touch);
     let f_tot = ClientStore::total_unread;
-    let f_men = ClientStore::unread_mentions_count;
-    let f_lat = |s: ClientStore| s.later_ids.with(HashSet::len) as u32;
-    let f_thr = ClientStore::unread_threads_count;
-    let n1 = nav("rail-nav-home", I::Home, RV::Home, "railHome", f_tot);
-    let n2 = nav(
-        "rail-nav-mentions",
-        I::At,
-        RV::Mentions,
-        "mentionsTitle",
-        f_men,
-    );
-    let n3 = nav("rail-nav-later", I::Clock, RV::Later, "railLater", f_lat);
-    let n4 = nav(
-        "rail-nav-threads",
-        I::Threads,
-        RV::Threads,
-        "railThreads",
-        f_thr,
-    );
-    let n5 = nav("rail-nav-files", I::Folder, RV::Files, "railFiles", zero_u);
-    let n6 = nav(
-        "rail-nav-saved",
-        I::Bookmark,
-        RV::Saved,
-        "railSaved",
-        zero_u,
-    );
-    let n7 = nav(
+    let n_home = nav("rail-nav-home", I::Home, RV::Home, "railHome", f_tot);
+    let n_notebook = nav(
         "rail-nav-notebook",
         I::BookOpen,
         RV::Notebook,
         "railNotebook",
         zero_u,
     );
+    let modules_divider = when(
+        move || store.support.is_entry_visible() || store.has_visible_workspace_apps(),
+        move || {
+            view()
+                .w(px(22.0))
+                .h(px(1.0))
+                .bg(P::line_strong())
+                .my(px(2.0))
+        },
+    );
     let support_slot = when(
         move || store.support.is_entry_visible(),
         move || {
             let f_sup = |s: ClientStore| s.support.total_unread();
-            let n8 = rail_nav_button(
+            rail_nav_button(
                 (
                     "rail-nav-support",
                     I::Headset,
@@ -1128,29 +1168,14 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
                 store,
                 f_sup,
                 touch,
-            );
-            ui_col(4.0)
-                .items_center()
-                .child(
-                    view()
-                        .w(px(22.0))
-                        .h(px(1.0))
-                        .bg(P::line_strong())
-                        .my(px(2.0)),
-                )
-                .child(n8)
+            )
         },
     );
-    let analytics_slot = when(
-        move || !store.is_workspace_guest(),
+    let apps_slot = when(
+        move || store.has_visible_workspace_apps(),
         move || {
             rail_nav_button(
-                (
-                    "rail-nav-analytics",
-                    I::TrendingUp,
-                    RV::Analytics,
-                    "railAnalytics",
-                ),
+                ("rail-nav-apps", I::LayoutGrid, RV::Apps, "railApps"),
                 store,
                 zero_u,
                 touch,
@@ -1158,12 +1183,28 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         },
     );
     let nav_gap = if touch { 2.0 } else { 4.0 };
+    let pinned_apps_slot = dynamic(move || {
+        let pinned = store.pinned_visible_workspace_apps();
+        if pinned.is_empty() {
+            return view();
+        }
+        let mut col = ui_col(nav_gap)
+            .w_full()
+            .items_center()
+            .child(view().w(px(16.0)).h(px(1.0)).bg(P::line()).my(px(2.0)));
+        for desc in pinned {
+            col = col.child(rail_pinned_app_button(desc, store, touch));
+        }
+        col
+    });
     let navs = ui_col(nav_gap)
         .w_full()
         .items_center()
-        .child([n1, n2, n3, n4, n5, n6, n7])
+        .child([n_home, n_notebook])
+        .child(modules_divider)
         .child(support_slot)
-        .child(analytics_slot);
+        .child(apps_slot)
+        .child(pinned_apps_slot);
     // Scrollable nav column with `.bounces(false)` prevents vertical overflow at
     // 520pt minimum desktop height and 501..610pt iPad / foldable split-screen (P2-11).
     let nav_scroll = scroll()
@@ -2161,6 +2202,247 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeViewBadgeTone {
+    None,
+    Brand,
+    Amber,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_home_view_row(
+    store: ClientStore,
+    tid: &'static str,
+    ic: I,
+    dst: RV,
+    label_key: &'static str,
+    badge_fn: fn(ClientStore) -> u32,
+    tone: HomeViewBadgeTone,
+    row_h: f32,
+) -> View {
+    let sel = computed(move || store.rail_view.get() == dst);
+    let count = computed(move || {
+        if tone == HomeViewBadgeTone::Brand && store.focus_mode.get().active {
+            0u32
+        } else {
+            badge_fn(store)
+        }
+    });
+    let emph = computed(move || sel.get() || (tone == HomeViewBadgeTone::Brand && count.get() > 0));
+
+    let r = ui_pressable(tid, move || navigate_rail_view(store, dst))
+        .key(format!("sidebar-home-view-{tid}"))
+        .relative()
+        .w_full()
+        .h(px(row_h))
+        .px(px(8.0))
+        .rounded(px(8.5))
+        .border_1()
+        .bg(move || [P::transparent(), P::active_pill()][sel.get() as usize])
+        .border_color(move || [P::transparent(), P::line()][sel.get() as usize])
+        .hover(move |s| s.bg(move || [P::subtle(), P::active_pill()][sel.get() as usize]))
+        .active(|s| s.opacity(0.86))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0));
+
+    let lead = shrink_el(tide_icon(ic, 15.0, move || {
+        [P::ink3(), P::ink()][emph.get() as usize]
+    }));
+    let lbl = flex_min0(view()).child(dynamic(move || {
+        let e = emph.get();
+        let fw = [FontWeight::MEDIUM, FontWeight::SEMIBOLD][e as usize];
+        let col = [P::ink2(), P::ink()][e as usize];
+        ui_txt(store.tr(label_key), 13.0, fw, col).truncate()
+    }));
+    let left = flex_min0(ui_row(8.0)).child(lead).child(lbl);
+
+    let trailing = match tone {
+        HomeViewBadgeTone::None => view().into_element(),
+        HomeViewBadgeTone::Brand => when(
+            move || count.get() > 0,
+            move || {
+                shrink_el(dynamic(move || {
+                    oarchat_badge(fmt_cap99(count.get() as usize), false)
+                }))
+            },
+        )
+        .into_element(),
+        HomeViewBadgeTone::Amber => when(
+            move || count.get() > 0,
+            move || {
+                shrink_el(
+                    center_v(
+                        view()
+                            .min_w(px(18.0))
+                            .h(px(17.0))
+                            .px(px(5.5))
+                            .rounded(px(R::FULL))
+                            .bg(P::amber_soft()),
+                    )
+                    .child(
+                        tsb(
+                            move || SharedString::from(fmt_cap99(count.get() as usize)),
+                            10.5,
+                            P::amber_text(),
+                        )
+                        .line_height(px(12.0))
+                        .tabular_nums(),
+                    ),
+                )
+            },
+        )
+        .into_element(),
+    };
+    r.child(left).child(trailing)
+}
+
+fn render_sidebar_home_views(store: ClientStore) -> View {
+    let layout_memo = computed(move || {
+        let _loc = store.locale.get();
+        let is_touch = store.viewport_flags_memo.get().is_touch;
+        let compact = store.density.get() == MD::Compact;
+        let folded = store.home_views_folded.get();
+        (is_touch, compact, folded)
+    });
+    view()
+        .test_id("sidebar-home-views")
+        .w_full()
+        .flex_col()
+        .child(dynamic(move || {
+            let (is_touch, compact, folded) = layout_memo.get();
+            let row_h = if is_touch {
+                44.0
+            } else {
+                [31.0, 24.0][compact as usize]
+            };
+            let zero_u = |_: ClientStore| 0u32;
+            let f_men = ClientStore::unread_mentions_count;
+            let f_lat = |s: ClientStore| s.later_ids.with(HashSet::len) as u32;
+            let f_thr = ClientStore::unread_threads_count;
+
+            let r_men = render_sidebar_home_view_row(
+                store,
+                "rail-nav-mentions",
+                I::At,
+                RV::Mentions,
+                "mentionsTitle",
+                f_men,
+                HomeViewBadgeTone::Brand,
+                row_h,
+            );
+            let r_lat = render_sidebar_home_view_row(
+                store,
+                "rail-nav-later",
+                I::Clock,
+                RV::Later,
+                "railLater",
+                f_lat,
+                HomeViewBadgeTone::Amber,
+                row_h,
+            );
+            let r_thr = render_sidebar_home_view_row(
+                store,
+                "rail-nav-threads",
+                I::Threads,
+                RV::Threads,
+                "railThreads",
+                f_thr,
+                HomeViewBadgeTone::Brand,
+                row_h,
+            );
+
+            let mut col = ui_col(1.0)
+                .key("sidebar-home-views-col")
+                .w_full()
+                .child([r_men, r_lat, r_thr]);
+
+            if !folded {
+                let r_files = render_sidebar_home_view_row(
+                    store,
+                    "rail-nav-files",
+                    I::Folder,
+                    RV::Files,
+                    "railFiles",
+                    zero_u,
+                    HomeViewBadgeTone::None,
+                    row_h,
+                );
+                let r_saved = render_sidebar_home_view_row(
+                    store,
+                    "rail-nav-saved",
+                    I::Bookmark,
+                    RV::Saved,
+                    "railSaved",
+                    zero_u,
+                    HomeViewBadgeTone::None,
+                    row_h,
+                );
+                col = col.child([r_files, r_saved]);
+            }
+
+            let toggle_h = if is_touch { 36.0 } else { 26.0 };
+            let fold_icon = if folded {
+                I::ChevronRight
+            } else {
+                I::ChevronUp
+            };
+            let fold_lbl = store.tr(if folded {
+                "homeViewsShowMore"
+            } else {
+                "homeViewsShowLess"
+            });
+            let folded_active =
+                computed(move || folded && matches!(store.rail_view.get(), RV::Files | RV::Saved));
+            let fold_left = flex_min0(ui_row(7.0))
+                .child(shrink_el(tide_icon(fold_icon, 13.0, P::ink3())))
+                .child(trunc_f(tm(fold_lbl, 12.0, P::ink3())));
+            let fold_right = ui_row(5.0)
+                .flex_shrink_0()
+                .items_center()
+                .child(folded.then(|| tc(store.tr("homeViewsFoldedHint"), 11.0, P::ink4())))
+                .child(when(
+                    move || folded_active.get(),
+                    move || {
+                        view()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::brand_surface())
+                    },
+                ));
+            let fold_btn = ui_pressable("home-views-fold-toggle", move || {
+                store
+                    .home_views_folded
+                    .set(!store.home_views_folded.get_untracked());
+            })
+            .w_full()
+            .h(px(toggle_h))
+            .px(px(8.0))
+            .mt(px(1.0))
+            .rounded(px(7.5))
+            .hover(|s| s.bg(P::subtle()))
+            .active(|s| s.opacity(0.84))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(fold_left)
+            .child(fold_right);
+
+            let sep = view()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(7.0))
+                .pb(px(3.0))
+                .child(ui_divider());
+
+            col.child(fold_btn).child(sep)
+        }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarMode {
     Docked,
     Drawer,
@@ -2494,9 +2776,10 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
     }
     let top_hdr = top_hdr.child(ws_title).child(top_right);
 
+    let home_views = render_sidebar_home_views(store);
     let body = view().w_full().pl(px(lpad)).pr(px(rpad)).pt(px(2.0));
     let body = body.pb(px(12.0)).flex_col();
-    let body = body.child(channel_list);
+    let body = body.child(home_views).child(channel_list);
     let sc = scroll()
         .flex_1()
         .min_h(px(0.0))
@@ -2709,7 +2992,7 @@ fn render_island_left_inner(store: ClientStore, show_topic_memo: Memo<bool>) -> 
     })
 }
 
-fn render_sidebar_toggle_btn(store: ClientStore) -> impl IntoElement {
+pub(crate) fn render_sidebar_toggle_btn(store: ClientStore) -> impl IntoElement {
     let show = computed(move || {
         let vf = store.viewport_flags_memo.get();
         if vf.fold_kind == oarchat_ui::FoldPostureKind::BookVertical {
@@ -3514,35 +3797,115 @@ pub(crate) fn bind_mobile_tab_scroll_top(store: ClientStore, tab_idx: u8, scroll
 }
 
 pub fn mobile_home_hub_view(store: ClientStore) -> View {
-    let quick_card = |id: &str, ic: I, lk: &'static str, dst: RV| {
+    let triage_tile = |id: &'static str,
+                       ic: I,
+                       lk: &'static str,
+                       dst: RV,
+                       badge_fn: fn(ClientStore) -> u32,
+                       tone: HomeViewBadgeTone| {
+        let count = computed(move || {
+            if tone == HomeViewBadgeTone::Brand && store.focus_mode.get().active {
+                0u32
+            } else {
+                badge_fn(store)
+            }
+        });
+        let has_brand = computed(move || tone == HomeViewBadgeTone::Brand && count.get() > 0);
         let b = ui_pressable(id, move || {
-            if dst == RV::Files {
-                store.open_workspace_files(None);
-                return;
-            }
-            if dst != RV::Support {
-                store.support.dismiss_all_popovers();
-                store.support.mobile_chat_open.set(false);
-            }
-            store.rail_view.set(dst);
-            if dst == RV::Later {
-                crate::live_api::fetch_later_items(store);
-            } else if dst == RV::Saved {
-                crate::live_api::fetch_saved_items(store);
-            } else if dst == RV::Notebook {
-                store.notebook.reset_mobile_nav();
-                crate::notebook_api::hydrate_notebook(store);
-            }
+            store.trigger_haptic(Haptic::Selection);
+            navigate_rail_view(store, dst);
         })
-        .flex_1();
-        let b = b.p(px(12.0)).rounded(px(R::LG)).bg(P::surface()).border_1();
-        let b = b.border_color(P::line()).shadow_2xs();
-        let b = b.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
-        let b = b.active(|s| s.opacity(0.86)).flex_col().gap(px(10.0));
-        let bi = view().w(px(32.0)).h(px(32.0)).rounded(px(R::SM));
-        let bi = center_v(bi.bg(P::subtle()).border_1().border_color(P::line()));
-        let bi = bi.child(tide_icon(ic, 16.0, P::ink2()));
-        b.child(bi).child(tsb(store.t(lk), T::SUBHEAD, P::ink()))
+        .flex_shrink_0()
+        .min_w(px(92.0))
+        .min_h(px(74.0))
+        .p(px(10.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .shadow_2xs()
+        .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+        .active(|s| s.opacity(0.86))
+        .flex_col()
+        .justify_between()
+        .gap(px(8.0));
+
+        let bi = center_v(
+            view()
+                .flex_shrink_0()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(R::SM))
+                .bg(move || [P::subtle(), P::accent_soft()][has_brand.get() as usize])
+                .border_1()
+                .border_color(move || [P::line(), P::accent_border()][has_brand.get() as usize]),
+        )
+        .child(tide_icon(ic, 16.0, move || {
+            [P::ink2(), P::accent()][has_brand.get() as usize]
+        }));
+
+        let badge = match tone {
+            HomeViewBadgeTone::None => view().into_element(),
+            HomeViewBadgeTone::Brand => when(
+                move || count.get() > 0,
+                move || {
+                    shrink_el(
+                        center_v(
+                            view()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(5.5))
+                                .rounded(px(R::FULL))
+                                .bg(P::brand_surface()),
+                        )
+                        .child(
+                            tb(
+                                move || SharedString::from(fmt_cap99(count.get() as usize)),
+                                10.5,
+                                P::on_brand(),
+                            )
+                            .line_height(px(12.0))
+                            .tabular_nums(),
+                        ),
+                    )
+                },
+            )
+            .into_element(),
+            HomeViewBadgeTone::Amber => when(
+                move || count.get() > 0,
+                move || {
+                    shrink_el(
+                        center_v(
+                            view()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(5.5))
+                                .rounded(px(R::FULL))
+                                .bg(P::amber_soft()),
+                        )
+                        .child(
+                            tsb(
+                                move || SharedString::from(fmt_cap99(count.get() as usize)),
+                                10.5,
+                                P::amber_text(),
+                            )
+                            .line_height(px(12.0))
+                            .tabular_nums(),
+                        ),
+                    )
+                },
+            )
+            .into_element(),
+        };
+
+        let top_row = ui_row(6.0)
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(bi)
+            .child(badge);
+        b.child(top_row)
+            .child(tsb(store.t(lk), T::SUBHEAD, P::ink()).truncate())
     };
 
     let sections_memo = computed(move || {
@@ -3668,65 +4031,241 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
     let search = search.child(tide_icon(I::Search, 16.0, P::ink3()));
     let search = search.child(tc(s_ph, T::SUBHEAD, P::ink3()));
 
-    let q0 = quick_card(
-        "mobile-quick-notebook",
-        I::BookOpen,
-        "railNotebook",
-        RV::Notebook,
+    let zero_u = |_: ClientStore| 0u32;
+    let f_men = ClientStore::unread_mentions_count;
+    let f_lat = |s: ClientStore| s.later_ids.with(HashSet::len) as u32;
+    let f_thr = ClientStore::unread_threads_count;
+    let q_mentions = triage_tile(
+        "mobile-quick-mentions",
+        I::At,
+        "mentionsTitle",
+        RV::Mentions,
+        f_men,
+        HomeViewBadgeTone::Brand,
     );
-    let q1 = quick_card("mobile-quick-files", I::Folder, "filesTitle", RV::Files);
-    let q2 = quick_card("mobile-quick-later", I::Bookmark, "railLater", RV::Later);
-    let q3 = quick_card("mobile-quick-saved", I::Saved, "railSaved", RV::Saved);
-    let quick_r1 = view().w_full().flex_row().gap(px(8.0)).child([q0, q1]);
-    let quick_r2 = view().w_full().flex_row().gap(px(8.0)).child([q2, q3]);
-    // Compact 5th Pulse entry row below untouched 2x2 quick grid; completely hidden for Guests (P2-11).
-    let pulse_entry = when(
-        move || !store.is_workspace_guest(),
+    let q_later = triage_tile(
+        "mobile-quick-later",
+        I::Clock,
+        "railLater",
+        RV::Later,
+        f_lat,
+        HomeViewBadgeTone::Amber,
+    );
+    let q_threads = triage_tile(
+        "mobile-quick-threads",
+        I::Threads,
+        "railThreads",
+        RV::Threads,
+        f_thr,
+        HomeViewBadgeTone::Brand,
+    );
+    let q_files = triage_tile(
+        "mobile-quick-files",
+        I::Folder,
+        "filesTitle",
+        RV::Files,
+        zero_u,
+        HomeViewBadgeTone::None,
+    );
+    let q_saved = triage_tile(
+        "mobile-quick-saved",
+        I::Bookmark,
+        "railSaved",
+        RV::Saved,
+        zero_u,
+        HomeViewBadgeTone::None,
+    );
+
+    let triage_row = ui_row(8.0)
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(24.0 + store.viewport_chrome_memo.get().safe_right))
+        .py(px(2.0))
+        .child([q_mentions, q_later, q_threads, q_files, q_saved]);
+    let triage_strip = scroll()
+        .test_id("mobile-home-triage-strip")
+        .w_full()
+        .horizontal()
+        .bounces(false)
+        .oarchat_horizontal_scroll()
+        .scrollbar(ScrollbarSetting::Hidden)
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
+        .child(triage_row);
+
+    let app_icon_tile = |ic: I, accent: bool| {
+        center_v(
+            view()
+                .flex_shrink_0()
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(R::SM))
+                .bg(if accent {
+                    P::accent_soft()
+                } else {
+                    P::subtle()
+                })
+                .border_1()
+                .border_color(if accent {
+                    P::accent_border()
+                } else {
+                    P::line()
+                }),
+        )
+        .child(tide_icon(
+            ic,
+            16.0,
+            if accent { P::accent() } else { P::ink2() },
+        ))
+    };
+    let inset_div = || {
+        view()
+            .w_full()
+            .pl(px(56.0))
+            .child(view().w_full().h(px(1.0)).bg(P::line()))
+    };
+
+    let notebook_row = {
+        let row = ui_pressable("mobile-quick-notebook", move || {
+            store.trigger_haptic(Haptic::Selection);
+            store.notebook.reset_mobile_nav();
+            navigate_rail_view(store, RV::Notebook);
+        })
+        .w_full()
+        .min_h(px(54.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            ui_row(10.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .child(app_icon_tile(I::BookOpen, false))
+                .child(
+                    ui_col(2.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            tsb(move || store.tr("railNotebook"), T::SUBHEAD, P::ink()).truncate(),
+                        )
+                        .child(
+                            tc(
+                                move || store.tr("notebookMobileQuickSub"),
+                                T::CAPTION,
+                                P::ink3(),
+                            )
+                            .truncate(),
+                        ),
+                ),
+        )
+        .child(shrink_el(tide_icon(I::ChevronRight, 15.0, P::ink4())));
+        crate::with_row_press_feedback(row, store)
+    };
+
+    let support_row = crate::support_view::mobile_hub_support_group_row(store);
+
+    // Unified Apps Center entry row inside Workspace Apps card (Option A: mirrors Desktop's
+    // 3 non-Home pillars: Notebook, Live Support, Apps). Hidden for Guests when no apps are visible.
+    let apps_row = when(
+        move || store.has_visible_workspace_apps(),
         move || {
-            let row = ui_pressable("mobile-quick-analytics", move || {
-                store.rail_view.set(RV::Analytics);
+            let row = ui_pressable("mobile-quick-apps", move || {
+                store.trigger_haptic(Haptic::Selection);
+                navigate_rail_view(store, RV::Apps);
             })
             .w_full()
-            .min_h(px(48.0))
+            .min_h(px(54.0))
             .px(px(14.0))
             .py(px(10.0))
-            .rounded(px(R::MD))
-            .bg(P::surface())
-            .border_1()
-            .border_color(P::line())
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(10.0))
             .child(
                 ui_row(10.0)
+                    .flex_1()
+                    .min_w(px(0.0))
                     .items_center()
-                    .child(tide_icon(I::TrendingUp, 18.0, P::accent()))
+                    .child(app_icon_tile(I::LayoutGrid, false))
                     .child(
-                        ui_col(1.0)
-                            .child(ui_txt(
-                                store.tr("railAnalytics"),
-                                T::SUBHEAD,
-                                FontWeight::SEMIBOLD,
-                                P::ink(),
-                            ))
-                            .child(ui_txt(
-                                store.tr("pulseMobileQuickSub"),
-                                T::CAPTION,
-                                FontWeight::NORMAL,
-                                P::ink3(),
-                            )),
+                        ui_col(2.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                tsb(move || store.tr("railApps"), T::SUBHEAD, P::ink()).truncate(),
+                            )
+                            .child(
+                                tc(
+                                    move || store.tr("appsMobileQuickSub"),
+                                    T::CAPTION,
+                                    P::ink3(),
+                                )
+                                .truncate(),
+                            ),
                     ),
             )
-            .child(tide_icon(I::ChevronRight, 16.0, P::ink4()));
-            crate::with_row_press_feedback(row, store)
+            .child(
+                ui_row(6.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(
+                        view()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::subtle())
+                            .border_1()
+                            .border_color(P::line())
+                            .child(
+                                tm(
+                                    move || {
+                                        SharedString::from(
+                                            store.visible_workspace_apps().len().to_string(),
+                                        )
+                                    },
+                                    T::MICRO,
+                                    P::ink3(),
+                                )
+                                .tabular_nums(),
+                            ),
+                    )
+                    .child(shrink_el(tide_icon(I::ChevronRight, 15.0, P::ink4()))),
+            );
+            view()
+                .w_full()
+                .flex_col()
+                .child(inset_div())
+                .child(crate::with_row_press_feedback(row, store))
         },
     );
-    let quick = view()
+
+    let apps_hdr = ui_row(6.0)
         .w_full()
+        .px(px(14.0))
+        .py(px(9.0))
+        .border_b_1()
+        .border_color(P::line())
+        .child(tsb(
+            move || store.tr("mobileHubWorkspaceApps"),
+            T::CAPTION,
+            P::ink3(),
+        ));
+    let workspace_apps_card = view()
+        .test_id("mobile-hub-workspace-apps")
+        .w_full()
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .shadow_2xs()
+        .overflow_hidden()
         .flex_col()
-        .gap(px(8.0))
-        .child([quick_r1, quick_r2])
-        .child(pulse_entry);
+        .child(apps_hdr)
+        .child(notebook_row)
+        .child(support_row)
+        .child(apps_row);
 
     let body_top = ui_col(14.0)
         .w_full()
@@ -3739,15 +4278,18 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         .pb(px(12.0))
         .child([top_bar, search]);
     let lifecycle = crate::billing_view::workspace_lifecycle_banner(store);
-    let body = ui_col(14.0)
+    let padded_sections = ui_col(14.0)
         .w_full()
         .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
         .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
+        .child(channel_cards)
+        .child(workspace_apps_card);
+    let body = ui_col(12.0)
+        .w_full()
         .pt(px(2.0))
         .pb(move || px(mobile_floating_dock_clearance(store)))
-        .child(quick)
-        .child(crate::support_view::mobile_hub_support_card(store))
-        .child(channel_cards);
+        .child(triage_strip)
+        .child(padded_sections);
     let home_scroll_ref = element_ref();
     bind_mobile_tab_scroll_top(store, 0, home_scroll_ref);
     let sc = scroll()

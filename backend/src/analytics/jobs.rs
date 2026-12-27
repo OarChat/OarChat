@@ -14,10 +14,10 @@ use sqlx::{PgPool, Row};
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 
-const LOCK_PARTITIONS: i64 = 7_042_001;
-const LOCK_ROLLUP: i64 = 7_042_002;
-const LOCK_CLUSTER: i64 = 7_042_003;
-const LOCK_RETENTION: i64 = 7_042_004;
+const LOCK_PARTITIONS: i32 = 7_042_001;
+const LOCK_ROLLUP: i32 = 7_042_002;
+const LOCK_CLUSTER: i32 = 7_042_003;
+const LOCK_RETENTION: i32 = 7_042_004;
 
 /// Formats a safe SQL daily partition identifier (`analytics_events_YYYY_MM_DD`).
 pub fn daily_partition_name(day: NaiveDate) -> String {
@@ -28,10 +28,12 @@ pub fn daily_partition_name(day: NaiveDate) -> String {
 /// Uses transaction-scoped `pg_try_advisory_xact_lock` so early errors/cancellation NEVER leak a lock (Critical #4).
 pub async fn ensure_future_daily_partitions(pool: &PgPool) -> anyhow::Result<usize> {
     let mut tx = pool.begin().await?;
-    let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(LOCK_PARTITIONS)
-        .fetch_one(&mut *tx)
-        .await?;
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+    )
+    .bind(LOCK_PARTITIONS)
+    .fetch_one(&mut *tx)
+    .await?;
     if !got_lock {
         return Ok(0);
     }
@@ -72,10 +74,12 @@ pub async fn ensure_future_daily_partitions(pool: &PgPool) -> anyhow::Result<usi
 /// dirty markers ONLY after BOTH hourly & daily rollups succeed with `marked_at <= $3` (High #13).
 pub async fn run_incremental_rollup(pool: &PgPool) -> anyhow::Result<usize> {
     let mut tx = pool.begin().await?;
-    let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(LOCK_ROLLUP)
-        .fetch_one(&mut *tx)
-        .await?;
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+    )
+    .bind(LOCK_ROLLUP)
+    .fetch_one(&mut *tx)
+    .await?;
     if !got_lock {
         return Ok(0);
     }
@@ -251,10 +255,12 @@ pub async fn run_incremental_rollup(pool: &PgPool) -> anyhow::Result<usize> {
 /// `bucket_hour`s for that day dirty so hourly & daily rollups stay 100% consistent (High #14).
 pub async fn run_layer3_cluster_reclassification(pool: &PgPool) -> anyhow::Result<usize> {
     let mut tx = pool.begin().await?;
-    let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(LOCK_CLUSTER)
-        .fetch_one(&mut *tx)
-        .await?;
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+    )
+    .bind(LOCK_CLUSTER)
+    .fetch_one(&mut *tx)
+    .await?;
     if !got_lock {
         return Ok(0);
     }
@@ -327,15 +333,24 @@ pub async fn run_layer3_cluster_reclassification(pool: &PgPool) -> anyhow::Resul
         .await?;
 
         // Mark EVERY UTC hour of `bucket_date` where this visitor appeared dirty (High #14c & #14e).
+        // Deduplicate `bucket_hour` in a subquery BEFORE projecting volatile `clock_timestamp()` so
+        // multiple events in the same hour never produce duplicate conflict keys (`ERROR 21000`),
+        // and use monotonic `clock_timestamp()` (NEVER transaction-start `now()`) so a long Layer-3
+        // transaction can never move `marked_at` backwards and cause `run_incremental_rollup` to
+        // delete the dirty marker prematurely.
         sqlx::query(
-            "INSERT INTO analytics_rollup_dirty (site_id, bucket_hour)
-             SELECT DISTINCT $1, (date_trunc('hour', e.received_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-             FROM analytics_events e
-             WHERE e.site_id = $1
-               AND e.visitor_id = $2
-               AND e.received_at >= $3
-               AND e.received_at < $4
-             ON CONFLICT (site_id, bucket_hour) DO UPDATE SET marked_at = now()",
+            "INSERT INTO analytics_rollup_dirty (site_id, bucket_hour, marked_at)
+             SELECT $1, h.bucket_hour, clock_timestamp()
+             FROM (
+                 SELECT DISTINCT (date_trunc('hour', e.received_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_hour
+                 FROM analytics_events e
+                 WHERE e.site_id = $1
+                   AND e.visitor_id = $2
+                   AND e.received_at >= $3
+                   AND e.received_at < $4
+             ) h
+             ON CONFLICT (site_id, bucket_hour) DO UPDATE
+             SET marked_at = GREATEST(analytics_rollup_dirty.marked_at + interval '1 microsecond', clock_timestamp())",
         )
         .bind(&site_id)
         .bind(&visitor_id)
@@ -362,10 +377,12 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
     // Step 1: Transaction-scoped lock to sweep expired blocklist rows & discover pending/expired partitions.
     let target_parts: Vec<(String, bool, bool)> = {
         let mut tx = pool.begin().await?;
-        let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-            .bind(LOCK_RETENTION)
-            .fetch_one(&mut *tx)
-            .await?;
+        let got_lock: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+        )
+        .bind(LOCK_RETENTION)
+        .fetch_one(&mut *tx)
+        .await?;
         if !got_lock {
             return Ok(0);
         }
@@ -415,10 +432,12 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
     // back into the pool (Round-2 Medium #12).
     use sqlx::Connection;
     let mut conn = pool.acquire().await?.detach();
-    let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(LOCK_RETENTION)
-        .fetch_one(&mut conn)
-        .await?;
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+    )
+    .bind(LOCK_RETENTION)
+    .fetch_one(&mut conn)
+    .await?;
     if !got_lock {
         let _ = conn.close().await;
         return Ok(0);
@@ -466,7 +485,7 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
     }
     .await;
 
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext(COALESCE(current_schema(), '')), $1)")
         .bind(LOCK_RETENTION)
         .execute(&mut conn)
         .await;

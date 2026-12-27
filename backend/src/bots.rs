@@ -1,11 +1,13 @@
 //! Workspace Bots & scoped Bearer REST API (messages, cards, ephemeral, R2 file upload).
 
+use crate::dynamic_config::ConfigCrypto;
 use crate::error::{ApiError, ApiResult};
 use chrono::Utc;
 use oarchat_protocol::{
     CreateWorkspaceBotRequest, CreatedWorkspaceBotDto, UpdateWorkspaceBotRequest, WorkspaceBotDto,
 };
 use rand::Rng;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +29,7 @@ pub struct AuthenticatedBot {
     pub workspace_id: Uuid,
     pub name: String,
     pub icon_emoji: Option<String>,
+    pub avatar_file_id: Option<Uuid>,
     pub created_by: Uuid,
     pub scopes: Vec<String>,
     pub channel_ids: Vec<Uuid>,
@@ -44,6 +47,53 @@ impl AuthenticatedBot {
 
 pub fn bot_token_hash(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.trim().as_bytes()))
+}
+
+fn generate_bot_signing_secret() -> String {
+    let mut rng = rand::thread_rng();
+    let sfx: String = (0..32)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect();
+    format!("oar_whsec_{sfx}")
+}
+
+fn encrypt_bot_signing_secret(crypto: &ConfigCrypto, secret: &str) -> ApiResult<Vec<u8>> {
+    let mut m = Map::new();
+    m.insert("secret".into(), Value::String(secret.to_string()));
+    crypto
+        .encrypt_json("bot_signing_secret", &m)
+        .map_err(ApiError::Internal)
+}
+
+fn decrypt_bot_signing_secret(crypto: &ConfigCrypto, enc: &[u8]) -> ApiResult<String> {
+    let map = crypto
+        .decrypt_json("bot_signing_secret", enc)
+        .map_err(ApiError::Internal)?;
+    map.get("secret")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("missing bot signing secret field")))
+}
+
+pub async fn load_bot_signing_secret(
+    pool: &PgPool,
+    crypto: &ConfigCrypto,
+    workspace_id: Uuid,
+    bot_id: Uuid,
+) -> ApiResult<Option<String>> {
+    let enc_opt: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT signing_secret_enc
+         FROM workspace_bots
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(bot_id)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(Some(enc)) = enc_opt else {
+        return Ok(None);
+    };
+    Ok(Some(decrypt_bot_signing_secret(crypto, &enc)?))
 }
 
 fn generate_bot_token() -> (String, String, String) {
@@ -122,12 +172,59 @@ fn dedup_channel_ids(ids: &[Uuid]) -> ApiResult<Vec<Uuid>> {
     Ok(out)
 }
 
+async fn validate_bot_avatar_file(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    actor_id: Uuid,
+    avatar_file_id: Option<Uuid>,
+    max_avatar_bytes: i64,
+) -> ApiResult<Option<Uuid>> {
+    let Some(fid) = avatar_file_id else {
+        return Ok(None);
+    };
+    let stored = match crate::files::validate_avatar_file_with_max_in_tx(
+        tx,
+        fid,
+        actor_id,
+        max_avatar_bytes,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(ApiError::NotFound) => {
+            return Err(ApiError::bad_request(
+                "invalid_bot_avatar",
+                "Bot 头像图片不存在或不属于当前工作区",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if stored.workspace_id != workspace_id {
+        return Err(ApiError::bad_request(
+            "invalid_bot_avatar",
+            "Bot 头像图片不存在或不属于当前工作区",
+        ));
+    }
+    let purpose: String = sqlx::query_scalar("SELECT purpose FROM files WHERE id = $1")
+        .bind(fid)
+        .fetch_one(&mut **tx)
+        .await?;
+    if purpose != crate::files::FILE_PURPOSE_AVATAR {
+        return Err(ApiError::bad_request(
+            "invalid_bot_avatar",
+            "Bot 头像必须为专门上传的头像图片",
+        ));
+    }
+    Ok(Some(fid))
+}
+
 pub async fn list_workspace_bots(
     pool: &PgPool,
     workspace_id: Uuid,
 ) -> ApiResult<Vec<WorkspaceBotDto>> {
     let rows = sqlx::query(
-        "SELECT id, workspace_id, name, icon_emoji, description, token_prefix, scopes, enabled, last_used_at, created_at
+        "SELECT id, workspace_id, name, icon_emoji, avatar_file_id, description, token_prefix, scopes, enabled,
+                (signing_secret_enc IS NOT NULL) AS has_signing_secret, last_used_at, created_at
          FROM workspace_bots
          WHERE workspace_id = $1 AND revoked_at IS NULL
          ORDER BY created_at DESC",
@@ -159,11 +256,13 @@ pub async fn list_workspace_bots(
                 workspace_id: r.get("workspace_id"),
                 name: r.get("name"),
                 icon_emoji: r.get("icon_emoji"),
+                avatar_file_id: r.get("avatar_file_id"),
                 description: r.get("description"),
                 token_prefix: r.get("token_prefix"),
                 scopes: r.get("scopes"),
                 channel_ids: channel_map.remove(&id).unwrap_or_default(),
                 enabled: r.get("enabled"),
+                has_signing_secret: r.get("has_signing_secret"),
                 last_used_at: r.get("last_used_at"),
                 created_at: r.get("created_at"),
             }
@@ -176,6 +275,8 @@ pub async fn create_workspace_bot(
     workspace_id: Uuid,
     actor_id: Uuid,
     req: &CreateWorkspaceBotRequest,
+    crypto: &ConfigCrypto,
+    max_avatar_bytes: i64,
 ) -> ApiResult<CreatedWorkspaceBotDto> {
     let name = normalize_bot_name(&req.name)?;
     let icon_emoji = normalize_bot_emoji(req.icon_emoji.as_deref());
@@ -184,6 +285,14 @@ pub async fn create_workspace_bot(
     let channel_ids = dedup_channel_ids(&req.channel_ids)?;
 
     let mut tx = pool.begin().await?;
+    let avatar_file_id = validate_bot_avatar_file(
+        &mut tx,
+        workspace_id,
+        actor_id,
+        req.avatar_file_id,
+        max_avatar_bytes,
+    )
+    .await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     let active_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM workspace_bots WHERE workspace_id = $1 AND revoked_at IS NULL",
@@ -217,18 +326,25 @@ pub async fn create_workspace_bot(
     let id = Uuid::new_v4();
     let now = Utc::now();
     let (token, prefix, hash) = generate_bot_token();
+    let signing_secret = generate_bot_signing_secret();
+    let signing_secret_enc = encrypt_bot_signing_secret(crypto, &signing_secret)?;
+    let signing_secret_hash = bot_token_hash(&signing_secret);
     sqlx::query(
         "INSERT INTO workspace_bots
-         (id, workspace_id, name, icon_emoji, description, token_prefix, token_hash, scopes, enabled, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9, $10)",
+         (id, workspace_id, name, icon_emoji, avatar_file_id, description, token_prefix, token_hash,
+          signing_secret_enc, signing_secret_hash, scopes, enabled, created_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true, $12, $13)",
     )
     .bind(id)
     .bind(workspace_id)
     .bind(&name)
     .bind(&icon_emoji)
+    .bind(avatar_file_id)
     .bind(&description)
     .bind(&prefix)
     .bind(&hash)
+    .bind(&signing_secret_enc)
+    .bind(&signing_secret_hash)
     .bind(&scopes)
     .bind(actor_id)
     .bind(now)
@@ -250,28 +366,54 @@ pub async fn create_workspace_bot(
             workspace_id,
             name,
             icon_emoji,
+            avatar_file_id,
             description,
             token_prefix: prefix,
             scopes,
             channel_ids,
             enabled: true,
+            has_signing_secret: true,
             last_used_at: None,
             created_at: now,
         },
         token,
+        signing_secret: Some(signing_secret),
     })
 }
 
 pub async fn update_workspace_bot(
     pool: &PgPool,
     workspace_id: Uuid,
+    actor_id: Uuid,
     bot_id: Uuid,
     req: &UpdateWorkspaceBotRequest,
+    max_avatar_bytes: i64,
 ) -> ApiResult<WorkspaceBotDto> {
     let mut tx = pool.begin().await?;
+    let mut prevalidated_avatar: Option<Uuid> = None;
+    if let Some(Some(fid)) = req.avatar_file_id {
+        let cur_av: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT avatar_file_id
+             FROM workspace_bots
+             WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(bot_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cur_av) = cur_av else {
+            return Err(ApiError::NotFound);
+        };
+        if cur_av != Some(fid) {
+            validate_bot_avatar_file(&mut tx, workspace_id, actor_id, Some(fid), max_avatar_bytes)
+                .await?;
+            prevalidated_avatar = Some(fid);
+        }
+    }
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     let row = sqlx::query(
-        "SELECT id, workspace_id, name, icon_emoji, description, token_prefix, scopes, enabled, last_used_at, created_at
+        "SELECT id, workspace_id, name, icon_emoji, avatar_file_id, description, token_prefix, scopes, enabled,
+                (signing_secret_enc IS NOT NULL) AS has_signing_secret, last_used_at, created_at
          FROM workspace_bots
          WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL
          FOR UPDATE",
@@ -290,6 +432,18 @@ pub async fn update_workspace_bot(
         Some(e) => normalize_bot_emoji(Some(e)),
         None => row.get("icon_emoji"),
     };
+    let existing_avatar: Option<Uuid> = row.get("avatar_file_id");
+    let avatar_file_id: Option<Uuid> = match req.avatar_file_id {
+        Some(Some(fid)) if Some(fid) == existing_avatar || prevalidated_avatar == Some(fid) => {
+            Some(fid)
+        }
+        Some(Some(fid)) => {
+            validate_bot_avatar_file(&mut tx, workspace_id, actor_id, Some(fid), max_avatar_bytes)
+                .await?
+        }
+        Some(None) => None,
+        None => existing_avatar,
+    };
     let description: String = match req.description.as_deref() {
         Some(d) => d.trim().chars().take(240).collect(),
         None => row.get("description"),
@@ -302,12 +456,13 @@ pub async fn update_workspace_bot(
 
     sqlx::query(
         "UPDATE workspace_bots
-         SET name = $2, icon_emoji = $3, description = $4, scopes = $5, enabled = $6
+         SET name = $2, icon_emoji = $3, avatar_file_id = $4, description = $5, scopes = $6, enabled = $7
          WHERE id = $1",
     )
     .bind(bot_id)
     .bind(&name)
     .bind(&icon_emoji)
+    .bind(avatar_file_id)
     .bind(&description)
     .bind(&scopes)
     .bind(enabled)
@@ -358,11 +513,13 @@ pub async fn update_workspace_bot(
         workspace_id,
         name,
         icon_emoji,
+        avatar_file_id,
         description,
         token_prefix: row.get("token_prefix"),
         scopes,
         channel_ids,
         enabled,
+        has_signing_secret: row.get("has_signing_secret"),
         last_used_at: row.get("last_used_at"),
         created_at: row.get("created_at"),
     })
@@ -372,20 +529,26 @@ pub async fn rotate_bot_token(
     pool: &PgPool,
     workspace_id: Uuid,
     bot_id: Uuid,
+    crypto: &ConfigCrypto,
 ) -> ApiResult<CreatedWorkspaceBotDto> {
     let mut tx = pool.begin().await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     let (token, prefix, hash) = generate_bot_token();
+    let signing_secret = generate_bot_signing_secret();
+    let signing_secret_enc = encrypt_bot_signing_secret(crypto, &signing_secret)?;
+    let signing_secret_hash = bot_token_hash(&signing_secret);
     let row = sqlx::query(
         "UPDATE workspace_bots
-         SET token_prefix = $3, token_hash = $4
+         SET token_prefix = $3, token_hash = $4, signing_secret_enc = $5, signing_secret_hash = $6
          WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL
-         RETURNING id, workspace_id, name, icon_emoji, description, token_prefix, scopes, enabled, last_used_at, created_at",
+         RETURNING id, workspace_id, name, icon_emoji, avatar_file_id, description, token_prefix, scopes, enabled, last_used_at, created_at",
     )
     .bind(bot_id)
     .bind(workspace_id)
     .bind(&prefix)
     .bind(&hash)
+    .bind(&signing_secret_enc)
+    .bind(&signing_secret_hash)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
@@ -402,15 +565,18 @@ pub async fn rotate_bot_token(
             workspace_id: row.get("workspace_id"),
             name: row.get("name"),
             icon_emoji: row.get("icon_emoji"),
+            avatar_file_id: row.get("avatar_file_id"),
             description: row.get("description"),
             token_prefix: row.get("token_prefix"),
             scopes: row.get("scopes"),
             channel_ids,
             enabled: row.get("enabled"),
+            has_signing_secret: true,
             last_used_at: row.get("last_used_at"),
             created_at: row.get("created_at"),
         },
         token,
+        signing_secret: Some(signing_secret),
     })
 }
 
@@ -446,7 +612,7 @@ pub async fn authenticate_bot_bearer(
         ));
     }
     let row = sqlx::query(
-        "SELECT b.id, b.workspace_id, b.name, b.icon_emoji, b.created_by, b.scopes
+        "SELECT b.id, b.workspace_id, b.name, b.icon_emoji, b.avatar_file_id, b.created_by, b.scopes
          FROM workspace_bots b
          JOIN workspaces ws ON ws.id = b.workspace_id AND ws.suspended_at IS NULL
          WHERE b.token_hash = $1 AND b.revoked_at IS NULL AND b.enabled = true",
@@ -468,6 +634,7 @@ pub async fn authenticate_bot_bearer(
         workspace_id: row.get("workspace_id"),
         name: row.get("name"),
         icon_emoji: row.get("icon_emoji"),
+        avatar_file_id: row.get("avatar_file_id"),
         created_by: row.get("created_by"),
         scopes: row.get("scopes"),
         channel_ids,

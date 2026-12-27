@@ -862,6 +862,8 @@ pub async fn add_channel_member_with_analytics_unlinks(
     }
     let ins = q_opt! { &mut *tx, "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1", channel_id, target_user_id }?;
     let unlinked_analytics_sites: Vec<String> = if is_guest {
+        crate::monitor::unbind_alert_channels_in_tx(&mut tx, brief.workspace_id, &[channel_id])
+            .await?;
         sqlx::query_scalar(
             "UPDATE analytics_sites
              SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
@@ -2416,8 +2418,8 @@ pub async fn reactivate_workspace_member_with_plans_and_analytics_unlinks(
         q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", target_user_id }?;
     }
     let cids = sc_all! { &mut *tx, "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2 ORDER BY cm.channel_id ASC", workspace_id, target_user_id }?;
-    // Reactivating a Guest with retained channel memberships must unlink Pulse alert channels
-    // on those channels to prevent alert leakage (Round-2 High #6).
+    // Reactivating a Guest with retained channel memberships must unlink Pulse and Beacon
+    // alert channels on those channels to prevent alert leakage (Round-2 High #6).
     let unlinked_analytics_sites: Vec<String> = if is_guest && !cids.is_empty() {
         sqlx::query(
             "SELECT id FROM channels WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
@@ -2425,6 +2427,7 @@ pub async fn reactivate_workspace_member_with_plans_and_analytics_unlinks(
         .bind(&cids)
         .fetch_all(&mut *tx)
         .await?;
+        crate::monitor::unbind_alert_channels_in_tx(&mut tx, workspace_id, &cids).await?;
         sqlx::query_scalar(
             "UPDATE analytics_sites
              SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()

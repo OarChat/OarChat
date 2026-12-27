@@ -8,6 +8,8 @@
 !crates/
 !crates/oarchat-protocol/
 !crates/oarchat-protocol/**
+!crates/oarchat-agent/
+!crates/oarchat-agent/**
 !crates/oarchat-license/
 !crates/oarchat-license/**
 !crates/oarchat-push-relay/

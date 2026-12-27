@@ -15,14 +15,14 @@ pub mod dialogs;
 
 use crate::analytics_api;
 use crate::analytics_state::{AnalyticsChartMetric, AnalyticsModal, AnalyticsSection};
-use crate::state::{ClientStore, RailView};
+use crate::state::{ClientStore, RailView, WorkspaceAppId};
 use nsh_core::prelude::*;
 use oarchat_protocol::{AnalyticsBreakdownResponse, AnalyticsCardDto};
 use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
     ViewportProfile, oarchat_action_button, oarchat_badge, oarchat_button, oarchat_filter_chip,
-    tide_icon, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    oarchat_tooltip, tide_icon, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
     let root = dynamic(move || {
         // Strict Guest Isolation: never render analytics surface for external Guests!
         if store.is_workspace_guest() {
+            store.analytics.clear_for_guest_downgrade();
             return view()
                 .size_full()
                 .items_center()
@@ -166,11 +167,17 @@ fn render_header(
     let is_touch = vp.is_touch;
     let min_h = if is_touch { 44.0 } else { 32.0 };
 
+    let vf = store.viewport_flags_memo.get();
+    let in_apps_shell = store.rail_view.get() == RailView::Apps;
     let mut left_row = ui_row(8.0).items_center().flex_wrap();
-    if store.viewport_flags_memo.get().is_compact_shell {
+    if vf.is_compact_shell {
         left_row = left_row.child(
             ui_pressable("pulse-mobile-back", move || {
-                store.rail_view.set(RailView::Home);
+                store.pop_mobile_screen(move || {
+                    if !store.step_back_workspace_app() {
+                        store.rail_view.set(RailView::Home);
+                    }
+                });
             })
             .min_w(px(44.0))
             .min_h(px(44.0))
@@ -178,6 +185,38 @@ fn render_header(
             .justify_center()
             .rounded(px(R::MD))
             .child(tide_icon(I::ArrowLeft, 20.0, P::ink())),
+        );
+    } else if in_apps_shell && vf.sidebar_as_drawer {
+        left_row = left_row.child(
+            ui_pressable("apps-back-to-hub-btn", move || {
+                store.active_workspace_app.set(None);
+            })
+            .min_w(px(min_h))
+            .min_h(px(min_h))
+            .px(px(6.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(R::SM))
+            .border_1()
+            .border_color(P::line())
+            .tooltip(oarchat_tooltip(store.t("appsAllApps")))
+            .child(tide_icon(I::ArrowLeft, 15.0, P::ink2())),
+        );
+    } else if in_apps_shell && store.apps_sidebar_collapsed.get() {
+        left_row = left_row.child(
+            ui_pressable("apps-reopen-sidebar-btn", move || {
+                store.apps_sidebar_collapsed.set(false);
+            })
+            .min_w(px(min_h))
+            .min_h(px(min_h))
+            .px(px(6.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(R::SM))
+            .border_1()
+            .border_color(P::line())
+            .tooltip(oarchat_tooltip(store.t("appsExpandSidebar")))
+            .child(tide_icon(I::PanelLeft, 15.0, P::ink2())),
         );
     }
 
@@ -262,8 +301,44 @@ fn render_header(
         ));
     }
 
-    // De-cluttered actions: Refresh + Add Site (admin) + `⋯` secondary actions menu (P2-12)
+    // De-cluttered actions: Pin-to-Rail (when inside Desktop Apps) + Refresh + Add Site (admin) + `⋯` secondary actions menu (P2-12)
     let mut actions = ui_row(6.0).items_center();
+    if in_apps_shell && !vf.is_compact_shell {
+        let is_pinned = store.is_workspace_app_pinned(WorkspaceAppId::Pulse);
+        let tip = if is_pinned {
+            store.t("appsUnpinFromRail")
+        } else {
+            store.t("appsPinToRail")
+        };
+        actions = actions.child(
+            ui_pressable("apps-header-pin-btn", move || {
+                store.toggle_pin_workspace_app(WorkspaceAppId::Pulse);
+            })
+            .min_w(px(min_h))
+            .min_h(px(min_h))
+            .px(px(8.0))
+            .rounded(px(R::SM))
+            .border_1()
+            .border_color(if is_pinned {
+                P::accent_border()
+            } else {
+                P::line()
+            })
+            .bg(if is_pinned {
+                P::accent_soft()
+            } else {
+                P::transparent()
+            })
+            .items_center()
+            .justify_center()
+            .tooltip(oarchat_tooltip(tip))
+            .child(tide_icon(
+                I::Pin,
+                14.5,
+                if is_pinned { P::accent() } else { P::ink2() },
+            )),
+        );
+    }
     actions = actions.child(
         ui_pressable("pulse-refresh-btn", move || {
             analytics_api::hydrate_analytics(store, true);
@@ -1569,6 +1644,9 @@ pub(crate) fn render_analytics_card_view(
 
     let open_btn = ui_pressable("analytics-card-open-pulse", move || {
         let an = store.analytics;
+        let ws_id = store.active_workspace_id.get_untracked();
+        let already_hydrated = an.hydrated_workspace_id.get_untracked() == Some(ws_id);
+        let is_hydrating = an.hydrating_workspace_id.get_untracked() == Some(ws_id);
         batch(|| {
             if let Some(ref sid) = site_id {
                 if an.active_site_id.get_untracked().as_deref() != Some(sid.as_str()) {
@@ -1585,9 +1663,13 @@ pub(crate) fn render_analytics_card_view(
                     _ => AnalyticsSection::Overview,
                 });
             }
-            store.rail_view.set(RailView::Analytics);
+            store.open_workspace_app(WorkspaceAppId::Pulse);
         });
-        analytics_api::refresh_active_section(store);
+        if already_hydrated {
+            analytics_api::refresh_active_section(store);
+        } else if !is_hydrating {
+            analytics_api::hydrate_analytics(store, false);
+        }
     })
     .min_h(px(if touch { 44.0 } else { 28.0 }))
     .px(px(10.0))
@@ -1929,6 +2011,137 @@ mod tests {
                 .any(|t| t.contains("Sensitive Internal Alert")
                     || t.contains("Confidential metrics")),
             "Guest must never see internal Pulse card metrics: {gtexts:?}"
+        );
+    }
+
+    #[test]
+    fn pulse_guest_downgrade_scrubs_secrets_settings_error_retry_and_demo_site_preserve() {
+        #[component]
+        fn PulseHardeningFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            let ws_id = store.active_workspace_id.get_untracked();
+            let an = store.analytics;
+
+            // 1. seed_demo_data preserves pre-selected active_site_id matching a seeded site
+            an.active_site_id.set(Some("oarchat-docs".to_string()));
+            an.seed_demo_data(ws_id);
+            assert_eq!(
+                an.active_site_id.get_untracked().as_deref(),
+                Some("oarchat-docs"),
+                "seed_demo_data must preserve matching active_site_id instead of overwriting"
+            );
+
+            // 2. Open Settings modal with settings_error to verify explicit error + Retry UI
+            an.site_settings.set(None);
+            an.open_settings_draft();
+            an.settings_error
+                .set(Some("Settings load timeout".to_string()));
+
+            let probe_state = computed(move || {
+                let is_guest = store.is_workspace_guest();
+                let modal_closed = an.modal.get() == AnalyticsModal::None;
+                let proxy_cleared = an.last_created_proxy_secret.get().is_none();
+                let tok_cleared = an.last_created_token.get().is_none();
+                let ai_key_cleared = an.settings_ai_key_in.get().is_empty();
+                let share_urls_cleared = an
+                    .sites
+                    .with(|list| list.iter().all(|s| s.public_share_url.is_none()));
+                if is_guest
+                    && modal_closed
+                    && proxy_cleared
+                    && tok_cleared
+                    && ai_key_cleared
+                    && share_urls_cleared
+                {
+                    "pulse-guest-scrubbed-ok"
+                } else {
+                    "pulse-guest-not-yet"
+                }
+            });
+
+            view()
+                .size_full()
+                .relative()
+                .child(analytics_pane_view(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(4.0))
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(
+                            ui_pressable("pulse-test-open-embed-secrets", move || {
+                                an.sites.update(|list| {
+                                    for s in list.iter_mut() {
+                                        s.public_share_url = Some(
+                                            "https://share.oarchat.test/pub/secret123".to_string(),
+                                        );
+                                    }
+                                });
+                                an.last_created_proxy_secret.set(Some((
+                                    "oarchat-docs".to_string(),
+                                    "prx_live_secret_xyz987".to_string(),
+                                )));
+                                an.last_created_token
+                                    .set(Some("oca_live_secret_token_654".to_string()));
+                                an.settings_ai_key_in.set("sk-live-secret-ai".to_string());
+                                an.modal.set(AnalyticsModal::Embed);
+                            })
+                            .child(text("open-embed")),
+                        )
+                        .child(
+                            ui_pressable("pulse-test-downgrade-guest", move || {
+                                store.workspaces.update(|ws| {
+                                    for w in ws.iter_mut() {
+                                        if w.id == ws_id {
+                                            w.role = "guest".to_string();
+                                        }
+                                    }
+                                });
+                                store.current_user_id.set(None);
+                            })
+                            .child(text("downgrade")),
+                        )
+                        .child(text(move || probe_state.get())),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PulseHardeningFixture>());
+        cfg.viewport = Size::new(Points(1180.0), Points(760.0));
+        let mut app = Headless::start(cfg).expect("start PulseHardeningFixture");
+        app.wait_for("id:pulse-settings-load-error")
+            .expect("Settings modal must show explicit error banner instead of infinite loading");
+        app.wait_for("id:pulse-settings-retry")
+            .expect("Settings modal must provide Retry button on load error");
+
+        app.press("id:pulse-test-open-embed-secrets")
+            .expect("open Embed modal with secrets");
+        app.wait_for("id:pulse-dialog-embed")
+            .expect("Embed dialog visible");
+        let before = app.screen().texts().join(" ");
+        assert!(
+            before.contains("prx_live_secret_xyz987"),
+            "proxy secret must be visible before guest downgrade: {before}"
+        );
+
+        app.press("id:pulse-test-downgrade-guest")
+            .expect("downgrade user to guest");
+        app.wait_for("pulse-guest-scrubbed-ok")
+            .expect("Guest downgrade must close Embed modal and scrub all Pulse secrets");
+        assert!(
+            app.screen()
+                .layout("id:pulse-dialog-embed")
+                .expect("query embed dialog")
+                .is_none(),
+            "Embed modal must close immediately upon Guest downgrade"
+        );
+        let texts = app.screen().texts().join(" ");
+        assert!(
+            !texts.contains("prx_live_secret_xyz987")
+                && !texts.contains("oca_live_secret_token_654")
+                && !texts.contains("share.oarchat.test"),
+            "Guest downgrade must scrub all plaintext Pulse secrets: {texts}"
         );
     }
 }

@@ -5,6 +5,7 @@ members = [
     "crates/oarchat-protocol",
     "crates/oarchat-license",
     "crates/oarchat-push-relay",
+    "crates/oarchat-agent",
     "crates/oarchat-design-guard",
     "crates/xtask",
 ]

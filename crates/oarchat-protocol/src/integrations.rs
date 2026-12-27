@@ -164,6 +164,8 @@ dto! {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon_emoji: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_file_id: Option<Uuid>,
         #[serde(default)]
         description: String,
         token_prefix: String,
@@ -172,6 +174,8 @@ dto! {
         #[serde(default)]
         scopes: Vec<String>,
         enabled: bool,
+        #[serde(default)]
+        has_signing_secret: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_used_at: Option<DateTime<Utc>>,
         created_at: DateTime<Utc>,
@@ -179,11 +183,15 @@ dto! {
     struct CreatedWorkspaceBotDto [PartialEq, Eq] {
         bot: WorkspaceBotDto,
         token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_secret: Option<String>,
     }
     struct CreateWorkspaceBotRequest {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon_emoji: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_file_id: Option<Uuid>,
         #[serde(default)]
         description: String,
         #[serde(default)]
@@ -196,6 +204,12 @@ dto! {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon_emoji: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::deserialize_double_option"
+        )]
+        avatar_file_id: Option<Option<Uuid>>,
         #[serde(default)]
         description: Option<String>,
         #[serde(default)]
@@ -405,6 +419,17 @@ fn is_safe_local_http_url(u: &str) -> bool {
 }
 
 impl StructuredCardDto {
+    /// Returns `true` when this card uses interactive buttons or external callback URLs
+    /// and therefore requires the `cards:action` Bot scope.
+    pub fn requires_cards_action_scope(&self) -> bool {
+        self.template.trim() == CARD_TEMPLATE_ACTION_CARD
+            || !self.actions.is_empty()
+            || self
+                .callback_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+    }
+
     /// Strict lightweight validation ensuring OarChat stays free of Block Kit bloat
     /// and enforces Quiet Precision v5.0 (at most 2 action buttons, at most 1 primary CTA).
     pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {

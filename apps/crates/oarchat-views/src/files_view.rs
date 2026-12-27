@@ -548,8 +548,9 @@ fn render_files_header(
         ))
         .child(tide_icon(I::ArrowLeft, 20.0, P::ink2()))
     } else {
-        view()
+        ui_row(6.0)
             .flex_shrink_0()
+            .child(crate::workspace_chrome::render_sidebar_toggle_btn(store))
             .child(tide_icon(I::Folder, 16.0, P::ink2()))
     };
 

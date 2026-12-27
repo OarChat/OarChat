@@ -67,8 +67,13 @@ pub fn render_analytics_modal(store: ClientStore) -> AnyElement {
         )
     });
     dynamic(move || {
+        let is_guest = store.is_workspace_guest();
         let modal = store.analytics.modal.get();
         let (_lk, _loc) = (layout_key.get(), store.locale.get());
+        if is_guest {
+            store.analytics.clear_for_guest_downgrade();
+            return view().key("pulse-modal-none");
+        }
         if modal == AnalyticsModal::None {
             return view().key("pulse-modal-none");
         }
@@ -179,13 +184,19 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     vp,
                     dismiss,
                 ))
-                .child(oarchat_button(
-                    "pulse-create-submit",
-                    store.tr("pulseCreateSiteSubmit"),
-                    V::Primary,
-                    vp,
-                    move || analytics_api::create_site(store),
-                ));
+                .child(dynamic(move || {
+                    oarchat_action_button(
+                        "pulse-create-submit",
+                        None,
+                        store.tr("pulseCreateSiteSubmit"),
+                        V::Primary,
+                        vp,
+                        !an.create_site_busy.get(),
+                        false,
+                        false,
+                        move || analytics_api::create_site(store),
+                    )
+                }));
 
             oarchat_dialog_dismissible(
                 "pulse-dialog-create",
@@ -254,7 +265,30 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
 
             // Fixed-height status slot keeps inputs anchored and prevents blur/layout jump when `/settings` loads (Round-2 Low #22).
             let loading_slot = view().w_full().min_h(px(18.0)).child(dynamic(move || {
-                if !is_settings_ready() {
+                if let Some(err_msg) = an.settings_error.get() {
+                    ui_row(8.0)
+                        .test_id("pulse-settings-load-error")
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(R::SM))
+                        .bg(P::red_soft())
+                        .border_1()
+                        .border_color(P::danger_border())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            ui_txt(err_msg, T::CAPTION, FontWeight::MEDIUM, P::red_text())
+                                .flex_1()
+                                .min_w(px(0.0)),
+                        )
+                        .child(oarchat_button(
+                            "pulse-settings-retry",
+                            store.tr("pulseRetry"),
+                            V::Secondary,
+                            vp,
+                            move || analytics_api::load_site_settings_for_modal(store),
+                        ))
+                } else if !is_settings_ready() {
                     view().w_full().child(ui_txt(
                         store.tr("pulseLoadingSettings"),
                         T::CAPTION,
@@ -465,13 +499,19 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
 
             let mut body = ui_col(12.0).w_full().child(snippets_area);
             if is_admin {
-                body = body.child(oarchat_button(
-                    "pulse-rotate-proxy-secret",
-                    store.tr("pulseEmbedRotateSecret"),
-                    V::Secondary,
-                    vp,
-                    move || analytics_api::rotate_proxy_secret(store),
-                ));
+                body = body.child(dynamic(move || {
+                    oarchat_action_button(
+                        "pulse-rotate-proxy-secret",
+                        None,
+                        store.tr("pulseEmbedRotateSecret"),
+                        V::Secondary,
+                        vp,
+                        !an.proxy_secret_busy.get(),
+                        false,
+                        false,
+                        move || analytics_api::rotate_proxy_secret(store),
+                    )
+                }));
             }
 
             let footer = ui_row(8.0).w_full().justify_end().child(oarchat_button(
@@ -573,13 +613,19 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     vp,
                     dismiss,
                 ))
-                .child(oarchat_button(
-                    "pulse-share-send",
-                    store.tr("pulseShareChannelSend"),
-                    V::Primary,
-                    vp,
-                    move || analytics_api::share_card_to_channel(store),
-                ));
+                .child(dynamic(move || {
+                    oarchat_action_button(
+                        "pulse-share-send",
+                        None,
+                        store.tr("pulseShareChannelSend"),
+                        V::Primary,
+                        vp,
+                        !an.share_card_busy.get(),
+                        false,
+                        false,
+                        move || analytics_api::share_card_to_channel(store),
+                    )
+                }));
 
             oarchat_dialog_dismissible(
                 "pulse-dialog-share-ch",
@@ -619,28 +665,41 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     ));
                 }
                 if host_ok && is_admin {
+                    let pub_busy = an.public_share_busy.get();
                     let row = if enabled {
                         ui_row(8.0)
-                            .child(oarchat_button(
+                            .child(oarchat_action_button(
                                 "pulse-pub-rotate",
+                                None,
                                 store.tr("pulseSharePublicRotate"),
                                 V::Secondary,
                                 vp,
+                                !pub_busy,
+                                false,
+                                false,
                                 move || analytics_api::toggle_public_share(store, true, true),
                             ))
-                            .child(oarchat_button(
+                            .child(oarchat_action_button(
                                 "pulse-pub-disable",
+                                None,
                                 store.tr("pulseSharePublicDisable"),
                                 V::DangerSoft,
                                 vp,
+                                !pub_busy,
+                                false,
+                                false,
                                 move || analytics_api::toggle_public_share(store, false, false),
                             ))
                     } else {
-                        ui_row(8.0).child(oarchat_button(
+                        ui_row(8.0).child(oarchat_action_button(
                             "pulse-pub-enable",
+                            None,
                             store.tr("pulseSharePublicEnable"),
                             V::Primary,
                             vp,
+                            !pub_busy,
+                            false,
+                            false,
                             move || analytics_api::toggle_public_share(store, true, false),
                         ))
                     };
@@ -745,13 +804,19 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         .w_full()
                         .items_center()
                         .child(view().flex_1().min_w(px(0.0)).child(name_in))
-                        .child(oarchat_button(
-                            "pulse-tok-create",
-                            store.tr("pulseApiTokensCreate"),
-                            V::Primary,
-                            vp,
-                            move || analytics_api::create_api_token(store),
-                        )),
+                        .child(dynamic(move || {
+                            oarchat_action_button(
+                                "pulse-tok-create",
+                                None,
+                                store.tr("pulseApiTokensCreate"),
+                                V::Primary,
+                                vp,
+                                !an.create_token_busy.get(),
+                                false,
+                                false,
+                                move || analytics_api::create_api_token(store),
+                            )
+                        })),
                 );
             }
             body = body.child(list_area);

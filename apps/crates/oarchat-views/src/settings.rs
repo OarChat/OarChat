@@ -413,6 +413,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
                 store.support.rotate_hmac_confirm_open.set(false);
+                store.developer_docs_open.set(false);
                 store.settings_section.set(sec);
                 if store.workspace_subview.with_untracked(Option::is_some) {
                     store.force_dismiss_workspace_subview();
@@ -674,6 +675,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
                     )
                 }
             }
+            S::Developer => crate::developer_view::desktop_developer_header_actions(store),
             S::AuditLogs => crate::audit_view::desktop_audit_header_actions(store, vp),
             _ => view(),
         };
@@ -780,7 +782,8 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .w_full()
         .flex_col()
         .child(sc)
-        .child(leading_drag);
+        .child(leading_drag)
+        .child(crate::developer_view::developer_docs_drawer_overlay(store));
     let main = view()
         .relative()
         .flex_1()
@@ -864,6 +867,7 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
                 store.support.rotate_hmac_confirm_open.set(false);
+                store.developer_docs_open.set(false);
                 store.settings_section.set(sec);
                 if store.workspace_subview.with_untracked(Option::is_some) {
                     store.force_dismiss_workspace_subview();
@@ -987,6 +991,10 @@ fn render_mobile_detail(store: ClientStore) -> View {
                     .flex_shrink_0()
                     .child(crate::members_view::mobile_members_invite_header_btn(store)),
             )
+        } else if sec == S::Developer {
+            Some(ui_row(0.0).flex_shrink_0().child(
+                crate::developer_view::mobile_developer_header_actions(store),
+            ))
         } else {
             None
         };
@@ -1049,6 +1057,10 @@ fn render_mobile_settings(store: ClientStore, _vp: ViewportProfile) -> View {
         if store.settings_section.get() == S::Workspace && store.workspace_subview.get().is_some() {
             return crate::workspace_enterprise::mobile_workspace_subview(store)
                 .key("settings-mobile-workspace-subview");
+        }
+        if store.settings_section.get() == S::Developer && store.developer_docs_open.get() {
+            return crate::developer_view::mobile_developer_docs_screen(store)
+                .key("settings-mobile-developer-docs");
         }
         render_mobile_detail(store)
     });

@@ -550,9 +550,12 @@ async fn handle_ingest(
     let now_ts = Utc::now().timestamp();
 
     for (idx, ev) in wire_events.into_iter().enumerate() {
-        let effective_cf = site.consent_free || ev.cf == Some(1);
-        let (ip_hash, ip_subnet_hash) = hash_visitor_ip(&site.site_pepper, client_ip, effective_cf);
-        let fp_hash = if effective_cf {
+        // Server-configured `site.consent_free` is the sole authoritative switch for anti-cheat,
+        // blocklist, scoring, and Layer-3 clustering; untrusted client `ev.cf` MUST NEVER
+        // downgrade server-side risk controls.
+        let consent_free = site.consent_free;
+        let (ip_hash, ip_subnet_hash) = hash_visitor_ip(&site.site_pepper, client_ip, consent_free);
+        let fp_hash = if consent_free {
             None
         } else {
             ev.fp
@@ -590,14 +593,12 @@ async fn handle_ingest(
             engaged_ms: ev.eng.unwrap_or(0).clamp(0, 86_400_000),
             scroll_pct: ev.scr.unwrap_or(0).clamp(0, 100),
         };
-        let mut ev_policy = policy;
-        ev_policy.consent_free = effective_cf;
-        let outcome = score_request(&req_ctx, &sig, &ev_policy);
+        let outcome = score_request(&req_ctx, &sig, &policy);
 
         // Auto-add short-TTL composite blocklist on non-prefetch honeypot hit ONLY when BOTH
         // server-observed `ip_subnet_hash` AND non-empty, non-wildcard `fp_hash` are present
         // (NEVER `"*"` -> High #10 & Round-2 High #2).
-        let auto_blocklist = if ev_policy.honeypot_enabled
+        let auto_blocklist = if policy.honeypot_enabled
             && sig.x8 > 0
             && !is_prefetch
             && let (Some(sub_hash), Some(fp_key)) = (&ip_subnet_hash, &fp_hash)
@@ -646,7 +647,7 @@ async fn handle_ingest(
         )
         .to_string();
 
-        let ft_source = if effective_cf {
+        let ft_source = if consent_free {
             None
         } else {
             ev.ft.as_ref().and_then(|f| {
@@ -660,7 +661,7 @@ async fn handle_ingest(
             })
         };
 
-        let visitor_id = if effective_cf {
+        let visitor_id = if consent_free {
             pseudonymize_value(
                 &site.site_pepper,
                 "cf_vid",
@@ -674,7 +675,7 @@ async fn handle_ingest(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ip_hash.clone())
         };
-        let session_id = if effective_cf {
+        let session_id = if consent_free {
             // Under consent_free, never persist raw client session IDs (Item #51-ingest).
             let raw_sid = ev.sid.as_deref().unwrap_or("s");
             pseudonymize_value(
@@ -1135,8 +1136,10 @@ async fn handle_verify(
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    // Refuse to issue `_pv_v` tokens for crawlers so they can never replay `sc: 0` (Round-2 High #1).
+    // Refuse to issue `_pv_v` tokens for any detected crawler (including declared crawlers that
+    // fell through to standard IVT scoring) so they can never obtain or replay a pass token.
     let issued_state = if site.consent_free
+        || req_ctx.crawler.is_some()
         || outcome.verdict == crate::analytics::scoring::TrafficVerdict::Crawler
     {
         None
@@ -1402,12 +1405,12 @@ async fn flush_batch(
         }
     }
 
-    // Fast path: single transactional bulk UNNEST INSERT for the entire batch (High #12).
-    if insert_batch_events_tx(&runtime.ingest_pool, &batch).await {
+    // Fast path: single transactional bulk UNNEST INSERT filtered to active sites only (High #12).
+    if let Some(rows_written) = insert_batch_events_tx(&runtime.ingest_pool, &batch).await {
         runtime
             .counters
             .events_written
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            .fetch_add(rows_written, Ordering::Relaxed);
         for ev in &batch {
             let hour = ev
                 .received_at
@@ -1421,54 +1424,61 @@ async fn flush_batch(
     } else {
         // Fallback: isolate failing events individually into quarantine without losing healthy rows.
         for ev in &batch {
-            if insert_single_event(&runtime.ingest_pool, ev).await {
-                runtime
-                    .counters
-                    .events_written
-                    .fetch_add(1, Ordering::Relaxed);
-                let hour = ev
-                    .received_at
-                    .with_minute(0)
-                    .and_then(|d| d.with_second(0))
-                    .and_then(|d| d.with_nanosecond(0))
-                    .unwrap_or(ev.received_at);
-                dirty_buckets.insert((ev.site_id.clone(), hour));
-                active_sites.insert(ev.site_id.clone());
-            } else {
-                match sqlx::query(
-                    "INSERT INTO analytics_events_quarantine (site_id, received_at, payload)
-                     VALUES ($1, $2, $3)",
-                )
-                .bind(&ev.site_id)
-                .bind(ev.received_at)
-                .bind(json!({
-                    "kind": ev.kind,
-                    "path": ev.path,
-                    "verdict": ev.verdict,
-                    "bot_score": ev.bot_score,
-                }))
-                .execute(&runtime.ingest_pool)
-                .await
-                {
-                    Ok(_) => {
+            match insert_single_event(&runtime.ingest_pool, ev).await {
+                Ok(rows_written) => {
+                    if rows_written > 0 {
                         runtime
                             .counters
-                            .events_quarantined
-                            .fetch_add(1, Ordering::Relaxed);
+                            .events_written
+                            .fetch_add(rows_written, Ordering::Relaxed);
+                        let hour = ev
+                            .received_at
+                            .with_minute(0)
+                            .and_then(|d| d.with_second(0))
+                            .and_then(|d| d.with_nanosecond(0))
+                            .unwrap_or(ev.received_at);
+                        dirty_buckets.insert((ev.site_id.clone(), hour));
+                        active_sites.insert(ev.site_id.clone());
                     }
-                    Err(err) => {
-                        tracing::warn!(%err, site_id = %ev.site_id, "analytics quarantine insert failed; event dropped");
-                        runtime
-                            .counters
-                            .events_dropped_queue_full
-                            .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(()) => {
+                    match sqlx::query(
+                        "INSERT INTO analytics_events_quarantine (site_id, received_at, payload)
+                         VALUES ($1, $2, $3)",
+                    )
+                    .bind(&ev.site_id)
+                    .bind(ev.received_at)
+                    .bind(json!({
+                        "kind": ev.kind,
+                        "path": ev.path,
+                        "verdict": ev.verdict,
+                        "bot_score": ev.bot_score,
+                    }))
+                    .execute(&runtime.ingest_pool)
+                    .await
+                    {
+                        Ok(_) => {
+                            runtime
+                                .counters
+                                .events_quarantined
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, site_id = %ev.site_id, "analytics quarantine insert failed; event dropped");
+                            runtime
+                                .counters
+                                .events_dropped_queue_full
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
         }
     }
 
-    // Batch upsert dirty buckets in ONE query.
+    // Batch upsert dirty buckets in ONE query, strictly filtered to active non-deleted sites
+    // so a hard-deleted workspace cannot cause FK `23503` and soft-deleted sites never resurrect
+    // rollups. Uses monotonic `clock_timestamp()` so `marked_at` never moves backwards.
     if !dirty_buckets.is_empty() {
         let mut sids = Vec::with_capacity(dirty_buckets.len());
         let mut hours = Vec::with_capacity(dirty_buckets.len());
@@ -1478,9 +1488,11 @@ async fn flush_batch(
         }
         if let Err(err) = sqlx::query(
             "INSERT INTO analytics_rollup_dirty (site_id, bucket_hour, marked_at)
-             SELECT s, h, now()
+             SELECT t.s, t.h, clock_timestamp()
              FROM UNNEST($1::text[], $2::timestamptz[]) AS t(s, h)
-             ON CONFLICT (site_id, bucket_hour) DO UPDATE SET marked_at = now()",
+             JOIN analytics_sites st ON st.id = t.s AND st.deleted_at IS NULL
+             ON CONFLICT (site_id, bucket_hour) DO UPDATE
+             SET marked_at = GREATEST(analytics_rollup_dirty.marked_at + interval '1 microsecond', clock_timestamp())",
         )
         .bind(&sids)
         .bind(&hours)
@@ -1491,12 +1503,12 @@ async fn flush_batch(
         }
     }
 
-    // Batch mark `has_data = true` in ONE query.
+    // Batch mark `has_data = true` in ONE query for active non-deleted sites only.
     if !active_sites.is_empty() {
         let site_vec: Vec<String> = active_sites.into_iter().collect();
         if let Err(err) = sqlx::query(
             "UPDATE analytics_sites SET has_data = true, updated_at = now()
-             WHERE id = ANY($1) AND has_data = false",
+             WHERE id = ANY($1) AND has_data = false AND deleted_at IS NULL",
         )
         .bind(&site_vec)
         .execute(&runtime.ingest_pool)
@@ -1506,34 +1518,49 @@ async fn flush_batch(
         }
     }
 
-    // Persist deduplicated auto-honeypot composite blocklist entries using PG `now()` + `updated_at` (High #7 & #10).
-    for ((sid, sub_hash, fp_key), skind) in auto_blocks {
-        if fp_key.is_empty() || fp_key == "*" {
-            continue;
+    // Batch persist deduplicated auto-honeypot composite blocklist entries strictly filtered to
+    // active non-deleted sites (prevents FK `23503` on hard-deleted sites & resurrection on
+    // soft-deleted sites), using PG `now()` + `updated_at` (High #7 & #10).
+    if !auto_blocks.is_empty() {
+        let mut sids = Vec::with_capacity(auto_blocks.len());
+        let mut skinds = Vec::with_capacity(auto_blocks.len());
+        let mut sub_hashes = Vec::with_capacity(auto_blocks.len());
+        let mut fp_keys = Vec::with_capacity(auto_blocks.len());
+        for ((sid, sub_hash, fp_key), skind) in auto_blocks {
+            if fp_key.is_empty() || fp_key == "*" {
+                continue;
+            }
+            sids.push(sid);
+            skinds.push(skind);
+            sub_hashes.push(sub_hash);
+            fp_keys.push(fp_key);
         }
-        if let Err(err) = sqlx::query(
-            "INSERT INTO analytics_blocklist (site_id, subnet_kind, ip_subnet_hash, fp_hash, reason, updated_at, expires_at)
-             VALUES ($1, $2, $3, $4, 'honeypot_auto', now(), now() + interval '24 hours')
-             ON CONFLICT (site_id, ip_subnet_hash, fp_hash)
-             DO UPDATE SET updated_at = now(),
-                           expires_at = GREATEST(analytics_blocklist.expires_at, now() + interval '24 hours'),
-                           hits = analytics_blocklist.hits + 1",
-        )
-        .bind(&sid)
-        .bind(&skind)
-        .bind(&sub_hash)
-        .bind(&fp_key)
-        .execute(&runtime.ingest_pool)
-        .await
+        if !sids.is_empty()
+            && let Err(err) = sqlx::query(
+                "INSERT INTO analytics_blocklist (site_id, subnet_kind, ip_subnet_hash, fp_hash, reason, updated_at, expires_at)
+                 SELECT t.s, t.sk, t.sub, t.fp, 'honeypot_auto', now(), now() + interval '24 hours'
+                 FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[]) AS t(s, sk, sub, fp)
+                 JOIN analytics_sites st ON st.id = t.s AND st.deleted_at IS NULL
+                 ON CONFLICT (site_id, ip_subnet_hash, fp_hash)
+                 DO UPDATE SET updated_at = now(),
+                               expires_at = GREATEST(analytics_blocklist.expires_at, now() + interval '24 hours'),
+                               hits = analytics_blocklist.hits + 1",
+            )
+            .bind(&sids)
+            .bind(&skinds)
+            .bind(&sub_hashes)
+            .bind(&fp_keys)
+            .execute(&runtime.ingest_pool)
+            .await
         {
-            tracing::warn!(%err, site_id = %sid, "failed to persist auto-honeypot composite blocklist entry");
+            tracing::warn!(%err, "failed to batch persist auto-honeypot composite blocklist entries");
         }
     }
 }
 
-async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -> bool {
+async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -> Option<u64> {
     let Ok(mut tx) = pool.begin().await else {
-        return false;
+        return None;
     };
     let n = batch.len();
     let mut site_ids = Vec::with_capacity(n);
@@ -1634,7 +1661,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
             ip_subnet_hash, fp_hash, user_agent,
             verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
         )
-        SELECT * FROM UNNEST(
+        SELECT t.* FROM UNNEST(
             $1::text[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::text[],
             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[],
             $13::text[], $14::text[], $15::text[], $16::text[],
@@ -1644,7 +1671,18 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
             $28::double precision[], $29::double precision[], $30::double precision[], $31::double precision[], $32::double precision[],
             $33::text[], $34::text[], $35::text[],
             $36::text[], $37::text[], $38::boolean[], $39::smallint[], $40::integer[], $41::boolean[]
-        )",
+        ) AS t(
+            site_id, received_at, kind, visitor_id, session_id, path,
+            referrer_host, channel_group, country, region, city, asn_label,
+            browser, os, device, screen_size,
+            utm_campaign, utm_medium, ft_source, click_id,
+            event_name, revenue_cents, engaged_ms, scroll_pct,
+            rage_clicks, dead_clicks, js_errors,
+            lcp_ms, inp_ms, cls_score, fcp_ms, ttfb_ms,
+            ip_subnet_hash, fp_hash, user_agent,
+            verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
+        )
+        JOIN analytics_sites st ON st.id = t.site_id AND st.deleted_at IS NULL",
     )
     .bind(&site_ids)
     .bind(&received_ats)
@@ -1691,15 +1729,15 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
     .await;
 
     match res {
-        Ok(_) => tx.commit().await.is_ok(),
+        Ok(done) => tx.commit().await.ok().map(|()| done.rows_affected()),
         Err(err) => {
             tracing::warn!(%err, batch_len = n, "bulk analytics_events UNNEST insert failed; falling back to per-event quarantine");
-            false
+            None
         }
     }
 }
 
-async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> bool {
+async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> Result<u64, ()> {
     let res = sqlx::query(
         "INSERT INTO analytics_events (
             site_id, received_at, kind, visitor_id, session_id, path,
@@ -1711,7 +1749,8 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> bool {
             lcp_ms, inp_ms, cls_score, fcp_ms, ttfb_ms,
             ip_subnet_hash, fp_hash, user_agent,
             verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
-        ) VALUES (
+        )
+        SELECT
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11, $12,
             $13, $14, $15, $16,
@@ -1721,7 +1760,8 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> bool {
             $28, $29, $30, $31, $32,
             $33, $34, $35,
             $36, $37, $38, $39, $40, $41
-        )",
+        FROM analytics_sites st
+        WHERE st.id = $1 AND st.deleted_at IS NULL",
     )
     .bind(&ev.site_id)
     .bind(ev.received_at)
@@ -1768,10 +1808,10 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> bool {
     .await;
 
     match res {
-        Ok(_) => true,
+        Ok(done) => Ok(done.rows_affected()),
         Err(err) => {
             tracing::warn!(?err, site_id = %ev.site_id, "analytics_events insert failed; routing to quarantine");
-            false
+            Err(())
         }
     }
 }
@@ -1900,5 +1940,111 @@ mod tests {
         assert!(!buckets.allow("site-flood", 10));
         // Healthy tenant site must remain completely unaffected
         assert!(buckets.allow("site-healthy", 10));
+    }
+
+    #[tokio::test]
+    async fn untrusted_client_cf_1_cannot_bypass_server_anticheat_blocklist_or_clustering() {
+        use crate::analytics::AnalyticsRuntime;
+        use crate::analytics::config::AnalyticsConfig;
+        use crate::analytics::scoring::{
+            FLAG_ANDROID_SENSOR_STATIC, FLAG_CANVAS_UNIFORM, FLAG_COMPOSITE_BLOCKLIST,
+            FLAG_HONEYPOT, FLAG_SWIFTSHADER,
+        };
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (analytics, mut ingest_rx) =
+            AnalyticsRuntime::new(AnalyticsConfig::default(), pool.clone(), pool.clone());
+
+        let mut site = site_meta("site-non-cf", "prx_secret");
+        site.consent_free = false;
+        let peer_ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let (_, expected_subnet_hash) = hash_visitor_ip(&site.site_pepper, peer_ip, false);
+        let expected_subnet_hash = expected_subnet_hash.expect("non-cf subnet hash");
+        analytics.cache_blocklist_entry(
+            &site.id,
+            expected_subnet_hash.clone(),
+            "fp_attacker".to_string(),
+            Utc::now() + chrono::Duration::hours(2),
+        );
+        analytics.insert_site_meta_for_test(site.clone());
+
+        let (hub, _) = broadcast::channel(8);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(LocalStorage::new(PathBuf::from(".data/test_analytics_cf")));
+        let state = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef0123456789".to_string(),
+            hub,
+            storage,
+            "https://app.oarchat.com".to_string(),
+            false,
+            OAuthConfig::default(),
+            rx,
+        )
+        .with_analytics(analytics);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+            ),
+        );
+        headers.insert("accept-language", HeaderValue::from_static("en-US"));
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+
+        let body = serde_json::to_vec(&json!({
+            "site_id": "site-non-cf",
+            "events": [{
+                "kind": "pageview",
+                "cf": 1,
+                "vid": "vid_bot_1",
+                "sid": "sid_bot_1",
+                "path": "/ads",
+                "fp": "fp_attacker",
+                "x": { "x7": 1, "x8": 1, "x10": 1, "x13": 1 }
+            }]
+        }))
+        .unwrap();
+
+        let resp = handle_ingest(
+            state.clone(),
+            None,
+            Some(ConnectInfo(SocketAddr::new(peer_ip, 50000))),
+            Version::HTTP_2,
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        let ev = ingest_rx
+            .try_recv()
+            .expect("queued analytics event must be emitted");
+        assert_eq!(
+            ev.ip_subnet_hash.as_deref(),
+            Some(expected_subnet_hash.as_str()),
+            "client cf=1 MUST NOT strip server ip_subnet_hash on non-consent_free site"
+        );
+        assert_eq!(
+            ev.fp_hash.as_deref(),
+            Some("fp_attacker"),
+            "client cf=1 MUST NOT strip fp_hash on non-consent_free site"
+        );
+        assert_ne!(ev.bot_flags & FLAG_COMPOSITE_BLOCKLIST, 0);
+        assert_ne!(ev.bot_flags & FLAG_SWIFTSHADER, 0);
+        assert_ne!(ev.bot_flags & FLAG_CANVAS_UNIFORM, 0);
+        assert_ne!(ev.bot_flags & FLAG_ANDROID_SENSOR_STATIC, 0);
+        assert_ne!(ev.bot_flags & FLAG_HONEYPOT, 0);
+        assert!(
+            ev.auto_blocklist.is_some(),
+            "honeypot auto-blocklist MUST still trigger when client sends cf=1 on non-cf site"
+        );
+        assert_eq!(ev.verdict, "bot");
     }
 }

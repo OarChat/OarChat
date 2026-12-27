@@ -509,6 +509,15 @@ pub async fn create_or_invite_guest(
                 .await?;
                 if !channel_ids.is_empty() {
                     sqlx::query(
+                        "SELECT id FROM channels
+                         WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind IN ('public', 'private')
+                         ORDER BY id ASC FOR UPDATE",
+                    )
+                    .bind(workspace_id)
+                    .bind(&channel_ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    sqlx::query(
                         "INSERT INTO channel_members (channel_id, user_id)
                          SELECT cid, $2
                          FROM (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req
@@ -519,7 +528,13 @@ pub async fn create_or_invite_guest(
                     .bind(uid)
                     .execute(&mut *tx)
                     .await?;
-                    // Unlink Pulse auto-alert channels if a Guest joins so alerts can never leak (Item #43 & Round-2 High #6).
+                    // Unlink Beacon & Pulse auto-alert channels if a Guest joins so alerts can never leak (Item #43 & Round-2 High #6).
+                    crate::monitor::unbind_alert_channels_in_tx(
+                        &mut tx,
+                        workspace_id,
+                        &channel_ids,
+                    )
+                    .await?;
                     unlinked_analytics_sites = sqlx::query_scalar(
                         "UPDATE analytics_sites
                          SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
@@ -802,6 +817,15 @@ pub async fn update_guest_channels(
     let mut unlinked_analytics_sites: Vec<String> = Vec::new();
     if !added.is_empty() {
         sqlx::query(
+            "SELECT id FROM channels
+             WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind IN ('public', 'private')
+             ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(workspace_id)
+        .bind(&added)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
             "INSERT INTO channel_members (channel_id, user_id)
              SELECT cid, $2
              FROM (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req
@@ -812,6 +836,7 @@ pub async fn update_guest_channels(
         .bind(guest_user_id)
         .execute(&mut *tx)
         .await?;
+        crate::monitor::unbind_alert_channels_in_tx(&mut tx, workspace_id, &added).await?;
         unlinked_analytics_sites = sqlx::query_scalar(
             "UPDATE analytics_sites
              SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
@@ -1505,6 +1530,7 @@ pub async fn redeem_magic_link(
             .bind(workspace_id)
             .execute(&mut *tx)
             .await?;
+            crate::monitor::unbind_alert_channels_in_tx(&mut tx, workspace_id, &ch_ids).await?;
             unlinked_analytics_sites = sqlx::query_scalar(
                 "UPDATE analytics_sites
                  SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()

@@ -150,6 +150,22 @@ async fn load_cached_share_snapshot(
     };
     let cache_key = format!("{}:{norm_period}", site.id);
 
+    // Serve warm cache hits directly without acquiring the slow-path semaphore.
+    if let Some(hit) = state.analytics.public_share_cache.get(&cache_key) {
+        return Ok((*hit).clone());
+    }
+
+    // Acquire a dedicated public-share slow-path permit (NEVER `ingest_semaphore`) so
+    // multi-second DB queries / singleflight waits cannot starve `/in` or `/v`.
+    let Ok(_permit) = state
+        .analytics
+        .public_share_semaphore
+        .clone()
+        .try_acquire_owned()
+    else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+
     // True singleflight coalescing via level-triggered watch channel (High #15 & Round-2 High #4).
     for _ in 0..3 {
         match state.analytics.public_share_cache.acquire_slot(&cache_key) {
@@ -219,6 +235,31 @@ async fn load_cached_share_snapshot(
     Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
 }
 
+async fn authorize_public_share_request(
+    state: &AppState,
+    site_id: &str,
+    token: &str,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<crate::analytics::SiteRuntimeMeta, Response> {
+    verify_public_host(state, headers, uri)?;
+    if !is_valid_site_id_format(site_id) {
+        if !state.analytics.rate_limiter.allow("pub:__unknown__", 60) {
+            return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let site = validate_share_token(state, site_id, token).await?;
+    if !state
+        .analytics
+        .rate_limiter
+        .allow(&format!("pub:{}", site.id), 60)
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
+    }
+    Ok(site)
+}
+
 async fn public_share_json(
     State(state): State<AppState>,
     Path((site_id, token)): Path<(String, String)>,
@@ -226,29 +267,11 @@ async fn public_share_json(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(resp) = verify_public_host(&state, &headers, &uri) {
-        return resp;
-    }
-    let Ok(_permit) = state.analytics.ingest_semaphore.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if !is_valid_site_id_format(&site_id) {
-        if !state.analytics.rate_limiter.allow("pub:__unknown__", 60) {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let site = match validate_share_token(&state, &site_id, &token).await {
+    let site = match authorize_public_share_request(&state, &site_id, &token, &headers, &uri).await
+    {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !state
-        .analytics
-        .rate_limiter
-        .allow(&format!("pub:{}", site.id), 60)
-    {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
     let period = q.period.as_deref().unwrap_or("7d");
     let data = match load_cached_share_snapshot(&state, &site, period).await {
         Ok(v) => v,
@@ -298,29 +321,11 @@ async fn render_public_share_page(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(resp) = verify_public_host(&state, &headers, &uri) {
-        return resp;
-    }
-    let Ok(_permit) = state.analytics.ingest_semaphore.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if !is_valid_site_id_format(&site_id) {
-        if !state.analytics.rate_limiter.allow("pub:__unknown__", 60) {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let site = match validate_share_token(&state, &site_id, &token).await {
+    let site = match authorize_public_share_request(&state, &site_id, &token, &headers, &uri).await
+    {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !state
-        .analytics
-        .rate_limiter
-        .allow(&format!("pub:{}", site.id), 60)
-    {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
     let period = q.period.as_deref().unwrap_or("7d");
     let data = match load_cached_share_snapshot(&state, &site, period).await {
         Ok(v) => v,
@@ -447,6 +452,73 @@ async fn render_public_share_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::config::AnalyticsConfig;
+    use crate::analytics::scoring::AdGuardMode;
+    use crate::analytics::{AnalyticsRuntime, SiteRuntimeMeta};
+    use crate::oauth::OAuthConfig;
+    use crate::storage::LocalStorage;
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use tokio::sync::{broadcast, watch};
+    use uuid::Uuid;
+
+    fn test_public_share_state() -> (AppState, String) {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (hub, _) = broadcast::channel(8);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(LocalStorage::new(PathBuf::from(".data/test_analytics_pub")));
+        let cfg = AnalyticsConfig {
+            public_share_host: Some("share.oarchat.test".to_string()),
+            ..AnalyticsConfig::default()
+        };
+        let (analytics, _ingest_rx) = AnalyticsRuntime::new(cfg, pool.clone(), pool.clone());
+
+        let token = "tok_public_share_test_123456";
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        analytics.insert_site_meta_for_test(SiteRuntimeMeta {
+            id: "site-pub-1".to_string(),
+            workspace_id: Uuid::new_v4(),
+            name: "Public Site".to_string(),
+            allowed_domains: vec!["example.com".to_string()],
+            proxy_secret: "prx_secret".to_string(),
+            site_pepper: vec![0x33; 32],
+            adguard_mode: AdGuardMode::Balanced,
+            shadow_until: None,
+            consent_free: false,
+            honeypot_enabled: true,
+            android_sensors_enabled: true,
+            env_corroboration_enabled: true,
+            clean_max_score: 29,
+            suspect_max_score: 69,
+            raw_retain_days: 90,
+            public_token_hash: Some(token_hash),
+            linked_channel_id: None,
+            cached_at: Instant::now(),
+        });
+
+        let state = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef0123456789".to_string(),
+            hub,
+            storage,
+            "https://app.oarchat.com".to_string(),
+            false,
+            OAuthConfig::default(),
+            rx,
+        )
+        .with_analytics(analytics);
+        (state, token.to_string())
+    }
+
+    fn share_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("share.oarchat.test"));
+        h
+    }
 
     #[test]
     fn html_escape_neutralizes_xss_payloads() {
@@ -454,5 +526,120 @@ mod tests {
             html_escape(r#"<script>alert('xss')</script>&"test""#),
             "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;&amp;&quot;test&quot;"
         );
+    }
+
+    #[tokio::test]
+    async fn public_share_uses_dedicated_semaphore_validates_first_and_serves_warm_cache() {
+        let (state, token) = test_public_share_state();
+        let uri: Uri = "/p/site-pub-1/tok/data?period=7d".parse().unwrap();
+
+        // Exhaust ALL public_share_semaphore permits.
+        let held_pub = state
+            .analytics
+            .public_share_semaphore
+            .clone()
+            .acquire_many_owned(64)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.analytics.public_share_semaphore.available_permits(),
+            0
+        );
+        // `ingest_semaphore` must remain completely untouched (256 permits).
+        assert_eq!(state.analytics.ingest_semaphore.available_permits(), 256);
+
+        // 1. Invalid site_id / bad token is rejected BEFORE touching public_share_semaphore -> 404.
+        let bad_id_resp = public_share_json(
+            State(state.clone()),
+            Path(("bad/id!".to_string(), token.clone())),
+            Query(PublicShareQuery { period: None }),
+            share_headers(),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(bad_id_resp.status(), StatusCode::NOT_FOUND);
+
+        let bad_tok_resp = public_share_json(
+            State(state.clone()),
+            Path(("site-pub-1".to_string(), "wrong_token".to_string())),
+            Query(PublicShareQuery { period: None }),
+            share_headers(),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(bad_tok_resp.status(), StatusCode::NOT_FOUND);
+
+        // 2. Cache miss when public_share_semaphore is saturated returns 503 without touching ingest_semaphore.
+        let miss_resp = public_share_json(
+            State(state.clone()),
+            Path(("site-pub-1".to_string(), token.clone())),
+            Query(PublicShareQuery {
+                period: Some("7d".to_string()),
+            }),
+            share_headers(),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(miss_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.analytics.ingest_semaphore.available_permits(), 256);
+
+        // 3. Warm cache hit succeeds with 200 OK even when BOTH public_share_semaphore AND
+        //    ingest_semaphore are completely saturated!
+        let held_ingest = state
+            .analytics
+            .ingest_semaphore
+            .clone()
+            .acquire_many_owned(256)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state
+                .analytics
+                .public_share_cache
+                .acquire_slot("site-pub-1:7d"),
+            SingleflightSlot::Leader
+        ));
+        state.analytics.public_share_cache.finish_leader(
+            "site-pub-1:7d",
+            Some((
+                serde_json::json!({
+                    "site_name": "Public Site",
+                    "domain": "example.com",
+                    "period": "7d",
+                    "overview": { "uv": 42, "clean_pv": 99, "pv": 100 },
+                    "top_pages": [],
+                    "top_sources": [],
+                    "dbip_attribution": false
+                }),
+                Duration::from_secs(30),
+            )),
+        );
+
+        let warm_json_resp = public_share_json(
+            State(state.clone()),
+            Path(("site-pub-1".to_string(), token.clone())),
+            Query(PublicShareQuery {
+                period: Some("7d".to_string()),
+            }),
+            share_headers(),
+            uri.clone(),
+        )
+        .await;
+        assert_eq!(warm_json_resp.status(), StatusCode::OK);
+
+        let warm_html_resp = render_public_share_page(
+            State(state.clone()),
+            Path(("site-pub-1".to_string(), token)),
+            Query(PublicShareQuery {
+                period: Some("7d".to_string()),
+            }),
+            share_headers(),
+            uri,
+        )
+        .await;
+        assert_eq!(warm_html_resp.status(), StatusCode::OK);
+
+        drop(held_ingest);
+        drop(held_pub);
     }
 }

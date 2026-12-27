@@ -115,6 +115,47 @@ async fn authenticate_user_session(state: &AppState, headers: &HeaderMap) -> Api
     Ok(user_id)
 }
 
+type ApiTokenAuthRow = (Uuid, Uuid, Option<String>, Option<DateTime<Utc>>);
+
+const API_TOKEN_TOUCH_INTERVAL_SECS: i64 = 60;
+
+fn should_touch_api_token(last_used_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_used_at.is_none_or(|ts| now - ts >= Duration::seconds(API_TOKEN_TOUCH_INTERVAL_SECS))
+}
+
+/// Throttles `analytics_api_tokens.last_used_at` writes to at most once per 60s under a bounded
+/// concurrency semaphore so hot read-only API tokens never spawn unbounded tasks or hammer DB.
+fn maybe_touch_api_token_last_used(
+    state: &AppState,
+    tok_id: Uuid,
+    last_used_at: Option<DateTime<Utc>>,
+) {
+    if !should_touch_api_token(last_used_at, Utc::now()) {
+        return;
+    }
+    let Ok(permit) = state
+        .analytics
+        .api_token_touch_semaphore
+        .clone()
+        .try_acquire_owned()
+    else {
+        return;
+    };
+    let pool = state.db.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = sqlx::query(
+            "UPDATE analytics_api_tokens
+             SET last_used_at = now()
+             WHERE id = $1
+               AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')",
+        )
+        .bind(tok_id)
+        .execute(&pool)
+        .await;
+    });
+}
+
 async fn require_workspace_member_or_token_read(
     state: &AppState,
     headers: &HeaderMap,
@@ -134,8 +175,8 @@ async fn require_workspace_member_or_token_read(
 
     if raw.starts_with("oca_live_") {
         let thash = sha256_hex(raw);
-        let row: Option<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT t.id, t.workspace_id, t.site_id
+        let row: Option<ApiTokenAuthRow> = sqlx::query_as(
+            "SELECT t.id, t.workspace_id, t.site_id, t.last_used_at
              FROM analytics_api_tokens t
              JOIN workspaces w ON w.id = t.workspace_id
              LEFT JOIN analytics_sites s ON s.id = t.site_id
@@ -147,7 +188,7 @@ async fn require_workspace_member_or_token_read(
         .bind(&thash)
         .fetch_optional(&state.db)
         .await?;
-        let (tok_id, tok_ws, scoped_site) = row.ok_or(ApiError::Unauthorized)?;
+        let (tok_id, tok_ws, scoped_site, last_used_at) = row.ok_or(ApiError::Unauthorized)?;
         if tok_ws != workspace_id {
             return Err(ApiError::Forbidden);
         }
@@ -156,14 +197,7 @@ async fn require_workspace_member_or_token_read(
         {
             return Err(ApiError::Forbidden);
         }
-        let pool = state.db.clone();
-        tokio::spawn(async move {
-            let _ =
-                sqlx::query("UPDATE analytics_api_tokens SET last_used_at = now() WHERE id = $1")
-                    .bind(tok_id)
-                    .execute(&pool)
-                    .await;
-        });
+        maybe_touch_api_token_last_used(state, tok_id, last_used_at);
         return Ok(PulsePrincipal::ApiToken {
             scoped_site_id: scoped_site,
         });
@@ -226,8 +260,8 @@ async fn resolve_site_and_authorize(
 
     if raw.starts_with("oca_live_") {
         let thash = sha256_hex(raw);
-        let tok_row: Option<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT t.id, t.workspace_id, t.site_id
+        let tok_row: Option<ApiTokenAuthRow> = sqlx::query_as(
+            "SELECT t.id, t.workspace_id, t.site_id, t.last_used_at
              FROM analytics_api_tokens t
              JOIN workspaces w ON w.id = t.workspace_id
              LEFT JOIN analytics_sites s ON s.id = t.site_id
@@ -239,7 +273,7 @@ async fn resolve_site_and_authorize(
         .bind(&thash)
         .fetch_optional(&state.db)
         .await?;
-        let (tok_id, tok_ws, scoped_site) = tok_row.ok_or(ApiError::Unauthorized)?;
+        let (tok_id, tok_ws, scoped_site, last_used_at) = tok_row.ok_or(ApiError::Unauthorized)?;
         let ws_id: Option<Uuid> = sqlx::query_scalar(
             "SELECT workspace_id FROM analytics_sites WHERE id = $1 AND deleted_at IS NULL",
         )
@@ -255,14 +289,7 @@ async fn resolve_site_and_authorize(
         {
             return Err(ApiError::NotFound);
         }
-        let pool = state.db.clone();
-        tokio::spawn(async move {
-            let _ =
-                sqlx::query("UPDATE analytics_api_tokens SET last_used_at = now() WHERE id = $1")
-                    .bind(tok_id)
-                    .execute(&pool)
-                    .await;
-        });
+        maybe_touch_api_token_last_used(state, tok_id, last_used_at);
         return Ok((
             workspace_id,
             PulsePrincipal::ApiToken {
@@ -2448,4 +2475,31 @@ pub async fn share_analytics_card_to_channel(
     // Broadcast via standard channel pub/sub; WS projection automatically redacts for Guests (P0-1)!
     crate::api::broadcast_server_message(&state, &created).await;
     Ok(Json(created.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_token_last_used_throttle_requires_none_or_60s_age() {
+        let now = Utc::now();
+        assert!(should_touch_api_token(None, now));
+        assert!(!should_touch_api_token(
+            Some(now - Duration::seconds(10)),
+            now
+        ));
+        assert!(!should_touch_api_token(
+            Some(now - Duration::seconds(59)),
+            now
+        ));
+        assert!(should_touch_api_token(
+            Some(now - Duration::seconds(60)),
+            now
+        ));
+        assert!(should_touch_api_token(
+            Some(now - Duration::seconds(120)),
+            now
+        ));
+    }
 }

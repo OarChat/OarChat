@@ -2513,6 +2513,7 @@ async_fn_defs! {
             let file_ids: Vec<Uuid> = file_rows.iter().map(|r| r.get("id")).collect();
             if !file_ids.is_empty() {
                 q_exec! { &mut *tx, "UPDATE users SET avatar_file_id = NULL WHERE avatar_file_id = ANY($1::uuid[])", &file_ids }?;
+                q_exec! { &mut *tx, "UPDATE workspace_bots SET avatar_file_id = NULL WHERE avatar_file_id = ANY($1::uuid[])", &file_ids }?;
                 let mut enqueued_keys = std::collections::HashSet::new();
                 for r in &file_rows {
                     let stored = crate::files::file_from_row(r);

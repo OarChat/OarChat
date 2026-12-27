@@ -137,7 +137,7 @@ function validateSiteId(raw) {
 }
 
 function validateWorkspaceId(raw) {
-  const s = (typeof raw === 'string' ? raw : DEFAULT_WORKSPACE_ID).trim();
+  const s = (typeof raw === 'string' && raw.trim() ? raw : DEFAULT_WORKSPACE_ID).trim();
   if (!UUID_RE.test(s)) {
     throw new InvalidParamsError('Invalid workspace_id: must be a valid UUID (or set OARCHAT_WORKSPACE_ID)');
   }

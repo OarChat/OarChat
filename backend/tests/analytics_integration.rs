@@ -1605,6 +1605,67 @@ async fn pulse_round2_regressions_crawler_pv_v_wildcard_fp_ratelimit_guest_unlin
     );
     assert_eq!(cr2["cached"], json!(false));
 
+    // Unverified-CIDR declared crawler (`Slackbot`) triggering a low-score strong IVT signal
+    // (`x1 = 1` -> score 40 < Balanced threshold 55) MUST STILL be blocked by AdGuard (never
+    // flipping to `ok: true, reason: "clean"`) and MUST NEVER be issued a `_pv_v` pass token!
+    assert_eq!(
+        http.patch(format!("{base}/v1/analytics/sites/{site_id}"))
+            .bearer_auth(&owner_tok)
+            .json(&UpdateAnalyticsSiteRequest {
+                adguard_mode: Some("balanced".into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let r_cr_x1 = http
+        .post(format!("{base}/_pulse/{site_id}/v"))
+        .header("Origin", "https://r2.example.com")
+        .header("User-Agent", crawler_ua)
+        .header("Accept", "*/*")
+        .header("X-Oar-Proxy-Token", &proxy_secret)
+        .header("X-Oar-Client-IP", "198.51.100.55")
+        .json(&json!({
+            "vid": "v_slack_x1",
+            "fp": "fp_slack_x1",
+            "x": { "x1": 1 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cr_x1.status(), StatusCode::OK);
+    let cr_x1: Value = r_cr_x1.json().await.unwrap();
+    assert_eq!(
+        cr_x1["ok"],
+        json!(false),
+        "declared crawler with x1=1 below Balanced threshold MUST still be blocked: {cr_x1}"
+    );
+    assert_ne!(
+        cr_x1["reason"],
+        json!("clean"),
+        "declared crawler with x1=1 MUST NOT report clean reason: {cr_x1}"
+    );
+    assert!(
+        cr_x1["state"].is_null(),
+        "declared crawler that falls through to standard scoring MUST NOT be issued _pv_v token: {cr_x1}"
+    );
+    assert_eq!(
+        http.patch(format!("{base}/v1/analytics/sites/{site_id}"))
+            .bearer_auth(&owner_tok)
+            .json(&UpdateAnalyticsSiteRequest {
+                adguard_mode: Some("strict".into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
     // -----------------------------------------------------------------------
     // Round-2 High #2: `fp: "*"` + honeypot hit MUST NEVER write wildcard subnet ban
     // -----------------------------------------------------------------------
@@ -1914,6 +1975,492 @@ async fn pulse_round2_regressions_crawler_pv_v_wildcard_fp_ratelimit_guest_unlin
         r_legit_during_flood.status(),
         StatusCode::OK,
         "cached legitimate site must remain unaffected when __site_miss__ is saturated"
+    );
+
+    let _ = h.shutdown_tx.send(true);
+    let _ = h.writer_handle.await;
+    h.server_handle.abort();
+    let _ = h.state;
+}
+
+#[tokio::test]
+async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_funnel_and_token_throttle()
+ {
+    use chrono::{Timelike, Utc};
+    use oarchat_protocol::{
+        AnalyticsBreakdownResponse, AnalyticsFunnelEvaluateResponse, AnalyticsFunnelStepInput,
+    };
+    use oarchat_server::analytics::QueuedAnalyticsEvent;
+
+    let tdb = TestDb::new().await;
+    let h = spawn_pulse_server(tdb.pool.clone(), Some("share.oarchat.test")).await;
+    let http = reqwest::Client::new();
+    let base = &h.base_url;
+
+    let owner = register_user(&http, &tdb.pool, base, "owner-r4@acme.dev", "Owner R4").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let ws_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+
+    // Create two sites: one stays active, one is soft-deleted before flush.
+    let create_site = |name: &str, domain: &str| {
+        let http = http.clone();
+        let url = format!("{base}/v1/workspaces/{ws_id}/analytics/sites");
+        let tok = owner_tok.clone();
+        let name = name.to_string();
+        let domain = domain.to_string();
+        async move {
+            let r = http
+                .post(url)
+                .bearer_auth(tok)
+                .json(&CreateAnalyticsSiteRequest {
+                    name,
+                    allowed_domains: vec![domain],
+                    consent_free: false,
+                    ..Default::default()
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.json::<CreateAnalyticsSiteResponse>().await.unwrap()
+        }
+    };
+
+    let healthy = create_site("R4 Healthy", "healthy.r4.test").await;
+    let soft_del = create_site("R4 SoftDeleted", "softdel.r4.test").await;
+    let healthy_id = healthy.site.id.clone();
+    let soft_del_id = soft_del.site.id.clone();
+    let hard_del_id = "site-hard-deleted-nonexistent".to_string();
+
+    // Soft-delete `soft_del` directly so it has deleted_at IS NOT NULL and has_data = false.
+    sqlx::query("UPDATE analytics_sites SET deleted_at = now(), has_data = false WHERE id = $1")
+        .bind(&soft_del_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // Item 13: Mixed batch containing healthy + soft-deleted + hard-deleted sites
+    // must persist healthy rows/dirty/has_data/blocklist without FK 23503 or resurrection.
+    // -----------------------------------------------------------------------
+    let now = Utc::now();
+    let make_queued = |sid: &str, vid: &str, sub: &str, fp: &str| QueuedAnalyticsEvent {
+        site_id: sid.to_string(),
+        received_at: now,
+        kind: "pageview".to_string(),
+        visitor_id: vid.to_string(),
+        session_id: format!("{vid}:s1"),
+        path: "/landing".to_string(),
+        referrer_host: Some("Direct".to_string()),
+        channel_group: "Direct".to_string(),
+        country: "US".to_string(),
+        region: String::new(),
+        city: String::new(),
+        asn_label: String::new(),
+        browser: "Chrome".to_string(),
+        os: "macOS".to_string(),
+        device: "Desktop".to_string(),
+        screen_size: "1440x900".to_string(),
+        utm_campaign: None,
+        utm_medium: None,
+        ft_source: None,
+        click_id: None,
+        event_name: None,
+        revenue_cents: 0,
+        engaged_ms: 5000,
+        scroll_pct: 50,
+        rage_clicks: 0,
+        dead_clicks: 0,
+        js_errors: 0,
+        lcp_ms: None,
+        inp_ms: None,
+        cls_score: None,
+        fcp_ms: None,
+        ttfb_ms: None,
+        ip_subnet_hash: Some(sub.to_string()),
+        fp_hash: Some(fp.to_string()),
+        user_agent: "Mozilla/5.0 Chrome/131.0".to_string(),
+        verdict: "clean".to_string(),
+        crawler_category: None,
+        crawler_verified: false,
+        bot_score: 0,
+        bot_flags: 0,
+        proxied: false,
+        auto_blocklist: Some(("v4_24".to_string(), sub.to_string(), fp.to_string())),
+    };
+
+    h.state
+        .analytics
+        .ingest_tx
+        .send(make_queued(&healthy_id, "v_healthy", "sub_h", "fp_h"))
+        .await
+        .unwrap();
+    h.state
+        .analytics
+        .ingest_tx
+        .send(make_queued(&soft_del_id, "v_soft", "sub_sd", "fp_sd"))
+        .await
+        .unwrap();
+    h.state
+        .analytics
+        .ingest_tx
+        .send(make_queued(&hard_del_id, "v_hard", "sub_hd", "fp_hd"))
+        .await
+        .unwrap();
+
+    // Wait for background batch writer flush tick (500ms interval).
+    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+
+    let healthy_has_data: bool =
+        sqlx::query_scalar("SELECT has_data FROM analytics_sites WHERE id = $1")
+            .bind(&healthy_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert!(healthy_has_data, "healthy site must get has_data = true");
+
+    let healthy_dirty: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM analytics_rollup_dirty WHERE site_id = $1")
+            .bind(&healthy_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        healthy_dirty, 1,
+        "healthy site dirty bucket must survive mixed batch"
+    );
+
+    let healthy_bl: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM analytics_blocklist WHERE site_id = $1")
+            .bind(&healthy_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        healthy_bl, 1,
+        "healthy site auto-blocklist must survive mixed batch"
+    );
+
+    let soft_has_data: bool =
+        sqlx::query_scalar("SELECT has_data FROM analytics_sites WHERE id = $1")
+            .bind(&soft_del_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert!(
+        !soft_has_data,
+        "soft-deleted site must NEVER resurrect has_data = true"
+    );
+
+    let soft_dirty: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM analytics_rollup_dirty WHERE site_id = $1")
+            .bind(&soft_del_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        soft_dirty, 0,
+        "soft-deleted site must not write dirty rollups"
+    );
+
+    let soft_bl: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM analytics_blocklist WHERE site_id = $1")
+            .bind(&soft_del_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        soft_bl, 0,
+        "soft-deleted site must not write blocklist rows"
+    );
+
+    let deleted_events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM analytics_events WHERE site_id IN ($1, $2)")
+            .bind(&soft_del_id)
+            .bind(&hard_del_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        deleted_events, 0,
+        "deleted sites must not persist post-deletion events"
+    );
+
+    // -----------------------------------------------------------------------
+    // Item 12 + Round-2 #1: Layer-3 cluster reclassification deduplicates same-hour events
+    // before projecting `clock_timestamp()` (no PG `21000` error when a visitor has >= 2 events
+    // in the same hour) AND advances `analytics_rollup_dirty.marked_at` monotonically.
+    // -----------------------------------------------------------------------
+    let cluster_now = Utc::now();
+    let bucket_hour = cluster_now
+        .with_minute(0)
+        .and_then(|d| d.with_second(0))
+        .and_then(|d| d.with_nanosecond(0))
+        .unwrap();
+    let in_hour_step_ms: i64 = if cluster_now.minute() == 0 && cluster_now.second() < 5 {
+        100
+    } else {
+        -100
+    };
+    for i in 0..5 {
+        for ev_idx in 0..3i64 {
+            let ev_ts = cluster_now + chrono::Duration::milliseconds(in_hour_step_ms * ev_idx);
+            sqlx::query(
+                "INSERT INTO analytics_events (
+                    site_id, received_at, kind, visitor_id, session_id, path,
+                    ip_subnet_hash, fp_hash, verdict, bot_score
+                 ) VALUES ($1, $2, 'pageview', $3, $4, $5, 'cluster_sub', 'cluster_fp', 'suspect', 45)",
+            )
+            .bind(&healthy_id)
+            .bind(ev_ts)
+            .bind(format!("cluster_v_{i}"))
+            .bind(format!("cluster_s_{i}"))
+            .bind(format!("/cluster/{ev_idx}"))
+            .execute(&tdb.pool)
+            .await
+            .unwrap();
+        }
+    }
+    let future_marked_at = Utc::now() + chrono::Duration::seconds(10);
+    sqlx::query(
+        "INSERT INTO analytics_rollup_dirty (site_id, bucket_hour, marked_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (site_id, bucket_hour) DO UPDATE SET marked_at = $3",
+    )
+    .bind(&healthy_id)
+    .bind(bucket_hour)
+    .bind(future_marked_at)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let overridden = jobs::run_layer3_cluster_reclassification(&tdb.pool)
+        .await
+        .expect("layer3 reclassification must succeed");
+    assert!(overridden >= 5);
+
+    let updated_marked_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT marked_at FROM analytics_rollup_dirty WHERE site_id = $1 AND bucket_hour = $2",
+    )
+    .bind(&healthy_id)
+    .bind(bucket_hour)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert!(
+        updated_marked_at > future_marked_at,
+        "layer3 marked_at ({updated_marked_at}) must strictly advance past existing newer timestamp ({future_marked_at})"
+    );
+
+    // -----------------------------------------------------------------------
+    // Item 14a: Cross-filtered 30d/90d breakdown on small dataset stays exact (`sampled = false`)
+    // instead of hardcoded 50% sampling.
+    // -----------------------------------------------------------------------
+    for period in ["30d", "90d"] {
+        let r = http
+            .get(format!(
+                "{base}/v1/analytics/sites/{healthy_id}/breakdown?period={period}&dimension=page&country=US"
+            ))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bd: AnalyticsBreakdownResponse = r.json().await.unwrap();
+        assert!(
+            !bd.sampled,
+            "{period} cross-filtered breakdown on small dataset must NOT be hardcoded 50% sampled"
+        );
+        assert!(
+            bd.rows
+                .iter()
+                .any(|row| row.key == "/landing" && row.clean_pv == 1),
+            "expected exact /landing row in {period} breakdown, got {:?}",
+            bd.rows
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 14b: Single-query `evaluate_funnel` enforces chronological order and zero tail steps.
+    // -----------------------------------------------------------------------
+    let t_base = Utc::now() - chrono::Duration::minutes(5);
+    let funnel_events = [
+        // f_v1 completes all 3 steps in chronological order
+        ("f_v1", t_base, "pageview", "/f-home", None),
+        (
+            "f_v1",
+            t_base + chrono::Duration::seconds(10),
+            "pageview",
+            "/f-pricing",
+            None,
+        ),
+        (
+            "f_v1",
+            t_base + chrono::Duration::seconds(20),
+            "event",
+            "/f-pricing",
+            Some("f_checkout"),
+        ),
+        // f_v2 reaches step 2 only
+        ("f_v2", t_base, "pageview", "/f-home", None),
+        (
+            "f_v2",
+            t_base + chrono::Duration::seconds(10),
+            "pageview",
+            "/f-pricing",
+            None,
+        ),
+        // f_v3 fires f_checkout BEFORE /f-pricing -> must NOT count for step 3
+        ("f_v3", t_base, "pageview", "/f-home", None),
+        (
+            "f_v3",
+            t_base + chrono::Duration::seconds(5),
+            "event",
+            "/f-home",
+            Some("f_checkout"),
+        ),
+        (
+            "f_v3",
+            t_base + chrono::Duration::seconds(15),
+            "pageview",
+            "/f-pricing",
+            None,
+        ),
+    ];
+    for (vid, ts, kind, path, ev_name) in funnel_events {
+        sqlx::query(
+            "INSERT INTO analytics_events (
+                site_id, received_at, kind, visitor_id, session_id, path, event_name, verdict, bot_score
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'clean', 0)",
+        )
+        .bind(&healthy_id)
+        .bind(ts)
+        .bind(kind)
+        .bind(vid)
+        .bind(format!("{vid}:s"))
+        .bind(path)
+        .bind(ev_name)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    }
+
+    let r_funnel = http
+        .post(format!(
+            "{base}/v1/analytics/sites/{healthy_id}/funnels/evaluate"
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "period": "today",
+            "steps": [
+                AnalyticsFunnelStepInput { step_type: "page".into(), value: "/f-home".into() },
+                AnalyticsFunnelStepInput { step_type: "page".into(), value: "/f-pricing".into() },
+                AnalyticsFunnelStepInput { step_type: "event".into(), value: "f_checkout".into() },
+                AnalyticsFunnelStepInput { step_type: "page".into(), value: "/f-never".into() },
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_funnel.status(), StatusCode::OK);
+    let funnel_resp: AnalyticsFunnelEvaluateResponse = r_funnel.json().await.unwrap();
+    let counts: Vec<i64> = funnel_resp.steps.iter().map(|s| s.visitors).collect();
+    assert_eq!(
+        counts,
+        vec![3, 3, 1, 0],
+        "single-query funnel evaluation must preserve strict chronological order and zero tail"
+    );
+
+    // -----------------------------------------------------------------------
+    // Item 15a: `oca_live_*` read-only API token throttles `last_used_at` updates to >=60s.
+    // -----------------------------------------------------------------------
+    let r_tok = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/analytics/tokens"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateAnalyticsApiTokenRequest {
+            name: "R4 Throttle Token".into(),
+            site_id: Some(healthy_id.clone()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tok.status(), StatusCode::OK);
+    let tok_created: CreatedAnalyticsApiTokenResponse = r_tok.json().await.unwrap();
+
+    // First request: `last_used_at` is NULL -> should be populated.
+    let r1 = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{healthy_id}/overview?period=today"
+        ))
+        .bearer_auth(&tok_created.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let ts1: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM analytics_api_tokens WHERE id = $1")
+            .bind(tok_created.info.id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    let ts1 = ts1.expect("first API token use must set last_used_at");
+
+    // Second request immediately after (<60s): `last_used_at` must remain unchanged.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let r2 = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{healthy_id}/overview?period=today"
+        ))
+        .bearer_auth(&tok_created.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let ts2: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM analytics_api_tokens WHERE id = $1")
+            .bind(tok_created.info.id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ts2,
+        Some(ts1),
+        "repeated API token calls within 60s must NOT rewrite last_used_at"
+    );
+
+    // Backdate >60s: next request MUST update `last_used_at`.
+    let old_ts = Utc::now() - chrono::Duration::seconds(65);
+    sqlx::query("UPDATE analytics_api_tokens SET last_used_at = $2 WHERE id = $1")
+        .bind(tok_created.info.id)
+        .bind(old_ts)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    let r3 = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{healthy_id}/overview?period=today"
+        ))
+        .bearer_auth(&tok_created.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let ts3: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM analytics_api_tokens WHERE id = $1")
+            .bind(tok_created.info.id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert!(
+        ts3.is_some_and(|t| t > old_ts),
+        "API token call after >=60s must refresh last_used_at"
     );
 
     let _ = h.shutdown_tx.send(true);

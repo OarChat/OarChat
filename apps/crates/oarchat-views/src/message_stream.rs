@@ -4408,6 +4408,11 @@ ms_fns! {
             stable_key,
             touch,
         ));
+        col = col.child(crate::monitor_view::render_monitor_card_el(
+            store,
+            stable_key,
+            touch,
+        ));
         if !msg.attachments.is_empty() {
             col = col.child(crate::attachments::render_message_attachments_with_origin(
                 store,
@@ -4740,12 +4745,23 @@ ms_fns! {
                 })).into_element()
         } else if msg.is_webhook {
             let emoji_opt = store.message_icon_emojis.with_untracked(|m| m.get(&stable_key).cloned());
-            let av_child: AnyElement = match emoji_opt {
-                Some(em) => text(em).text_size(px([18.0, 14.0][compact as usize])).into_element(),
-                None => tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent()).into_element(),
-            };
-            view().flex_shrink_0().w(px(asz)).h(px(asz)).rounded(px(R::MD)).bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                .items_center().justify_center().child(av_child).into_element()
+            let av_url = slot_live.with_untracked(|r| {
+                r.as_ref()
+                    .filter(|x| x.0.stable_key == stable_key)
+                    .and_then(|x| x.0.sender_avatar_url.clone())
+            });
+            let bot_av_fid = crate::state::parse_avatar_file_id(av_url.as_deref());
+            crate::developer_view::render_bot_avatar_tile(
+                store,
+                bot_av_fid,
+                emoji_opt,
+                asz,
+                R::MD,
+                true,
+                false,
+                true,
+            )
+            .into_element()
         } else {
             let (asid, anm, anm2) = (msg.sender_id, msg.sender_name.clone(), msg.sender_name.clone());
             let av_retried = stored(None::<(Uuid, u64)>);
@@ -4989,7 +5005,7 @@ ms_fns! {
             row_view
         }
     };
-    pub(crate) fn can_modify_message(store: ClientStore, msg: &ChatMessageItem) -> bool => match (store.current_user_id.get(), msg.sender_id) {
+    pub(crate) fn can_modify_message(store: ClientStore, msg: &ChatMessageItem) -> bool => !msg.is_webhook && match (store.current_user_id.get(), msg.sender_id) {
         (Some(me), Some(s)) => me == s,
         (None, None) => msg.sender_name == store.current_user_name.get(),
         _ => false,

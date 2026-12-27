@@ -54,11 +54,14 @@ fn build_filter_qs(period: &str, filters: &[(String, String)]) -> String {
     qs
 }
 
-fn same_ws_context(store: ClientStore, sgen: u64, wgen: u64, ws_id: Uuid) -> bool {
+fn same_ws_session(store: ClientStore, sgen: u64, wgen: u64, ws_id: Uuid) -> bool {
     current_session_generation() == sgen
         && store.current_workspace_generation_untracked() == wgen
         && store.active_workspace_id.get_untracked() == ws_id
-        && !store.is_workspace_guest_untracked()
+}
+
+fn same_ws_context(store: ClientStore, sgen: u64, wgen: u64, ws_id: Uuid) -> bool {
+    same_ws_session(store, sgen, wgen, ws_id) && !store.is_workspace_guest_untracked()
 }
 
 fn same_site_context(store: ClientStore, sgen: u64, wgen: u64, ws_id: Uuid, site_id: &str) -> bool {
@@ -85,7 +88,10 @@ pub fn hydrate_analytics(store: ClientStore, force: bool) {
         return;
     }
     let an = store.analytics;
-    if !force && an.hydrated_workspace_id.get_untracked() == Some(ws_id) {
+    if !force
+        && (an.hydrated_workspace_id.get_untracked() == Some(ws_id)
+            || an.hydrating_workspace_id.get_untracked() == Some(ws_id))
+    {
         return;
     }
     if !store.live_mode.get_untracked() {
@@ -95,15 +101,25 @@ pub fn hydrate_analytics(store: ClientStore, force: bool) {
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let seq = next_seq(an.hydrate_seq);
-    an.loading.set(true);
-    an.error_msg.set(None);
+    batch(|| {
+        an.hydrating_workspace_id.set(Some(ws_id));
+        an.loading.set(true);
+        an.error_msg.set(None);
+    });
     spawn_app(async move {
         let path = format!("/v1/workspaces/{ws_id}/analytics/sites");
         match authed_request_typed::<AnalyticsSiteListResponse>(store, "GET", &path, None).await {
             Ok(resp) => {
-                if !same_ws_context(store, sgen, wgen, ws_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.hydrate_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    batch(|| {
+                        an.hydrating_workspace_id.set(None);
+                        an.loading.set(false);
+                    });
                     return;
                 }
                 let first_id = resp.sites.first().map(|s| s.id.clone());
@@ -122,6 +138,7 @@ pub fn hydrate_analytics(store: ClientStore, force: bool) {
                     an.ingest_endpoint_base.set(resp.ingest_endpoint_base);
                     an.public_host.set(resp.public_host);
                     an.geoip_attribution.set(resp.geoip_attribution);
+                    an.hydrating_workspace_id.set(None);
                     an.hydrated_workspace_id.set(Some(ws_id));
                     an.error_msg.set(None);
                     an.loading.set(false);
@@ -131,14 +148,23 @@ pub fn hydrate_analytics(store: ClientStore, force: bool) {
                 }
             }
             Err(err) => {
-                if !same_ws_context(store, sgen, wgen, ws_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.hydrate_seq.get_untracked() != seq
                 {
                     return;
                 }
+                if store.is_workspace_guest_untracked() {
+                    batch(|| {
+                        an.hydrating_workspace_id.set(None);
+                        an.loading.set(false);
+                    });
+                    return;
+                }
+                let msg = err.localized(store.locale.get_untracked());
                 batch(|| {
+                    an.hydrating_workspace_id.set(None);
                     an.loading.set(false);
-                    an.error_msg.set(Some(err.message));
+                    an.error_msg.set(Some(msg));
                 });
             }
         }
@@ -159,12 +185,14 @@ pub fn load_site_settings_for_modal(store: ClientStore) {
         .get_untracked()
         .is_some_and(|st| st.site_id == site_id)
     {
+        an.settings_error.set(None);
         return;
     }
     let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let seq = next_seq(an.settings_seq);
+    an.settings_error.set(None);
 
     spawn_app(async move {
         let path = format!("/v1/analytics/sites/{site_id}/settings");
@@ -175,6 +203,7 @@ pub fn load_site_settings_for_modal(store: ClientStore) {
                 {
                     return;
                 }
+                an.settings_error.set(None);
                 if let Some(site) = an.active_site_untracked() {
                     an.hydrate_settings_draft_from_loaded(&site, &st);
                 }
@@ -183,7 +212,9 @@ pub fn load_site_settings_for_modal(store: ClientStore) {
                 if same_site_context(store, sgen, wgen, ws_id, &site_id)
                     && an.settings_seq.get_untracked() == seq
                 {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    let msg = err.localized(store.locale.get_untracked());
+                    an.settings_error.set(Some(msg.clone()));
+                    store.show_toast(msg, OpsToastTone::Error);
                 }
             }
         }
@@ -239,12 +270,16 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<AnalyticsOverviewResponse>(store, "GET", &path, None)
                         .await;
-                if same_site_context(store, sgen, wgen, ws_id, &sid1)
+                if same_ws_session(store, sgen, wgen, ws_id)
                     && an.section_seq.get_untracked() == seq
                 {
-                    match res {
-                        Ok(ov) => an.overview.set(Some(ov)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                    if same_site_context(store, sgen, wgen, ws_id, &sid1) {
+                        match res {
+                            Ok(ov) => an.overview.set(Some(ov)),
+                            Err(err) => an
+                                .error_msg
+                                .set(Some(err.localized(store.locale.get_untracked()))),
+                        }
                     }
                     finish_one(an, &p1, seq);
                 }
@@ -267,15 +302,18 @@ pub fn refresh_active_section(store: ClientStore) {
                         store, "GET", &path, None,
                     )
                     .await;
-                    if same_site_context(store, sgen, wgen, ws_id, &sid_c)
+                    if same_ws_session(store, sgen, wgen, ws_id)
                         && an.section_seq.get_untracked() == seq
                     {
-                        match res {
-                            Ok(bd) => target.set(Some(bd)),
-                            Err(err) => {
-                                target.set(None);
-                                if an.error_msg.get_untracked().is_none() {
-                                    an.error_msg.set(Some(err.message));
+                        if same_site_context(store, sgen, wgen, ws_id, &sid_c) {
+                            match res {
+                                Ok(bd) => target.set(Some(bd)),
+                                Err(err) => {
+                                    target.set(None);
+                                    if an.error_msg.get_untracked().is_none() {
+                                        an.error_msg
+                                            .set(Some(err.localized(store.locale.get_untracked())));
+                                    }
                                 }
                             }
                         }
@@ -291,27 +329,34 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<AnalyticsSiteSettingsDto>(store, "GET", &path, None)
                         .await;
-                if same_site_context(store, sgen, wgen, ws_id, &sid6)
+                if same_ws_session(store, sgen, wgen, ws_id)
                     && an.section_seq.get_untracked() == seq
                 {
-                    match res {
-                        Ok(st) => {
-                            // Hydrate Settings draft if the modal is open and still waiting for server data,
-                            // without overwriting already-loaded user edits (Round-2 High #7).
-                            if an.modal.get_untracked() == AnalyticsModal::Settings
-                                && an.settings_draft_loaded_site_id.get_untracked().as_deref()
-                                    != Some(sid6.as_str())
-                                && let Some(site) = an.active_site_untracked()
-                            {
-                                an.hydrate_settings_draft_from_loaded(&site, &st);
-                            } else {
-                                an.site_settings.set(Some(st));
+                    if same_site_context(store, sgen, wgen, ws_id, &sid6) {
+                        match res {
+                            Ok(st) => {
+                                // Hydrate Settings draft if the modal is open and still waiting for server data,
+                                // without overwriting already-loaded user edits (Round-2 High #7).
+                                if an.modal.get_untracked() == AnalyticsModal::Settings
+                                    && an.settings_draft_loaded_site_id.get_untracked().as_deref()
+                                        != Some(sid6.as_str())
+                                    && let Some(site) = an.active_site_untracked()
+                                {
+                                    an.hydrate_settings_draft_from_loaded(&site, &st);
+                                } else {
+                                    an.site_settings.set(Some(st));
+                                }
                             }
-                        }
-                        Err(err) => {
-                            an.site_settings.set(None);
-                            if an.error_msg.get_untracked().is_none() {
-                                an.error_msg.set(Some(err.message));
+                            Err(err) => {
+                                if an.settings_draft_loaded_site_id.get_untracked().as_deref()
+                                    != Some(sid6.as_str())
+                                {
+                                    an.site_settings.set(None);
+                                }
+                                if an.error_msg.get_untracked().is_none() {
+                                    an.error_msg
+                                        .set(Some(err.localized(store.locale.get_untracked())));
+                                }
                             }
                         }
                     }
@@ -330,22 +375,29 @@ pub fn refresh_active_section(store: ClientStore) {
                     store, "GET", &bl_path, None,
                 )
                 .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match q_res {
                         Ok(q) => an.quality.set(Some(q)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     match bl_res {
                         Ok(bl) => an.blocklist.set(bl),
                         Err(err) => {
                             an.blocklist.set(Vec::new());
                             if an.error_msg.get_untracked().is_none() {
-                                an.error_msg.set(Some(err.message));
+                                an.error_msg
+                                    .set(Some(err.localized(store.locale.get_untracked())));
                             }
                         }
                     }
@@ -359,15 +411,21 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<AnalyticsAdguardResponse>(store, "GET", &path, None)
                         .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(ag) => an.adguard.set(Some(ag)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -391,15 +449,21 @@ pub fn refresh_active_section(store: ClientStore) {
                     Some(body),
                 )
                 .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(ev) => an.funnel_eval.set(Some(ev)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -411,15 +475,21 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<AnalyticsVitalsResponse>(store, "GET", &path, None)
                         .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(v) => an.vitals.set(Some(v)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -436,22 +506,29 @@ pub fn refresh_active_section(store: ClientStore) {
                     store, "GET", &bl_path, None,
                 )
                 .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match v_res {
                         Ok(v) => an.visitors.set(Some(v)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     match bl_res {
                         Ok(bl) => an.blocklist.set(bl),
                         Err(err) => {
                             an.blocklist.set(Vec::new());
                             if an.error_msg.get_untracked().is_none() {
-                                an.error_msg.set(Some(err.message));
+                                an.error_msg
+                                    .set(Some(err.localized(store.locale.get_untracked())));
                             }
                         }
                     }
@@ -466,15 +543,21 @@ pub fn refresh_active_section(store: ClientStore) {
                     store, "GET", &path, None,
                 )
                 .await;
-                if !same_ws_context(store, sgen, wgen, ws_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(r) => an.ranking.set(Some(r)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -486,15 +569,21 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<Vec<AnalyticsAiReportDto>>(store, "GET", &path, None)
                         .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(list) => an.ai_reports.set(list),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -506,15 +595,21 @@ pub fn refresh_active_section(store: ClientStore) {
                 let res =
                     authed_request_typed::<AnalyticsSelfCheckResponse>(store, "GET", &path, None)
                         .await;
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
+                if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.loading.set(false);
                     return;
                 }
                 batch(|| {
                     match res {
                         Ok(sc) => an.self_check.set(Some(sc)),
-                        Err(err) => an.error_msg.set(Some(err.message)),
+                        Err(err) => an
+                            .error_msg
+                            .set(Some(err.localized(store.locale.get_untracked()))),
                     }
                     an.loading.set(false);
                 });
@@ -592,7 +687,10 @@ pub fn open_visitor_detail(store: ClientStore, visitor_id: String) {
                     if an.modal.get_untracked() == AnalyticsModal::VisitorDetail {
                         an.modal.set(AnalyticsModal::None);
                     }
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -601,6 +699,9 @@ pub fn open_visitor_detail(store: ClientStore, visitor_id: String) {
 
 pub fn create_site(store: ClientStore) {
     let an = store.analytics;
+    if an.create_site_busy.get_untracked() {
+        return;
+    }
     let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
@@ -670,21 +771,31 @@ pub fn create_site(store: ClientStore) {
         linked_channel_id: None,
         push_alerts_enabled: true,
     };
+    let seq = next_seq(an.create_site_seq);
+    an.create_site_busy.set(true);
     spawn_app(async move {
         let path = format!("/v1/workspaces/{ws_id}/analytics/sites");
         let body = serde_json::to_value(req).ok();
         match authed_request_typed::<CreateAnalyticsSiteResponse>(store, "POST", &path, body).await
         {
             Ok(resp) => {
-                if !same_ws_context(store, sgen, wgen, ws_id) {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || an.create_site_seq.get_untracked() != seq
+                {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    an.create_site_busy.set(false);
                     return;
                 }
                 let id = resp.site.id.clone();
                 let still_in_create = an.modal.get_untracked() == AnalyticsModal::CreateSite;
                 // Bump hydrate_seq so an older in-flight GET /sites cannot overwrite the newly created site (Round-2 Medium #20).
                 next_seq(an.hydrate_seq);
+                an.hydrating_workspace_id.set(None);
                 an.clear_site_scoped_data();
                 batch(|| {
+                    an.create_site_busy.set(false);
                     an.sites.update(|v| v.push(resp.site));
                     an.active_site_id.set(Some(id.clone()));
                     if still_in_create {
@@ -698,8 +809,16 @@ pub fn create_site(store: ClientStore) {
                 refresh_active_section(store);
             }
             Err(err) => {
-                if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && an.create_site_seq.get_untracked() == seq
+                {
+                    an.create_site_busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }
@@ -819,7 +938,10 @@ pub fn save_settings_draft(store: ClientStore) {
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -882,7 +1004,10 @@ pub fn update_adguard_mode(store: ClientStore, mode: &str, end_shadow: bool) {
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -918,6 +1043,7 @@ pub fn delete_active_site(store: ClientStore) {
                 }
                 // Bump hydrate_seq so an older in-flight GET /sites cannot resurrect the deleted site (Round-2 Medium #20).
                 next_seq(an.hydrate_seq);
+                an.hydrating_workspace_id.set(None);
                 an.sites.update(|list| list.retain(|x| x.id != site_id));
                 let was_active =
                     an.active_site_id.get_untracked().as_deref() == Some(site_id.as_str());
@@ -939,7 +1065,10 @@ pub fn delete_active_site(store: ClientStore) {
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -948,6 +1077,9 @@ pub fn delete_active_site(store: ClientStore) {
 
 pub fn rotate_proxy_secret(store: ClientStore) {
     let an = store.analytics;
+    if an.proxy_secret_busy.get_untracked() {
+        return;
+    }
     let Some(site) = an.active_site_untracked() else {
         return;
     };
@@ -962,21 +1094,41 @@ pub fn rotate_proxy_secret(store: ClientStore) {
         )));
         return;
     }
+    let seq = next_seq(an.proxy_secret_seq);
+    an.proxy_secret_busy.set(true);
     spawn_app(async move {
         let path = format!("/v1/analytics/sites/{site_id}/rotate-proxy-secret");
         match authed_request_typed::<RotateProxySecretResponse>(store, "POST", &path, None).await {
             Ok(resp) => {
-                // Only write one-time plaintext proxy secret while Embed modal is still open on the same site (Round-2 Medium #19).
-                if same_site_context(store, sgen, wgen, ws_id, &site_id)
-                    && an.modal.get_untracked() == AnalyticsModal::Embed
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || an.proxy_secret_seq.get_untracked() != seq
                 {
-                    an.last_created_proxy_secret
-                        .set(Some((site_id, resp.proxy_secret)));
+                    return;
                 }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.proxy_secret_busy.set(false);
+                    return;
+                }
+                // Only write one-time plaintext proxy secret while Embed modal is still open on the same site (Round-2 Medium #19).
+                batch(|| {
+                    an.proxy_secret_busy.set(false);
+                    if an.modal.get_untracked() == AnalyticsModal::Embed {
+                        an.last_created_proxy_secret
+                            .set(Some((site_id, resp.proxy_secret)));
+                    }
+                });
             }
             Err(err) => {
-                if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && an.proxy_secret_seq.get_untracked() == seq
+                {
+                    an.proxy_secret_busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }
@@ -985,6 +1137,9 @@ pub fn rotate_proxy_secret(store: ClientStore) {
 
 pub fn toggle_public_share(store: ClientStore, enabled: bool, rotate: bool) {
     let an = store.analytics;
+    if an.public_share_busy.get_untracked() {
+        return;
+    }
     let Some(site) = an.active_site_untracked() else {
         return;
     };
@@ -995,25 +1150,44 @@ pub fn toggle_public_share(store: ClientStore, enabled: bool, rotate: bool) {
     if !store.live_mode.get_untracked() {
         return;
     }
+    let seq = next_seq(an.public_share_seq);
+    an.public_share_busy.set(true);
     spawn_app(async move {
         let path = format!("/v1/analytics/sites/{site_id}/public-share");
         let body = Some(json!({ "enabled": enabled, "rotate": rotate }));
         match authed_request_typed::<AnalyticsPublicShareResponse>(store, "PUT", &path, body).await
         {
             Ok(resp) => {
-                if !same_ws_context(store, sgen, wgen, ws_id) {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || an.public_share_seq.get_untracked() != seq
+                {
                     return;
                 }
-                an.sites.update(|list| {
-                    if let Some(s) = list.iter_mut().find(|x| x.id == resp.site_id) {
-                        s.public_share_enabled = resp.enabled;
-                        s.public_share_url = resp.share_url;
-                    }
+                if store.is_workspace_guest_untracked() {
+                    an.public_share_busy.set(false);
+                    return;
+                }
+                batch(|| {
+                    an.public_share_busy.set(false);
+                    an.sites.update(|list| {
+                        if let Some(s) = list.iter_mut().find(|x| x.id == resp.site_id) {
+                            s.public_share_enabled = resp.enabled;
+                            s.public_share_url = resp.share_url;
+                        }
+                    });
                 });
             }
             Err(err) => {
-                if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && an.public_share_seq.get_untracked() == seq
+                {
+                    an.public_share_busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }
@@ -1088,7 +1262,10 @@ pub fn add_composite_blocklist(
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -1120,7 +1297,10 @@ pub fn remove_blocklist_entry(store: ClientStore, entry_id: Uuid) {
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -1148,7 +1328,10 @@ pub fn load_api_tokens(store: ClientStore) {
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) && an.tokens_seq.get_untracked() == seq
                 {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -1157,6 +1340,9 @@ pub fn load_api_tokens(store: ClientStore) {
 
 pub fn create_api_token(store: ClientStore) {
     let an = store.analytics;
+    if an.create_token_busy.get_untracked() {
+        return;
+    }
     let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
@@ -1186,6 +1372,8 @@ pub fn create_api_token(store: ClientStore) {
         name,
         site_id: None,
     };
+    let seq = next_seq(an.create_token_seq);
+    an.create_token_busy.set(true);
     spawn_app(async move {
         let path = format!("/v1/workspaces/{ws_id}/analytics/tokens");
         let body = serde_json::to_value(req).ok();
@@ -1193,7 +1381,13 @@ pub fn create_api_token(store: ClientStore) {
             .await
         {
             Ok(resp) => {
-                if !same_ws_context(store, sgen, wgen, ws_id) {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || an.create_token_seq.get_untracked() != seq
+                {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    an.create_token_busy.set(false);
                     return;
                 }
                 // Invalidate any stale in-flight GET /tokens and only expose one-time plaintext
@@ -1201,6 +1395,7 @@ pub fn create_api_token(store: ClientStore) {
                 next_seq(an.tokens_seq);
                 let modal_open = an.modal.get_untracked() == AnalyticsModal::ApiTokens;
                 batch(|| {
+                    an.create_token_busy.set(false);
                     if modal_open {
                         an.last_created_token.set(Some(resp.token));
                     }
@@ -1209,8 +1404,16 @@ pub fn create_api_token(store: ClientStore) {
                 });
             }
             Err(err) => {
-                if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && an.create_token_seq.get_untracked() == seq
+                {
+                    an.create_token_busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }
@@ -1237,7 +1440,10 @@ pub fn revoke_api_token(store: ClientStore, token_id: Uuid) {
             }
             Err(err) => {
                 if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -1286,9 +1492,11 @@ pub fn generate_ai_report(store: ClientStore) {
         let body = Some(json!({ "period": period }));
         match authed_request_typed::<AnalyticsAiReportDto>(store, "POST", &path, body).await {
             Ok(report) => {
-                if !same_site_context(store, sgen, wgen, ws_id, &site_id)
-                    || an.ai_seq.get_untracked() != seq
-                {
+                if !same_ws_session(store, sgen, wgen, ws_id) || an.ai_seq.get_untracked() != seq {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.ai_generating.set(false);
                     return;
                 }
                 batch(|| {
@@ -1297,11 +1505,14 @@ pub fn generate_ai_report(store: ClientStore) {
                 });
             }
             Err(err) => {
-                if same_site_context(store, sgen, wgen, ws_id, &site_id)
-                    && an.ai_seq.get_untracked() == seq
-                {
+                if same_ws_session(store, sgen, wgen, ws_id) && an.ai_seq.get_untracked() == seq {
                     an.ai_generating.set(false);
-                    store.show_toast(err.message, OpsToastTone::Error);
+                    if same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }
@@ -1310,6 +1521,9 @@ pub fn generate_ai_report(store: ClientStore) {
 
 pub fn share_card_to_channel(store: ClientStore) {
     let an = store.analytics;
+    if an.share_card_busy.get_untracked() {
+        return;
+    }
     let Some(site) = an.active_site_untracked() else {
         return;
     };
@@ -1352,15 +1566,24 @@ pub fn share_card_to_channel(store: ClientStore) {
         period: Some(period),
     };
     let site_id = site.id;
+    let seq = next_seq(an.share_card_seq);
+    an.share_card_busy.set(true);
     spawn_app(async move {
         let path = format!("/v1/analytics/sites/{site_id}/share-card");
         let body = serde_json::to_value(req).ok();
         match authed_request_typed::<MessageDto>(store, "POST", &path, body).await {
             Ok(_) => {
-                if !same_ws_context(store, sgen, wgen, ws_id) {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || an.share_card_seq.get_untracked() != seq
+                {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    an.share_card_busy.set(false);
                     return;
                 }
                 batch(|| {
+                    an.share_card_busy.set(false);
                     an.share_note.set(String::new());
                     if an.modal.get_untracked() == AnalyticsModal::ShareChannel {
                         an.modal.set(AnalyticsModal::None);
@@ -1368,8 +1591,16 @@ pub fn share_card_to_channel(store: ClientStore) {
                 });
             }
             Err(err) => {
-                if same_ws_context(store, sgen, wgen, ws_id) {
-                    store.show_toast(err.message, OpsToastTone::Error);
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && an.share_card_seq.get_untracked() == seq
+                {
+                    an.share_card_busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
                 }
             }
         }

@@ -439,11 +439,15 @@ pub async fn compute_breakdown(
         .execute(&mut *tx)
         .await?;
 
-    let sample_pct = if matches!(period, "30d" | "90d") && filter.has_cross_filters() {
-        50
-    } else {
-        100
-    };
+    let approx_rows: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(pv), 0)::bigint FROM analytics_rollup_daily
+         WHERE site_id = $1 AND bucket_date >= ($2 AT TIME ZONE 'UTC')::date",
+    )
+    .bind(site_id)
+    .bind(start)
+    .fetch_one(&mut *tx)
+    .await?;
+    let sample_pct = consistent_hash_sample_pct(period, filter.has_cross_filters(), approx_rows);
     let scale = 100.0 / f64::from(sample_pct);
 
     let sql = format!(
@@ -814,124 +818,46 @@ pub async fn evaluate_funnel(
     let scale = 100.0 / f64::from(sample_pct);
     let scale_i64 = |v: i64| -> i64 { ((v as f64) * scale).round() as i64 };
 
-    // Pure-SQL time-ordered funnel evaluation (`step_k.received_at >= step_{k-1}.first_at`) returning
-    // ONLY aggregated metrics per step (zero unbounded visitor lists in Rust memory, High #23).
-    // Short-circuits immediately when a step reaches 0 visitors.
+    // Single-query pure-SQL time-ordered funnel evaluation (`step_k.received_at >= step_{k-1}.first_at`)
+    // returning aggregated metrics for ALL steps in ONE round trip (O(N) CTEs instead of N queries / O(N^2)),
+    // with zero unbounded visitor lists in Rust memory (High #23).
+    let sql = build_funnel_evaluation_sql(bounded_steps.len());
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(site_id)
+        .bind(start)
+        .bind(end)
+        .bind(sample_pct);
+    for s in &bounded_steps {
+        q = q.bind(s.step_type == "event").bind(&s.value);
+    }
+    let rows = q.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+
+    let mut by_idx: std::collections::HashMap<usize, (i64, f64, f64, i64, i64, i64)> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for r in rows {
+        let idx = r.get::<i32, _>("step_idx") as usize;
+        by_idx.insert(
+            idx,
+            (
+                r.get("visitors"),
+                r.get("avg_eng_ms"),
+                r.get("avg_scroll"),
+                r.get("rage_vids"),
+                r.get("dead_vids"),
+                r.get("err_vids"),
+            ),
+        );
+    }
+
     let mut results = Vec::with_capacity(bounded_steps.len());
     let mut first_count: i64 = 0;
     let mut prev_count: i64 = 0;
-    let mut hit_zero = false;
 
     for (idx, step) in bounded_steps.iter().enumerate() {
-        if hit_zero {
-            results.push(AnalyticsFunnelStepResultDto {
-                step_type: step.step_type.clone(),
-                value: step.value.clone(),
-                visitors: 0,
-                conversion_pct: 0.0,
-                drop_count: prev_count,
-                drop_pct: if prev_count > 0 { 100.0 } else { 0.0 },
-                avg_engaged_sec: 0,
-                avg_scroll_pct: 0,
-                rage_click_pct: 0.0,
-                dead_click_pct: 0.0,
-                js_error_pct: 0.0,
-            });
-            prev_count = 0;
-            continue;
-        }
-
-        // Build chained CTEs for steps `0..=idx` strictly enforcing chronological order `received_at >= prev.first_at`.
-        // Parameter layout: $1=site_id, $2=start, $3=end, $4=sample_pct, then pairs ($5,$6), ($7,$8), ...
-        let mut cte_parts = Vec::with_capacity(idx + 2);
-        cte_parts.push(
-            "base AS (
-                SELECT e.visitor_id, e.received_at, e.kind, e.path, e.event_name,
-                       e.engaged_ms, e.scroll_pct, e.rage_clicks, e.dead_clicks, e.js_errors
-                FROM analytics_events e
-                LEFT JOIN analytics_verdict_overrides o
-                  ON o.site_id = e.site_id
-                 AND o.visitor_id = e.visitor_id
-                 AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
-                WHERE e.site_id = $1
-                  AND e.received_at >= $2
-                  AND e.received_at <= $3
-                  AND ($4::int >= 100 OR abs(hashtext(e.visitor_id)::bigint) % 100 < $4)
-                  AND COALESCE(o.verdict, e.verdict) = 'clean'
-            )"
-            .to_string(),
-        );
-        for k in 0..=idx {
-            let p_bool = 5 + k * 2;
-            let p_val = 6 + k * 2;
-            let cond = format!(
-                "((\x24{p_bool}::bool AND b.kind = 'event' AND b.event_name = \x24{p_val}) \
-                  OR (NOT \x24{p_bool}::bool AND b.kind IN ('pageview', 'leave') AND b.path = \x24{p_val}))"
-            );
-            if k == 0 {
-                cte_parts.push(format!(
-                    "s0 AS (
-                        SELECT b.visitor_id,
-                               MIN(b.received_at) AS first_at,
-                               MAX(b.engaged_ms)::bigint AS eng_ms,
-                               MAX(b.scroll_pct)::int AS scroll_pct,
-                               SUM(b.rage_clicks)::bigint AS rc,
-                               SUM(b.dead_clicks)::bigint AS dc,
-                               SUM(b.js_errors)::bigint AS je
-                        FROM base b
-                        WHERE {cond}
-                        GROUP BY b.visitor_id
-                    )"
-                ));
-            } else {
-                let prev_k = k - 1;
-                cte_parts.push(format!(
-                    "s{k} AS (
-                        SELECT b.visitor_id,
-                               MIN(b.received_at) AS first_at,
-                               MAX(b.engaged_ms)::bigint AS eng_ms,
-                               MAX(b.scroll_pct)::int AS scroll_pct,
-                               SUM(b.rage_clicks)::bigint AS rc,
-                               SUM(b.dead_clicks)::bigint AS dc,
-                               SUM(b.js_errors)::bigint AS je
-                        FROM base b
-                        JOIN s{prev_k} p ON p.visitor_id = b.visitor_id AND b.received_at >= p.first_at
-                        WHERE {cond}
-                        GROUP BY b.visitor_id
-                    )"
-                ));
-            }
-        }
-        let sql = format!(
-            "WITH {}
-             SELECT
-                COUNT(*)::bigint AS visitors,
-                COALESCE(AVG(eng_ms), 0)::double precision AS avg_eng_ms,
-                COALESCE(AVG(scroll_pct), 0)::double precision AS avg_scroll,
-                COUNT(*) FILTER (WHERE rc > 0)::bigint AS rage_vids,
-                COUNT(*) FILTER (WHERE dc > 0)::bigint AS dead_vids,
-                COUNT(*) FILTER (WHERE je > 0)::bigint AS err_vids
-             FROM s{idx}",
-            cte_parts.join(", ")
-        );
-
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(site_id)
-            .bind(start)
-            .bind(end)
-            .bind(sample_pct);
-        for s in bounded_steps.iter().take(idx + 1) {
-            q = q.bind(s.step_type == "event").bind(&s.value);
-        }
-        let r = q.fetch_one(&mut *tx).await?;
-
-        let raw_visitors: i64 = r.get("visitors");
+        let (raw_visitors, avg_eng_ms, avg_scroll, rage_vids, dead_vids, err_vids) =
+            by_idx.get(&idx).copied().unwrap_or((0, 0.0, 0.0, 0, 0, 0));
         let visitors = scale_i64(raw_visitors);
-        let avg_eng_ms: f64 = r.get("avg_eng_ms");
-        let avg_scroll: f64 = r.get("avg_scroll");
-        let rage_vids: i64 = r.get("rage_vids");
-        let dead_vids: i64 = r.get("dead_vids");
-        let err_vids: i64 = r.get("err_vids");
 
         if idx == 0 {
             first_count = visitors;
@@ -964,17 +890,96 @@ pub async fn evaluate_funnel(
             js_error_pct: (err_vids as f64) * 100.0 / denom,
         });
         prev_count = visitors;
-        if raw_visitors == 0 {
-            hit_zero = true;
-        }
     }
 
-    tx.commit().await?;
     Ok(AnalyticsFunnelEvaluateResponse {
         site_id: site_id.to_string(),
         period: period.to_string(),
         steps: results,
     })
+}
+
+fn build_funnel_evaluation_sql(step_count: usize) -> String {
+    // Parameter layout: $1=site_id, $2=start, $3=end, $4=sample_pct, then pairs ($5,$6), ($7,$8), ...
+    let mut cte_parts = Vec::with_capacity(step_count + 1);
+    cte_parts.push(
+        "base AS (
+            SELECT e.visitor_id, e.received_at, e.kind, e.path, e.event_name,
+                   e.engaged_ms, e.scroll_pct, e.rage_clicks, e.dead_clicks, e.js_errors
+            FROM analytics_events e
+            LEFT JOIN analytics_verdict_overrides o
+              ON o.site_id = e.site_id
+             AND o.visitor_id = e.visitor_id
+             AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
+            WHERE e.site_id = $1
+              AND e.received_at >= $2
+              AND e.received_at <= $3
+              AND ($4::int >= 100 OR abs(hashtext(e.visitor_id)::bigint) % 100 < $4)
+              AND COALESCE(o.verdict, e.verdict) = 'clean'
+        )"
+        .to_string(),
+    );
+
+    let mut select_parts = Vec::with_capacity(step_count);
+    for k in 0..step_count {
+        let p_bool = 5 + k * 2;
+        let p_val = 6 + k * 2;
+        let cond = format!(
+            "((\x24{p_bool}::bool AND b.kind = 'event' AND b.event_name = \x24{p_val}) \
+              OR (NOT \x24{p_bool}::bool AND b.kind IN ('pageview', 'leave') AND b.path = \x24{p_val}))"
+        );
+        if k == 0 {
+            cte_parts.push(format!(
+                "s0 AS (
+                    SELECT b.visitor_id,
+                           MIN(b.received_at) AS first_at,
+                           MAX(b.engaged_ms)::bigint AS eng_ms,
+                           MAX(b.scroll_pct)::int AS scroll_pct,
+                           SUM(b.rage_clicks)::bigint AS rc,
+                           SUM(b.dead_clicks)::bigint AS dc,
+                           SUM(b.js_errors)::bigint AS je
+                    FROM base b
+                    WHERE {cond}
+                    GROUP BY b.visitor_id
+                )"
+            ));
+        } else {
+            let prev_k = k - 1;
+            cte_parts.push(format!(
+                "s{k} AS (
+                    SELECT b.visitor_id,
+                           MIN(b.received_at) AS first_at,
+                           MAX(b.engaged_ms)::bigint AS eng_ms,
+                           MAX(b.scroll_pct)::int AS scroll_pct,
+                           SUM(b.rage_clicks)::bigint AS rc,
+                           SUM(b.dead_clicks)::bigint AS dc,
+                           SUM(b.js_errors)::bigint AS je
+                    FROM base b
+                    JOIN s{prev_k} p ON p.visitor_id = b.visitor_id AND b.received_at >= p.first_at
+                    WHERE {cond}
+                    GROUP BY b.visitor_id
+                )"
+            ));
+        }
+
+        select_parts.push(format!(
+            "SELECT
+                {k}::int AS step_idx,
+                COUNT(*)::bigint AS visitors,
+                COALESCE(AVG(eng_ms), 0)::double precision AS avg_eng_ms,
+                COALESCE(AVG(scroll_pct), 0)::double precision AS avg_scroll,
+                COUNT(*) FILTER (WHERE rc > 0)::bigint AS rage_vids,
+                COUNT(*) FILTER (WHERE dc > 0)::bigint AS dead_vids,
+                COUNT(*) FILTER (WHERE je > 0)::bigint AS err_vids
+             FROM s{k}"
+        ));
+    }
+
+    format!(
+        "WITH {} {} ORDER BY step_idx ASC",
+        cte_parts.join(", "),
+        select_parts.join(" UNION ALL ")
+    )
 }
 
 pub async fn compute_vitals(
@@ -1481,4 +1486,51 @@ pub async fn compute_multisite_ranking(
         period: period.to_string(),
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consistent_hash_sample_pct_scales_only_for_large_filtered_long_windows() {
+        // Small dataset on 30d/90d with cross-filters MUST stay exact (100%), not hardcoded 50%
+        assert_eq!(consistent_hash_sample_pct("30d", true, 5_000), 100);
+        assert_eq!(consistent_hash_sample_pct("90d", true, 50_000), 100);
+        // Unfiltered stays exact regardless of row count
+        assert_eq!(consistent_hash_sample_pct("90d", false, 5_000_000), 100);
+        // Large 90d filtered uses 50% above 100k, 20% above 250k
+        assert_eq!(consistent_hash_sample_pct("90d", true, 150_000), 50);
+        assert_eq!(consistent_hash_sample_pct("30d", true, 300_000), 20);
+        assert_eq!(consistent_hash_sample_pct("90d", true, 300_000), 20);
+    }
+
+    #[test]
+    fn funnel_evaluation_sql_builds_single_query_with_chained_ctes_and_union_all() {
+        let sql = build_funnel_evaluation_sql(3);
+        assert!(sql.starts_with("WITH base AS ("));
+        assert!(sql.contains("s0 AS ("));
+        assert!(sql.contains("s1 AS ("));
+        assert!(
+            sql.contains(
+                "JOIN s0 p ON p.visitor_id = b.visitor_id AND b.received_at >= p.first_at"
+            )
+        );
+        assert!(sql.contains("s2 AS ("));
+        assert!(
+            sql.contains(
+                "JOIN s1 p ON p.visitor_id = b.visitor_id AND b.received_at >= p.first_at"
+            )
+        );
+        assert!(sql.contains("0::int AS step_idx"));
+        assert!(sql.contains("1::int AS step_idx"));
+        assert!(sql.contains("2::int AS step_idx"));
+        assert_eq!(sql.matches("UNION ALL").count(), 2);
+        assert!(sql.ends_with("ORDER BY step_idx ASC"));
+        // Verify parameter slots for 3 steps: ($5,$6), ($7,$8), ($9,$10)
+        assert!(sql.contains("$5::bool"));
+        assert!(sql.contains("$6)"));
+        assert!(sql.contains("$9::bool"));
+        assert!(sql.contains("$10)"));
+    }
 }

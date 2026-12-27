@@ -528,9 +528,10 @@ pub fn saved_pane_view(store: ClientStore) -> View {
             ))
             .child(tide_icon(I::ArrowLeft, 20.0, P::ink2()))
         } else {
-            view()
+            ui_row(6.0)
                 .flex_shrink_0()
-                .child(tide_icon(I::Saved, 17.0, P::ink3()))
+                .child(crate::workspace_chrome::render_sidebar_toggle_btn(store))
+                .child(tide_icon(I::Bookmark, 17.0, P::ink3()))
         };
         let title_group = ui_row(7.0)
             .flex_1()

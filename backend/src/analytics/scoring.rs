@@ -352,17 +352,26 @@ pub fn score_request(
             };
         } else if !c.has_cidr_baseline {
             // Self-declared crawlers/social preview bots without authoritative CIDR lists
-            // should NOT be falsely penalized as spoofed crawlers (Item #33).
-            return ScoringOutcome {
-                score: 0,
-                verdict: TrafficVerdict::Crawler,
-                flags_mask: 0,
-                crawler_category: Some(c.name.to_string()),
-                crawler_verified: false,
-                ad_allow: policy.adguard_mode == AdGuardMode::Off || policy.shadow_active,
-                ad_shadow: policy.shadow_active,
-                ad_reason: format!("declared_crawler:{}", c.name),
-            };
+            // only early-return `Crawler (0)` when no strong IVT signal fired. If composite
+            // blocklist, automation UA, webdriver/headless globals (`x1`/`x2`), or non-prefetch
+            // honeypot (`x8`) fire, fall through to standard IVT scoring (without `FLAG_SPOOFED_CRAWLER`).
+            let has_strong_ivt_signal = ctx.matched_composite_blocklist
+                || ctx.parsed_ua.is_automation_ua
+                || sig.x1 > 0
+                || sig.x2 > 0
+                || (policy.honeypot_enabled && sig.x8 > 0 && !ctx.is_prefetch);
+            if !has_strong_ivt_signal {
+                return ScoringOutcome {
+                    score: 0,
+                    verdict: TrafficVerdict::Crawler,
+                    flags_mask: 0,
+                    crawler_category: Some(c.name.to_string()),
+                    crawler_verified: false,
+                    ad_allow: policy.adguard_mode == AdGuardMode::Off || policy.shadow_active,
+                    ad_shadow: policy.shadow_active,
+                    ad_reason: format!("declared_crawler:{}", c.name),
+                };
+            }
         } else {
             score += 45;
             mask |= FLAG_SPOOFED_CRAWLER;
@@ -525,13 +534,16 @@ pub fn score_request(
                 AdGuardMode::Off => 101,
             };
             let would_block = clamped >= threshold
+                || ctx.crawler.is_some()
                 || (mode == AdGuardMode::Strict && ctx.geo.is_datacenter && !ctx.has_interaction);
             if would_block {
                 let flags = decode_bot_flags(mask);
-                let reason = if flags.is_empty() {
-                    "score_threshold".to_string()
-                } else {
+                let reason = if !flags.is_empty() {
                     flags.join(",")
+                } else if let Some(ref c) = ctx.crawler {
+                    format!("declared_crawler:{}", c.name)
+                } else {
+                    "score_threshold".to_string()
                 };
                 // Shadow mode observes without refusing ads!
                 (policy.shadow_active, reason)
@@ -747,11 +759,14 @@ pub fn scrub_url_path_pii(raw_path: &str) -> String {
 }
 
 fn is_uuid_like(seg: &str) -> bool {
-    seg.len() == 36
-        && seg.as_bytes().get(8) == Some(&b'-')
-        && seg.as_bytes().get(13) == Some(&b'-')
-        && seg.as_bytes().get(18) == Some(&b'-')
-        && seg.as_bytes().get(23) == Some(&b'-')
+    let bytes = seg.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 fn is_jwt_like(seg: &str) -> bool {
@@ -875,18 +890,57 @@ pub fn truncate_clean_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-/// Strips all markdown/HTML/bare external URLs from LLM output so indirect prompt injection
-/// cannot inject phishing links into internal OarChat workspace channels (P1-9).
+fn find_matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' | '\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn compact_lowercase(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn contains_dangerous_url_or_scheme(compact: &str) -> bool {
+    compact.contains("http://")
+        || compact.contains("https://")
+        || compact.contains("javascript:")
+        || compact.contains("data:")
+        || compact.contains("vbscript:")
+        || compact.contains("//")
+}
+
+/// Strips all markdown/HTML/bare external URLs and dangerous URI schemes (`http://`, `https://`,
+/// `javascript:`, `data:`, `vbscript:`, protocol-relative `//`) from LLM output so indirect prompt
+/// injection cannot inject phishing or XSS links into internal OarChat workspace channels (P1-9).
 pub fn strip_external_links_from_ai_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(open_br) = rest.find('[') {
         out.push_str(&rest[..open_br]);
         let after_open = &rest[open_br + 1..];
-        if let Some(close_br) = after_open.find("](") {
+        if let Some(close_br) = after_open.find(']') {
             let label = &after_open[..close_br];
-            let after_mid = &after_open[close_br + 2..];
-            if let Some(close_paren) = after_mid.find(')') {
+            let after_close = &after_open[close_br + 1..];
+            if !label.contains('[')
+                && !label.contains('\n')
+                && let Some(after_mid) = after_close.strip_prefix('(')
+                && let Some(close_paren) = find_matching_paren(after_mid)
+            {
                 out.push_str(label);
                 rest = &after_mid[close_paren + 1..];
                 continue;
@@ -899,20 +953,78 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
 
     let mut sanitized_lines = Vec::new();
     for line in out.lines() {
-        let mut line_words = Vec::new();
-        for token in line.split_whitespace() {
-            let low = token.to_ascii_lowercase();
-            if low.starts_with("http://")
-                || low.starts_with("https://")
-                || low.starts_with("javascript:")
-                || low.contains("http://")
-                || low.contains("https://")
-            {
+        let mut tokens: Vec<&str> = line
+            .split_whitespace()
+            .map(|tok| {
+                let compact = compact_lowercase(tok);
+                if contains_dangerous_url_or_scheme(&compact) {
+                    "[link-removed]"
+                } else {
+                    tok
+                }
+            })
+            .collect();
+
+        // Catch whitespace-split dangerous schemes (e.g. `java\tscript:alert(1)`,
+        // `java script:alert(1)`, `vb script:foo`, `data :text/html,...`, `/ / evil.tld`).
+        let mut line_words: Vec<&str> = Vec::with_capacity(tokens.len());
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            if tokens[idx] == "[link-removed]" {
                 line_words.push("[link-removed]");
+                idx += 1;
+                continue;
+            }
+            let mut acc = String::new();
+            let mut matched_end: Option<usize> = None;
+            let limit = (idx + 16).min(tokens.len());
+            for (end, tok) in tokens.iter().enumerate().take(limit).skip(idx) {
+                if *tok == "[link-removed]" {
+                    break;
+                }
+                acc.push_str(&compact_lowercase(tok));
+                if contains_dangerous_url_or_scheme(&acc) {
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+            if let Some(mut end) = matched_end {
+                // Shrink start forward so leading benign tokens before the obfuscated scheme survive.
+                let mut start = idx;
+                while start < end {
+                    let tail: String = tokens[start + 1..=end]
+                        .iter()
+                        .map(|t| compact_lowercase(t))
+                        .collect();
+                    if contains_dangerous_url_or_scheme(&tail) {
+                        start += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for tok in &tokens[idx..start] {
+                    line_words.push(tok);
+                }
+                // If the matched obfuscated scheme ends right at `:` or `//`, also absorb the
+                // immediately following payload token (e.g. `java script : alert(1)`).
+                let span_compact: String = tokens[start..=end]
+                    .iter()
+                    .map(|t| compact_lowercase(t))
+                    .collect();
+                if (span_compact.ends_with(':') || span_compact.ends_with("//"))
+                    && end + 1 < tokens.len()
+                    && tokens[end + 1] != "[link-removed]"
+                {
+                    end += 1;
+                }
+                line_words.push("[link-removed]");
+                idx = end + 1;
             } else {
-                line_words.push(token);
+                line_words.push(tokens[idx]);
+                idx += 1;
             }
         }
+        tokens.clear();
         sanitized_lines.push(line_words.join(" "));
     }
     sanitized_lines.join("\n")
@@ -1151,5 +1263,247 @@ mod tests {
         let decoded = verify_pv_v_token(pepper, &tok, "site-a", "54.80.10.0/24", ua)
             .expect("valid signed token");
         assert!(decoded.cr, "crawler flag must survive roundtrip");
+    }
+
+    #[test]
+    fn unverified_declared_crawler_still_gets_scored_on_strong_ivt_signals_without_spoofed_flag() {
+        let pol = ScoringPolicy::default();
+        let make_ctx = || {
+            let mut ctx = chrome_ctx(true);
+            ctx.ua = "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)".to_string();
+            ctx.parsed_ua = parse_user_agent(&ctx.ua);
+            ctx.crawler = Some(CrawlerMatch {
+                name: "SocialPreviewBot",
+                verified_ip: false,
+                has_cidr_baseline: false,
+                category: "social",
+            });
+            ctx
+        };
+
+        // Clean declared crawler -> Crawler (0), blocked by AdGuard
+        let clean = score_request(&make_ctx(), &ClientSignalWire::default(), &pol);
+        assert_eq!(clean.verdict, TrafficVerdict::Crawler);
+        assert_eq!(clean.score, 0);
+        assert_eq!(clean.flags_mask, 0);
+        assert!(!clean.ad_allow);
+        assert_ne!(clean.ad_reason, "clean");
+
+        // Prefetch + honeypot x8 -> still Crawler (0), blocked by AdGuard
+        let mut prefetch_ctx = make_ctx();
+        prefetch_ctx.is_prefetch = true;
+        let prefetch_out = score_request(
+            &prefetch_ctx,
+            &ClientSignalWire {
+                x8: 1,
+                ..Default::default()
+            },
+            &pol,
+        );
+        assert_eq!(prefetch_out.verdict, TrafficVerdict::Crawler);
+        assert_eq!(prefetch_out.score, 0);
+        assert!(!prefetch_out.ad_allow);
+        assert_ne!(prefetch_out.ad_reason, "clean");
+
+        // Composite blocklist (high score >= threshold) -> Bot WITHOUT FLAG_SPOOFED_CRAWLER, blocked
+        let mut bl_ctx = make_ctx();
+        bl_ctx.matched_composite_blocklist = true;
+        let bl_out = score_request(&bl_ctx, &ClientSignalWire::default(), &pol);
+        assert_eq!(bl_out.verdict, TrafficVerdict::Bot);
+        assert!(bl_out.score >= 85);
+        assert_ne!(bl_out.flags_mask & FLAG_COMPOSITE_BLOCKLIST, 0);
+        assert_eq!(bl_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(!bl_out.ad_allow);
+        assert_ne!(bl_out.ad_reason, "clean");
+
+        // Automation UA (score 45 < Balanced threshold 55) -> STILL blocked by AdGuard!
+        let mut auto_ctx = make_ctx();
+        auto_ctx.ua = "HeadlessChrome/131.0 DuckDuckBot/1.0".to_string();
+        auto_ctx.parsed_ua = parse_user_agent(&auto_ctx.ua);
+        let auto_out = score_request(&auto_ctx, &ClientSignalWire::default(), &pol);
+        assert_ne!(auto_out.verdict, TrafficVerdict::Crawler);
+        assert!(auto_out.score >= 45 && auto_out.score < 55);
+        assert_ne!(auto_out.flags_mask & FLAG_AUTOMATION_UA, 0);
+        assert_eq!(auto_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(
+            !auto_out.ad_allow,
+            "detected crawler with HeadlessChrome must never flip to ad_allow=true"
+        );
+        assert_ne!(auto_out.ad_reason, "clean");
+
+        // x1 (webdriver, score 40 < Balanced threshold 55) -> STILL blocked by AdGuard!
+        let x1_out = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x1: 1,
+                ..Default::default()
+            },
+            &pol,
+        );
+        assert_ne!(x1_out.verdict, TrafficVerdict::Crawler);
+        assert!(x1_out.score >= 40 && x1_out.score < 55);
+        assert_ne!(x1_out.flags_mask & FLAG_WEBDRIVER, 0);
+        assert_eq!(x1_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(
+            !x1_out.ad_allow,
+            "detected crawler with x1=1 below block threshold must never flip to ad_allow=true"
+        );
+        assert_ne!(x1_out.ad_reason, "clean");
+
+        // x2 (headless globals, score 45 < Balanced threshold 55) -> STILL blocked by AdGuard!
+        let x2_out = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x2: 1,
+                ..Default::default()
+            },
+            &pol,
+        );
+        assert_ne!(x2_out.verdict, TrafficVerdict::Crawler);
+        assert!(x2_out.score >= 45 && x2_out.score < 55);
+        assert_ne!(x2_out.flags_mask & FLAG_HEADLESS_GLOBALS, 0);
+        assert_eq!(x2_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(!x2_out.ad_allow);
+        assert_ne!(x2_out.ad_reason, "clean");
+
+        // Non-prefetch honeypot x8 -> blocked in BOTH Balanced (55 >= 55) and Loose (55 < 75)!
+        let x8_out = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x8: 1,
+                ..Default::default()
+            },
+            &pol,
+        );
+        assert_ne!(x8_out.verdict, TrafficVerdict::Crawler);
+        assert!(x8_out.score >= 55);
+        assert_ne!(x8_out.flags_mask & FLAG_HONEYPOT, 0);
+        assert_eq!(x8_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(!x8_out.ad_allow);
+        assert_ne!(x8_out.ad_reason, "clean");
+
+        let loose_pol = ScoringPolicy {
+            adguard_mode: AdGuardMode::Loose,
+            ..pol
+        };
+        let x8_loose = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x8: 1,
+                ..Default::default()
+            },
+            &loose_pol,
+        );
+        assert!(x8_loose.score < 75);
+        assert!(!x8_loose.ad_allow);
+        assert_ne!(x8_loose.ad_reason, "clean");
+
+        // Spoofed CIDR-baseline crawler (score 45 < Balanced threshold 55) -> STILL blocked!
+        let mut spoof_ctx = chrome_ctx(true);
+        spoof_ctx.crawler = Some(CrawlerMatch {
+            name: "Googlebot",
+            verified_ip: false,
+            has_cidr_baseline: true,
+            category: "search",
+        });
+        let spoof_out = score_request(&spoof_ctx, &ClientSignalWire::default(), &pol);
+        assert_eq!(spoof_out.score, 45);
+        assert_ne!(spoof_out.flags_mask & FLAG_SPOOFED_CRAWLER, 0);
+        assert!(!spoof_out.ad_allow);
+        assert_ne!(spoof_out.ad_reason, "clean");
+
+        // Shadow mode allows ads while still reporting non-clean reason; Off mode allows with adguard_off
+        let shadow_pol = ScoringPolicy {
+            shadow_active: true,
+            ..pol
+        };
+        let x1_shadow = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x1: 1,
+                ..Default::default()
+            },
+            &shadow_pol,
+        );
+        assert!(x1_shadow.ad_allow);
+        assert_ne!(x1_shadow.ad_reason, "clean");
+
+        let off_pol = ScoringPolicy {
+            adguard_mode: AdGuardMode::Off,
+            ..pol
+        };
+        let x1_off = score_request(
+            &make_ctx(),
+            &ClientSignalWire {
+                x1: 1,
+                ..Default::default()
+            },
+            &off_pol,
+        );
+        assert!(x1_off.ad_allow);
+        assert_eq!(x1_off.ad_reason, "adguard_off");
+    }
+
+    #[test]
+    fn is_uuid_like_requires_hex_digits_and_does_not_mangle_36_byte_slugs() {
+        assert!(is_uuid_like("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_uuid_like("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_uuid_like("shipping-info-plus-main-announcement"));
+        assert!(!is_uuid_like("shipping-info-2026-main-announcement"));
+        assert!(!is_uuid_like("550e8400-e29b-41d4-a716-44665544000z"));
+        assert_eq!(
+            scrub_url_path_pii("/blog/shipping-info-plus-main-announcement"),
+            "/blog/shipping-info-plus-main-announcement"
+        );
+    }
+
+    #[test]
+    fn strip_external_links_blocks_dangerous_schemes_proto_relative_and_preserves_brackets() {
+        // Markdown link must NOT cross `]` and swallow earlier `[KPI]` text
+        let preserved = strip_external_links_from_ai_text(
+            "[KPI] drop on /pricing; see [Security Patch](https://evil.tld/p)",
+        );
+        assert_eq!(preserved, "[KPI] drop on /pricing; see Security Patch");
+
+        // Nested parens in markdown javascript: link
+        let js_md = strip_external_links_from_ai_text("[A] and [Click](javascript:alert(1))");
+        assert_eq!(js_md, "[A] and Click");
+
+        // Embedded, mixed-case, and whitespace-obfuscated dangerous schemes
+        for payload in [
+            r#"Click href="javascript:alert(1)" now"#,
+            "Run JaVaScRiPt:void(0) now",
+            "Run java\tscript:alert(1) now",
+            "Run java script : alert(1) now",
+            r#"Load href="data:text/html,<script>alert(1)</script>" now"#,
+            "Load DATA:image/svg+xml,payload now",
+            "Load data : text/html,payload now",
+            r#"Exec href="vbscript:msgbox(1)" now"#,
+            "Exec Vb\tScript:msgbox(1) now",
+            "Open //evil.example/phish now",
+            r#"Open href="//evil.example/x" now"#,
+        ] {
+            let cleaned = strip_external_links_from_ai_text(payload);
+            let low = cleaned
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            assert!(
+                !low.contains("javascript:")
+                    && !low.contains("data:")
+                    && !low.contains("vbscript:")
+                    && !low.contains("//evil"),
+                "payload `{payload}` leaked dangerous content in `{cleaned}`"
+            );
+            assert!(
+                cleaned.contains("[link-removed]"),
+                "expected redaction for `{payload}`, got `{cleaned}`"
+            );
+        }
+
+        // Benign analytics summary text stays completely intact
+        let benign = "[Pulse] 120 UV on /docs/intro (92.5% clean)";
+        assert_eq!(strip_external_links_from_ai_text(benign), benign);
     }
 }
