@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-8',
+        version: 'v1.0.8',
+        date: '2026-12-27',
+        rfc822Date: 'Sun, 27 Dec 2026 19:48:00 GMT',
+        category: 'Analytics, Monitoring & Apps Hub',
+        title: 'OarChat Pulse Web Analytics, Beacon Server Monitor, Workspace Apps Hub & Bot Signing Secrets',
+        summary:
+          'Shipped all-platform v1.0.8 introducing OarChat Pulse native web analytics & IVT anti-fraud (with standalone read-only MCP server), OarChat Beacon server & endpoint monitoring (outbound-only oarchat-agent + SSRF-hardened HTTPS/TCP/TLS probes + channel status cards), a unified Workspace Apps Hub with rail pinning, encrypted per-bot HMAC signing secrets & custom avatars, and built-in Developer Docs with AI Spec (llms.txt).',
+        highlights: [
+          'Launched OarChat Pulse native website analytics & invalid-traffic (IVT) anti-fraud with isolated ingest/query PostgreSQL pools, daily-partitioned events, Core Web Vitals, Funnels, Public Share, AI Insights, AdGuard anti-replay verification, and a standalone read-only MCP server.',
+          'Launched OarChat Beacon server & uptime monitoring featuring an outbound-only Rust telemetry agent (CPU/RAM/disk/network/processes/Docker), SSRF-hardened HTTPS/TCP/TLS certificate expiry probes, sustained-threshold & container restart/OOM alerts, and Guest-redacted channel cards.',
+          'Added unified Workspace Apps Hub (Pulse, Beacon) with pin-to-rail shortcuts, Home sidebar triage views, per-bot encrypted HMAC-SHA256 signing secrets (oar_whsec_*), custom uploaded bot avatars, and in-app Developer Docs with AI Spec (llms.txt).',
+        ],
+      },
+      {
         id: 'v1-0-7',
         version: 'v1.0.7',
         date: '2026-12-27',
@@ -190,6 +205,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-8',
+        version: 'v1.0.8',
+        date: '2026-12-27',
+        rfc822Date: 'Sun, 27 Dec 2026 19:48:00 GMT',
+        category: '网站分析、运维监控与应用中心',
+        title: 'OarChat Pulse 原生网站分析、Beacon 服务器与站点监控、工作区应用中心与 Bot 签名密钥',
+        summary:
+          '正式发布全平台 v1.0.8，推出 OarChat Pulse 原生网站流量分析与无效流量（IVT）反作弊引擎（附独立只读 MCP Server）、OarChat Beacon 服务器与站点监控（零入站端口纯出站采集端 oarchat-agent + SSRF 加固探针 + 频道监控卡片）、统一 Workspace Apps Hub 应用中心与侧栏固定入口、每个 Bot 独立的加密 HMAC 签名密钥与自定义头像，以及客户端内建开发者文档与 AI Spec（llms.txt）。',
+        highlights: [
+          '上线 OarChat Pulse 原生网站分析与 IVT 反作弊引擎：独立写入/查询 PostgreSQL 连接池、按天分区事件表、Core Web Vitals、转化漏斗、只读公开分享、AI 洞察、AdGuard 防重放校验与只读 MCP Server。',
+          '上线 OarChat Beacon 服务器与站点监控：零入站端口纯出站 HTTPS 轻量化采集端（CPU/内存/磁盘/网络/进程/Docker）、SSRF 加固 HTTPS/TCP/TLS 证书到期探针、持续阈值与容器重启/OOM 告警及访客脱敏频道状态卡片。',
+          '上线工作区应用中心（Pulse、Beacon）与侧栏固定快捷入口、首页待办聚合导航、Bot 独立加密 HMAC-SHA256 签名密钥（oar_whsec_*）、自定义上传 Bot 头像与客户端内建开发者文档（含 AI Spec llms.txt）。',
+        ],
+      },
       {
         id: 'v1-0-7',
         version: 'v1.0.7',
