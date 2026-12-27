@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-7',
+        version: 'v1.0.7',
+        date: '2026-12-27',
+        rfc822Date: 'Sun, 27 Dec 2026 05:30:00 GMT',
+        category: 'Live Support, Integrations & Mobile',
+        title: 'Live Support Website Widget, Workspace Bots, Slash Commands, Email-to-Channel, Schedules & Native Mobile Media Picker',
+        summary:
+          'Shipped all-platform v1.0.7 featuring a one-line embeddable Live Support website widget with in-app agent workbench and offline email replies, Workspace Bots, Custom Slash Commands with Structured Stream Cards and /note internal isolation, two-way Email-to-Channel routing, timezone-aware Scheduled Messages & /remind, native iOS/Android camera & gallery media picker, and non-sandboxed macOS Developer ID auto-updates.',
+        highlights: [
+          'Launched one-line embeddable Live Support website widget (Shadow DOM launcher, sandboxed iframe, HMAC visitor identity, domain CORS/CSP allowlists), in-app agent workbench with single/round-robin/pool routing, instant push deep-links, and coalesced bilingual offline email replies.',
+          'Added Developer Console, Workspace Bots with channel allowlists & multipart uploads, Custom Slash Commands with signed callbacks & interactive Structured Stream Cards, /note internal guest isolation, two-way Email-to-Channel ingestion, and timezone-aware Scheduled Messages & /remind.',
+          'Shipped native iOS (PHPicker / camera / AVAssetExportSession) and Android (PICK_IMAGES / camera) media capture & staging, removed macOS App Sandbox on Developer ID builds (with automatic one-time data migration) for reliable /Applications self-updates, and optimized README & site assets.',
+        ],
+      },
+      {
         id: 'v1-0-6',
         version: 'v1.0.6',
         date: '2026-12-26',
@@ -175,6 +190,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-7',
+        version: 'v1.0.7',
+        date: '2026-12-27',
+        rfc822Date: 'Sun, 27 Dec 2026 05:30:00 GMT',
+        category: '在线客服、开发者生态与移动端',
+        title: '网站在线客服挂件与工作台、工作区机器人、斜杠命令、邮件转频道、定时提醒与原生移动端媒体选择器',
+        summary:
+          '正式发布全平台 v1.0.7，新增一行代码可嵌入的网站在线客服（Live Support）挂件、应用内客服工作台与离线邮件聚合回复，推出工作区机器人（Bots）、自定义斜杠命令与结构化交互卡片、/note 内部备注访客隔离、双向邮件直达频道、支持时区的定时消息与 /remind 提醒，以及原生 iOS/Android 拍摄选图与去沙箱 macOS 自动更新修复。',
+        highlights: [
+          '上线一行代码可嵌入的网站 Live Support 客服挂件（Shadow DOM 浮标、沙箱 iframe、HMAC 访客签名、域名 CORS/CSP 白名单）、应用内客服工作台（单人/轮询/抢单池与内部 @ 协同）、推送直达会话及离线双语邮件自动聚合回复。',
+          '新增开发者控制台与工作区 Bot（频道级白名单与文件上传）、自定义 Slash Commands（SSRF 防护签名回调与结构化交互卡片）、/note 访客严格隔离、双向 Email-to-Channel 邮件转频道，以及支持时区与周期的定时发送与 /remind。',
+          '新增 iOS（PHPicker / 相机 / 视频压缩）与 Android（PICK_IMAGES / 相机）原生媒体选择与发送前暂存，移除 macOS Developer ID 发行包 App Sandbox 限制（首次启动自动无损迁移旧数据）确保原地自动更新畅通，并全面压缩优化官网与 README 图像体积。',
+        ],
+      },
       {
         id: 'v1-0-6',
         version: 'v1.0.6',
