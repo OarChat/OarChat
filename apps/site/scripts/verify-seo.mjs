@@ -10,6 +10,35 @@ const errors = [];
 
 const NOINDEX_DIRS = new Set(['verify', 'reset', 'invite', 'oauth', 'magic-link', 'sso']);
 
+// Enforce Zero-Framework SSG (`astro` as sole runtime dependency) and zero `.wasm` bundles in `dist/`.
+const pkgJson = JSON.parse(fs.readFileSync(path.resolve(siteRoot, 'package.json'), 'utf8'));
+const runtimeDeps = Object.keys(pkgJson.dependencies || {});
+if (runtimeDeps.length !== 1 || runtimeDeps[0] !== 'astro') {
+  errors.push(`package.json must keep "astro" as its sole runtime dependency (found: ${runtimeDeps.join(', ')})`);
+}
+for (const depName of [...runtimeDeps, ...Object.keys(pkgJson.devDependencies || {})]) {
+  if (/^(react|react-dom|vue|svelte|solid-js|preact|@astrojs\/(react|vue|svelte|solid-js|preact))$/i.test(depName)) {
+    errors.push(`package.json contains forbidden client UI framework dependency: ${depName}`);
+  }
+}
+
+function walkWasm(dir, list = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkWasm(full, list);
+    } else if (entry.name.endsWith('.wasm')) {
+      list.push(path.relative(distDir, full));
+    }
+  }
+  return list;
+}
+if (fs.existsSync(distDir)) {
+  for (const wasmRel of walkWasm(distDir)) {
+    errors.push(`${wasmRel}: forbidden client WASM bundle in zero-framework static site`);
+  }
+}
+
 function walkHtml(dir, list = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
@@ -283,6 +312,18 @@ for (const file of htmlFiles) {
     }
     if (/<h1[^>]*>[^<]*[\u4e00-\u9fff]/.test(html)) {
       errors.push(`${rel}: English auth handoff page must not render hardcoded Chinese H1`);
+    }
+    for (const [badMarker, label] of [
+      ['googletagmanager.com', 'GA4 script'],
+      ['id="oarchat-consent-banner"', 'cookie consent banner'],
+      ['data-consent-mode=', 'consent mode attribute'],
+      ['/_pulse/f.js', 'Pulse analytics script'],
+      ['data-consent-free=', 'Pulse tracker tag'],
+      ['data-oarchat-key=', 'Live Support widget script'],
+    ]) {
+      if (html.includes(badMarker)) {
+        errors.push(`${rel}: noindex auth handoff route must not embed ${label} (${badMarker})`);
+      }
     }
     continue;
   }
