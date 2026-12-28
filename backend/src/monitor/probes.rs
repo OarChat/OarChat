@@ -366,10 +366,18 @@ impl ServerCertVerifier for LeafCertCaptureVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        probe_tls_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+#[expect(
+    deprecated,
+    reason = "backend intentionally stays on ring (no aws-lc-sys/cmake build dep); probe only inspects leaf cert expiry"
+)]
+fn probe_tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 async fn fetch_tls_cert_days_left(url: &reqwest::Url, allow_loopback: bool) -> Option<i32> {
@@ -380,13 +388,12 @@ async fn fetch_tls_cert_days_left(url: &reqwest::Url, allow_loopback: bool) -> O
     let verifier = Arc::new(LeafCertCaptureVerifier {
         leaf_der: Mutex::new(None),
     });
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier.clone())
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(probe_tls_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
     for addr in addrs.into_iter().take(4) {
