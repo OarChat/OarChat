@@ -268,7 +268,24 @@ macro_rules! att_fns {
     };
 }
 
+pub const SPOILER_ATTACHMENT_PREFIX: &str = "SPOILER_";
+
 att_fns! {
+    pub fn is_spoiler_attachment_name(name: &str) -> bool => {
+        name.trim_start().starts_with(SPOILER_ATTACHMENT_PREFIX)
+    };
+    pub fn display_attachment_name<'a>(name: &'a str) -> &'a str => {
+        let t = name.trim_start();
+        t.strip_prefix(SPOILER_ATTACHMENT_PREFIX).filter(|s| !s.is_empty()).unwrap_or(name)
+    };
+    pub fn apply_spoiler_attachment_name(name: &str, spoiler: bool) -> String => {
+        let clean = display_attachment_name(name);
+        if spoiler {
+            format!("{SPOILER_ATTACHMENT_PREFIX}{clean}")
+        } else {
+            clean.to_string()
+        }
+    };
     pub fn split_filename_and_extension<'a>(name: &'a str) -> (&'a str, &'a str) => {
         let t = name.trim();
         if t.is_empty() { return ("", ""); }
@@ -516,7 +533,7 @@ att_fns! {
         let _ = s.begin_file_preview_request();
         s.overlay.set(Some(ActiveOverlay::FilePreview {
             file_id: Some(att.id),
-            name: att.name.clone(),
+            name: display_attachment_name(&att.name).to_string(),
             mime: att.mime.clone(),
             size_bytes: att.size_bytes,
             snippet: String::new(),
@@ -541,7 +558,7 @@ att_fns! {
         }
         s.overlay.set(Some(ActiveOverlay::ImageLightbox {
             file_id: Some(att.id),
-            title: att.name,
+            title: display_attachment_name(&att.name).to_string(),
             url: None,
             size_bytes: att.size_bytes,
             width: att.width,
@@ -562,7 +579,7 @@ att_fns! {
         }
         s.overlay.set(Some(ActiveOverlay::VideoPlayer {
             file_id: Some(att.id),
-            title: att.name.clone(),
+            title: display_attachment_name(&att.name).to_string(),
             url: None,
             size_bytes: att.size_bytes,
             origin: resolve_preview_origin(s, origin),
@@ -598,7 +615,7 @@ att_fns! {
         enable_shared_bounds: bool,
     ) -> View => {
         let (gallery, gallery_index) = gallery_ctx;
-        let (fid, nm, hov) = (att.id, att.name.clone(), signal(false));
+        let (fid, nm, hov) = (att.id, display_attachment_name(&att.name).to_string(), signal(false));
         let att_size = att.size_bytes;
         let (tile_w, tile_h, fit_mode, show_long) = if hero {
             let (w, h, fit, long) = single_hero_image_frame(att, touch);
@@ -726,7 +743,21 @@ att_fns! {
         let prewarm_mime = att.mime.clone();
         let ctx_mime = att.mime.clone();
         let gallery_press = gallery.clone();
-        let mut card = ui_pressable(&format!("att-img-{fid}"), move || open_image_lightbox(s, gallery_press.clone(), gallery_index, origin))
+        let is_spoiler_img = is_spoiler_attachment_name(&att.name);
+        let spoiler_key = format!("att-spoiler:{fid}");
+        let spoiler_key_press = spoiler_key.clone();
+        let spoiler_key_veil = spoiler_key.clone();
+        let mut card = ui_pressable(&format!("att-img-{fid}"), move || {
+            if is_spoiler_img
+                && !s
+                    .revealed_spoiler_ids
+                    .with_untracked(|set| set.contains(&spoiler_key_press))
+            {
+                s.toggle_spoiler_revealed(spoiler_key_press.clone());
+                return;
+            }
+            open_image_lightbox(s, gallery_press.clone(), gallery_index, origin);
+        })
             .element_ref(&tile_ref)
             .relative().rounded(px(10.0)).bg(P::paper2()).border_1().border_color(P::line())
             .hover(|st| st.border_color(P::line_strong())).overflow_hidden()
@@ -770,7 +801,45 @@ att_fns! {
                 prewarm_gen.with(|c| *c = c.wrapping_add(1));
                 hov.set(false);
             })
-            .child(surf);
+            .child(surf)
+            .child(when(
+                move || {
+                    is_spoiler_img
+                        && !s
+                            .revealed_spoiler_ids
+                            .with(|set| set.contains(&spoiler_key_veil))
+                },
+                move || {
+                    view()
+                        .test_id(&format!("att-img-spoiler-veil-{fid}"))
+                        .absolute()
+                        .inset_0()
+                        .bg(P::media_scrim_top())
+                        .backdrop_blur(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::obsidian_sheet_bg())
+                                .border_1()
+                                .border_color(P::lightbox_border_strong())
+                                .child(
+                                    ui_row(6.0)
+                                        .items_center()
+                                        .child(tide_icon(I::EyeOff, 13.0, P::lightbox_ink()))
+                                        .child(ui_txt(
+                                            s.tr("mediaSpoilerRevealPill"),
+                                            11.5,
+                                            FontWeight::SEMIBOLD,
+                                            P::lightbox_ink(),
+                                        )),
+                                ),
+                        )
+                },
+            ));
         if !touch {
             static NEXT_IMG_CTX_INSTANCE_ID: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
@@ -1198,6 +1267,7 @@ att_fns! {
             .bg_linear_to_t()
             .gradient_from(P::media_scrim_bottom())
             .gradient_to(P::transparent());
+        let display_vid_name = display_attachment_name(&att.name).to_string();
         let top_bar = ui_row(8.0)
             .absolute()
             .top(px(0.0))
@@ -1209,7 +1279,7 @@ att_fns! {
             .items_center()
             .justify_between()
             .child(
-                ui_txt(att.name.clone(), 12.0, FontWeight::MEDIUM, P::lightbox_ink())
+                ui_txt(display_vid_name.clone(), 12.0, FontWeight::MEDIUM, P::lightbox_ink())
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate(),
@@ -1232,8 +1302,23 @@ att_fns! {
                     .tabular_nums()
                     .line_height(px(13.0)),
             );
+        let is_spoiler_vid = is_spoiler_attachment_name(&att.name);
+        let vid_spoiler_key = format!("att-spoiler:{fid}");
+        let vid_spoiler_key_play = vid_spoiler_key.clone();
+        let vid_spoiler_key_veil = vid_spoiler_key.clone();
+        let vid_spoiler_key_tap = vid_spoiler_key.clone();
         let att_play = att_op.clone();
-        let mut play_hit = ui_pressable("", move || open_media_overlay(s, &att_play, true, origin))
+        let mut play_hit = ui_pressable("", move || {
+            if is_spoiler_vid
+                && !s
+                    .revealed_spoiler_ids
+                    .with_untracked(|set| set.contains(&vid_spoiler_key_play))
+            {
+                s.toggle_spoiler_revealed(vid_spoiler_key_play.clone());
+                return;
+            }
+            open_media_overlay(s, &att_play, true, origin);
+        })
             .absolute()
             .inset_0()
             .items_center()
@@ -1274,14 +1359,54 @@ att_fns! {
             .child(bottom_scrim)
             .child(play_hit)
             .child(top_bar)
-            .child(pill);
+            .child(pill)
+            .child(when(
+                move || {
+                    is_spoiler_vid
+                        && !s
+                            .revealed_spoiler_ids
+                            .with(|set| set.contains(&vid_spoiler_key_veil))
+                },
+                move || {
+                    let reveal_k = vid_spoiler_key_tap.clone();
+                    ui_pressable(&format!("att-video-spoiler-veil-{fid}"), move || {
+                        s.toggle_spoiler_revealed(reveal_k.clone());
+                    })
+                    .absolute()
+                    .inset_0()
+                    .bg(P::media_scrim_top())
+                    .backdrop_blur(px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::obsidian_sheet_bg())
+                            .border_1()
+                            .border_color(P::lightbox_border_strong())
+                            .child(
+                                ui_row(6.0)
+                                    .items_center()
+                                    .child(tide_icon(I::EyeOff, 13.0, P::lightbox_ink()))
+                                    .child(ui_txt(
+                                        s.tr("mediaSpoilerRevealPill"),
+                                        11.5,
+                                        FontWeight::SEMIBOLD,
+                                        P::lightbox_ink(),
+                                    )),
+                            ),
+                    )
+                },
+            ));
         if !touch {
             static NEXT_VID_CTX_INSTANCE_ID: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1u64 << 62);
             let ctx_open_key =
                 NEXT_VID_CTX_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let att_ctx_play = att_op.clone();
-            let nm_ctx = att.name.clone();
+            let nm_ctx = display_vid_name;
             let mm_ctx = eff_mime;
             if !nm_ctx.is_empty() {
                 let tip_nm = nm_ctx.clone();
@@ -1466,7 +1591,7 @@ att_fns! {
             });
         }
         let info = ui_col(3.5).flex_1().min_w(px(0.0))
-            .child(extension_preserving_filename(&att.name, [12.5, 13.0][t]))
+            .child(extension_preserving_filename(display_attachment_name(&att.name), [12.5, 13.0][t]))
             .child(ui_row(8.0).child(wf).child(text(meta).truncate().text_size(px(10.5)).tabular_nums().text_color(P::ink3())));
         let mut row = ui_row([10.0, 6.0][t]).test_id(&format!("att-audio-{fid}")).w_full().max_w(px([400.0, 440.0][t])).rounded(px(12.0))
             .bg(P::subtle()).border_1().border_color(P::line()).hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
@@ -1497,7 +1622,7 @@ att_fns! {
             .pl(px(11.0)).pr(px(4.0)).py(px(py)).flex_row().items_center().gap(px([11.0, 10.0][mini as usize]))
             .child(file_emblem_box(&badge, touch, mini))
             .child(ui_col([3.0, 2.0][mini as usize]).flex_1().min_w(px(0.0))
-                .child(extension_preserving_filename(&att.name, [13.0, 13.5][t]))
+                .child(extension_preserving_filename(display_attachment_name(&att.name), [13.0, 13.5][t]))
                 .child(text(meta).truncate().text_size(px(11.5)).tabular_nums().text_color(P::ink3())));
         if touch && let Some(orig) = origin {
             let msg_id = orig.message_id;
@@ -2279,7 +2404,7 @@ fn render_staged_attachment_tile(
         .flex_1()
         .min_w(px(0.0))
         .child(extension_preserving_filename(
-            &att.name,
+            display_attachment_name(&att.name),
             if touch {
                 13.0
             } else if compact {
@@ -2325,7 +2450,7 @@ fn render_staged_attachment_tile(
         info = info.child(meta_row);
     }
     let att_preview = att.clone();
-    let tip_name = att.name.clone();
+    let tip_name = display_attachment_name(&att.name).to_string();
     let tap_body = ui_pressable(&format!("composer-preview-att-{id}"), move || {
         open_staged_attachment_preview(s, &att_preview);
     })
@@ -2687,7 +2812,7 @@ fn render_upload_item_tile(
         .flex_1()
         .min_w(px(0.0))
         .child(extension_preserving_filename(
-            &item.name,
+            display_attachment_name(&item.name),
             if touch {
                 13.0
             } else if compact {
@@ -3110,6 +3235,8 @@ struct AttachmentTrayStructKey {
     pending_ids: Vec<Uuid>,
     uploads: Vec<UploadItemStructKey>,
     legacy_ids: Vec<Uuid>,
+    stashed_media: Vec<(Uuid, u8, bool, Option<SharedString>)>,
+    stashed_original: bool,
 }
 
 /// Structurally-memoized composer attachment tray: live byte-progress ticks
@@ -3136,6 +3263,8 @@ pub fn render_composer_attachment_tray(
                 pending_ids: Vec::new(),
                 uploads: Vec::new(),
                 legacy_ids: Vec::new(),
+                stashed_media: Vec::new(),
+                stashed_original: false,
             };
         }
         let pending_ids = s
@@ -3164,19 +3293,51 @@ pub fn render_composer_attachment_tray(
         } else {
             Vec::new()
         };
+        let active_ch = s.active_channel_id.get();
+        let active_thread = (scope == ComposerScope::Thread)
+            .then(|| s.active_thread_root_id.get())
+            .flatten();
+        let (stashed_media, stashed_original) = s.stashed_media_staging.with(|opt| match opt {
+            Some(st)
+                if st.scope == scope
+                    && st.channel_id == active_ch
+                    && st.thread_root_id == active_thread =>
+            {
+                (
+                    st.items
+                        .iter()
+                        .map(|it| {
+                            (
+                                it.id,
+                                it.rotation_quarter_turns,
+                                it.is_spoiler,
+                                it.preview_uri.clone(),
+                            )
+                        })
+                        .collect(),
+                    st.original_quality,
+                )
+            }
+            _ => (Vec::new(), false),
+        });
         AttachmentTrayStructKey {
             locale,
             editing: false,
             pending_ids,
             uploads,
             legacy_ids,
+            stashed_media,
+            stashed_original,
         }
     });
 
     view().w_full().child(dynamic(move || {
         let key = struct_key.get();
         if key.editing
-            || (key.pending_ids.is_empty() && key.uploads.is_empty() && key.legacy_ids.is_empty())
+            || (key.pending_ids.is_empty()
+                && key.uploads.is_empty()
+                && key.legacy_ids.is_empty()
+                && key.stashed_media.is_empty())
         {
             return view();
         }
@@ -3220,25 +3381,49 @@ fn render_composer_attachment_tray_inner(
             }
         }
     }
-    if pending.is_empty() && uploads.is_empty() {
+    let active_ch = s.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| s.active_thread_root_id.get_untracked())
+        .flatten();
+    let stashed_state = s.stashed_media_staging.get_untracked().filter(|st| {
+        st.scope == scope
+            && st.channel_id == active_ch
+            && st.thread_root_id == active_thread
+            && !st.items.is_empty()
+    });
+    if pending.is_empty() && uploads.is_empty() && stashed_state.is_none() {
         return view();
     }
 
+    let stashed_count = stashed_state.as_ref().map_or(0, |st| st.items.len());
     let active_count = uploads.iter().filter(|u| u.is_active()).count();
     let failed_count = uploads
         .iter()
         .filter(|u| u.phase == ComposerUploadPhase::Failed)
         .count();
-    let total_slot_count = pending.len() + active_count;
-    let total_visible = pending.len() + uploads.len();
+    let total_slot_count = pending.len() + active_count + stashed_count;
+    let total_visible = pending.len() + uploads.len() + stashed_count;
     let single_item = total_visible == 1;
     let show_count = total_slot_count >= 2;
     let count_text = format!("{total_slot_count} / {MAX_ATTACHMENTS_PER_MSG}");
+    let stashed_bytes: u64 = stashed_state.as_ref().map_or(0, |st| {
+        st.items
+            .iter()
+            .map(|it| {
+                if st.original_quality {
+                    it.original_size_bytes
+                } else {
+                    it.estimated_std_bytes
+                }
+            })
+            .sum()
+    });
     let total_bytes: u64 = pending
         .iter()
         .map(|a| a.size_bytes)
         .chain(uploads.iter().map(|u| u.size_bytes))
-        .sum();
+        .sum::<u64>()
+        + stashed_bytes;
 
     let show_hdr_upload = show_upload_status_in_header && active_count > 0;
     let show_hdr_failed = failed_count > 0;
@@ -3434,6 +3619,121 @@ fn render_composer_attachment_tray_inner(
             embedded,
             single_item,
         ));
+    }
+    if let Some(ref st) = stashed_state {
+        for (idx, draft) in st.items.iter().enumerate() {
+            let sz = if st.original_quality {
+                draft.original_size_bytes
+            } else {
+                draft.estimated_std_bytes
+            };
+            let rot_deg = (draft.rotation_quarter_turns as f32) * 90.0;
+            let thumb = if let Some(ref uri) = draft.preview_uri {
+                view()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(R::XS))
+                    .overflow_hidden()
+                    .bg(P::video_stage_bg())
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view().w_full().h_full().rotate(deg(rot_deg)).child(
+                            image(uri.clone())
+                                .w_full()
+                                .h_full()
+                                .object_fit(ResizeMode::Cover),
+                        ),
+                    )
+            } else {
+                view()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(R::XS))
+                    .bg(P::subtle())
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(
+                        if draft.is_video { I::Video } else { I::Image },
+                        14.0,
+                        P::ink3(),
+                    ))
+            };
+            let open_idx = idx;
+            let chip_body = ui_pressable(&format!("media-staging-stashed-chip-{idx}"), move || {
+                crate::media_staging::reopen_stashed_media_staging(s, scope, Some(open_idx));
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .child(thumb)
+            .child(
+                ui_txt(
+                    display_attachment_name(&draft.name).to_string(),
+                    12.0,
+                    FontWeight::MEDIUM,
+                    P::ink(),
+                )
+                .max_w(px(120.0))
+                .truncate(),
+            )
+            .child(
+                ui_txt(format_file_size(sz), 11.0, FontWeight::NORMAL, P::ink3())
+                    .font_family(TideFontFamilies::MONO)
+                    .tabular_nums(),
+            );
+            let rm_idx = idx;
+            let rm_btn = ui_pressable(&format!("media-staging-stashed-remove-{idx}"), move || {
+                crate::media_staging::remove_stashed_media_item(s, scope, rm_idx);
+            })
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(R::FULL))
+            .hover(|h| h.bg(P::red_soft()))
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::Close, 11.5, P::ink3()));
+            strip = strip.child(
+                ui_row(6.0)
+                    .key(format!("stashed-media-{}", draft.id))
+                    .h(px(38.0))
+                    .pl(px(5.0))
+                    .pr(px(6.0))
+                    .rounded(px(9.0))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line_strong())
+                    .items_center()
+                    .child(chip_body)
+                    .child(rm_btn),
+            );
+        }
+        strip = strip.child(
+            ui_pressable("media-staging-reopen-btn", move || {
+                crate::media_staging::reopen_stashed_media_staging(s, scope, None);
+            })
+            .key("media-staging-reopen-pill")
+            .h(px(34.0))
+            .px(px(10.0))
+            .rounded(px(R::SM))
+            .bg(P::accent_soft())
+            .border_1()
+            .border_color(P::accent_border())
+            .hover(|h| h.bg(P::accent_soft_hover()))
+            .items_center()
+            .justify_center()
+            .child(
+                ui_row(5.0)
+                    .items_center()
+                    .child(tide_icon(I::Maximize2, 12.5, P::accent()))
+                    .child(ui_txt(
+                        s.tr("mediaStagingReopenPreview"),
+                        12.0,
+                        FontWeight::SEMIBOLD,
+                        P::accent(),
+                    )),
+            ),
+        );
     }
     if total_slot_count < MAX_ATTACHMENTS_PER_MSG {
         strip = strip.child(render_add_more_tail_tile(s, scope, compact, touch));

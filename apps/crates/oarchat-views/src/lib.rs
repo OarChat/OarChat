@@ -38783,6 +38783,41 @@ mod tests {
             assert_eq!(restarted.emoji_skin_tone.get_untracked(), "");
             assert_eq!(restarted.quick_reaction_emojis(3), vec!["👍", "❤️", "👀"]);
 
+            // Regression: calling `record_recent_emoji` when `current_user_id` is set BEFORE
+            // `hydrate_emoji_memory_for_user` must hydrate existing persisted history first
+            // rather than overwriting disk with a single-item vector.
+            let unhydrated = ClientStore::init_with_fixture(Some("chat_light"));
+            unhydrated.current_user_id.set(Some(uid_a));
+            unhydrated.record_recent_emoji("🎯");
+            let top4 = unhydrated.quick_reaction_emojis(4);
+            assert_eq!(top4[0], "🎯", "newly used emoji must be slot 0");
+            assert!(
+                top4.contains(&"🔥".to_string()) && top4.contains(&"👌🏽".to_string()),
+                "prior persisted emoji memory & skin tone must NOT be wiped: {top4:?}"
+            );
+
+            // Regression: merging remote server `emoji_memory` via `apply_fetched_prefs`
+            // keeps both remote and local emojis idempotently and signals backfill when
+            // local has items not yet on the server.
+            let needs_backfill = unhydrated.merge_remote_emoji_memory(Some(&serde_json::json!({
+                "v": 1,
+                "skin_tone": "\u{1F3FD}",
+                "items": [
+                    { "emoji": "🥱", "count": 5, "last_used_ms": 1_700_000_000_000i64 }
+                ]
+            })));
+            assert!(
+                needs_backfill,
+                "local emojis missing from server snapshot must request backfill"
+            );
+            let after_merge = unhydrated.quick_reaction_emojis(5);
+            assert!(
+                after_merge.contains(&"🥱".to_string())
+                    && after_merge.contains(&"🎯".to_string())
+                    && after_merge.contains(&"🔥".to_string()),
+                "merged quick reactions must retain both remote and local history: {after_merge:?}"
+            );
+
             nsh_core::storage::Storage::remove_item(&key_a);
             nsh_core::storage::Storage::remove_item(&key_b);
             view().child(text("emoji-memory-ok"))
@@ -50725,6 +50760,22 @@ mod tests {
             "typing a caption must NEVER remount media-staging-caption-input"
         );
 
+        // Rotate image 90° CW via top-bar button (before advancing to video)
+        app.press("id:media-staging-rotate-btn")
+            .expect("rotate image 90 deg cw");
+        app.settle();
+        let caption_node_after_rotate = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("caption input still mounted after rotate");
+        assert_eq!(
+            caption_node_before, caption_node_after_rotate,
+            "rotating an item must NEVER remount media-staging-caption-input"
+        );
+
         app.press("id:media-staging-next-btn")
             .expect("advance to video item");
         app.wait_for("2 / 2").expect("counter updates to 2 / 2");
@@ -50756,9 +50807,19 @@ mod tests {
             "toggling Original quality must NEVER remount media-staging-caption-input"
         );
 
+        // Open `···` more menu, toggle Spoiler blur, then remove active item (drops to single-item destination pill)
+        app.press("id:media-staging-more-btn")
+            .expect("open mobile more menu");
+        app.wait_for("id:media-staging-more-menu")
+            .expect("more menu popover visible");
+        app.press("id:media-staging-spoiler-btn")
+            .expect("toggle spoiler blur");
+        app.wait_for("id:media-staging-spoiler-veil")
+            .expect("spoiler preview veil visible");
         app.press("id:media-staging-remove-btn")
-            .expect("remove active item");
-        app.wait_for("1 / 1").expect("counter shrinks to 1 / 1");
+            .expect("remove active item from more menu");
+        app.wait_for("id:media-staging-dest-pill")
+            .expect("single remaining item shows clean destination pill instead of redundant 1 / 1");
         app.wait_for("staging_cnt=1 orig=Some(true)")
             .expect("one staged item remains");
 
@@ -50766,6 +50827,254 @@ mod tests {
             .expect("close staging overlay");
         app.wait_for("staging_cnt=0 orig=None")
             .expect("closing staging clears state cleanly");
+    }
+
+    #[test]
+    fn desktop_media_staging_centered_dialog_rotate_spoiler_and_stash() {
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        #[component]
+        fn DesktopMediaStagingFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-tok".into()));
+            store.current_user_id.set(Some(uuid::Uuid::new_v4()));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                reduce_motion: false,
+                ..oarchat_ui::ViewportProfile::default()
+            });
+
+            let seed_desktop = move || {
+                let target = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(
+                    store,
+                    ComposerScope::Main,
+                )
+                .expect("capture main target");
+                let items = vec![
+                    oarchat_nshm::NativePickedMedia::Read {
+                        name: "dashboard.png".into(),
+                        mime: "image/png".into(),
+                        bytes: vec![
+                            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+                            b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02,
+                            0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        ],
+                    },
+                    oarchat_nshm::NativePickedMedia::Read {
+                        name: "demo_walkthrough.mp4".into(),
+                        mime: "video/mp4".into(),
+                        bytes: vec![0u8; 4096],
+                    },
+                ];
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    100 * 1024 * 1024,
+                    None,
+                    items,
+                );
+            };
+
+            view()
+                .size_full()
+                .relative()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            oarchat_ui::ui_pressable("test-open-desk-staging", seed_desktop)
+                                .child(text("desk-stage")),
+                        )
+                        .child(
+                            text(move || {
+                                let (cnt, idx, orig, rot, spoiler) = store.media_staging.with(|o| {
+                                    o.as_ref().map_or((0, 0, None, 0, false), |s| {
+                                        let cur = s.items.get(s.active_index);
+                                        (
+                                            s.items.len(),
+                                            s.active_index,
+                                            Some(s.original_quality),
+                                            cur.map_or(0, |c| c.rotation_quarter_turns),
+                                            cur.is_some_and(|c| c.is_spoiler),
+                                        )
+                                    })
+                                });
+                                let stashed = store
+                                    .stashed_media_staging
+                                    .with(|o| o.as_ref().map_or(0, |s| s.items.len()));
+                                let auto = store.pending_media_auto_send.get().is_some();
+                                format!(
+                                    "desk_cnt={cnt} idx={idx} orig={orig:?} rot={rot} spoiler={spoiler} stashed={stashed} auto={auto}"
+                                )
+                            })
+                            .test_id("test-desk-staging-state"),
+                        ),
+                )
+                .child(crate::attachments::render_composer_attachment_tray(
+                    store,
+                    ComposerScope::Main,
+                    false,
+                    false,
+                    false,
+                    true,
+                ))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopMediaStagingFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopMediaStagingFixture");
+        app.wait_for("id:test-open-desk-staging").expect("mounted");
+
+        app.press("id:test-open-desk-staging")
+            .expect("open desktop media staging");
+        app.wait_for("id:media-staging-desktop-dialog")
+            .expect("centered ceramic desktop dialog rendered");
+        app.wait_for("id:media-staging-dest-pill")
+            .expect("destination channel pill rendered in header");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+            .expect("defaults to Smart compress mode");
+
+        // Keyboard ArrowRight / ArrowLeft switches active media item when caption is unfocused
+        app.press_key("right").expect("arrow right to second item");
+        app.wait_for("desk_cnt=2 idx=1 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+            .expect("arrow right advances to item 1");
+        app.press_key("left").expect("arrow left back to first item");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+            .expect("arrow left returns to item 0");
+
+        let cap_before = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("desktop caption mounted");
+        app.type_text("id:media-staging-caption-input", "desktop review")
+            .expect("type desktop caption");
+
+        app.press("id:media-staging-rotate-btn")
+            .expect("rotate desktop image");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=false stashed=0 auto=false")
+            .expect("rotation quarter-turn incremented");
+
+        app.press("id:media-staging-spoiler-btn")
+            .expect("toggle spoiler on desktop");
+        app.wait_for("id:media-staging-spoiler-veil")
+            .expect("desktop spoiler veil rendered");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("spoiler flag enabled");
+
+        app.press("id:media-staging-original-toggle")
+            .expect("switch to Original segmented mode");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(true) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("Original mode enabled");
+        app.press("id:media-staging-standard-mode-btn")
+            .expect("switch back to Smart compress");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("Smart compress re-enabled");
+
+        let cap_after = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
+            .map(|n| n.id)
+            .expect("desktop caption still mounted");
+        assert_eq!(
+            cap_before, cap_after,
+            "desktop caption input must NEVER remount across rotate/spoiler/quality toggles"
+        );
+
+        // Non-destructive Stash to Composer -> renders tray chips + "Back to preview" pill,
+        // and reopening restores rotation + spoiler + items intact!
+        app.press("id:media-staging-stash-btn")
+            .expect("stash media staging to composer");
+        app.wait_for("desk_cnt=0 idx=0 orig=None rot=0 spoiler=false stashed=2 auto=false")
+            .expect("staging session moved cleanly to stashed_media_staging");
+        app.wait_for("id:media-staging-reopen-btn")
+            .expect("reopen preview button rendered in composer attachment tray");
+        app.press("id:media-staging-reopen-btn")
+            .expect("reopen stashed media staging");
+        app.wait_for("id:media-staging-desktop-dialog")
+            .expect("desktop dialog reopened from stashed state");
+        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("rotation and spoiler preserved across stash/reopen round-trip");
+
+        app.press("id:media-staging-remove-btn")
+            .expect("remove first item on desktop");
+        app.wait_for("desk_cnt=1 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+            .expect("video item remains after removing photo");
+
+        app.press("id:media-staging-close-btn")
+            .expect("close desktop dialog");
+        app.wait_for("desk_cnt=0 idx=0 orig=None rot=0 spoiler=false stashed=0 auto=false")
+            .expect("closing desktop dialog cleans up cleanly");
+    }
+
+    #[test]
+    fn video_spoiler_attachment_hides_prefix_and_reveals_on_tap() {
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        const TEST_VID_ID: uuid::Uuid =
+            uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0042);
+
+        #[component]
+        fn VideoSpoilerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            let att = AttachmentItem {
+                id: TEST_VID_ID,
+                name: "SPOILER_secret_demo.mp4".into(),
+                mime: "video/mp4".into(),
+                size_bytes: 1_250_000,
+                width: Some(1280),
+                height: Some(720),
+                thumbhash: None,
+            };
+            view()
+                .size_full()
+                .p(px(16.0))
+                .child(crate::attachments::render_message_attachments(
+                    store,
+                    &[att],
+                    false,
+                ))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<VideoSpoilerFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start VideoSpoilerFixture");
+        let veil_id = format!("id:att-video-spoiler-veil-{TEST_VID_ID}");
+        app.wait_for(&veil_id)
+            .expect("video attachment with SPOILER_ prefix must render spoiler veil");
+        app.wait_for("secret_demo.mp4")
+            .expect("display name strips SPOILER_ prefix");
+        let leaked = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|n| n.text)
+            .any(|t| format!("{t:?}").contains("SPOILER_"));
+        assert!(
+            !leaked,
+            "SPOILER_ prefix must never leak into rendered UI text"
+        );
+        app.press(&veil_id).expect("tap spoiler veil to reveal");
+        app.settle();
+        let still_veiled = app.screen().layout_nodes().into_iter().any(|n| {
+            n.test_id.as_deref() == Some(&format!("att-video-spoiler-veil-{TEST_VID_ID}"))
+        });
+        assert!(
+            !still_veiled,
+            "tapping video spoiler veil must reveal video card"
+        );
     }
 
     #[test]
@@ -50983,6 +51292,290 @@ mod tests {
         assert!(
             files_b.origin.y.0 > media_b.origin.y.0 && files_b.size.width.0 >= 250.0,
             "narrow 320px + 130% scale must place Files as full-width row below Media/Camera (media={media_b:?}, files={files_b:?})"
+        );
+    }
+
+    #[test]
+    fn batch_sent_images_mobile_swipe_navigation_and_staging_swipe_regression() {
+        use nsh_core::geometry::point;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{DragOptions, Headless};
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let _lock = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        #[component]
+        fn BatchSwipeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_dark"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                reduce_motion: false,
+                ..oarchat_ui::ViewportProfile::default()
+            });
+            store.viewport_height.set(844.0);
+            let ch_id = store.active_channel_id.get_untracked();
+            let png_uri = SharedString::from(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+            );
+            let a1 = Uuid::parse_str("00000000-0000-0000-0000-00000000b101").unwrap();
+            let a2 = Uuid::parse_str("00000000-0000-0000-0000-00000000b102").unwrap();
+            let a3 = Uuid::parse_str("00000000-0000-0000-0000-00000000b103").unwrap();
+            for id in [a1, a2, a3] {
+                store.insert_resolved_file_url(id, crate::state::MediaVariant::Original, png_uri.clone());
+            }
+            let atts = vec![
+                AttachmentItem {
+                    id: a1,
+                    name: "batch-1.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 120_000,
+                    width: Some(1200),
+                    height: Some(900),
+                    thumbhash: None,
+                },
+                AttachmentItem {
+                    id: a2,
+                    name: "batch-2.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 130_000,
+                    width: Some(900),
+                    height: Some(1200),
+                    thumbhash: None,
+                },
+                AttachmentItem {
+                    id: a3,
+                    name: "batch-3.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 140_000,
+                    width: Some(1000),
+                    height: Some(1000),
+                    thumbhash: None,
+                },
+            ];
+
+            let open_staging = oarchat_ui::ui_pressable("test-open-mobile-staging-3", move || {
+                let mk_draft = |idx: usize, name: &str| crate::media_staging::StagedMediaDraft {
+                    id: Uuid::new_v4(),
+                    name: name.into(),
+                    mime: "image/png".into(),
+                    is_video: false,
+                    original_size_bytes: 120_000 + (idx as u64) * 10_000,
+                    estimated_std_bytes: 40_000,
+                    width: Some(1200),
+                    height: Some(900),
+                    duration_secs: None,
+                    rotation_quarter_turns: 0,
+                    is_spoiler: false,
+                    source: crate::media_staging::StagedMediaSource::Bytes(std::sync::Arc::new(
+                        vec![1, 2, 3, 4],
+                    )),
+                    preview_uri: Some(SharedString::from(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+                    )),
+                };
+                store.media_staging.set(Some(crate::media_staging::MediaStagingState {
+                    session_id: Uuid::new_v4(),
+                    scope: crate::state::ComposerScope::Main,
+                    channel_id: ch_id,
+                    thread_root_id: None,
+                    items: vec![
+                        mk_draft(0, "stage-1.png"),
+                        mk_draft(1, "stage-2.png"),
+                        mk_draft(2, "stage-3.png"),
+                    ],
+                    active_index: 0,
+                    original_quality: false,
+                    preparing: None,
+                    sending: false,
+                }));
+                store.overlay.set(Some(ActiveOverlay::MediaStaging));
+            })
+            .w(px(32.0))
+            .h(px(32.0))
+            .child(text("stage3"));
+
+            let probe = text(move || {
+                let ov = match store.overlay.get() {
+                    Some(ActiveOverlay::ImageLightbox { .. }) => "lb",
+                    Some(ActiveOverlay::MediaStaging) => "staging",
+                    _ => "none",
+                };
+                let st_idx = store
+                    .media_staging
+                    .with(|opt| opt.as_ref().map_or(99, |st| st.active_index));
+                format!("batch-probe ov={ov} st_idx={st_idx}")
+            });
+
+            view()
+                .relative()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(open_staging)
+                        .child(probe),
+                )
+                .child(crate::attachments::render_message_attachments(
+                    store, &atts, true,
+                ))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BatchSwipeFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start BatchSwipeFixture");
+        app.wait_for("id:att-img-00000000-0000-0000-0000-00000000b101")
+            .expect("3-image batch message grid mounted");
+
+        // 1. Tap first image in a 3-image batch message -> opens 1 / 3 lightbox.
+        app.press("id:att-img-00000000-0000-0000-0000-00000000b101")
+            .expect("open batch image 1");
+        app.wait_for("id:overlay-image-lightbox")
+            .expect("lightbox mounted");
+        app.wait_for("1 / 3").expect("initial counter 1 / 3");
+
+        // 2. Diagonal horizontal swipe left (natural one-thumb arc) advances to 2 / 3
+        //    and MUST NOT close lightbox after the 220ms single-tap timer window.
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(-140.0), px(22.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe left from 1/3 to 2/3");
+        app.wait_for("2 / 3")
+            .expect("horizontal swipe left must advance gallery to 2 / 3");
+        app.wait(Duration::from_millis(320))
+            .expect("wait past 220ms tap timer");
+        app.wait_for("batch-probe ov=lb st_idx=99")
+            .expect("lightbox must stay open after horizontal swipe");
+        app.wait_for("2 / 3").expect("still on 2 / 3");
+
+        // 3. Swipe left again -> 3 / 3; another left swipe at edge rubber-bands and stays at 3 / 3.
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(-140.0), px(-14.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe left from 2/3 to 3/3");
+        app.wait_for("3 / 3")
+            .expect("second horizontal swipe left must advance to 3 / 3");
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(-160.0), px(10.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe left at trailing edge");
+        app.wait_for("3 / 3")
+            .expect("trailing edge swipe must stay clamped at 3 / 3");
+        app.wait_for("batch-probe ov=lb st_idx=99")
+            .expect("trailing edge swipe must keep lightbox open");
+
+        // 4. Swipe right back to 2 / 3 and 1 / 3, then edge swipe right stays at 1 / 3.
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(140.0), px(18.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe right from 3/3 to 2/3");
+        app.wait_for("2 / 3").expect("swipe right returns to 2 / 3");
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(140.0), px(-12.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe right from 2/3 to 1/3");
+        app.wait_for("1 / 3").expect("swipe right returns to 1 / 3");
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(160.0), px(8.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe right at leading edge");
+        app.wait_for("1 / 3")
+            .expect("leading edge swipe stays clamped at 1 / 3");
+
+        // 4b. Simulate an immediate same-tick Press leak right as finger lifts from a drag
+        //     (via `drag_and_hold` + `drop_held` with zero spring wait on an edge snap-back,
+        //     actually dispatching `EventKind::Press` right onto the parent press node):
+        //     post-pan guard MUST suppress accidental dismissal.
+        app.drag_and_hold(
+            "id:image-preview-canvas",
+            point(px(-140.0), px(14.0)),
+            DragOptions::default(),
+        )
+        .expect("drag and hold toward 2/3");
+        // Dispatch a synthetic Press while `pan_active == true` (and before release settles).
+        let tap_target_id = app
+            .screen()
+            .press_target("id:image-preview-canvas")
+            .unwrap()
+            .expect("canvas tap target");
+        app.engine().control().dispatch_event(
+            tap_target_id,
+            nsh_core::EventKind::Press,
+            nsh_core::EventPayload::None,
+        );
+        app.drop_held().expect("release held drag");
+        app.wait_for("2 / 3").expect("held drag commits to 2 / 3");
+        app.wait(Duration::from_millis(280))
+            .expect("wait past 220ms tap timer");
+        app.wait_for("batch-probe ov=lb st_idx=99")
+            .expect("mid-drag synthetic Press must never dismiss lightbox");
+
+        // 5. Pull-down gesture still dismisses cleanly back to chat.
+        app.drag(
+            "id:image-preview-canvas",
+            point(px(10.0), px(170.0)),
+            DragOptions::default(),
+        )
+        .expect("pull down to dismiss lightbox");
+        app.wait_for("batch-probe ov=none st_idx=99")
+            .expect("vertical pull-down dismisses lightbox cleanly");
+
+        // 6. Pre-send MediaStaging mobile horizontal swipe advances 0 -> 1 -> 0 without toggling clean view.
+        app.press("id:test-open-mobile-staging-3")
+            .expect("open 3-item mobile MediaStaging");
+        app.wait_for("id:media-staging-mobile-stage")
+            .expect("mobile staging stage mounted");
+        app.wait_for("batch-probe ov=staging st_idx=0")
+            .expect("staging starts at index 0");
+        app.drag(
+            "id:media-staging-mobile-stage",
+            point(px(-140.0), px(16.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe left in mobile MediaStaging");
+        app.wait_for("batch-probe ov=staging st_idx=1")
+            .expect("staging swipe left advances to index 1");
+        app.wait_for("id:media-staging-send-btn")
+            .expect("staging swipe must not toggle clean view and hide send bar");
+        app.drag(
+            "id:media-staging-mobile-stage",
+            point(px(140.0), px(12.0)),
+            DragOptions::default(),
+        )
+        .expect("swipe right in mobile MediaStaging");
+        app.wait_for("batch-probe ov=staging st_idx=0")
+            .expect("staging swipe right returns to index 0");
+        // After post-pan guard window expires (drag's spring settle already elapsed >260ms, plus brief safety sleep),
+        // a deliberate single tap enters clean view.
+        std::thread::sleep(Duration::from_millis(280));
+        app.press("id:media-staging-mobile-stage")
+            .expect("deliberate tap toggles staging clean view");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:media-staging-send-btn")
+                .unwrap()
+                .is_none(),
+            "deliberate tap after post-pan guard must enter clean preview mode"
         );
     }
 }

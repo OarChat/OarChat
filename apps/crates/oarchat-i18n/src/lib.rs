@@ -230,7 +230,7 @@ mod tests {
         let en = catalog(Locale::En);
         assert_eq!(zh_unique.len(), zh.len());
         assert_eq!(en_unique.len(), en.len());
-        assert_eq!(zh.len(), 3969, "expected 3,969 symmetrical zh-CN keys");
+        assert_eq!(zh.len(), 4004, "expected 4,004 symmetrical zh-CN keys");
         assert_eq!(
             zh.len(),
             en.len(),

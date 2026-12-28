@@ -106,6 +106,87 @@ fn legacy_custom_status_from_status(status: &Value) -> String {
     }
 }
 
+/// Idempotently merges `emoji_memory` across concurrent devices by taking
+/// `max(count)` (capped at 10,000) and `max(last_used_ms)` per emoji (top 32),
+/// while letting the incoming patch update `skin_tone`.
+fn merge_emoji_memory_objects(
+    cur: Option<&serde_json::Map<String, Value>>,
+    pat: &serde_json::Map<String, Value>,
+) -> Value {
+    let mut by_emoji: std::collections::BTreeMap<String, (u64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut ingest = |obj: &serde_json::Map<String, Value>| {
+        let Some(arr) = obj.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        for item in arr {
+            let Some(m) = item.as_object() else { continue };
+            let Some(em) = m
+                .get("emoji")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+            else {
+                continue;
+            };
+            let count = m
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(10_000);
+            if count == 0 {
+                continue;
+            }
+            let last_used_ms = m.get("last_used_ms").and_then(Value::as_i64).unwrap_or(0);
+            by_emoji
+                .entry(em.to_string())
+                .and_modify(|(c, ts)| {
+                    *c = (*c).max(count).min(10_000);
+                    *ts = (*ts).max(last_used_ms);
+                })
+                .or_insert((count, last_used_ms));
+        }
+    };
+    if let Some(c) = cur {
+        ingest(c);
+    }
+    ingest(pat);
+
+    let mut ranked: Vec<(String, u64, i64)> = by_emoji
+        .into_iter()
+        .map(|(e, (c, ts))| (e, c, ts))
+        .collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(32);
+
+    let skin_tone = pat
+        .get("skin_tone")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= 16)
+        .or_else(|| {
+            cur.and_then(|c| c.get("skin_tone"))
+                .and_then(Value::as_str)
+                .filter(|s| s.len() <= 16)
+        })
+        .unwrap_or("");
+
+    let items: Vec<Value> = ranked
+        .into_iter()
+        .map(|(emoji, count, last_used_ms)| {
+            json!({
+                "emoji": emoji,
+                "count": count,
+                "last_used_ms": last_used_ms,
+            })
+        })
+        .collect();
+    json!({
+        "v": 1,
+        "skin_tone": skin_tone,
+        "items": items,
+    })
+}
+
 /// Top-level preferences PATCH merge that keeps structured `status` and legacy
 /// `custom_status` synchronized across alternating legacy and modern clients.
 pub fn merge_preferences(current: &Value, patch: &Value) -> Value {
@@ -181,6 +262,13 @@ pub fn merge_preferences(current: &Value, patch: &Value) -> Value {
                 Value::String("manual".to_string()),
             );
         }
+    }
+    if let Some(pat_emoji) = pat.get("emoji_memory").and_then(Value::as_object) {
+        let cur_emoji = current.get("emoji_memory").and_then(Value::as_object);
+        out.insert(
+            "emoji_memory".to_string(),
+            merge_emoji_memory_objects(cur_emoji, pat_emoji),
+        );
     }
     merged
 }
@@ -446,5 +534,44 @@ mod tests {
         );
         assert_eq!(re_enabled["locale"], json!("zh-CN"));
         assert_eq!(re_enabled["locale_mode"], json!("system"));
+    }
+
+    #[test]
+    fn merge_preferences_merges_emoji_memory_idempotently_across_devices() {
+        let dev_a = merge_preferences(
+            &json!({}),
+            &json!({
+                "emoji_memory": {
+                    "v": 1,
+                    "skin_tone": "\u{1F3FD}",
+                    "items": [
+                        { "emoji": "👌", "count": 25, "last_used_ms": 2000 },
+                        { "emoji": "🥱", "count": 1, "last_used_ms": 1000 }
+                    ]
+                }
+            }),
+        );
+        // Device B sends only 👌 (count 4, newer timestamp) and 🚀 (count 2).
+        // Server must keep 🥱 from Device A, take max(25, 4) = 25 & max(2000, 3000) = 3000 for 👌,
+        // and include 🚀 without dropping any prior items.
+        let merged = merge_preferences(
+            &dev_a,
+            &json!({
+                "emoji_memory": {
+                    "v": 1,
+                    "items": [
+                        { "emoji": "👌", "count": 4, "last_used_ms": 3000 },
+                        { "emoji": "🚀", "count": 2, "last_used_ms": 2500 }
+                    ]
+                }
+            }),
+        );
+        let em = merged["emoji_memory"].as_object().expect("emoji_memory object");
+        assert_eq!(em["skin_tone"], json!("\u{1F3FD}"));
+        let items = em["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], json!({ "emoji": "👌", "count": 25, "last_used_ms": 3000 }));
+        assert_eq!(items[1], json!({ "emoji": "🚀", "count": 2, "last_used_ms": 2500 }));
+        assert_eq!(items[2], json!({ "emoji": "🥱", "count": 1, "last_used_ms": 1000 }));
     }
 }

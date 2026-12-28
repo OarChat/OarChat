@@ -105,13 +105,13 @@ pub struct EmojiMemoryRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedEmojiMemory {
+pub(crate) struct PersistedEmojiMemory {
     #[serde(default)]
-    v: u8,
+    pub(crate) v: u8,
     #[serde(default)]
-    skin_tone: String,
+    pub(crate) skin_tone: String,
     #[serde(default)]
-    items: Vec<EmojiMemoryRecord>,
+    pub(crate) items: Vec<EmojiMemoryRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1973,6 +1973,7 @@ define_client_store! {
         desktop_update_last_checked_at: Option<DateTime<Utc>>,
         session_restore_retry_actions_visible: bool,
         media_staging: Option<crate::media_staging::MediaStagingState>,
+        stashed_media_staging: Option<crate::media_staging::MediaStagingState>,
         media_staging_caption: String,
         pending_media_auto_send: Option<crate::media_staging::PendingMediaAutoSend>,
         internal_only_msg_ids: HashSet<Uuid>,
@@ -2100,6 +2101,10 @@ define_client_store! {
         pub unfurl_image_queue: VecDeque<(String, String, LinkPreviewItem, u64, u64, u64)>,
         pub emoji_memory_records: Vec<EmojiMemoryRecord>,
         pub emoji_memory_loaded_user: Option<Uuid>,
+        pub emoji_skin_tone_dirty: bool,
+        pub emoji_sync_gen: u64,
+        pub emoji_sync_inflight: Option<u64>,
+        pub emoji_sync_pending: bool,
         pub bot_form_avatar_upload_seq: u64,
         online_watchers: WatcherMap<Uuid, bool>,
     }
@@ -3127,6 +3132,10 @@ impl_store_inlines! {
         if canonical.is_empty() {
             return;
         }
+        // Always ensure persisted emoji memory for the active user is hydrated before
+        // mutating and persisting, so an early reaction/pick can never overwrite existing
+        // on-disk history with a single-item vector.
+        self.hydrate_emoji_memory_for_user(self.current_user_id.get_untracked());
         let now_ms = Utc::now().timestamp_millis();
         let ranked = self.emoji_memory_records.with(|records| {
             let max_prev = records.iter().map(|r| r.last_used_ms).max().unwrap_or(0);
@@ -3153,12 +3162,20 @@ impl_store_inlines! {
         });
         self.recent_emojis.set(ranked);
         self.persist_emoji_memory();
+        if self.is_live_connected_untracked() && self.current_user_id.get_untracked().is_some() {
+            crate::live_api_ext::sync_emoji_memory(self);
+        }
     }
     pub fn set_emoji_skin_tone(self, tone: String) {
+        self.hydrate_emoji_memory_for_user(self.current_user_id.get_untracked());
         let valid = oarchat_i18n::emoji_catalog::SKIN_TONES.contains(&tone.as_str());
         let normalized = if valid { tone } else { String::new() };
+        self.emoji_skin_tone_dirty.replace(true);
         self.emoji_skin_tone.set(normalized);
         self.persist_emoji_memory();
+        if self.is_live_connected_untracked() && self.current_user_id.get_untracked().is_some() {
+            crate::live_api_ext::sync_emoji_memory(self);
+        }
     }
     pub fn quick_reaction_emojis(self, max_count: usize) -> Vec<String> {
         if max_count == 0 {
@@ -3223,6 +3240,86 @@ impl_store_inlines! {
         };
         if let Ok(json) = serde_json::to_string(&payload) {
             let _ = nsh_core::storage::Storage::set_item(&key, &json);
+        }
+    }
+    pub(crate) fn snapshot_persisted_emoji_memory(self) -> Option<PersistedEmojiMemory> {
+        let uid = self.current_user_id.get_untracked()?;
+        if uid.is_nil() {
+            return None;
+        }
+        self.hydrate_emoji_memory_for_user(Some(uid));
+        let skin_tone = self.emoji_skin_tone.get_untracked();
+        let items = self.emoji_memory_records.with(|v| v.clone());
+        let dirty = self.emoji_skin_tone_dirty.with(|d| *d);
+        if items.is_empty() && skin_tone.is_empty() && !dirty {
+            return None;
+        }
+        Some(PersistedEmojiMemory {
+            v: 1,
+            skin_tone,
+            items,
+        })
+    }
+    // Idempotently merges server/cached `emoji_memory` preferences with local per-user
+    // memory (keeping `max(count)` and `max(last_used_ms)` per canonical glyph) and
+    // persists the merged result locally. Returns `true` when local history contains
+    // items or skin tone not yet present on the remote snapshot (so the caller can
+    // backfill `/v1/me/preferences` once).
+    pub(crate) fn merge_remote_emoji_memory(self, remote_val: Option<&serde_json::Value>) -> bool {
+        let Some(uid) = self.current_user_id.get_untracked().filter(|u| !u.is_nil()) else {
+            return false;
+        };
+        self.hydrate_emoji_memory_for_user(Some(uid));
+        let remote = remote_val.and_then(parse_persisted_emoji_memory_value);
+        let local_items = self.emoji_memory_records.with(|v| v.clone());
+        let local_tone = self.emoji_skin_tone.get_untracked();
+        let skin_dirty = self.emoji_skin_tone_dirty.with(|d| *d);
+        let now_ms = Utc::now().timestamp_millis();
+
+        let (merged_items, next_tone) = match remote.as_ref() {
+            Some(rem) => {
+                let merged = merge_emoji_memory_records(&local_items, &rem.items, now_ms);
+                let tone = if skin_dirty {
+                    local_tone.clone()
+                } else if !rem.skin_tone.is_empty() {
+                    rem.skin_tone.clone()
+                } else {
+                    local_tone.clone()
+                };
+                (merged, tone)
+            }
+            None => (local_items.clone(), local_tone.clone()),
+        };
+
+        let local_changed = merged_items != local_items || next_tone != local_tone;
+        if local_changed {
+            let ranked = rank_recent_emojis(&merged_items, now_ms);
+            self.emoji_memory_records.replace(merged_items.clone());
+            batch(|| {
+                self.emoji_skin_tone.set(next_tone.clone());
+                self.recent_emojis.set(ranked);
+            });
+            self.persist_emoji_memory();
+        }
+
+        if merged_items.is_empty() && next_tone.is_empty() {
+            return false;
+        }
+        match remote.as_ref() {
+            None => true,
+            Some(rem) => {
+                if next_tone != rem.skin_tone {
+                    return true;
+                }
+                merged_items.iter().any(|loc| {
+                    rem.items
+                        .iter()
+                        .find(|r| r.emoji == loc.emoji)
+                        .is_none_or(|r| {
+                            loc.count > r.count || loc.last_used_ms > r.last_used_ms
+                        })
+                })
+            }
         }
     }
     pub(crate) fn hydrate_emoji_memory_for_user(self, user_id: Option<Uuid>) {
@@ -4248,6 +4345,7 @@ impl_store_inlines! {
             }
         }
         self.release_upload_item_previews(scope, true);
+        crate::media_staging::discard_stashed_media_staging_for_scope(self, scope);
         batch(|| {
             self.pending_attachments_signal(scope).set(Vec::new());
             self.upload_items_signal(scope).set(Vec::new());
@@ -4362,7 +4460,8 @@ impl_store_inlines! {
         } else {
             0
         };
-        MAX_ATTACHMENTS_PER_MSG.saturating_sub(staged + active_rich + legacy)
+        let stashed = crate::media_staging::stashed_media_count_untracked(self, scope);
+        MAX_ATTACHMENTS_PER_MSG.saturating_sub(staged + active_rich + legacy + stashed)
     }
     pub fn show_uploading_wait_toast(self) {
         self.toast_info("composerSendWaitingUploadToast");
@@ -7747,6 +7846,7 @@ compact_items! {
             self.notebook.reset_for_logout();
             self.support.reset_for_workspace_switch();
             crate::media_staging::dismiss_media_staging_and_cleanup(self);
+            crate::media_staging::discard_all_stashed_media_staging(self);
             self.pending_media_auto_send.set(None);
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
@@ -7826,6 +7926,10 @@ compact_items! {
                 self.external_channel_unread_counts.set(HashMap::new());
                 self.emoji_memory_records.with(Vec::clear);
                 self.emoji_memory_loaded_user.replace(None);
+                self.emoji_skin_tone_dirty.replace(false);
+                self.emoji_sync_gen.replace(0);
+                self.emoji_sync_inflight.replace(None);
+                self.emoji_sync_pending.replace(false);
                 self.recent_emojis.set(default_recent_emojis());
                 self.density.set(MessageDensity::Cozy);
                 self.notify_scope.set("mentions".to_string());
@@ -11329,6 +11433,9 @@ compact_items! {
                 self.show_uploading_wait_toast();
                 return false;
             }
+            if crate::media_staging::try_commit_stashed_media_for_scope(self, ComposerScope::Main) {
+                return true;
+            }
             let attachments = self.pending_attachments.get();
             if body.is_empty() && attachments.is_empty() { return false; }
             if self.is_live_restoring_untracked() {
@@ -11502,6 +11609,12 @@ compact_items! {
             if self.has_active_uploads_untracked(ComposerScope::Thread) {
                 self.show_uploading_wait_toast();
                 return false;
+            }
+            if crate::media_staging::try_commit_stashed_media_for_scope(
+                self,
+                ComposerScope::Thread,
+            ) {
+                return true;
             }
             let attachments = self.thread_pending_attachments.get();
             if body.is_empty() && attachments.is_empty() { return false; }
@@ -14242,18 +14355,17 @@ compact_items! {
         out
     }
 
-    fn load_persisted_emoji_memory(user_id: Option<Uuid>) -> Option<PersistedEmojiMemory> {
-        let key = emoji_memory_storage_key(user_id)?;
-        let raw = nsh_core::storage::Storage::get_item(&key)?;
-        let mut mem: PersistedEmojiMemory = serde_json::from_str(&raw).ok()?;
-        let mut deduped: Vec<EmojiMemoryRecord> = Vec::with_capacity(mem.items.len().min(MAX_TRACKED_EMOJI_RECORDS));
+    fn normalize_persisted_emoji_memory(mut mem: PersistedEmojiMemory) -> PersistedEmojiMemory {
+        let mut deduped: Vec<EmojiMemoryRecord> =
+            Vec::with_capacity(mem.items.len().min(MAX_TRACKED_EMOJI_RECORDS));
         for mut rec in mem.items {
             rec.emoji = canonical_memory_emoji(&rec.emoji);
             if rec.emoji.is_empty() || rec.count == 0 {
                 continue;
             }
+            rec.count = rec.count.min(10_000);
             if let Some(ex) = deduped.iter_mut().find(|x| x.emoji == rec.emoji) {
-                ex.count = ex.count.saturating_add(rec.count).min(10_000);
+                ex.count = ex.count.max(rec.count).min(10_000);
                 ex.last_used_ms = ex.last_used_ms.max(rec.last_used_ms);
             } else {
                 deduped.push(rec);
@@ -14261,7 +14373,58 @@ compact_items! {
         }
         deduped.truncate(MAX_TRACKED_EMOJI_RECORDS);
         mem.items = deduped;
-        Some(mem)
+        if !oarchat_i18n::emoji_catalog::SKIN_TONES.contains(&mem.skin_tone.as_str()) {
+            mem.skin_tone.clear();
+        }
+        mem.v = mem.v.max(1);
+        mem
+    }
+
+    fn parse_persisted_emoji_memory_value(val: &serde_json::Value) -> Option<PersistedEmojiMemory> {
+        let mem: PersistedEmojiMemory = serde_json::from_value(val.clone()).ok()?;
+        Some(normalize_persisted_emoji_memory(mem))
+    }
+
+    fn merge_emoji_memory_records(
+        local: &[EmojiMemoryRecord],
+        remote: &[EmojiMemoryRecord],
+        now_ms: i64,
+    ) -> Vec<EmojiMemoryRecord> {
+        let mut merged: Vec<EmojiMemoryRecord> =
+            Vec::with_capacity((local.len() + remote.len()).min(MAX_TRACKED_EMOJI_RECORDS));
+        for rec in local.iter().chain(remote.iter()) {
+            let emoji = canonical_memory_emoji(&rec.emoji);
+            if emoji.is_empty() || rec.count == 0 {
+                continue;
+            }
+            let count = rec.count.min(10_000);
+            if let Some(ex) = merged.iter_mut().find(|x| x.emoji == emoji) {
+                ex.count = ex.count.max(count).min(10_000);
+                ex.last_used_ms = ex.last_used_ms.max(rec.last_used_ms);
+            } else {
+                merged.push(EmojiMemoryRecord {
+                    emoji,
+                    count,
+                    last_used_ms: rec.last_used_ms,
+                });
+            }
+        }
+        if merged.len() > MAX_TRACKED_EMOJI_RECORDS {
+            merged.sort_by(|a, b| {
+                emoji_frecency_score(b, now_ms)
+                    .total_cmp(&emoji_frecency_score(a, now_ms))
+                    .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
+            });
+            merged.truncate(MAX_TRACKED_EMOJI_RECORDS);
+        }
+        merged
+    }
+
+    fn load_persisted_emoji_memory(user_id: Option<Uuid>) -> Option<PersistedEmojiMemory> {
+        let key = emoji_memory_storage_key(user_id)?;
+        let raw = nsh_core::storage::Storage::get_item(&key)?;
+        let mem: PersistedEmojiMemory = serde_json::from_str(&raw).ok()?;
+        Some(normalize_persisted_emoji_memory(mem))
     }
 
     fn default_recent_emojis() -> Vec<String> {

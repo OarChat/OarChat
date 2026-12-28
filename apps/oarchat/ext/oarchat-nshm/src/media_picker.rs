@@ -252,8 +252,11 @@ pub fn open_app_permission_settings() -> bool {
 
 /// Compresses a staged local media file for Standard (data-saving) upload off the UI thread.
 ///
-/// - **Photos**: Hardware-accelerated EXIF-aware downscale to `<= max_dim` + JPEG encoding
-///   at `jpeg_quality` (0.0..=1.0), converting HEIC/HEIF to cross-platform JPEG. Skips animated
+/// Compresses a staged local media file for Standard (data-saving) upload off the UI thread.
+///
+/// - **Photos**: Single-pass hardware-accelerated EXIF-aware downscale to `<= max_dim`,
+///   optional clockwise 90° `rotation_quarter_turns` (`0..=3`), and JPEG encoding at
+///   `jpeg_quality` (0.0..=1.0), converting HEIC/HEIF to cross-platform JPEG. Skips animated
 ///   GIFs so animations remain intact.
 /// - **Videos**: Hardware 1080p/720p H.264 MP4 export on iOS (`AVAssetExportSession`) when
 ///   large or QuickTime `.mov`; returns `None` when compression is unnecessary or unavailable,
@@ -265,6 +268,7 @@ pub fn compress_staged_media_standard(
     is_video: bool,
     max_dim: u32,
     jpeg_quality: f32,
+    rotation_quarter_turns: u8,
 ) -> Option<(String, String, Vec<u8>)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -275,29 +279,166 @@ pub fn compress_staged_media_standard(
         if !is_video && (mime_low == "image/gif" || name.to_ascii_lowercase().ends_with(".gif")) {
             return None;
         }
+        let turns = if is_video {
+            0
+        } else {
+            rotation_quarter_turns % 4
+        };
         #[cfg(target_os = "ios")]
         {
             if is_video {
                 return ios_picker::compress_video_mp4(path, name);
             }
-            return ios_picker::compress_image_jpeg(path, name, max_dim, jpeg_quality);
+            return apple_image_codec::compress_image_path_jpeg(
+                path,
+                name,
+                max_dim,
+                jpeg_quality,
+                turns,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_video {
+                return None;
+            }
+            return apple_image_codec::compress_image_path_jpeg(
+                path,
+                name,
+                max_dim,
+                jpeg_quality,
+                turns,
+            );
         }
         #[cfg(target_os = "android")]
         {
             if is_video {
                 return None;
             }
-            return android_picker::compress_image_jpeg(path, name, max_dim, jpeg_quality);
+            return android_picker::compress_image_jpeg(path, name, max_dim, jpeg_quality, turns);
         }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
         {
-            let _ = (name, mime, is_video, max_dim, jpeg_quality);
+            let _ = (name, mime, is_video, max_dim, jpeg_quality, turns);
             None
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (path, name, mime, is_video, max_dim, jpeg_quality);
+        let _ = (
+            path,
+            name,
+            mime,
+            is_video,
+            max_dim,
+            jpeg_quality,
+            rotation_quarter_turns,
+        );
+        None
+    }
+}
+
+/// Compresses in-memory image bytes for Standard (data-saving) upload off the UI thread.
+///
+/// Uses single-pass hardware-accelerated Apple `ImageIO` + `CoreGraphics` on macOS and iOS
+/// (EXIF-aware downscale to `<= max_dim`, optional clockwise 90° `rotation_quarter_turns`,
+/// and JPEG encoding at `jpeg_quality`), converting HEIC/HEIF/PNG screenshots into compact
+/// cross-platform JPEG. Skips animated GIFs and preserves unrotated originals when the
+/// re-encoded JPEG would not save space (except HEIC/HEIF which always transcodes).
+pub fn compress_image_bytes_standard(
+    bytes: &[u8],
+    name: &str,
+    mime: &str,
+    max_dim: u32,
+    jpeg_quality: f32,
+    rotation_quarter_turns: u8,
+) -> Option<(String, String, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime_low = mime.trim().to_ascii_lowercase();
+    let name_low = name.to_ascii_lowercase();
+    if mime_low == "image/gif" || name_low.ends_with(".gif") {
+        return None;
+    }
+    let turns = rotation_quarter_turns % 4;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        apple_image_codec::compress_image_bytes_jpeg(bytes, name, max_dim, jpeg_quality, turns)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (bytes, name, mime, max_dim, jpeg_quality, turns);
+        None
+    }
+}
+
+/// Single-pass hardware rotation for an Original-quality staged file on Apple / Android
+/// without re-encoding JPEGs as bloated PNGs (preserves PNG for PNG/WebP and high-quality
+/// JPEG `0.95` for JPEG/HEIC).
+pub fn rotate_staged_image_original(
+    path: &Path,
+    name: &str,
+    mime: &str,
+    rotation_quarter_turns: u8,
+) -> Option<(String, String, Vec<u8>)> {
+    let turns = rotation_quarter_turns % 4;
+    if turns == 0 {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !path.is_file() {
+            return None;
+        }
+        let mime_low = mime.trim().to_ascii_lowercase();
+        if mime_low == "image/gif" || name.to_ascii_lowercase().ends_with(".gif") {
+            return None;
+        }
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            return apple_image_codec::rotate_image_path_original(path, name, mime, turns);
+        }
+        #[cfg(target_os = "android")]
+        {
+            return android_picker::rotate_image_original(path, name, mime, turns);
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+        {
+            let _ = (path, name, mime, turns);
+            None
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, name, mime, turns);
+        None
+    }
+}
+
+/// Single-pass hardware rotation for Original-quality in-memory image bytes on Apple
+/// platforms (preserves PNG for PNG/WebP and high-quality JPEG `0.95` for JPEG/HEIC).
+pub fn rotate_image_bytes_original(
+    bytes: &[u8],
+    name: &str,
+    mime: &str,
+    rotation_quarter_turns: u8,
+) -> Option<(String, String, Vec<u8>)> {
+    let turns = rotation_quarter_turns % 4;
+    if turns == 0 || bytes.is_empty() {
+        return None;
+    }
+    let mime_low = mime.trim().to_ascii_lowercase();
+    if mime_low == "image/gif" || name.to_ascii_lowercase().ends_with(".gif") {
+        return None;
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        apple_image_codec::rotate_image_bytes_original(bytes, name, mime, turns)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    {
+        let _ = (bytes, name, mime, turns);
         None
     }
 }
@@ -436,6 +577,23 @@ pub(crate) mod media_helpers {
             Some(trimmed)
         } else {
             None
+        }
+    }
+
+    /// Converts EXIF orientation (`1..=8`) into `(cw_degrees, flip_x_first)` for a
+    /// `postScale(-1, 1)`-then-`postRotate(deg)` matrix in screen (+X right, +Y down) space.
+    pub(crate) fn exif_orientation_to_deg_and_flip(exif_orient: i32) -> (f32, bool) {
+        match exif_orient {
+            2 => (0.0_f32, true),
+            3 => (180.0_f32, false),
+            4 => (180.0_f32, true),
+            // Transpose: flip X `(x,y)->(-x,y)` then rotate 270° CW `(u,v)->(v,-u)` => `(y,x)`
+            5 => (270.0_f32, true),
+            6 => (90.0_f32, false),
+            // Transverse: flip X `(x,y)->(-x,y)` then rotate 90° CW `(u,v)->(-v,u)` => `(-y,-x)`
+            7 => (90.0_f32, true),
+            8 => (270.0_f32, false),
+            _ => (0.0_f32, false),
         }
     }
 
@@ -689,6 +847,496 @@ pub(crate) mod media_helpers {
             });
         }
         Ok(NativePickedMedia::Read { name, mime, bytes })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_image_codec {
+    use super::media_helpers::replace_extension;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDataCreate(
+            allocator: *const c_void,
+            bytes: *const u8,
+            length: isize,
+        ) -> *const c_void;
+        fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
+        fn CFDataGetLength(the_data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: bool,
+        ) -> *const c_void;
+        fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageRelease(image: *const c_void);
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
+        fn CGColorSpaceRelease(space: *const c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *const c_void,
+            bitmap_info: u32,
+        ) -> *const c_void;
+        fn CGContextTranslateCTM(ctx: *const c_void, tx: f64, ty: f64);
+        fn CGContextRotateCTM(ctx: *const c_void, angle: f64);
+        fn CGContextDrawImage(ctx: *const c_void, rect: CGRect, image: *const c_void);
+        fn CGBitmapContextCreateImage(ctx: *const c_void) -> *const c_void;
+        fn CGContextRelease(ctx: *const c_void);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImageSourceCreateThumbnailFromImageAlways: *const c_void;
+        static kCGImageSourceCreateThumbnailWithTransform: *const c_void;
+        static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
+        static kCGImageDestinationLossyCompressionQuality: *const c_void;
+
+        fn CGImageSourceCreateWithURL(
+            url: *const c_void,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn CGImageSourceCreateWithData(
+            data: *const c_void,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn CGImageSourceCreateThumbnailAtIndex(
+            isrc: *const c_void,
+            index: usize,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn CGImageDestinationCreateWithData(
+            data: *mut c_void,
+            uti: *const c_void,
+            count: usize,
+            options: *const c_void,
+        ) -> *mut c_void;
+        fn CGImageDestinationAddImage(
+            dest: *mut c_void,
+            image: *const c_void,
+            properties: *const c_void,
+        );
+        fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
+    const K_CG_BITMAP_RGBA32: u32 = 1 | (4 << 12);
+
+    struct CfGuard(*const c_void);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgImageGuard(*const c_void);
+    impl Drop for CgImageGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGImageRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgColorSpaceGuard(*const c_void);
+    impl Drop for CgColorSpaceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGColorSpaceRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgContextGuard(*const c_void);
+    impl Drop for CgContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGContextRelease(self.0) };
+            }
+        }
+    }
+
+    /// Rotates a hardware `CGImageRef` clockwise by `turns` (`1..=3`) using `CGBitmapContext`.
+    unsafe fn rotate_cg_image_cw(img: *const c_void, turns: u8) -> Option<CgImageGuard> {
+        let w = unsafe { CGImageGetWidth(img) };
+        let h = unsafe { CGImageGetHeight(img) };
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+        let (out_w, out_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+        let bpr = out_w.checked_mul(4)?;
+        let cs = unsafe { CGColorSpaceCreateDeviceRGB() };
+        if cs.is_null() {
+            return None;
+        }
+        let _cs_guard = CgColorSpaceGuard(cs);
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                out_w,
+                out_h,
+                8,
+                bpr,
+                cs,
+                K_CG_BITMAP_RGBA32,
+            )
+        };
+        if ctx.is_null() {
+            return None;
+        }
+        let _ctx_guard = CgContextGuard(ctx);
+        let wf = w as f64;
+        let hf = h as f64;
+        unsafe {
+            match turns % 4 {
+                1 => {
+                    CGContextTranslateCTM(ctx, 0.0, wf);
+                    CGContextRotateCTM(ctx, -std::f64::consts::FRAC_PI_2);
+                }
+                2 => {
+                    CGContextTranslateCTM(ctx, wf, hf);
+                    CGContextRotateCTM(ctx, std::f64::consts::PI);
+                }
+                3 => {
+                    CGContextTranslateCTM(ctx, hf, 0.0);
+                    CGContextRotateCTM(ctx, std::f64::consts::FRAC_PI_2);
+                }
+                _ => {}
+            }
+            let rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: wf,
+                    height: hf,
+                },
+            };
+            CGContextDrawImage(ctx, rect, img);
+            let out = CGBitmapContextCreateImage(ctx);
+            if out.is_null() {
+                None
+            } else {
+                Some(CgImageGuard(out))
+            }
+        }
+    }
+
+    unsafe fn encode_cg_source(
+        src: *const c_void,
+        name: &str,
+        orig_len: u64,
+        max_dim: Option<u32>,
+        jpeg_quality: Option<f32>,
+        rotation_quarter_turns: u8,
+        skip_if_not_smaller: bool,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let turns = rotation_quarter_turns % 4;
+        let max_px = max_dim.map_or(16384_i32, |d| d.clamp(640, 8192) as i32);
+        let max_px_num = unsafe {
+            CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&max_px as *const i32).cast(),
+            )
+        };
+        if max_px_num.is_null() {
+            return None;
+        }
+        let _max_px_guard = CfGuard(max_px_num);
+
+        let keys = [
+            unsafe { kCGImageSourceCreateThumbnailFromImageAlways },
+            unsafe { kCGImageSourceCreateThumbnailWithTransform },
+            unsafe { kCGImageSourceThumbnailMaxPixelSize },
+        ];
+        let vals = [unsafe { kCFBooleanTrue }, unsafe { kCFBooleanTrue }, max_px_num];
+        let opts = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                3,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+            )
+        };
+        if opts.is_null() {
+            return None;
+        }
+        let _opts_guard = CfGuard(opts);
+
+        let thumb = unsafe { CGImageSourceCreateThumbnailAtIndex(src, 0, opts) };
+        if thumb.is_null() {
+            return None;
+        }
+        let thumb_guard = CgImageGuard(thumb);
+        let rotated_guard = if turns != 0 {
+            Some(unsafe { rotate_cg_image_cw(thumb_guard.0, turns) }?)
+        } else {
+            None
+        };
+        let final_img = rotated_guard.as_ref().map_or(thumb_guard.0, |g| g.0);
+
+        let data = unsafe { CFDataCreateMutable(std::ptr::null(), 0) };
+        if data.is_null() {
+            return None;
+        }
+        let _data_guard = CfGuard(data.cast());
+
+        let encode_as_jpeg = jpeg_quality.is_some();
+        let uti_cstr = if encode_as_jpeg {
+            c"public.jpeg"
+        } else {
+            c"public.png"
+        };
+        let uti = unsafe {
+            CFStringCreateWithCString(
+                std::ptr::null(),
+                uti_cstr.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if uti.is_null() {
+            return None;
+        }
+        let _uti_guard = CfGuard(uti);
+
+        let dest = unsafe { CGImageDestinationCreateWithData(data, uti, 1, std::ptr::null()) };
+        if dest.is_null() {
+            return None;
+        }
+        let _dest_guard = CfGuard(dest.cast());
+
+        let mut _q_guard = CfGuard(std::ptr::null());
+        let mut _dest_opts_guard = CfGuard(std::ptr::null());
+        let dest_opts = if let Some(jq) = jpeg_quality {
+            let q = f64::from(jq.clamp(0.45, 0.96));
+            let q_num = unsafe {
+                CFNumberCreate(
+                    std::ptr::null(),
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    (&q as *const f64).cast(),
+                )
+            };
+            _q_guard = CfGuard(q_num);
+            if !q_num.is_null() {
+                let dkeys = [unsafe { kCGImageDestinationLossyCompressionQuality }];
+                let dvals = [q_num];
+                let d = unsafe {
+                    CFDictionaryCreate(
+                        std::ptr::null(),
+                        dkeys.as_ptr(),
+                        dvals.as_ptr(),
+                        1,
+                        (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+                        (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+                    )
+                };
+                _dest_opts_guard = CfGuard(d);
+                d
+            } else {
+                std::ptr::null()
+            }
+        } else {
+            std::ptr::null()
+        };
+
+        unsafe {
+            CGImageDestinationAddImage(dest, final_img, dest_opts);
+            if !CGImageDestinationFinalize(dest) {
+                return None;
+            }
+            let len = CFDataGetLength(data.cast());
+            let ptr = CFDataGetBytePtr(data.cast());
+            if len <= 0 || ptr.is_null() {
+                return None;
+            }
+            let out_bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            let low = name.to_ascii_lowercase();
+            let needs_compat = low.ends_with(".heic") || low.ends_with(".heif");
+            if skip_if_not_smaller && turns == 0 && !needs_compat && (out_bytes.len() as u64) >= orig_len {
+                return None;
+            }
+            if encode_as_jpeg {
+                Some((
+                    replace_extension(name, "jpg"),
+                    "image/jpeg".to_string(),
+                    out_bytes,
+                ))
+            } else {
+                Some((
+                    replace_extension(name, "png"),
+                    "image/png".to_string(),
+                    out_bytes,
+                ))
+            }
+        }
+    }
+
+    fn create_source_from_path(path: &Path) -> Option<CfGuard> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.len() > isize::MAX as usize {
+            return None;
+        }
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                false,
+            );
+            if url.is_null() {
+                return None;
+            }
+            let _url_guard = CfGuard(url);
+            let src = CGImageSourceCreateWithURL(url, std::ptr::null());
+            if src.is_null() {
+                None
+            } else {
+                Some(CfGuard(src))
+            }
+        }
+    }
+
+    fn create_source_from_bytes(bytes: &[u8]) -> Option<CfGuard> {
+        if bytes.is_empty() || bytes.len() > isize::MAX as usize {
+            return None;
+        }
+        unsafe {
+            let cf_in = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+            if cf_in.is_null() {
+                return None;
+            }
+            let _in_guard = CfGuard(cf_in);
+            let src = CGImageSourceCreateWithData(cf_in, std::ptr::null());
+            if src.is_null() {
+                None
+            } else {
+                Some(CfGuard(src))
+            }
+        }
+    }
+
+    fn original_prefers_jpeg(name: &str, mime: &str) -> bool {
+        let m = mime.trim().to_ascii_lowercase();
+        let low = name.to_ascii_lowercase();
+        matches!(m.as_str(), "image/jpeg" | "image/jpg" | "image/heic" | "image/heif")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".heic")
+            || low.ends_with(".heif")
+    }
+
+    pub(super) fn compress_image_path_jpeg(
+        path: &Path,
+        name: &str,
+        max_dim: u32,
+        jpeg_quality: f32,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let orig_len = std::fs::metadata(path).ok()?.len();
+        let src = create_source_from_path(path)?;
+        unsafe {
+            encode_cg_source(
+                src.0,
+                name,
+                orig_len,
+                Some(max_dim),
+                Some(jpeg_quality),
+                rotation_quarter_turns,
+                true,
+            )
+        }
+    }
+
+    pub(super) fn compress_image_bytes_jpeg(
+        bytes: &[u8],
+        name: &str,
+        max_dim: u32,
+        jpeg_quality: f32,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let orig_len = bytes.len() as u64;
+        let src = create_source_from_bytes(bytes)?;
+        unsafe {
+            encode_cg_source(
+                src.0,
+                name,
+                orig_len,
+                Some(max_dim),
+                Some(jpeg_quality),
+                rotation_quarter_turns,
+                true,
+            )
+        }
+    }
+
+    pub(super) fn rotate_image_path_original(
+        path: &Path,
+        name: &str,
+        mime: &str,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let orig_len = std::fs::metadata(path).ok()?.len();
+        let src = create_source_from_path(path)?;
+        let jq = original_prefers_jpeg(name, mime).then_some(0.95);
+        unsafe {
+            encode_cg_source(src.0, name, orig_len, None, jq, rotation_quarter_turns, false)
+        }
+    }
+
+    pub(super) fn rotate_image_bytes_original(
+        bytes: &[u8],
+        name: &str,
+        mime: &str,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let orig_len = bytes.len() as u64;
+        let src = create_source_from_bytes(bytes)?;
+        let jq = original_prefers_jpeg(name, mime).then_some(0.95);
+        unsafe {
+            encode_cg_source(src.0, name, orig_len, None, jq, rotation_quarter_turns, false)
+        }
     }
 }
 
@@ -1000,125 +1648,6 @@ mod ios_picker {
             let asset = asset?;
             let dur: CMTime = msg_send![&*asset, duration];
             dur.seconds().filter(|&s| s > 0.05)
-        })
-    }
-
-    pub(super) fn compress_image_jpeg(
-        path: &Path,
-        name: &str,
-        max_dim: u32,
-        jpeg_quality: f32,
-    ) -> Option<(String, String, Vec<u8>)> {
-        let orig_len = std::fs::metadata(path).ok()?.len();
-        autoreleasepool(|_| unsafe {
-            let url = nsurl_from_path(path)?;
-            let src = CGImageSourceCreateWithURL(Retained::as_ptr(&url).cast(), std::ptr::null());
-            if src.is_null() {
-                return None;
-            }
-            let _src_guard = CfGuard(src);
-
-            let max_px = max_dim.clamp(640, 4096) as i32;
-            let max_px_num = CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT32_TYPE,
-                (&max_px as *const i32).cast(),
-            );
-            if max_px_num.is_null() {
-                return None;
-            }
-            let _max_px_guard = CfGuard(max_px_num);
-
-            let keys = [
-                kCGImageSourceCreateThumbnailFromImageAlways,
-                kCGImageSourceCreateThumbnailWithTransform,
-                kCGImageSourceThumbnailMaxPixelSize,
-            ];
-            let vals = [kCFBooleanTrue, kCFBooleanTrue, max_px_num];
-            let opts = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                3,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-            );
-            if opts.is_null() {
-                return None;
-            }
-            let _opts_guard = CfGuard(opts);
-
-            let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
-            if thumb.is_null() {
-                return None;
-            }
-            let _thumb_guard = CgImageGuard(thumb);
-
-            let data = CFDataCreateMutable(std::ptr::null(), 0);
-            if data.is_null() {
-                return None;
-            }
-            let _data_guard = CfGuard(data.cast());
-
-            let uti = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"public.jpeg".as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if uti.is_null() {
-                return None;
-            }
-            let _uti_guard = CfGuard(uti);
-
-            let dest = CGImageDestinationCreateWithData(data, uti, 1, std::ptr::null());
-            if dest.is_null() {
-                return None;
-            }
-            let _dest_guard = CfGuard(dest.cast());
-
-            let q = f64::from(jpeg_quality.clamp(0.45, 0.95));
-            let q_num = CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_FLOAT64_TYPE,
-                (&q as *const f64).cast(),
-            );
-            let _q_guard = CfGuard(q_num);
-            let dest_opts = if !q_num.is_null() {
-                let dkeys = [kCGImageDestinationLossyCompressionQuality];
-                let dvals = [q_num];
-                CFDictionaryCreate(
-                    std::ptr::null(),
-                    dkeys.as_ptr(),
-                    dvals.as_ptr(),
-                    1,
-                    (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                    (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-                )
-            } else {
-                std::ptr::null()
-            };
-            let _dest_opts_guard = CfGuard(dest_opts);
-
-            CGImageDestinationAddImage(dest, thumb, dest_opts);
-            if !CGImageDestinationFinalize(dest) {
-                return None;
-            }
-            let len = CFDataGetLength(data.cast());
-            let ptr = CFDataGetBytePtr(data.cast());
-            if len <= 0 || ptr.is_null() {
-                return None;
-            }
-            let out_bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            let needs_compat = name.to_ascii_lowercase().ends_with(".heic")
-                || name.to_ascii_lowercase().ends_with(".heif");
-            if !needs_compat && (out_bytes.len() as u64) >= orig_len {
-                return None;
-            }
-            Some((
-                replace_extension(name, "jpg"),
-                "image/jpeg".to_string(),
-                out_bytes,
-            ))
         })
     }
 
@@ -2868,12 +3397,202 @@ mod android_picker {
         (None, None, None)
     }
 
+    fn transform_bitmap_jni(
+        path: &Path,
+        name: &str,
+        max_dim: Option<u32>,
+        encode_jpeg: bool,
+        quality_pct: i32,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let path_str = path.to_str()?;
+        let turns = rotation_quarter_turns % 4;
+        with_android_ctx(|env, _| {
+            let jpath = env
+                .new_string(path_str)
+                .map_err(|e| format!("new_string failed: {e}"))?;
+            // Read EXIF orientation so we bake EXIF + user rotation in one Matrix pass.
+            let mut exif_orient: i32 = 1;
+            if let Ok(exif) = env.new_object(
+                "android/media/ExifInterface",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jpath)],
+            ) {
+                if !clear_exc(env)
+                    && let Ok(tag) = env.new_string("Orientation")
+                    && let Ok(o) = env
+                        .call_method(
+                            &exif,
+                            "getAttributeInt",
+                            "(Ljava/lang/String;I)I",
+                            &[JValue::Object(&tag), JValue::Int(1)],
+                        )
+                        .and_then(|v| v.i())
+                {
+                    if !clear_exc(env) {
+                        exif_orient = o;
+                    }
+                }
+            }
+            let _ = clear_exc(env);
+
+            // Probe bounds first so huge camera photos use hardware `inSampleSize`.
+            let opts = env
+                .new_object("android/graphics/BitmapFactory$Options", "()V", &[])
+                .map_err(|e| format!("BitmapFactory$Options failed: {e}"))?;
+            let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(1));
+            let _ = env.call_static_method(
+                "android/graphics/BitmapFactory",
+                "decodeFile",
+                "(Ljava/lang/String;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
+                &[JValue::Object(&jpath), JValue::Object(&opts)],
+            );
+            let _ = clear_exc(env);
+            let raw_w = env.get_field(&opts, "outWidth", "I").and_then(|v| v.i()).unwrap_or(0);
+            let raw_h = env.get_field(&opts, "outHeight", "I").and_then(|v| v.i()).unwrap_or(0);
+            if raw_w <= 0 || raw_h <= 0 {
+                return Err("unreadable bitmap bounds".into());
+            }
+
+            let mut sample_size: i32 = 1;
+            if let Some(limit) = max_dim {
+                let lim = limit.clamp(640, 4096) as i32;
+                let longer = raw_w.max(raw_h);
+                while longer / (sample_size * 2) >= lim {
+                    sample_size *= 2;
+                }
+            }
+            let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(0));
+            let _ = env.set_field(&opts, "inSampleSize", "I", JValue::Int(sample_size));
+
+            let bmp = env
+                .call_static_method(
+                    "android/graphics/BitmapFactory",
+                    "decodeFile",
+                    "(Ljava/lang/String;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
+                    &[JValue::Object(&jpath), JValue::Object(&opts)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| format!("decodeFile failed: {e}"))?;
+            if clear_exc(env) || bmp.is_null() {
+                return Err("BitmapFactory.decodeFile returned null".into());
+            }
+
+            let bw = env.call_method(&bmp, "getWidth", "()I", &[]).and_then(|v| v.i()).unwrap_or(0);
+            let bh = env.call_method(&bmp, "getHeight", "()I", &[]).and_then(|v| v.i()).unwrap_or(0);
+            if bw <= 0 || bh <= 0 {
+                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+                return Err("zero bitmap dimensions".into());
+            }
+
+            let matrix = env
+                .new_object("android/graphics/Matrix", "()V", &[])
+                .map_err(|e| format!("Matrix failed: {e}"))?;
+            let (exif_deg, flip_x) =
+                super::media_helpers::exif_orientation_to_deg_and_flip(exif_orient);
+            if flip_x {
+                let _ = env.call_method(&matrix, "postScale", "(FF)Z", &[JValue::Float(-1.0), JValue::Float(1.0)]);
+            }
+            let total_deg = (exif_deg + f32::from(turns) * 90.0) % 360.0;
+            if total_deg.abs() > 0.1 {
+                let _ = env.call_method(&matrix, "postRotate", "(F)Z", &[JValue::Float(total_deg)]);
+            }
+            if let Some(limit) = max_dim {
+                let lim = limit.clamp(640, 4096) as f32;
+                let longer = bw.max(bh) as f32;
+                if longer > lim {
+                    let s = lim / longer;
+                    let _ = env.call_method(&matrix, "postScale", "(FF)Z", &[JValue::Float(s), JValue::Float(s)]);
+                }
+            }
+
+            let transformed = env
+                .call_static_method(
+                    "android/graphics/Bitmap",
+                    "createBitmap",
+                    "(Landroid/graphics/Bitmap;IIIILandroid/graphics/Matrix;Z)Landroid/graphics/Bitmap;",
+                    &[
+                        JValue::Object(&bmp),
+                        JValue::Int(0),
+                        JValue::Int(0),
+                        JValue::Int(bw),
+                        JValue::Int(bh),
+                        JValue::Object(&matrix),
+                        JValue::Bool(1),
+                    ],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| format!("createBitmap failed: {e}"))?;
+            if clear_exc(env) || transformed.is_null() {
+                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+                return Err("createBitmap returned null".into());
+            }
+            let same_obj = env.is_same_object(&bmp, &transformed).unwrap_or(false);
+            if !same_obj {
+                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+            }
+
+            let baos = env
+                .new_object("java/io/ByteArrayOutputStream", "()V", &[])
+                .map_err(|e| format!("ByteArrayOutputStream failed: {e}"))?;
+            let fmt_field = if encode_jpeg { "JPEG" } else { "PNG" };
+            let fmt_obj = env
+                .get_static_field(
+                    "android/graphics/Bitmap$CompressFormat",
+                    fmt_field,
+                    "Landroid/graphics/Bitmap$CompressFormat;",
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| format!("CompressFormat.{fmt_field} failed: {e}"))?;
+            let ok = env
+                .call_method(
+                    &transformed,
+                    "compress",
+                    "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
+                    &[
+                        JValue::Object(&fmt_obj),
+                        JValue::Int(quality_pct.clamp(45, 100)),
+                        JValue::Object(&baos),
+                    ],
+                )
+                .and_then(|v| v.z())
+                .unwrap_or(false);
+            let _ = env.call_method(&transformed, "recycle", "()V", &[]);
+            if clear_exc(env) || !ok {
+                return Err("Bitmap.compress failed".into());
+            }
+            let jbytes = env
+                .call_method(&baos, "toByteArray", "()[B", &[])
+                .and_then(|v| v.l())
+                .map_err(|e| format!("toByteArray failed: {e}"))?;
+            let arr = jni::objects::JByteArray::from(jbytes);
+            let out_bytes = env
+                .convert_byte_array(&arr)
+                .map_err(|e| format!("convert_byte_array failed: {e}"))?;
+            if out_bytes.is_empty() {
+                return Err("empty compressed bitmap".into());
+            }
+            if encode_jpeg {
+                Ok((replace_extension(name, "jpg"), "image/jpeg".to_string(), out_bytes))
+            } else {
+                Ok((replace_extension(name, "png"), "image/png".to_string(), out_bytes))
+            }
+        })
+        .ok()
+    }
+
     pub(super) fn compress_image_jpeg(
         path: &Path,
         name: &str,
         max_dim: u32,
         jpeg_quality: f32,
+        rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
+        let turns = rotation_quarter_turns % 4;
+        if turns != 0 {
+            let q_pct = (jpeg_quality.clamp(0.45, 0.95) * 100.0).round() as i32;
+            return transform_bitmap_jni(path, name, Some(max_dim), true, q_pct, turns);
+        }
         let orig_len = std::fs::metadata(path).ok()?.len();
         let mut req = nsh_core::picker::PickRequest::new(false, 1);
         req.max_dimension = Some(nsh_core::geometry::DevicePixels(
@@ -2896,6 +3615,22 @@ mod android_picker {
             prepared.name
         };
         Some((out_name, prepared.mime, out_bytes))
+    }
+
+    pub(super) fn rotate_image_original(
+        path: &Path,
+        name: &str,
+        mime: &str,
+        rotation_quarter_turns: u8,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let m = mime.trim().to_ascii_lowercase();
+        let low = name.to_ascii_lowercase();
+        let prefer_jpeg = matches!(m.as_str(), "image/jpeg" | "image/jpg" | "image/heic" | "image/heif")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".heic")
+            || low.ends_with(".heif");
+        transform_bitmap_jni(path, name, None, prefer_jpeg, 95, rotation_quarter_turns)
     }
 
     pub(super) fn pick_photos_and_videos(
@@ -3304,6 +4039,47 @@ mod tests {
         remove_if_inside_staging, replace_extension,
     };
     use super::{NativeMediaPickerOptions, NativePickedMedia};
+
+    #[test]
+    fn exif_orientation_matrix_params_match_all_8_exif_cases() {
+        // Apply `flip_x` (if true) then clockwise rotation in screen coords (+X right, +Y down)
+        // to canonical unit vectors `(1, 0)` (right) and `(0, 1)` (down) and verify against
+        // standard EXIF orientation definitions.
+        let apply = |orient: i32, (x, y): (i32, i32)| -> (i32, i32) {
+            let (deg, flip_x) = super::media_helpers::exif_orientation_to_deg_and_flip(orient);
+            let (u, v) = if flip_x { (-x, y) } else { (x, y) };
+            match deg.round() as i32 {
+                90 => (-v, u),
+                180 => (-u, -v),
+                270 => (v, -u),
+                _ => (u, v),
+            }
+        };
+        // 1: identity
+        assert_eq!(apply(1, (1, 0)), (1, 0));
+        assert_eq!(apply(1, (0, 1)), (0, 1));
+        // 2: horizontal mirror
+        assert_eq!(apply(2, (1, 0)), (-1, 0));
+        assert_eq!(apply(2, (0, 1)), (0, 1));
+        // 3: 180°
+        assert_eq!(apply(3, (1, 0)), (-1, 0));
+        assert_eq!(apply(3, (0, 1)), (0, -1));
+        // 4: vertical mirror
+        assert_eq!(apply(4, (1, 0)), (1, 0));
+        assert_eq!(apply(4, (0, 1)), (0, -1));
+        // 5: transpose (swap x & y)
+        assert_eq!(apply(5, (1, 0)), (0, 1));
+        assert_eq!(apply(5, (0, 1)), (1, 0));
+        // 6: 90° CW
+        assert_eq!(apply(6, (1, 0)), (0, 1));
+        assert_eq!(apply(6, (0, 1)), (-1, 0));
+        // 7: transverse (swap & negate x & y)
+        assert_eq!(apply(7, (1, 0)), (0, -1));
+        assert_eq!(apply(7, (0, 1)), (-1, 0));
+        // 8: 270° CW (90° CCW)
+        assert_eq!(apply(8, (1, 0)), (0, -1));
+        assert_eq!(apply(8, (0, 1)), (1, 0));
+    }
 
     #[test]
     fn compose_filename_sanitizes_path_traversal_separators_and_control_chars() {

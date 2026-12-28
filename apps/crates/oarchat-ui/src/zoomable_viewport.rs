@@ -114,9 +114,246 @@ impl ZoomViewportState {
     }
 }
 
+/// Visual gap between adjacent full-screen gallery slides during horizontal swipe paging.
+pub const GALLERY_SLIDE_GAP: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GallerySwipeAxis {
+    #[default]
+    Undecided,
+    Horizontal,
+    VerticalDismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GallerySwipeRelease {
+    None,
+    Step(isize),
+    Dismiss,
+}
+
+/// Axis-locked horizontal paging + vertical pull-to-dismiss state machine shared across
+/// touch media galleries (`ImageLightbox`, `MediaStaging`, `NotebookImageLightbox`).
+///
+/// Guarantees:
+/// - Once locked to `Horizontal` or `VerticalDismiss`, slight thumb drift never flips axes
+///   mid-gesture or snaps horizontal drag back to `0`.
+/// - Horizontal swipes track 1:1 with smooth UIScrollView-style rubber-band resistance at
+///   gallery edges (`cur_idx == 0` dragging right, or last item dragging left).
+/// - Release evaluates only the locked axis, so downward wrist velocity during a horizontal
+///   swipe never dismisses the viewer and cancelling a vertical pull never switches images.
+/// - Reversing direction with a fast flick cancels a deep drag instead of stepping backwards.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GallerySwipeState {
+    pub axis: GallerySwipeAxis,
+    pub drag_x: f32,
+    pub drag_y: f32,
+    pub raw_dx: f32,
+    pub raw_dy: f32,
+    pub moved: bool,
+}
+
+impl GallerySwipeState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn update(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        cur_idx: usize,
+        gallery_len: usize,
+        stage_w: f32,
+        allow_vertical_dismiss: bool,
+    ) -> (f32, f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return (self.drag_x, self.drag_y);
+        }
+        self.raw_dx = dx;
+        self.raw_dy = dy;
+        if dx.abs() > 1.5 || dy.abs() > 1.5 {
+            self.moved = true;
+        }
+        let allow_horiz = gallery_len > 1;
+        if self.axis == GallerySwipeAxis::Undecided && dx.hypot(dy) >= 4.0 {
+            if allow_horiz && allow_vertical_dismiss {
+                if dy > 0.0 && dy > dx.abs() * 1.15 {
+                    self.axis = GallerySwipeAxis::VerticalDismiss;
+                } else if dx.abs() >= dy.abs() * 0.85 || (dy <= 0.0 && dx.abs() >= 4.0) {
+                    self.axis = GallerySwipeAxis::Horizontal;
+                }
+            } else if allow_horiz {
+                if dx.abs() >= dy.abs() * 0.85 {
+                    self.axis = GallerySwipeAxis::Horizontal;
+                }
+            } else if allow_vertical_dismiss && dy > 0.0 && dy >= dx.abs() {
+                self.axis = GallerySwipeAxis::VerticalDismiss;
+            }
+        }
+
+        match self.axis {
+            GallerySwipeAxis::Horizontal => {
+                let w = fin_pos(stage_w, 360.0).max(200.0);
+                let at_leading = cur_idx == 0 && dx > 0.0;
+                let at_trailing = cur_idx + 1 >= gallery_len && dx < 0.0;
+                self.drag_x = if at_leading || at_trailing {
+                    let max_pull = (w * 0.24).clamp(48.0, 96.0);
+                    let d = dx.abs();
+                    dx.signum() * ((d * 0.28 * max_pull) / (max_pull + d * 0.28))
+                } else {
+                    dx.clamp(-w, w)
+                };
+                self.drag_y = 0.0;
+            }
+            GallerySwipeAxis::VerticalDismiss => {
+                self.drag_x = 0.0;
+                self.drag_y = dy.clamp(0.0, 320.0);
+            }
+            GallerySwipeAxis::Undecided => {
+                self.drag_x = 0.0;
+                self.drag_y = 0.0;
+            }
+        }
+        (self.drag_x, self.drag_y)
+    }
+
+    pub fn finish(
+        &mut self,
+        vx: f32,
+        vy: f32,
+        cur_idx: usize,
+        gallery_len: usize,
+        stage_w: f32,
+        allow_vertical_dismiss: bool,
+    ) -> (GallerySwipeRelease, f32) {
+        const FLICK_VX: f32 = 340.0;
+        const FLICK_VY: f32 = 520.0;
+        let final_drag_x = self.drag_x;
+        let (vx, vy) = (fin_or(vx, 0.0), fin_or(vy, 0.0));
+        let eff_axis = match self.axis {
+            GallerySwipeAxis::Undecided => {
+                if gallery_len > 1 && vx.abs() >= FLICK_VX && vx.abs() >= vy.abs() * 1.2 {
+                    GallerySwipeAxis::Horizontal
+                } else if allow_vertical_dismiss
+                    && vy >= FLICK_VY
+                    && vy > vx.abs() * 1.2
+                    && self.raw_dy >= 0.0
+                {
+                    GallerySwipeAxis::VerticalDismiss
+                } else {
+                    GallerySwipeAxis::Undecided
+                }
+            }
+            locked => locked,
+        };
+
+        let decision = match eff_axis {
+            GallerySwipeAxis::Horizontal if gallery_len > 1 => {
+                let w = fin_pos(stage_w, 360.0).max(200.0);
+                let commit_dist = (w * 0.16).clamp(42.0, 72.0);
+                let delta = if vx.abs() >= FLICK_VX {
+                    if self.raw_dx.abs() >= commit_dist
+                        && self.raw_dx.signum() != vx.signum()
+                    {
+                        0
+                    } else if vx < 0.0 {
+                        1
+                    } else {
+                        -1
+                    }
+                } else if self.raw_dx.abs() >= commit_dist {
+                    if self.raw_dx < 0.0 { 1 } else { -1 }
+                } else {
+                    0
+                };
+                if delta == 0
+                    || (delta < 0 && cur_idx == 0)
+                    || (delta > 0 && cur_idx + 1 >= gallery_len)
+                {
+                    GallerySwipeRelease::None
+                } else {
+                    GallerySwipeRelease::Step(delta)
+                }
+            }
+            GallerySwipeAxis::VerticalDismiss if allow_vertical_dismiss => {
+                if self.drag_y >= 96.0 || (self.drag_y >= 24.0 && vy >= FLICK_VY) {
+                    GallerySwipeRelease::Dismiss
+                } else {
+                    GallerySwipeRelease::None
+                }
+            }
+            _ => GallerySwipeRelease::None,
+        };
+        self.reset();
+        (decision, final_drag_x)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_swipe_locks_horizontal_axis_and_ignores_downward_lift_velocity() {
+        let mut sw = GallerySwipeState::default();
+        // Slight initial thumb arc while swiping left on item 0 of 3.
+        let (dx, dy) = sw.update(-14.0, 6.0, 0, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::Horizontal);
+        assert!((dx - (-14.0)).abs() < 1e-4);
+        assert_eq!(dy, 0.0);
+
+        // Even if thumb later curves downward so |dy| > |dx|, axis stays locked to Horizontal.
+        let (dx2, dy2) = sw.update(-72.0, 90.0, 0, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::Horizontal);
+        assert!((dx2 - (-72.0)).abs() < 1e-4);
+        assert_eq!(dy2, 0.0);
+
+        // Large downward wrist velocity on lift-off must step next, NEVER dismiss!
+        let (rel, final_x) = sw.finish(-200.0, 950.0, 0, 3, 390.0, true);
+        assert_eq!(rel, GallerySwipeRelease::Step(1));
+        assert!((final_x - (-72.0)).abs() < 1e-4);
+        assert_eq!(sw.axis, GallerySwipeAxis::Undecided);
+    }
+
+    #[test]
+    fn gallery_swipe_applies_edge_rubber_band_and_never_steps_out_of_bounds() {
+        let mut sw = GallerySwipeState::default();
+        // First image (0/3) dragged right by +200pt gets damped rubber-band feedback.
+        let (dx, dy) = sw.update(200.0, 4.0, 0, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::Horizontal);
+        assert!(dx > 0.0 && dx < 60.0, "expected damped rubber-band, got {dx}");
+        assert_eq!(dy, 0.0);
+        let (rel, _) = sw.finish(600.0, 0.0, 0, 3, 390.0, true);
+        assert_eq!(rel, GallerySwipeRelease::None);
+
+        // Last image (2/3) dragged left by -200pt also rubber-bands and stays put.
+        let (dx_end, _) = sw.update(-200.0, -3.0, 2, 3, 390.0, true);
+        assert!(dx_end < 0.0 && dx_end > -60.0, "got {dx_end}");
+        let (rel_end, _) = sw.finish(-700.0, 0.0, 2, 3, 390.0, true);
+        assert_eq!(rel_end, GallerySwipeRelease::None);
+    }
+
+    #[test]
+    fn gallery_swipe_handles_reverse_flick_and_vertical_cancel_cleanly() {
+        // 1. Small accidental left move (-10) followed by fast right flick (+500) -> steps prev (-1).
+        let mut sw = GallerySwipeState::default();
+        let _ = sw.update(-10.0, 0.0, 1, 3, 390.0, true);
+        let (rel, _) = sw.finish(500.0, 0.0, 1, 3, 390.0, true);
+        assert_eq!(rel, GallerySwipeRelease::Step(-1));
+
+        // 2. Deep left drag (-90) cancelled by fast right flick (+500) -> snaps back (None).
+        let _ = sw.update(-90.0, 0.0, 1, 3, 390.0, true);
+        let (rel_cancel, _) = sw.finish(500.0, 0.0, 1, 3, 390.0, true);
+        assert_eq!(rel_cancel, GallerySwipeRelease::None);
+
+        // 3. Cancelled vertical pull-down with sideways lift velocity -> must NOT switch images.
+        let (_, dy) = sw.update(4.0, 50.0, 1, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::VerticalDismiss);
+        assert_eq!(dy, 50.0);
+        let (rel_vert, _) = sw.finish(-800.0, 100.0, 1, 3, 390.0, true);
+        assert_eq!(rel_vert, GallerySwipeRelease::None);
+    }
 
     #[test]
     fn zoom_clamps_scale_and_pan_bounds_deterministically() {

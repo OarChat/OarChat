@@ -982,6 +982,47 @@ comp_fns! {
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         if !files.is_empty() || !too_large.is_empty() {
+            let all_stageable_media = !files.is_empty()
+                && files.iter().all(|f| {
+                    let norm = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
+                    crate::media_staging::is_stageable_media_item(f.name, &norm)
+                });
+            if all_stageable_media {
+                let mut native_items: Vec<oarchat_nshm::NativePickedMedia> = files
+                    .iter()
+                    .map(|f| {
+                        let mime = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
+                        let name = if f.name.trim().is_empty() {
+                            let ext = crate::media::extension_for_mime(&mime).unwrap_or("png");
+                            format!("paste.{ext}")
+                        } else {
+                            f.name.to_string()
+                        };
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name,
+                            mime,
+                            bytes: f.data.to_vec(),
+                        }
+                    })
+                    .collect();
+                for (nm, sz) in too_large {
+                    native_items.push(oarchat_nshm::NativePickedMedia::TooLarge {
+                        name: nm.clone(),
+                        size: sz.unwrap_or(0),
+                    });
+                }
+                let append_sid = store
+                    .media_staging
+                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    native_items,
+                );
+                return;
+            }
             let mut cands = pasted_files_to_candidates_with_limit(files, max_bytes);
             for (nm, sz) in too_large {
                 cands.push(crate::live_api_ext::PendingUploadCandidate::TooLarge {
@@ -1101,7 +1142,7 @@ comp_fns! {
             return;
         }
         // Desktop & Web: dispatch pick synchronously inside the click handler to preserve
-        // browser user activation.
+        // browser user activation, then route into the shared centered Pre-Send Media Staging dialog.
         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
             .max_size(max_bytes)
             .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
@@ -1113,10 +1154,41 @@ comp_fns! {
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
             };
             if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-            crate::live_api_ext::ingest_composer_upload_candidates(
+            crate::media_staging::ingest_picked_files_into_staging(
                 store,
                 target,
-                picked_files_to_candidates(picked, max_bytes),
+                max_bytes,
+                None,
+                picked,
+            );
+        });
+    };
+    pub(crate) fn trigger_desktop_pick_more_media_for_staging(
+        store: ClientStore,
+        scope: ComposerScope,
+        target: crate::live_api_ext::AttachmentUploadTarget,
+        session_id: Uuid,
+        remaining_slots: usize,
+        max_bytes: u64,
+    ) => {
+        let filter_label = store.tr("photosAndVideos");
+        let req = nsh_core::picker::FilePickRequest::new(true, remaining_slots.clamp(1, MAX_ATTACHMENTS_PER_MSG) as u32)
+            .max_size(max_bytes)
+            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
+        let pick_fut = nsh_core::prelude::pick_files(req);
+        crate::live_api::spawn_app(async move {
+            let picked = pick_fut.await;
+            let in_edit_now = match scope {
+                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
+            crate::media_staging::ingest_picked_files_into_staging(
+                store,
+                target,
+                max_bytes,
+                Some(session_id),
+                picked,
             );
         });
     };
@@ -2901,6 +2973,58 @@ comp_fns! {
                     Err(()) => s.show_toast(s.tr("errFileReadFailed"), OpsToastTone::Error),
                 }
             }
+            let has_stageable = cands.iter().any(|c| match c {
+                Cand::Valid { name, mime, .. } => {
+                    crate::media_staging::is_stageable_media_item(name, mime)
+                }
+                _ => false,
+            });
+            let all_stageable_or_media_meta = has_stageable
+                && cands.iter().all(|c| match c {
+                    Cand::Valid { name, mime, .. } => {
+                        crate::media_staging::is_stageable_media_item(name, mime)
+                    }
+                    Cand::TooLarge { name, .. } => {
+                        crate::media_staging::is_stageable_media_item(name, "")
+                    }
+                    Cand::Empty { .. } => true,
+                    Cand::DirectoryUnsupported { .. } | Cand::StorageQuotaExceeded { .. } => false,
+                });
+            if all_stageable_or_media_meta {
+                let native_items: Vec<oarchat_nshm::NativePickedMedia> = cands
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        Cand::Valid { name, mime, bytes } => {
+                            Some(oarchat_nshm::NativePickedMedia::Read { name, mime, bytes })
+                        }
+                        Cand::TooLarge {
+                            name, size_bytes, ..
+                        } => Some(oarchat_nshm::NativePickedMedia::TooLarge {
+                            name,
+                            size: size_bytes.unwrap_or(0),
+                        }),
+                        Cand::Empty { name } => Some(oarchat_nshm::NativePickedMedia::Read {
+                            name,
+                            mime: String::new(),
+                            bytes: Vec::new(),
+                        }),
+                        Cand::DirectoryUnsupported { .. } | Cand::StorageQuotaExceeded { .. } => {
+                            None
+                        }
+                    })
+                    .collect();
+                let append_sid = s
+                    .media_staging
+                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                crate::media_staging::ingest_native_picked_into_staging(
+                    s,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    native_items,
+                );
+                return;
+            }
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
         });
     };
@@ -2927,6 +3051,23 @@ comp_fns! {
         let Some(target) = AttachmentUploadTarget::capture_for_scope(s, scope) else { return };
         let max_bytes = s.effective_max_upload_bytes_untracked();
         if !ev.files.is_empty() {
+            let all_stageable_media = ev.files.iter().all(|f| {
+                let norm = crate::media::normalize_upload_mime(&f.mime, &f.name, f.data.bytes());
+                crate::media_staging::is_stageable_media_item(&f.name, &norm)
+            });
+            if all_stageable_media {
+                let append_sid = s
+                    .media_staging
+                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                crate::media_staging::ingest_picked_files_into_staging(
+                    s,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    ev.files.clone(),
+                );
+                return;
+            }
             let cands = picked_files_to_candidates(ev.files.clone(), max_bytes);
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
             return;
@@ -3391,7 +3532,9 @@ comp_fns! {
             if store.editing_message_id.get().is_some() {
                 text_ready
             } else {
-                text_ready || store.pending_attachments.with(|a| !a.is_empty())
+                text_ready
+                    || store.pending_attachments.with(|a| !a.is_empty())
+                    || crate::media_staging::has_stashed_media_for_scope(store, ComposerScope::Main)
             }
         });
         let editing_memo = computed(move || store.editing_message_id.get().is_some());

@@ -28,6 +28,8 @@ use oarchat_ui::{
 
 pub const GITHUB_REPO: &str = "OarChat/OarChat";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/OarChat/OarChat/releases";
+pub const OFFICIAL_DOWNLOAD_URL: &str = "https://oarchat.com/download/";
+pub const OFFICIAL_CHANGELOG_URL: &str = "https://oarchat.com/changelog/";
 pub const GITHUB_LATEST_MANIFEST_URL: &str =
     "https://github.com/OarChat/OarChat/releases/latest/download/latest.json";
 pub const GITHUB_LATEST_SIGNATURE_URL: &str =
@@ -164,15 +166,29 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Returns an app-private directory for staging update downloads, avoiding predictable
-/// world-writable `/tmp/updates` paths if `data_dir()` / `cache_dir()` are absent.
+/// Captures the app-private base directory strictly on the NSH Engine thread so
+/// background `blocking(...)` tasks never invoke `nsh_core::prelude::data_dir()`
+/// (which panics outside the reactive runtime) or `nsh_core::cache_dir()` (which
+/// returns `None` off the Engine thread).
 #[cfg(not(target_arch = "wasm32"))]
-fn private_updates_dir(prefer_cache: bool) -> Result<std::path::PathBuf, String> {
-    let base = if prefer_cache {
-        nsh_core::cache_dir().or_else(data_dir)
+fn capture_updates_base_dir(prefer_cache: bool) -> Option<std::path::PathBuf> {
+    if prefer_cache {
+        nsh_core::cache_dir().or_else(crate::live_api_ext::capture_engine_data_dir)
     } else {
-        data_dir().or_else(nsh_core::cache_dir)
-    };
+        crate::live_api_ext::capture_engine_data_dir()
+            .or_else(nsh_core::cache_dir)
+            .or_else(oarchat_nshm::platform_app_data_dir)
+    }
+}
+
+/// Returns an app-private directory for staging update downloads from an
+/// Engine-thread-captured `base` directory, avoiding predictable world-writable
+/// `/tmp/updates` paths if `data_dir()` / `cache_dir()` are absent. Safe to run
+/// on any blocking worker thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_private_updates_dir(
+    base: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
     if let Some(dir) = base {
         return Ok(dir.join("updates"));
     }
@@ -470,6 +486,21 @@ pub fn is_trusted_github_release_url(url: &str) -> bool {
     path == "/OarChat/OarChat/releases" || path.starts_with("/OarChat/OarChat/releases/")
 }
 
+/// Returns `true` iff `url` is a canonical `https://oarchat.com/download` or `/changelog`
+/// URL on the official OarChat website.
+pub fn is_trusted_official_website_url(url: &str) -> bool {
+    let Some((host, path)) = parse_strict_https_url(url) else {
+        return false;
+    };
+    if host != "oarchat.com" {
+        return false;
+    }
+    path == "/download"
+        || path.starts_with("/download/")
+        || path == "/changelog"
+        || path.starts_with("/changelog/")
+}
+
 /// Returns `true` iff `url` is a valid HTTPS URL on OarChat's GitHub Releases path
 /// or GitHub's official release asset CDNs.
 pub fn is_trusted_github_asset_url(url: &str) -> bool {
@@ -586,11 +617,12 @@ pub fn try_android_apk_download_url(version: &str) -> Option<String> {
 
 /// Builds the official signed Android APK download URL on GitHub Releases for `version`.
 pub fn android_apk_download_url(version: &str) -> String {
-    try_android_apk_download_url(version).unwrap_or_else(|| GITHUB_RELEASES_URL.to_string())
+    try_android_apk_download_url(version).unwrap_or_else(|| OFFICIAL_DOWNLOAD_URL.to_string())
 }
 
 /// Builds a direct platform installer URL (`.dmg` on macOS, `-setup.exe` on Windows,
-/// signed `.apk` on Android) for a signed release when in-place replacement is unavailable.
+/// signed `.apk` on Android) for a signed release when in-place replacement is unavailable,
+/// falling back to the official website download page (`https://oarchat.com/download/`).
 pub fn direct_installer_fallback_url(
     version: &str,
     signed_configured: bool,
@@ -599,7 +631,7 @@ pub fn direct_installer_fallback_url(
     let raw_trimmed = version.trim();
     let clean_ver = raw_trimmed.strip_prefix('v').unwrap_or(raw_trimmed);
     if !signed_configured || clean_ver.contains('+') || !is_valid_semver(clean_ver) {
-        return GITHUB_RELEASES_URL.to_string();
+        return OFFICIAL_DOWNLOAD_URL.to_string();
     }
     if cfg!(target_os = "android") {
         return android_apk_download_url(clean_ver);
@@ -623,10 +655,12 @@ pub fn direct_installer_fallback_url(
             "https://github.com/{GITHUB_REPO}/releases/download/v{clean_ver}/OarChat-{clean_ver}-windows-{arch}-setup.exe"
         );
     }
-    if let Some(u) = explicit.filter(|u| is_trusted_github_release_url(u)) {
+    if let Some(u) = explicit
+        .filter(|u| is_trusted_official_website_url(u) || is_trusted_github_release_url(u))
+    {
         return u.to_string();
     }
-    format!("https://github.com/{GITHUB_REPO}/releases/tag/v{clean_ver}")
+    OFFICIAL_DOWNLOAD_URL.to_string()
 }
 
 /// Picks the localized action button key matching `can_install` and `blocked_reason`.
@@ -651,7 +685,7 @@ pub fn primary_available_action_key(
         }
         InstallBlockedReason::MobileAppStore => "updaterActionOpenAppStore",
         InstallBlockedReason::UnsignedOrDev | InstallBlockedReason::None => {
-            "updaterActionOpenGithub"
+            "updaterActionOpenWebsite"
         }
     }
 }
@@ -1135,11 +1169,15 @@ mod engine {
     }
 
     pub(super) fn safe_fallback_url(explicit: Option<&str>, signed_configured: bool) -> String {
-        if signed_configured && let Some(u) = explicit.filter(|u| is_trusted_github_release_url(u))
-        {
-            return u.to_string();
+        if let Some(u) = explicit {
+            if is_trusted_official_website_url(u) {
+                return u.to_string();
+            }
+            if signed_configured && is_trusted_github_release_url(u) {
+                return u.to_string();
+            }
         }
-        GITHUB_RELEASES_URL.to_string()
+        OFFICIAL_DOWNLOAD_URL.to_string()
     }
 
     /// Evaluates whether the running installation can perform verified in-place self-updates,
@@ -1358,7 +1396,7 @@ mod engine {
                         info.download_size = download_size;
                     }
                     if let Some(ref u) = fallback_url
-                        && info.url == GITHUB_RELEASES_URL
+                        && (info.url == GITHUB_RELEASES_URL || info.url == OFFICIAL_DOWNLOAD_URL)
                     {
                         info.url = u.clone();
                     }
@@ -2326,7 +2364,8 @@ mod engine {
     ) {
         global::<UpdaterRuntime>().update(|rt| rt.coordinator.on_download_started());
         let ver = info.version.clone();
-        let fallback_url = direct_installer_fallback_url(&info.version, true, Some(&info.url));
+        let fallback_url = OFFICIAL_DOWNLOAD_URL.to_string();
+        let base_dir = capture_updates_base_dir(false);
         batch(|| {
             store.desktop_update_sidebar_dismissed.set(false);
             store
@@ -2339,26 +2378,27 @@ mod engine {
         });
 
         spawn_updater_task(async move {
-            let updates_dir = match run_off_engine(|| private_updates_dir(false)).await {
-                Some(Ok(dir)) => dir,
-                Some(Err(err)) => {
-                    let msg = localize_updater_error(store, &err);
-                    store.desktop_update_state.set(DesktopUpdateState::Failed {
-                        info: Some(info),
-                        message: msg,
-                        fallback_url,
-                    });
-                    return;
-                }
-                None => {
-                    store.desktop_update_state.set(DesktopUpdateState::Failed {
-                        info: Some(info),
-                        message: store.tr("updaterErrorCancelled"),
-                        fallback_url,
-                    });
-                    return;
-                }
-            };
+            let updates_dir =
+                match run_off_engine(move || resolve_private_updates_dir(base_dir)).await {
+                    Some(Ok(dir)) => dir,
+                    Some(Err(err)) => {
+                        let msg = localize_updater_error(store, &err);
+                        store.desktop_update_state.set(DesktopUpdateState::Failed {
+                            info: Some(info),
+                            message: msg,
+                            fallback_url,
+                        });
+                        return;
+                    }
+                    None => {
+                        store.desktop_update_state.set(DesktopUpdateState::Failed {
+                            info: Some(info),
+                            message: store.tr("updaterErrorCancelled"),
+                            fallback_url,
+                        });
+                        return;
+                    }
+                };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>)>();
             let work_ver = ver.clone();
             let avail_stream = avail.clone();
@@ -2373,25 +2413,32 @@ mod engine {
                     tx,
                 )
             }));
+            let mut rx_open = true;
             let stream_result = loop {
                 tokio::select! {
+                    biased;
                     res = &mut work => break res,
-                    Some((received, total)) = rx.recv() => {
-                        store.desktop_update_state.update(|st| {
-                            if let DesktopUpdateState::Downloading {
-                                info: cur,
-                                received: r,
-                                total: t,
-                            } = st
-                                && cur.version == work_ver
-                            {
-                                *r = received;
-                                if let Some(tot) = total {
-                                    *t = Some(tot);
-                                    cur.download_size = Some(tot);
+                    msg = rx.recv(), if rx_open => match msg {
+                        Some((received, total)) => {
+                            store.desktop_update_state.update(|st| {
+                                if let DesktopUpdateState::Downloading {
+                                    info: cur,
+                                    received: r,
+                                    total: t,
+                                } = st
+                                    && cur.version == work_ver
+                                {
+                                    *r = received;
+                                    if let Some(tot) = total {
+                                        *t = Some(tot);
+                                        cur.download_size = Some(tot);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        None => {
+                            rx_open = false;
+                        }
                     }
                 }
             };
@@ -2483,7 +2530,7 @@ mod engine {
     ) {
         global::<UpdaterRuntime>().update(|rt| rt.coordinator.on_download_started());
         let ver = info.version.clone();
-        let fallback_url = info.url.clone();
+        let fallback_url = OFFICIAL_DOWNLOAD_URL.to_string();
         batch(|| {
             store.desktop_update_sidebar_dismissed.set(false);
             store
@@ -2832,6 +2879,9 @@ mod engine {
                         .set(DesktopUpdateState::UpToDate {
                             current_version: current_version.clone(),
                         });
+                    if matches!(store.overlay.get_untracked(), Some(Ov::DesktopUpdateDialog)) {
+                        store.close_overlay();
+                    }
                     if !is_on_settings_about(store) {
                         store.show_toast(
                             store.tr_args("updaterToastUpToDate", &[("version", &current_version)]),
@@ -2846,7 +2896,7 @@ mod engine {
                     store.desktop_update_state.set(DesktopUpdateState::Failed {
                         info: None,
                         message: localized.clone(),
-                        fallback_url: GITHUB_RELEASES_URL.to_string(),
+                        fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                     });
                     if !is_on_settings_about(store) {
                         store.show_toast(
@@ -2958,6 +3008,41 @@ mod engine {
         });
     }
 
+    pub(super) fn retry_failed(store: ClientStore) {
+        let cur_state = store.desktop_update_state.get_untracked();
+        if let DesktopUpdateState::Failed {
+            info: Some(info), ..
+        } = cur_state
+            && info.is_signed
+            && info.can_install
+            && runtime_signing_configured()
+        {
+            let (prompt, verified_avail, packaged) = global::<UpdaterRuntime>()
+                .with_untracked(|rt| {
+                    (
+                        rt.prompt.clone(),
+                        rt.verified_available.clone(),
+                        rt.packaged.clone(),
+                    )
+                });
+            if let Some(prompt) = prompt
+                && can_self_install_verified(prompt.can_install, true)
+                && prompt.version == info.version
+            {
+                run_prompt_download(store, prompt, info);
+                return;
+            }
+            if let (Some((avail, allow_signed_custom_https)), Some(meta)) =
+                (verified_avail, packaged)
+                && avail.version == info.version
+            {
+                run_direct_verified_download(store, avail, meta, info, allow_signed_custom_https);
+                return;
+            }
+        }
+        check(store, true);
+    }
+
     pub(super) fn start_download(store: ClientStore) {
         let cur_state = store.desktop_update_state.get_untracked();
         if is_download_or_install_active(&cur_state) {
@@ -3025,8 +3110,7 @@ mod engine {
                 rt.coordinator.on_download_started();
                 rt.quit_in_progress = true;
             });
-            let fallback_url =
-                direct_installer_fallback_url(&info.version, signed, Some(&info.url));
+            let fallback_url = OFFICIAL_DOWNLOAD_URL.to_string();
             store
                 .desktop_update_state
                 .set(DesktopUpdateState::Installing(info.clone()));
@@ -3066,8 +3150,7 @@ mod engine {
                 rt.staged_direct = None;
                 rt.quit_in_progress = true;
             });
-            let fallback_url =
-                direct_installer_fallback_url(&info.version, signed, Some(&info.url));
+            let fallback_url = OFFICIAL_DOWNLOAD_URL.to_string();
             store
                 .desktop_update_state
                 .set(DesktopUpdateState::Installing(info.clone()));
@@ -3142,7 +3225,12 @@ mod engine {
     pub(super) fn open_fallback_url(store: ClientStore, explicit: Option<&str>) {
         let signed = runtime_signing_configured();
         let url = safe_fallback_url(explicit, signed);
-        store.show_toast(store.tr("updaterToastOpeningGithub"), OpsToastTone::Info);
+        let toast_key = if is_trusted_official_website_url(&url) {
+            "updaterToastOpeningWebsite"
+        } else {
+            "updaterToastOpeningDownload"
+        };
+        store.show_toast(store.tr(toast_key), OpsToastTone::Info);
         spawn_updater_task(async move {
             let _ = open_url(url).await;
         });
@@ -3445,6 +3533,12 @@ mod mobile_engine {
                         .set(DesktopUpdateState::UpToDate {
                             current_version: cur_ver.clone(),
                         });
+                    if matches!(
+                        store.overlay.get_untracked(),
+                        Some(Ov::DesktopUpdateDialog)
+                    ) {
+                        store.close_overlay();
+                    }
                     store.show_toast(
                         store.tr("updaterErrorIosAppStorePending"),
                         OpsToastTone::Info,
@@ -3791,6 +3885,12 @@ mod mobile_engine {
                             .set(DesktopUpdateState::UpToDate {
                                 current_version: cur_ver.clone(),
                             });
+                        if matches!(
+                            store.overlay.get_untracked(),
+                            Some(Ov::DesktopUpdateDialog)
+                        ) {
+                            store.close_overlay();
+                        }
                         store.show_toast(
                             store.tr_args("updaterToastUpToDate", &[("version", &cur_ver)]),
                             OpsToastTone::Info,
@@ -3803,7 +3903,7 @@ mod mobile_engine {
                         store.desktop_update_state.set(DesktopUpdateState::Failed {
                             info: None,
                             message: localized.clone(),
-                            fallback_url: GITHUB_RELEASES_URL.to_string(),
+                            fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                         });
                         store.show_toast(
                             store.tr_args("updaterToastCheckFailed", &[("error", &localized)]),
@@ -4026,6 +4126,26 @@ mod mobile_engine {
         }
     }
 
+    pub(super) fn retry_failed(store: ClientStore) {
+        let cur = store.desktop_update_state.get_untracked();
+        if let DesktopUpdateState::Failed {
+            info: Some(info), ..
+        } = cur
+            && is_android_updater_env()
+            && info.is_signed
+            && info.can_install
+            && global::<MobileUpdaterRuntime>().with_untracked(|rt| {
+                rt.verified_android_asset
+                    .as_ref()
+                    .is_some_and(|a| a.version == info.version && a.sha256.is_some())
+            })
+        {
+            start_download(store);
+            return;
+        }
+        check(store, true);
+    }
+
     pub(super) fn start_download(store: ClientStore) {
         let cur = store.desktop_update_state.get_untracked();
         if matches!(
@@ -4039,7 +4159,9 @@ mod mobile_engine {
             return;
         };
         if !is_android_updater_env() || !info.can_install {
-            if info.blocked_reason == InstallBlockedReason::MobileAppStore {
+            if !is_android_updater_env()
+                || info.blocked_reason == InstallBlockedReason::MobileAppStore
+            {
                 if let Some(store_url) = configured_ios_app_store_url() {
                     store.show_toast(store.tr("updaterToastOpeningAppStore"), OpsToastTone::Info);
                     let target = store_url.to_string();
@@ -4054,12 +4176,24 @@ mod mobile_engine {
                 }
                 return;
             }
-            let url = if is_trusted_github_release_url(&info.url) {
+            let url = if matches!(
+                info.blocked_reason,
+                InstallBlockedReason::UnsignedOrDev | InstallBlockedReason::None
+            ) {
+                OFFICIAL_DOWNLOAD_URL.to_string()
+            } else if is_trusted_official_website_url(&info.url)
+                || is_trusted_github_release_url(&info.url)
+            {
                 info.url
             } else {
-                GITHUB_RELEASES_URL.to_string()
+                OFFICIAL_DOWNLOAD_URL.to_string()
             };
-            store.show_toast(store.tr("updaterToastOpeningGithub"), OpsToastTone::Info);
+            let toast_key = if is_trusted_official_website_url(&url) {
+                "updaterToastOpeningWebsite"
+            } else {
+                "updaterToastOpeningDownload"
+            };
+            store.show_toast(store.tr(toast_key), OpsToastTone::Info);
             crate::live_api::spawn_app(async move {
                 let _ = open_url(url).await;
             });
@@ -4075,7 +4209,7 @@ mod mobile_engine {
             store.desktop_update_state.set(DesktopUpdateState::Failed {
                 info: Some(info),
                 message: store.tr("updaterErrorInvalidUrl"),
-                fallback_url: GITHUB_RELEASES_URL.to_string(),
+                fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
             });
             return;
         }
@@ -4092,7 +4226,7 @@ mod mobile_engine {
             store.desktop_update_state.set(DesktopUpdateState::Failed {
                 info: Some(info),
                 message: store.tr("updaterErrorVerificationFailed"),
-                fallback_url: GITHUB_RELEASES_URL.to_string(),
+                fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
             });
             return;
         };
@@ -4106,7 +4240,7 @@ mod mobile_engine {
                 store.desktop_update_state.set(DesktopUpdateState::Failed {
                     info: Some(info),
                     message: store.tr("updaterErrorInvalidUrl"),
-                    fallback_url: GITHUB_RELEASES_URL.to_string(),
+                    fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                 });
                 return;
             }
@@ -4117,6 +4251,7 @@ mod mobile_engine {
             .and_then(|a| a.expected_size)
             .or(info.download_size);
         let timeout_msg = store.tr("updaterErrorTimeout");
+        let base_dir = capture_updates_base_dir(true);
         store
             .desktop_update_state
             .set(DesktopUpdateState::Downloading {
@@ -4125,13 +4260,13 @@ mod mobile_engine {
                 total: info.download_size,
             });
         crate::live_api::spawn_app(async move {
-            let apk_path = match blocking(move || private_updates_dir(true)).await {
+            let apk_path = match blocking(move || resolve_private_updates_dir(base_dir)).await {
                 Ok(Ok(dir)) => dir.join(format!("OarChat-v{clean_ver}-android.apk")),
                 Ok(Err(err)) => {
                     store.desktop_update_state.set(DesktopUpdateState::Failed {
                         info: Some(info),
                         message: localize_updater_error(store, &err),
-                        fallback_url: apk_url,
+                        fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                     });
                     return;
                 }
@@ -4139,7 +4274,7 @@ mod mobile_engine {
                     store.desktop_update_state.set(DesktopUpdateState::Failed {
                         info: Some(info),
                         message: store.tr("updaterErrorCancelled"),
-                        fallback_url: apk_url,
+                        fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                     });
                     return;
                 }
@@ -4151,25 +4286,32 @@ mod mobile_engine {
             let mut work = Box::pin(blocking(move || {
                 stream_apk_file(&url_bg, &path_bg, sha_bg.as_deref(), expected_size, tx)
             }));
+            let mut rx_open = true;
             let stream_res = loop {
                 tokio::select! {
+                    biased;
                     r = &mut work => break r,
-                    Some((received, total)) = rx.recv() => {
-                        store.desktop_update_state.update(|st| {
-                            if let DesktopUpdateState::Downloading {
-                                info: cur,
-                                received: r,
-                                total: t,
-                            } = st
-                                && cur.version == ver
-                            {
-                                *r = received;
-                                if let Some(tot) = total {
-                                    *t = Some(tot);
-                                    cur.download_size = Some(tot);
+                    msg = rx.recv(), if rx_open => match msg {
+                        Some((received, total)) => {
+                            store.desktop_update_state.update(|st| {
+                                if let DesktopUpdateState::Downloading {
+                                    info: cur,
+                                    received: r,
+                                    total: t,
+                                } = st
+                                    && cur.version == ver
+                                {
+                                    *r = received;
+                                    if let Some(tot) = total {
+                                        *t = Some(tot);
+                                        cur.download_size = Some(tot);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        None => {
+                            rx_open = false;
+                        }
                     }
                 }
             };
@@ -4301,7 +4443,7 @@ mod mobile_engine {
                     store.desktop_update_state.set(DesktopUpdateState::Failed {
                         info: Some(info),
                         message: localized,
-                        fallback_url: apk_url,
+                        fallback_url: OFFICIAL_DOWNLOAD_URL.to_string(),
                     });
                 }
             }
@@ -4411,12 +4553,8 @@ mod mobile_engine {
                     );
                 }
                 oarchat_nshm::AndroidApkInstallOutcome::Unavailable => {
-                    let safe_url = if is_trusted_github_release_url(&info.url) {
-                        info.url
-                    } else {
-                        GITHUB_RELEASES_URL.to_string()
-                    };
-                    let _ = open_url(safe_url).await;
+                    store.show_toast(store.tr("updaterToastOpeningWebsite"), OpsToastTone::Info);
+                    let _ = open_url(OFFICIAL_DOWNLOAD_URL.to_string()).await;
                 }
                 oarchat_nshm::AndroidApkInstallOutcome::Failed(err) => {
                     store.show_toast(
@@ -4583,26 +4721,35 @@ pub fn skip_current_update(store: ClientStore) {
     );
 }
 
-/// Opens the update's GitHub Releases download page or direct installer URL in the system browser.
-pub fn open_github_releases_fallback(store: ClientStore) {
-    let url = match store.desktop_update_state.get_untracked() {
-        DesktopUpdateState::Failed { fallback_url, .. } => Some(fallback_url),
-        other => other.info().map(|i| i.url.clone()),
-    };
+/// Retries a failed update: resumes direct download immediately when verified
+/// release metadata is already cached for the failed version, otherwise runs a
+/// fresh manual update check.
+pub fn retry_failed_update(store: ClientStore) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_mobile_updater_active() {
+        mobile_engine::retry_failed(store);
+        return;
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "windows",
         all(target_os = "linux", not(target_env = "ohos"))
     ))]
-    {
-        if !is_mobile_updater_active() {
-            engine::open_fallback_url(store, url.as_deref());
-            return;
-        }
-    }
+    engine::retry_failed(store);
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
+    let _ = store;
+}
+
+/// Opens the official OarChat website download page (`https://oarchat.com/download/`)
+/// in the system browser. On iOS, follows App Store policy (never opens external download links).
+pub fn open_official_download_page(store: ClientStore) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // iOS App Store policy: never open external GitHub Releases download pages on iOS.
+        // iOS App Store policy: never open external download pages on iOS.
         if is_mobile_updater_active() && !is_android_updater_env() {
             if let Some(store_url) = configured_ios_app_store_url() {
                 let target = store_url.to_string();
@@ -4618,24 +4765,24 @@ pub fn open_github_releases_fallback(store: ClientStore) {
             }
             return;
         }
-        let target = url
-            .as_deref()
-            .filter(|u| is_trusted_github_release_url(u))
-            .unwrap_or(GITHUB_RELEASES_URL)
-            .to_string();
+        let target = OFFICIAL_DOWNLOAD_URL.to_string();
         crate::live_api::spawn_app(async move {
             let _ = open_url(target).await;
         });
-        store.show_toast(store.tr("updaterToastOpeningGithub"), OpsToastTone::Info);
+        store.show_toast(store.tr("updaterToastOpeningWebsite"), OpsToastTone::Info);
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (store, url);
+        let _ = store;
     }
 }
 
-/// Opens the GitHub Releases changelog page for the offered release (always a tag page,
-/// never a raw binary installer download link). On iOS, routes to the App Store listing.
+/// Backwards-compatible alias opening the official OarChat website download page.
+pub fn open_github_releases_fallback(store: ClientStore) {
+    open_official_download_page(store);
+}
+
+/// Opens the changelog page for the offered release. On iOS, routes to the App Store listing.
 pub fn open_release_notes_page(store: ClientStore) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -4654,24 +4801,11 @@ pub fn open_release_notes_page(store: ClientStore) {
             }
             return;
         }
-        let tag_url = store
-            .desktop_update_state
-            .get_untracked()
-            .info()
-            .map(|i| {
-                let raw_t = i.version.trim();
-                let clean = raw_t.strip_prefix('v').unwrap_or(raw_t);
-                if !clean.contains('+') && is_valid_semver(clean) {
-                    format!("https://github.com/{GITHUB_REPO}/releases/tag/v{clean}")
-                } else {
-                    GITHUB_RELEASES_URL.to_string()
-                }
-            })
-            .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+        let target = OFFICIAL_CHANGELOG_URL.to_string();
         crate::live_api::spawn_app(async move {
-            let _ = open_url(tag_url).await;
+            let _ = open_url(target).await;
         });
-        store.show_toast(store.tr("updaterToastOpeningGithub"), OpsToastTone::Info);
+        store.show_toast(store.tr("updaterToastOpeningChangelog"), OpsToastTone::Info);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -5092,7 +5226,7 @@ pub fn desktop_updater_sidebar_card(store: ClientStore, lpad: f32, rpad: f32) ->
                     } else if blocked {
                         "updaterActionDownloadInstaller"
                     } else {
-                        "updaterActionOpenGithub"
+                        "updaterActionOpenWebsite"
                     };
                     let pri = oarchat_action_button(
                         "sidebar-update-primary-btn",
@@ -5170,7 +5304,7 @@ pub fn desktop_updater_sidebar_card(store: ClientStore, lpad: f32, rpad: f32) ->
                         true,
                         false,
                         false,
-                        move || check_for_updates(store, true),
+                        move || retry_failed_update(store),
                     )
                     .flex_1()
                     .min_h(px(28.0))
@@ -5616,6 +5750,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
             .map(|i| i.version.clone())
             .unwrap_or_else(|| store.desktop_app_version.get());
         SharedString::from(match &st {
+            DesktopUpdateState::Checking => store.tr("updaterSettingsStatusChecking"),
             DesktopUpdateState::ReadyToRestart(_) | DesktopUpdateState::Installing(_) => {
                 store.tr_args("updaterDialogReadyTitle", &[("version", &next_ver)])
             }
@@ -5640,26 +5775,19 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                 .as_ref()
                 .map(|i| i.current_version.clone())
                 .unwrap_or_else(|| store.desktop_app_version.get());
-            let next_ver = info
-                .as_ref()
-                .map(|i| i.version.clone())
-                .unwrap_or_else(|| cur_ver.clone());
+            let version_label = match info.as_ref() {
+                Some(i) => store.tr_args(
+                    "updaterDialogVersionDiff",
+                    &[("current", &cur_ver), ("next", &i.version)],
+                ),
+                None => format!("v{cur_ver}"),
+            };
             let mut row = ui_row(6.0)
                 .test_id("updater-meta-strip")
                 .w_full()
                 .flex_wrap()
                 .items_center()
-                .child(
-                    tm(
-                        store.tr_args(
-                            "updaterDialogVersionDiff",
-                            &[("current", &cur_ver), ("next", &next_ver)],
-                        ),
-                        12.5,
-                        P::ink2(),
-                    )
-                    .tabular_nums(),
-                );
+                .child(tm(version_label, 12.5, P::ink2()).tabular_nums());
             if let Some(ref i) = info {
                 if let Some(sz) = i.download_size {
                     let sz_s = format_update_bytes(sz);
@@ -5721,6 +5849,23 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
         let _loc = store.locale.get();
         let st = store.desktop_update_state.get();
         match st {
+            DesktopUpdateState::Checking => view().w_full().pb(px(12.0)).child(
+                ui_row(9.0)
+                    .test_id("desktop-update-dialog-checking")
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .rounded(px(R::MD))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line())
+                    .items_center()
+                    .child(
+                        tc(store.tr("updaterSettingsDescChecking"), 12.5, P::ink2())
+                            .line_height(px(19.0))
+                            .flex_1(),
+                    ),
+            ),
             DesktopUpdateState::Downloading {
                 received, total, ..
             } => {
@@ -5851,6 +5996,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum UpdaterFooterKind {
+        Checking,
         Available(bool, InstallBlockedReason),
         Downloading,
         ReadyToRestart,
@@ -5859,6 +6005,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
     }
     let footer_kind = computed(move || {
         store.desktop_update_state.with(|st| match st {
+            DesktopUpdateState::Checking => UpdaterFooterKind::Checking,
             DesktopUpdateState::ReadyToRestart(_) => UpdaterFooterKind::ReadyToRestart,
             DesktopUpdateState::Installing(_) => UpdaterFooterKind::Installing,
             DesktopUpdateState::Downloading { .. } => UpdaterFooterKind::Downloading,
@@ -5926,6 +6073,20 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
         };
 
         match kind {
+            UpdaterFooterKind::Checking => {
+                let busy = mk_btn(
+                    "desktop-update-primary-btn",
+                    store.tr("updaterSettingsCheckingBtn"),
+                    BVar::Secondary,
+                    false,
+                    Box::new(|| {}),
+                );
+                if compact {
+                    ui_col(8.0).w_full().child(busy)
+                } else {
+                    ui_row(8.0).child(busy)
+                }
+            }
             UpdaterFooterKind::ReadyToRestart => {
                 let ver = info_memo
                     .get_untracked()
@@ -5996,24 +6157,46 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                 }
             }
             UpdaterFooterKind::Failed => {
-                let gh = mk_btn(
-                    "desktop-update-secondary-btn",
-                    store.tr("updaterActionOpenGithub"),
-                    BVar::Secondary,
-                    true,
-                    Box::new(move || open_github_releases_fallback(store)),
-                );
+                let is_ios_env = is_mobile_updater_active() && !android_env;
                 let retry = mk_btn(
                     "desktop-update-primary-btn",
                     store.tr("updaterActionRetry"),
                     BVar::Primary,
                     true,
-                    Box::new(move || check_for_updates(store, true)),
+                    Box::new(move || retry_failed_update(store)),
                 );
-                if compact {
-                    ui_col(8.0).w_full().child(retry).child(gh)
+                if is_ios_env {
+                    if configured_ios_app_store_url().is_some() {
+                        let store_btn = mk_btn(
+                            "desktop-update-secondary-btn",
+                            store.tr("updaterActionOpenAppStore"),
+                            BVar::Secondary,
+                            true,
+                            Box::new(move || open_official_download_page(store)),
+                        );
+                        if compact {
+                            ui_col(8.0).w_full().child(retry).child(store_btn)
+                        } else {
+                            ui_row(8.0).child(store_btn).child(retry)
+                        }
+                    } else if compact {
+                        ui_col(8.0).w_full().child(retry)
+                    } else {
+                        ui_row(8.0).child(retry)
+                    }
                 } else {
-                    ui_row(8.0).child(gh).child(retry)
+                    let website = mk_btn(
+                        "desktop-update-secondary-btn",
+                        store.tr("updaterActionOpenWebsite"),
+                        BVar::Secondary,
+                        true,
+                        Box::new(move || open_official_download_page(store)),
+                    );
+                    if compact {
+                        ui_col(8.0).w_full().child(retry).child(website)
+                    } else {
+                        ui_row(8.0).child(website).child(retry)
+                    }
                 }
             }
             UpdaterFooterKind::Available(can_install, blocked_reason) => {
@@ -6287,7 +6470,7 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
                 StatusPillTone::Error,
                 store.tr_args("updaterSettingsDescError", &[("error", message)]),
                 false,
-                Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 0u8)),
+                Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 3u8)),
                 None,
                 None,
             ),
@@ -6324,15 +6507,15 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
         let mut actions = ui_row(8.0).flex_shrink_0().items_center();
         if matches!(st, DesktopUpdateState::Failed { .. }) {
             actions = actions.child(oarchat_action_button(
-                "about-update-github-btn",
+                "about-update-website-btn",
                 None,
-                store.t("updaterActionOpenGithub"),
+                store.t("updaterActionOpenWebsite"),
                 BVar::Secondary,
                 vp,
                 true,
                 false,
                 false,
-                move || open_github_releases_fallback(store),
+                move || open_official_download_page(store),
             ));
         } else if show_notes_btn {
             actions = actions.child(oarchat_action_button(
@@ -6366,6 +6549,7 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
                     move || match action_kind {
                         1 => start_update_download(store),
                         2 => install_and_restart_update(store),
+                        3 => retry_failed_update(store),
                         _ => check_for_updates(store, true),
                     },
                 )
@@ -6722,12 +6906,12 @@ pub fn mobile_updater_settings_card(store: ClientStore, _narrow_row: bool) -> Vi
                     )),
                     None,
                 ),
-                DesktopUpdateState::Failed { message, .. } => (
+                DesktopUpdateState::Failed { info, message, .. } => (
                     Some(store.tr("updaterSettingsStatusError")),
                     StatusPillTone::Error,
                     store.tr_args("updaterSettingsDescError", &[("error", message)]),
-                    false,
-                    Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 0u8)),
+                    info.is_some(),
+                    Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 3u8)),
                     None,
                 ),
             };
@@ -6806,7 +6990,12 @@ pub fn mobile_updater_settings_card(store: ClientStore, _narrow_row: bool) -> Vi
             );
         }
 
+        let is_failed = matches!(st, DesktopUpdateState::Failed { .. });
         if let Some((lbl, var, enabled, action_kind)) = cta_spec {
+            let touch_vp = ViewportProfile {
+                is_touch: true,
+                ..vp
+            };
             let cta = dynamic(move || {
                 let eff_var = if var == BVar::Primary && store.overlay.get().is_some() {
                     BVar::Secondary
@@ -6818,29 +7007,61 @@ pub fn mobile_updater_settings_card(store: ClientStore, _narrow_row: bool) -> Vi
                     None,
                     lbl.clone(),
                     eff_var,
-                    ViewportProfile {
-                        is_touch: true,
-                        ..vp
-                    },
+                    touch_vp,
                     enabled,
                     true,
                     false,
                     move || match action_kind {
                         1 => start_update_download(store),
                         2 => install_and_restart_update(store),
+                        3 => retry_failed_update(store),
                         _ => check_for_updates(store, true),
                     },
                 )
                 .w_full()
                 .min_h(px(44.0))
             });
+            let mut cta_col = ui_col(8.0).w_full().child(cta);
+            if is_failed && android_env {
+                cta_col = cta_col.child(
+                    oarchat_action_button(
+                        "mobile-update-website-btn",
+                        None,
+                        store.t("updaterActionOpenWebsite"),
+                        BVar::Secondary,
+                        touch_vp,
+                        true,
+                        true,
+                        false,
+                        move || open_official_download_page(store),
+                    )
+                    .w_full()
+                    .min_h(px(44.0)),
+                );
+            } else if is_failed && !android_env && configured_ios_app_store_url().is_some() {
+                cta_col = cta_col.child(
+                    oarchat_action_button(
+                        "mobile-update-appstore-btn",
+                        None,
+                        store.t("updaterActionOpenAppStore"),
+                        BVar::Secondary,
+                        touch_vp,
+                        true,
+                        true,
+                        false,
+                        move || open_official_download_page(store),
+                    )
+                    .w_full()
+                    .min_h(px(44.0)),
+                );
+            }
             card = card.child(
                 view()
                     .w_full()
                     .px(px(16.0))
                     .pt(px(2.0))
                     .pb(px(14.0))
-                    .child(cta),
+                    .child(cta_col),
             );
         }
 
@@ -6941,17 +7162,21 @@ mod tests {
         assert!(!engine::can_self_install_verified(false, false));
         assert!(engine::can_self_install_verified(true, true));
 
-        // Unsigned builds always fall back to the official GitHub Releases page, never arbitrary URLs.
+        // Unsigned builds always fall back to the official website download page, never arbitrary URLs.
         assert_eq!(
             engine::safe_fallback_url(
                 Some("https://github.com/OarChat/OarChat/releases/download/v1.1.0/app.dmg"),
                 false
             ),
-            GITHUB_RELEASES_URL
+            OFFICIAL_DOWNLOAD_URL
         );
         assert_eq!(
             engine::safe_fallback_url(Some("https://evil.example/payload.dmg"), true),
-            GITHUB_RELEASES_URL
+            OFFICIAL_DOWNLOAD_URL
+        );
+        assert_eq!(
+            engine::safe_fallback_url(Some(OFFICIAL_DOWNLOAD_URL), false),
+            OFFICIAL_DOWNLOAD_URL
         );
         assert_eq!(
             engine::safe_fallback_url(
@@ -7105,7 +7330,7 @@ mod tests {
 
             // 2. Active unsigned manual check (missing publicKey):
             //    Presenter returns `true`, sets `can_install = false`, `is_signed = false`,
-            //    `url = GITHUB_RELEASES_URL`, never auto-downloads even with auto_download = true.
+            //    `url = OFFICIAL_DOWNLOAD_URL`, never auto-downloads even with auto_download = true.
             global::<engine::UpdaterRuntime>().update(|rt| {
                 rt.coordinator = engine::CheckCoordinator::default();
                 let _ = rt.coordinator.request_check(
@@ -7133,7 +7358,7 @@ mod tests {
                         "unsigned build must disallow self-install"
                     );
                     assert!(!info.is_signed);
-                    assert_eq!(info.url, GITHUB_RELEASES_URL);
+                    assert_eq!(info.url, OFFICIAL_DOWNLOAD_URL);
                 }
                 other => panic!("expected Available (read-only), got {other:?}"),
             }
@@ -7521,8 +7746,8 @@ mod tests {
             .expect("click Check for updates again");
         app.wait_for("text:state:failed:simulated offline")
             .expect("failed check must surface error and unlock retry");
-        app.wait_for("id:about-update-github-btn")
-            .expect("GitHub fallback button shown on error");
+        app.wait_for("id:about-update-website-btn")
+            .expect("official website download button shown on error");
 
         // 3. Click Retry when server advertises v1.2.0: must resolve cleanly to Available
         //    and open the DesktopUpdateDialog.
@@ -7609,8 +7834,14 @@ mod tests {
         assert_eq!(try_android_apk_download_url("1.0.3+build.1"), None);
         assert_eq!(
             direct_installer_fallback_url("1.0.3+build.1", true, None),
-            GITHUB_RELEASES_URL
+            OFFICIAL_DOWNLOAD_URL
         );
+        assert!(is_trusted_official_website_url(OFFICIAL_DOWNLOAD_URL));
+        assert!(is_trusted_official_website_url("https://oarchat.com/download"));
+        assert!(is_trusted_official_website_url(OFFICIAL_CHANGELOG_URL));
+        assert!(!is_trusted_official_website_url("http://oarchat.com/download/"));
+        assert!(!is_trusted_official_website_url("https://oarchat.com.evil.example/download/"));
+        assert!(!is_trusted_official_website_url("https://oarchat.com/download/../evil"));
         assert!(!is_semver_newer("1.0.2", "1.0.2"));
         assert!(!is_semver_newer("1.0.2", "1.0.3"));
 
@@ -7762,7 +7993,7 @@ mod tests {
         );
         assert_eq!(
             primary_available_action_key(false, InstallBlockedReason::UnsignedOrDev),
-            "updaterActionOpenGithub"
+            "updaterActionOpenWebsite"
         );
         #[cfg(target_os = "macos")]
         {
@@ -7785,7 +8016,7 @@ mod tests {
         }
         assert_eq!(
             direct_installer_fallback_url("1.0.3", false, None),
-            GITHUB_RELEASES_URL
+            OFFICIAL_DOWNLOAD_URL
         );
 
         // 4. Platform-aware release notes reordering puts current-OS & shared bullets ahead of other OSes.
@@ -7943,6 +8174,264 @@ mod tests {
             mobile_engine::parse_android_platform_entry_for_arch(&unsigned, base, "aarch64")
                 .is_none(),
             "malformed sha256 must fail closed"
+        );
+    }
+
+    #[test]
+    fn updates_dir_capture_never_panics_on_blocking_thread_and_failed_ui_uses_official_website() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn UpdatesDirAndWebsiteFallbackFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.desktop_app_version.set("1.0.7".into());
+            let dir_status = signal("pending".to_string());
+
+            // Regression for the "更新操作已取消" crash: capturing the base dir on the
+            // Engine thread and resolving the updates dir inside `blocking(...)` MUST
+            // succeed cleanly without panicking (previously `data_dir()` panicked off the
+            // Engine thread and mapped `JoinError` to `updaterErrorCancelled`).
+            let desktop_base = capture_updates_base_dir(false);
+            let mobile_base = capture_updates_base_dir(true);
+            engine::spawn_updater_task(async move {
+                let desk_res = blocking(move || resolve_private_updates_dir(desktop_base))
+                    .await
+                    .expect("blocking task for desktop updates dir must not panic");
+                let mob_res = blocking(move || resolve_private_updates_dir(mobile_base))
+                    .await
+                    .expect("blocking task for mobile updates dir must not panic");
+                let temp_res = blocking(|| resolve_private_updates_dir(None))
+                    .await
+                    .expect("blocking task for fallback temp updates dir must not panic");
+                assert!(desk_res.is_ok(), "desktop updates dir failed: {desk_res:?}");
+                assert!(mob_res.is_ok(), "mobile updates dir failed: {mob_res:?}");
+                if let Ok(ref tmp_dir) = temp_res {
+                    assert!(tmp_dir.is_dir(), "fallback temp dir should be created");
+                    let _ = std::fs::remove_dir_all(tmp_dir);
+                } else {
+                    panic!("fallback temp updates dir failed: {temp_res:?}");
+                }
+                dir_status.set("dirs-ok".to_string());
+            });
+
+            // Mount Failed dialog + Settings card in zh-CN to verify "前往官网下载" copy
+            // and Checking state transition inside open dialog.
+            let sample_info = DesktopUpdateInfo {
+                version: "1.0.8".into(),
+                current_version: "1.0.7".into(),
+                notes: Some("## OarChat v1.0.8\n- 更新测试".into()),
+                parsed_notes: None,
+                url: OFFICIAL_DOWNLOAD_URL.into(),
+                can_install: true,
+                blocked_reason: InstallBlockedReason::None,
+                is_signed: true,
+                is_delta: true,
+                download_size: Some(9_400_000),
+                platform_label: "macOS arm64".into(),
+            };
+            store.desktop_update_state.set(DesktopUpdateState::Failed {
+                info: Some(sample_info),
+                message: "模拟网络中断".into(),
+                fallback_url: OFFICIAL_DOWNLOAD_URL.into(),
+            });
+            store.overlay.set(Some(Ov::DesktopUpdateDialog));
+
+            let set_checking = ui_pressable("test-set-checking", move || {
+                store.desktop_update_state.set(DesktopUpdateState::Checking);
+            })
+            .absolute()
+            .top(px(4.0))
+            .left(px(4.0))
+            .child(text("set-checking"));
+
+            view()
+                .size_full()
+                .relative()
+                .flex_col()
+                .child(text(move || dir_status.get()))
+                .child(desktop_updater_settings_card(store, false, false))
+                .child(desktop_updater_dialog_view(store))
+                .child(set_checking)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<UpdatesDirAndWebsiteFallbackFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(960.0), Points(720.0));
+        let mut app = Headless::start(cfg).expect("start UpdatesDirAndWebsiteFallbackFixture");
+        app.wait_for("text:dirs-ok")
+            .expect("updates dir resolution on blocking thread must succeed without panic");
+        app.wait_for("id:about-update-website-btn")
+            .expect("official website button rendered in Settings card");
+        app.wait_for("id:desktop-update-secondary-btn")
+            .expect("official website button rendered in Failed dialog");
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|t| t.contains("前往官网下载")),
+            "Failed UI must show 前往官网下载, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("GitHub")),
+            "Failed UI must not display GitHub download copy, got: {texts:?}"
+        );
+
+        // Transitioning to Checking while dialog is open must show checking state cleanly
+        // without flashing a bogus "v1.0.7 → v1.0.7" diff.
+        app.press("id:test-set-checking")
+            .expect("switch open dialog to Checking");
+        app.wait_for("id:desktop-update-dialog-checking")
+            .expect("Checking banner rendered inside open dialog");
+        let checking_texts = app.screen().texts();
+        assert!(
+            !checking_texts.iter().any(|t| t.contains("v1.0.7 → v1.0.7")),
+            "Checking dialog must not flash v1.0.7 → v1.0.7, got: {checking_texts:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_updater_failed_state_shows_official_website_on_android_and_hides_it_on_ios() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn MobileFailedCardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.desktop_app_version.set("1.0.7".into());
+            let win = window();
+            store.viewport.set(ViewportProfile {
+                width: if win.width.0 > 0.0 {
+                    win.width.0
+                } else {
+                    320.0
+                },
+                is_touch: true,
+                text_scale: nsh_core::prelude::font_scale(),
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            // Manifest check failed (`info: None`): Android must still expose "前往官网下载"
+            // directly on the Settings card, while iOS must never show an external download link.
+            store.desktop_update_state.set(DesktopUpdateState::Failed {
+                info: None,
+                message: "连接超时".into(),
+                fallback_url: OFFICIAL_DOWNLOAD_URL.into(),
+            });
+            let open_failed_dlg = ui_pressable("test-open-failed-dlg", move || {
+                store.desktop_update_state.set(DesktopUpdateState::Failed {
+                    info: Some(DesktopUpdateInfo {
+                        version: "1.0.8".into(),
+                        current_version: "1.0.7".into(),
+                        notes: Some("- Android 修复".into()),
+                        parsed_notes: None,
+                        url: OFFICIAL_DOWNLOAD_URL.into(),
+                        can_install: true,
+                        blocked_reason: InstallBlockedReason::None,
+                        is_signed: true,
+                        is_delta: false,
+                        download_size: Some(28_400_000),
+                        platform_label: "Android".into(),
+                    }),
+                    message: "下载中断".into(),
+                    fallback_url: OFFICIAL_DOWNLOAD_URL.into(),
+                });
+                store.overlay.set(Some(Ov::DesktopUpdateDialog));
+            })
+            .h(px(24.0))
+            .child(text("open-dlg"));
+
+            view()
+                .size_full()
+                .relative()
+                .flex_col()
+                .child(mobile_updater_settings_card(store, true))
+                .child(open_failed_dlg)
+                .child(when(
+                    move || store.overlay.get() == Some(Ov::DesktopUpdateDialog),
+                    move || desktop_updater_dialog_view(store),
+                ))
+        }
+
+        // 1. Android at 320px @ 130% text scale: shows both Retry and "前往官网下载" (>= 44pt, zero overflow).
+        let mut and_cfg = EngineConfig::new(windowed_root::<MobileFailedCardFixture>());
+        and_cfg.environment.os = nsh_core::platform::Os::Android;
+        and_cfg.environment.reduce_motion = true;
+        and_cfg.environment.font_scale = 1.3;
+        and_cfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut and_app = Headless::start(and_cfg).expect("start Android Failed fixture");
+        and_app
+            .wait_for("id:mobile-update-primary-btn")
+            .expect("Android Failed card renders Retry");
+        and_app
+            .wait_for("id:mobile-update-website-btn")
+            .expect("Android Failed card renders 前往官网下载 even when info is None");
+        let web_box = and_app
+            .screen()
+            .layout("id:mobile-update-website-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            web_box.size.height.0 >= 44.0 - 0.5,
+            "Android website CTA must be >= 44pt, got {}",
+            web_box.size.height.0
+        );
+        assert!(
+            web_box.origin.x.0 + web_box.size.width.0 <= 320.5,
+            "Android website CTA must not overflow 320px width: {web_box:?}"
+        );
+        let and_texts = and_app.screen().texts();
+        assert!(
+            and_texts.iter().any(|t| t.contains("前往官网下载")),
+            "Android Failed card must show 前往官网下载, got: {and_texts:?}"
+        );
+        assert!(
+            !and_texts.iter().any(|t| t.contains("GitHub")),
+            "Android Failed card must not mention GitHub, got: {and_texts:?}"
+        );
+
+        // Open compact Android Failed dialog and confirm "前往官网下载" + >= 44pt target.
+        and_app
+            .press("id:test-open-failed-dlg")
+            .expect("open Android Failed dialog");
+        and_app
+            .wait_for("id:dialog-desktop-update")
+            .expect("Android Failed dialog opened");
+        and_app
+            .wait_for("id:desktop-update-secondary-btn")
+            .expect("Android Failed dialog renders website CTA");
+        let dlg_web = and_app
+            .screen()
+            .layout("id:desktop-update-secondary-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(dlg_web.size.height.0 >= 44.0 - 0.5);
+
+        // 2. iOS: App Store policy compliance — never show external website download button.
+        let mut ios_cfg = EngineConfig::new(windowed_root::<MobileFailedCardFixture>());
+        ios_cfg.environment.os = nsh_core::platform::Os::Ios;
+        ios_cfg.environment.reduce_motion = true;
+        ios_cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut ios_app = Headless::start(ios_cfg).expect("start iOS Failed fixture");
+        ios_app
+            .wait_for("id:mobile-update-primary-btn")
+            .expect("iOS Failed card renders Retry");
+        assert!(
+            ios_app
+                .screen()
+                .layout("id:mobile-update-website-btn")
+                .unwrap()
+                .is_none(),
+            "iOS Failed card must never render external website download CTA"
+        );
+        let ios_texts = ios_app.screen().texts();
+        assert!(
+            !ios_texts
+                .iter()
+                .any(|t| t.contains("官网下载") || t.contains("GitHub")),
+            "iOS Failed card must not display external download copy, got: {ios_texts:?}"
         );
     }
 }

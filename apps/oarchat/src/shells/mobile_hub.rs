@@ -886,23 +886,31 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
     let can_pop = move || !has_blocking_modal_or_sheet(store);
     // Auto-hide iOS/Android system status bar during fullscreen image & video previews
     // so edge-to-edge screenshots never collide with live OS clock/battery indicators.
+    // For dark obsidian `MediaStaging`, keep the status bar visible with crisp light
+    // foreground icons/text in BOTH Light and Dark app themes.
     let media_status_bar = computed(move || {
-        let hide = store.overlay.with(|ov| match ov {
-            Some(AO::ImageLightbox { .. } | AO::NotebookImageLightbox { .. }) => true,
-            Some(AO::VideoPlayer { title, .. }) => !is_audio_attachment(title, ""),
-            _ => false,
-        });
-        if hide {
-            StatusBarSetting::default()
+        store.overlay.with(|ov| match ov {
+            Some(AO::ImageLightbox { .. } | AO::NotebookImageLightbox { .. }) => {
+                StatusBarSetting::default()
+                    .foreground(StatusBarStyle::Light)
+                    .hidden(true)
+                    .animated(true)
+            }
+            Some(AO::VideoPlayer { title, .. }) if !is_audio_attachment(title, "") => {
+                StatusBarSetting::default()
+                    .foreground(StatusBarStyle::Light)
+                    .hidden(true)
+                    .animated(true)
+            }
+            Some(AO::MediaStaging) => StatusBarSetting::default()
                 .foreground(StatusBarStyle::Light)
-                .hidden(true)
-                .animated(true)
-        } else {
-            StatusBarSetting::default()
+                .hidden(false)
+                .animated(true),
+            _ => StatusBarSetting::default()
                 .foreground(StatusBarStyle::Default)
                 .hidden(false)
-                .animated(true)
-        }
+                .animated(true),
+        })
     });
 
     let nav =

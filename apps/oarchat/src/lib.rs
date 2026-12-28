@@ -538,7 +538,7 @@ fn sync_desktop_application_menu(
         }),
         MI::new(store.tr("menuReleaseNotes")).on_select(|| {
             drop(open_url(
-                oarchat_views::desktop_updater::GITHUB_RELEASES_URL,
+                oarchat_views::desktop_updater::OFFICIAL_CHANGELOG_URL,
             ));
         }),
         MI::separator(),
@@ -9112,10 +9112,10 @@ mod tests {
         app.press("id:desktop-update-secondary-btn")
             .expect("close read-only release dialog");
 
-        // 6. Failed state shows GitHub fallback & Retry buttons cleanly in Settings.
+        // 6. Failed state shows official website download & Retry buttons cleanly in Settings.
         app.press("id:upd-set-failed").expect("set failed state");
-        app.wait_for("id:about-update-github-btn")
-            .expect("GitHub fallback download button shown on error");
+        app.wait_for("id:about-update-website-btn")
+            .expect("official website download button shown on error");
     }
 
     #[cfg(any(

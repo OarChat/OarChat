@@ -25,16 +25,16 @@ use oarchat_theme::{
 };
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuHeader, ContextMenuQuickBtn, ContextMenuRow,
-    ContextMenuSpec, K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT,
-    OarChatButtonVariant as V, OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetQuickTile,
-    SheetRow, SheetSurfaceTone, TextSignal, TideAdaptivePalette as P, TideIcon as Ic,
-    ViewportProfile, WindowControlsSide, enter_command_palette, enter_dialog,
-    enter_lightbox_content, enter_modal_sheet, enter_surface_fade, fade_backdrop, oarchat_badge,
-    oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
-    oarchat_context_menu_card, oarchat_dialog, oarchat_dialog_dismissible, oarchat_filter_chip,
-    oarchat_input, oarchat_sheet_inset_card, oarchat_switch, oarchat_switch_visual,
-    oarchat_tooltip, skeleton_pulse, tide_icon as ico, ui_card, ui_col, ui_divider, ui_pressable,
-    ui_row, ui_txt, vertical_feed_fade,
+    ContextMenuSpec, GALLERY_SLIDE_GAP, GallerySwipeRelease, GallerySwipeState,
+    K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as V,
+    OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetQuickTile, SheetRow, SheetSurfaceTone,
+    TextSignal, TideAdaptivePalette as P, TideIcon as Ic, ViewportProfile, WindowControlsSide,
+    enter_command_palette, enter_dialog, enter_lightbox_content, enter_modal_sheet,
+    enter_surface_fade, fade_backdrop, oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button,
+    oarchat_confirm_dialog, oarchat_context_menu_card, oarchat_dialog, oarchat_dialog_dismissible,
+    oarchat_filter_chip, oarchat_input, oarchat_sheet_inset_card, oarchat_switch,
+    oarchat_switch_visual, oarchat_tooltip, skeleton_pulse, tide_icon as ico, ui_card, ui_col,
+    ui_divider, ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1506,7 +1506,9 @@ fn thread_reply_composer(s: S) -> View {
         if s.thread_editing_message_id.get().is_some() {
             text_ready
         } else {
-            text_ready || s.thread_pending_attachments.with(|a| !a.is_empty())
+            text_ready
+                || s.thread_pending_attachments.with(|a| !a.is_empty())
+                || crate::media_staging::has_stashed_media_for_scope(s, ComposerScope::Thread)
         }
     });
     let up_memo = computed(move || {
@@ -8482,7 +8484,14 @@ fn overlay_image_lightbox(
     });
     s.lightbox_mobile_sheet_open.set(false);
     let mobile_drag_y = signal(0.0f32);
-    let mobile_drag_x = signal(0.0f32);
+    let mobile_drag_x_anim = animated_value(0.0f32);
+    let swipe_state: Stored<GallerySwipeState> = stored(GallerySwipeState::default());
+    let pan_active: Stored<bool> = stored(false);
+    let last_pan_end_ms: Stored<i64> = stored(0);
+    let in_post_pan_guard = move || {
+        let last = last_pan_end_ms.get();
+        last > 0 && chrono::Utc::now().timestamp_millis().saturating_sub(last) < 260
+    };
     let mobile_zoom_pill_visible = signal(false);
     let desktop_inspector_open = signal(false);
     let stage_bounds = signal((0.0f32, 0.0f32));
@@ -8547,7 +8556,7 @@ fn overlay_image_lightbox(
                 let it = &g[cur_idx.get().min(g.len() - 1)];
                 (
                     Some(it.id),
-                    it.name.clone(),
+                    att::display_attachment_name(&it.name).to_string(),
                     it.mime.clone(),
                     None,
                     it.size_bytes,
@@ -8558,7 +8567,7 @@ fn overlay_image_lightbox(
             } else {
                 (
                     fid,
-                    (*t).clone(),
+                    att::display_attachment_name(t.as_str()).to_string(),
                     String::new(),
                     (*u).clone(),
                     size_bytes,
@@ -8578,7 +8587,7 @@ fn overlay_image_lightbox(
                 let it = &g[cur_idx.get_untracked().min(g.len() - 1)];
                 (
                     Some(it.id),
-                    it.name.clone(),
+                    att::display_attachment_name(&it.name).to_string(),
                     it.mime.clone(),
                     None,
                     it.size_bytes,
@@ -8589,7 +8598,7 @@ fn overlay_image_lightbox(
             } else {
                 (
                     fid,
-                    (*t).clone(),
+                    att::display_attachment_name(t.as_str()).to_string(),
                     String::new(),
                     (*u).clone(),
                     size_bytes,
@@ -8621,8 +8630,28 @@ fn overlay_image_lightbox(
         s.lightbox_rotation_deg
             .set((s.lightbox_rotation_deg.get_untracked() + 90) % 360);
     };
+    let prefetch_gallery_around = {
+        let g = Arc::clone(&gallery_arc);
+        move |center: usize| {
+            if !s.is_live_connected_untracked() {
+                return;
+            }
+            if let Some(it) = g.get(center) {
+                live_api::resolve_file_media_url_priority(s, it.id, "original", &it.mime, true);
+            }
+            for adj in [center.checked_sub(1), Some(center + 1)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(it) = g.get(adj) {
+                    live_api::resolve_file_media_url(s, it.id, "original", &it.mime);
+                }
+            }
+        }
+    };
     let step_gallery = {
         let g = Arc::clone(&gallery_arc);
+        let prefetch = prefetch_gallery_around.clone();
         move |delta: isize| {
             if g.len() <= 1 {
                 return;
@@ -8633,11 +8662,7 @@ fn overlay_image_lightbox(
                 loaded_dims.set(None);
                 cur_idx.set(next);
                 reset_zoom();
-                if s.is_live_connected_untracked()
-                    && let Some(it) = g.get(next)
-                {
-                    live_api::resolve_file_media_url_priority(s, it.id, "original", &it.mime, true);
-                }
+                prefetch(next);
             }
         }
     };
@@ -8830,9 +8855,11 @@ fn overlay_image_lightbox(
 
     let has_msrc = computed(move || msrc.with(Option::is_some));
     let ci_err = cur_item_untracked.clone();
+    let ci_load = cur_item_untracked.clone();
     let ci_retry = cur_item_untracked.clone();
-    let ci_stage_sb = cur_item.clone();
+    let ci_stage_key = cur_item.clone();
     let media_stage = dynamic(move || {
+        let active_fid = ci_stage_key().0;
         if lb_img_err.get() {
             let ci_r = ci_retry.clone();
             let retry_btn = ui_pressable("lightbox-retry-btn", move || {
@@ -8883,15 +8910,17 @@ fn overlay_image_lightbox(
                 .into_element()
         } else if has_msrc.get() {
             let ci_e = ci_err.clone();
-            let ci_sb = ci_stage_sb.clone();
-            let mut lb_wrap = view().key("lb-img").w_full().h_full().center();
-            if !s.reduce_motion_memo.get_untracked() {
+            let ci_l = ci_load.clone();
+            let wrap_key = active_fid
+                .map_or_else(|| "lb-img-url".to_string(), |id| format!("lb-img-{id}"));
+            let mut lb_wrap = view().key(wrap_key).w_full().h_full().center();
+            if !s.reduce_motion_memo.get_untracked()
+                && let Some(id) = active_fid
+            {
                 lb_wrap = lb_wrap
-                    .shared_bounds(move || {
-                        ci_sb()
-                            .0
-                            .map(|id| std::sync::Arc::<str>::from(format!("lightbox-img-{id}")))
-                    })
+                    .shared_bounds(Some(std::sync::Arc::<str>::from(format!(
+                        "lightbox-img-{id}"
+                    ))))
                     .shared_scope(Some(std::sync::Arc::<str>::from("lightbox")))
                     .shared_resize(nsh_core::SharedResize::Layout);
             }
@@ -8902,6 +8931,9 @@ fn overlay_image_lightbox(
                         .h_full()
                         .object_fit(ResizeMode::Contain)
                         .on_load(move |sz: &Size<DevicePixels>| {
+                            if ci_l().0 != active_fid {
+                                return;
+                            }
                             let (w, h) = (sz.width.0 as f32, sz.height.0 as f32);
                             if w > 1.0 && h > 1.0 {
                                 loaded_dims.set(Some((w, h)));
@@ -8909,6 +8941,9 @@ fn overlay_image_lightbox(
                         })
                         .on_error(move |_: &str| {
                             let (cfid, _, mm, _, _, _, _, _) = ci_e();
+                            if cfid != active_fid {
+                                return;
+                            }
                             if let Some(id) = cfid {
                                 let already = lb_retried_id.with(|r| {
                                     let same = *r == Some(id);
@@ -8980,7 +9015,7 @@ fn overlay_image_lightbox(
             .w_full()
             .h_full()
             .center()
-            .translate_x(move || px(s.lightbox_zoom.get().offset_x + mobile_drag_x.get()))
+            .translate_x(move || px(s.lightbox_zoom.get().offset_x))
             .translate_y(move || px(s.lightbox_zoom.get().offset_y))
             .child(
                 view()
@@ -8991,6 +9026,68 @@ fn overlay_image_lightbox(
                     .rotate(move || deg(s.lightbox_rotation_deg.get() as f32))
                     .child(media_stage),
             );
+        let slide_stride = move || -> f32 {
+            let (sw, _) = stage_bounds.get();
+            let w = if sw > 1.0 {
+                sw
+            } else {
+                s.viewport.get().width.max(320.0)
+            };
+            w + GALLERY_SLIDE_GAP
+        };
+        let slide_stride_untracked = move || -> f32 { stage_vw_vh().0 + GALLERY_SLIDE_GAP };
+        let render_neighbor_slide = |offset_delta: isize| {
+            let g_adj = Arc::clone(&gallery_arc);
+            let adj_item = computed(move || {
+                let target = cur_idx.get() as isize + offset_delta;
+                if target >= 0 && (target as usize) < g_adj.len() {
+                    Some(g_adj[target as usize].id)
+                } else {
+                    None
+                }
+            });
+            view()
+                .absolute()
+                .inset_0()
+                .center()
+                .pointer_events(PointerEvents::None)
+                .translate_x(move || px((offset_delta as f32) * slide_stride()))
+                .opacity(move || {
+                    if s.lightbox_zoom.get().scale <= 1.02 && mobile_drag_y.get() <= 0.5 {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .child(dynamic(move || {
+                    let Some(adj_id) = adj_item.get() else {
+                        return view().key("lb-adj-empty").into_element();
+                    };
+                    let adj_src = computed(move || {
+                        watch_resolved_url(s, Some(adj_id))
+                            .filter(|u| is_valid_resolved_image_uri(u))
+                            .map(ImageSrc::from)
+                            .or_else(|| s.thumbhash_srcs.watch(adj_id))
+                    });
+                    view()
+                        .key(format!("lb-adj-{offset_delta}-{adj_id}"))
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .child(dynamic(move || {
+                            if let Some(src) = adj_src.get() {
+                                image(src)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ResizeMode::Contain)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }
+                        }))
+                        .into_element()
+                }))
+        };
         let drag_scale = move || {
             let p_d = (mobile_drag_y.get().abs() / 220.0).clamp(0.0, 1.0);
             1.0 - p_d * 0.10
@@ -9014,6 +9111,27 @@ fn overlay_image_lightbox(
                 }));
             });
         };
+
+        let mut carousel_track = view()
+            .w_full()
+            .h_full()
+            .relative()
+            .center()
+            .bind_translate_x(&mobile_drag_x_anim)
+            .child(
+                view()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .translate_y(move || px(mobile_drag_y.get()))
+                    .scale(drag_scale)
+                    .child(transformed),
+            );
+        if gallery_len > 1 {
+            carousel_track = carousel_track
+                .child(render_neighbor_slide(-1))
+                .child(render_neighbor_slide(1));
+        }
 
         let pan_prev: Stored<Option<(f32, f32)>> = stored(None);
         let swipe_step = step_gallery.clone();
@@ -9043,8 +9161,9 @@ fn overlay_image_lightbox(
                 pinching.replace(true);
                 pinch_start_scale.replace(s.lightbox_zoom.get_untracked().scale);
                 pan_prev.replace(None);
+                swipe_state.with(GallerySwipeState::reset);
                 mobile_drag_y.set(0.0);
-                mobile_drag_x.set(0.0);
+                mobile_drag_x_anim.set(0.0);
                 zoom_pill_gen.with(|c| *c = c.wrapping_add(1));
                 mobile_zoom_pill_visible.set(true);
             })
@@ -9076,10 +9195,175 @@ fn overlay_image_lightbox(
                 }
                 flash_zoom_pill();
             })
+            .on_long_press(move |_: &()| {
+                if pinching.get() || pan_active.get() || in_post_pan_guard() {
+                    return;
+                }
+                tap_gen.with(|c| *c = c.wrapping_add(1));
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.lightbox_mobile_sheet_open.set(true);
+            })
+            .claim_touches(nsh_core::element::TouchClaim::on_pan(
+                nsh_core::PanActivation::default(),
+            ))
+            .on_responder_grant(move |_: &nsh_core::element::ResponderEvent| {
+                tap_gen.with(|c| *c = c.wrapping_add(1));
+                pan_active.replace(true);
+                pan_prev.replace(None);
+                swipe_state.with(GallerySwipeState::reset);
+                mobile_drag_y.set(0.0);
+                mobile_drag_x_anim.set(0.0);
+            })
+            .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                tap_gen.with(|c| *c = c.wrapping_add(1));
+                pan_active.replace(true);
+                if pinching.get() || ev.gesture.active_touches >= 2 {
+                    pinch_consumed_touch.replace(true);
+                    pan_prev.replace(None);
+                    swipe_state.with(GallerySwipeState::reset);
+                    mobile_drag_y.set(0.0);
+                    mobile_drag_x_anim.set(0.0);
+                    return;
+                }
+                if pinch_consumed_touch.get() {
+                    return;
+                }
+                let z_cur = s.lightbox_zoom.get_untracked();
+                if z_cur.scale > 1.02 {
+                    let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+                    let (dx, dy) = match pan_prev.with(|prev| *prev) {
+                        Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
+                        None => cur_delta,
+                    };
+                    pan_prev.replace(Some(cur_delta));
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        let mut z = z_cur;
+                        let (vw, vh) = stage_vw_vh();
+                        z.pan_by(dx, dy, vw, vh);
+                        s.lightbox_zoom.set(z);
+                    }
+                } else {
+                    if in_post_pinch_guard() {
+                        pinch_consumed_touch.replace(true);
+                        swipe_state.with(GallerySwipeState::reset);
+                        mobile_drag_x_anim.set(0.0);
+                        mobile_drag_y.set(0.0);
+                        return;
+                    }
+                    let (vw, _) = stage_vw_vh();
+                    let (dx, dy) = swipe_state.with(|sw| {
+                        sw.update(
+                            ev.gesture.delta.x.0,
+                            ev.gesture.delta.y.0,
+                            cur_idx.get_untracked(),
+                            gallery_len,
+                            vw,
+                            true,
+                        )
+                    });
+                    mobile_drag_x_anim.set(dx);
+                    mobile_drag_y.set(dy);
+                }
+            })
+            .on_responder_release(move |ev: &nsh_core::element::ResponderEvent| {
+                tap_gen.with(|c| *c = c.wrapping_add(1));
+                pan_active.replace(false);
+                last_pan_end_ms.replace(chrono::Utc::now().timestamp_millis());
+                pan_prev.replace(None);
+                mobile_drag_y.set(0.0);
+                if pinch_consumed_touch.replace(false) || pinching.get() || in_post_pinch_guard() {
+                    swipe_state.with(GallerySwipeState::reset);
+                    mobile_drag_x_anim.set(0.0);
+                    return;
+                }
+                if s.lightbox_zoom.get_untracked().scale <= 1.02 {
+                    let (vw, _) = stage_vw_vh();
+                    let (release, final_drag_x) = swipe_state.with(|sw| {
+                        sw.finish(
+                            ev.gesture.vx,
+                            ev.gesture.vy,
+                            cur_idx.get_untracked(),
+                            gallery_len,
+                            vw,
+                            true,
+                        )
+                    });
+                    match release {
+                        GallerySwipeRelease::Dismiss => {
+                            mobile_drag_x_anim.set(0.0);
+                            close_cb();
+                        }
+                        GallerySwipeRelease::Step(delta) => {
+                            swipe_step(delta);
+                            if !s.reduce_motion_memo.get_untracked() {
+                                let stride = slide_stride_untracked();
+                                let start_x = final_drag_x + (delta as f32) * stride;
+                                let vel = (start_x * ev.gesture.vx < 0.0)
+                                    .then(|| ev.gesture.vx.clamp(-2400.0, 2400.0));
+                                mobile_drag_x_anim.set(start_x);
+                                drop(mobile_drag_x_anim.spring(
+                                    0.0,
+                                    nsh_core::element::Spring {
+                                        velocity: vel,
+                                        ..nsh_core::element::Spring::new(260.0)
+                                    },
+                                ));
+                            } else {
+                                mobile_drag_x_anim.set(0.0);
+                            }
+                        }
+                        GallerySwipeRelease::None => {
+                            if final_drag_x.abs() > 0.5 && !s.reduce_motion_memo.get_untracked() {
+                                drop(
+                                    mobile_drag_x_anim
+                                        .spring(0.0, nsh_core::element::Spring::new(240.0)),
+                                );
+                            } else {
+                                mobile_drag_x_anim.set(0.0);
+                            }
+                        }
+                    }
+                } else {
+                    swipe_state.with(GallerySwipeState::reset);
+                    mobile_drag_x_anim.set(0.0);
+                }
+            })
+            .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                tap_gen.with(|c| *c = c.wrapping_add(1));
+                pan_active.replace(false);
+                last_pan_end_ms.replace(chrono::Utc::now().timestamp_millis());
+                pinch_consumed_touch.replace(false);
+                pan_prev.replace(None);
+                swipe_state.with(GallerySwipeState::reset);
+                mobile_drag_y.set(0.0);
+                mobile_drag_x_anim.set(0.0);
+            })
+            .child(carousel_track);
+        #[cfg(any(
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        {
+            canvas = canvas.on_pinch(move |ev: &PinchEvent| {
+                let factor = (1.0 + ev.delta.0).clamp(0.5, 2.0);
+                step_zoom(factor);
+                flash_zoom_pill();
+            });
+        }
+        // Separate parent press surface from child pan-gate + pinch surface so iOS
+        // `PanGate::canPreventGestureRecognizer:` / `set_js_responder` and Android
+        // `Box::forwardTap` / `SetJsResponder` natively cancel single-tap & long-press
+        // whenever a swipe begins, while still keeping pan & pinch coexistent on `canvas`.
+        let tap_canvas = view()
+            .w_full()
+            .h_full()
+            .center()
             .on_press(move |ev: &PressEvent| {
                 if s.lightbox_mobile_sheet_open.get_untracked()
                     || pinching.get()
                     || in_post_pinch_guard()
+                    || pan_active.get()
+                    || in_post_pan_guard()
                 {
                     return;
                 }
@@ -9108,6 +9392,7 @@ fn overlay_image_lightbox(
                             if tap_gen.try_with(|c| *c == g) == Some(true)
                                 && !s.lightbox_mobile_sheet_open.get_untracked()
                                 && !pinching.try_with(|p| *p).unwrap_or(false)
+                                && !pan_active.try_with(|p| *p).unwrap_or(false)
                             {
                                 if zoomed {
                                     reset_zoom();
@@ -9120,114 +9405,11 @@ fn overlay_image_lightbox(
                     });
                 }
             })
-            .on_long_press(move |_: &()| {
-                if pinching.get() {
-                    return;
-                }
-                tap_gen.with(|c| *c = c.wrapping_add(1));
-                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
-                s.lightbox_mobile_sheet_open.set(true);
-            })
-            .claim_touches(nsh_core::element::TouchClaim::on_pan(
-                nsh_core::PanActivation::default(),
-            ))
-            .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
-                if pinching.get() || ev.gesture.active_touches >= 2 {
-                    pinch_consumed_touch.replace(true);
-                    pan_prev.replace(None);
-                    mobile_drag_y.set(0.0);
-                    mobile_drag_x.set(0.0);
-                    return;
-                }
-                if pinch_consumed_touch.get() {
-                    return;
-                }
-                let z_cur = s.lightbox_zoom.get_untracked();
-                if z_cur.scale > 1.02 {
-                    let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
-                    let (dx, dy) = match pan_prev.with(|prev| *prev) {
-                        Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
-                        None => cur_delta,
-                    };
-                    pan_prev.replace(Some(cur_delta));
-                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                        let mut z = z_cur;
-                        let (vw, vh) = stage_vw_vh();
-                        z.pan_by(dx, dy, vw, vh);
-                        s.lightbox_zoom.set(z);
-                    }
-                } else {
-                    if in_post_pinch_guard() {
-                        pinch_consumed_touch.replace(true);
-                        mobile_drag_x.set(0.0);
-                        mobile_drag_y.set(0.0);
-                        return;
-                    }
-                    let (dx, dy) = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
-                    if gallery_len > 1
-                        && dx.abs() > dy.abs()
-                        && mobile_drag_y.get_untracked() <= 2.0
-                    {
-                        mobile_drag_x.set((dx * 0.55).clamp(-180.0, 180.0));
-                    } else if dy > 0.0 && dy.abs() >= dx.abs() {
-                        mobile_drag_x.set(0.0);
-                        mobile_drag_y.set(dy.clamp(0.0, 320.0));
-                    }
-                }
-            })
-            .on_responder_release(move |ev: &nsh_core::element::ResponderEvent| {
-                pan_prev.replace(None);
-                let cur_y = mobile_drag_y.get_untracked();
-                let cur_x = mobile_drag_x.get_untracked();
-                mobile_drag_y.set(0.0);
-                mobile_drag_x.set(0.0);
-                if pinch_consumed_touch.replace(false) || pinching.get() || in_post_pinch_guard() {
-                    return;
-                }
-                if s.lightbox_zoom.get_untracked().scale <= 1.02 {
-                    if cur_y > 100.0 || ev.gesture.vy > 600.0 {
-                        close_cb();
-                    } else if gallery_len > 1 && (cur_x.abs() > 48.0 || ev.gesture.vx.abs() > 480.0)
-                    {
-                        let delta = if cur_x < 0.0 || ev.gesture.vx < -480.0 {
-                            1
-                        } else {
-                            -1
-                        };
-                        swipe_step(delta);
-                    }
-                }
-            })
-            .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
-                pinch_consumed_touch.replace(false);
-                pan_prev.replace(None);
-                mobile_drag_y.set(0.0);
-                mobile_drag_x.set(0.0);
-            })
-            .child(
-                view()
-                    .w_full()
-                    .h_full()
-                    .center()
-                    .translate_y(move || px(mobile_drag_y.get()))
-                    .scale(drag_scale)
-                    .child(transformed),
-            );
-        #[cfg(any(
-            target_os = "windows",
-            all(target_os = "linux", not(target_env = "ohos"))
-        ))]
-        {
-            canvas = canvas.on_pinch(move |ev: &PinchEvent| {
-                let factor = (1.0 + ev.delta.0).clamp(0.5, 2.0);
-                step_zoom(factor);
-                flash_zoom_pill();
-            });
-        }
+            .child(canvas);
 
         // Whisper-quiet gallery indicator ONLY when viewing multiple images (tucked above Home Indicator)
         let gallery_indicator = if gallery_len > 1 {
-            let g_dots = Arc::clone(&gallery_arc);
+            let prefetch_dots = prefetch_gallery_around.clone();
             when(
                 move || mobile_drag_y.get() <= 2.0,
                 move || {
@@ -9248,19 +9430,14 @@ fn overlay_image_lightbox(
                             .mr(px(2.0)),
                         );
                     for i in 0..gallery_len.min(9) {
-                        let g_i = Arc::clone(&g_dots);
+                        let pf_i = prefetch_dots.clone();
                         row = row.child(
                             ui_pressable(&format!("lightbox-dot-{i}"), move || {
                                 loaded_dims.set(None);
+                                mobile_drag_x_anim.set(0.0);
                                 cur_idx.set(i);
                                 reset_zoom();
-                                if s.is_live_connected_untracked()
-                                    && let Some(it) = g_i.get(i)
-                                {
-                                    live_api::resolve_file_media_url_priority(
-                                        s, it.id, "original", &it.mime, true,
-                                    );
-                                }
+                                pf_i(i);
                             })
                             .h(px(16.0))
                             .px(px(2.0))
@@ -9473,7 +9650,7 @@ fn overlay_image_lightbox(
         return abs0()
             .test_id("overlay-image-lightbox")
             .child(abs0().bg(P::lightbox_mobile_bg()).opacity(drag_opacity))
-            .child(canvas)
+            .child(tap_canvas)
             .child(gallery_indicator)
             .child(zoom_badge)
             .child(mobile_sheet);
@@ -9831,6 +10008,10 @@ fn overlay_image_lightbox(
             },
         )
     };
+    let wheel_step_gallery = step_gallery.clone();
+    let wheel_accum_x: Stored<f32> = stored(0.0);
+    let last_wheel_tick_ms: Stored<i64> = stored(0);
+    let last_wheel_step_ms: Stored<i64> = stored(0);
     #[allow(unused_mut)]
     let mut stage = view()
         .test_id("image-preview-canvas")
@@ -9869,7 +10050,29 @@ fn overlay_image_lightbox(
             }
         })
         .on_wheel(move |ev: &WheelEvent| {
-            let dy = ev.delta.points(px(28.0)).y.0;
+            let delta = ev.delta.points(px(28.0));
+            let (dx, dy) = (delta.x.0, delta.y.0);
+            if gallery_len > 1
+                && s.lightbox_zoom.get_untracked().scale <= 1.01
+                && dx.abs() > dy.abs() * 1.35
+                && dx.abs() > 0.5
+            {
+                let now = chrono::Utc::now().timestamp_millis();
+                if now.saturating_sub(last_wheel_tick_ms.get()) > 220 {
+                    wheel_accum_x.replace(0.0);
+                }
+                last_wheel_tick_ms.replace(now);
+                let acc = wheel_accum_x.with(|a| {
+                    *a += dx;
+                    *a
+                });
+                if now.saturating_sub(last_wheel_step_ms.get()) >= 320 && acc.abs() >= 36.0 {
+                    wheel_accum_x.replace(0.0);
+                    last_wheel_step_ms.replace(now);
+                    wheel_step_gallery(if acc > 0.0 { 1 } else { -1 });
+                }
+                return;
+            }
             if dy.abs() > 0.1 {
                 step_zoom(if dy < 0.0 { 1.12 } else { 0.89 });
             }
@@ -10071,8 +10274,8 @@ fn overlay_image_lightbox(
             .border_color(P::lightbox_border());
         for (idx, it) in gallery_arc.iter().enumerate() {
             let it_id = it.id;
-            let it_mime = it.mime.clone();
-            let it_name = it.name.clone();
+            let it_name = att::display_attachment_name(&it.name).to_string();
+            let pf_film = prefetch_gallery_around.clone();
             let thumb_m = computed(move || {
                 watch_resolved_url(s, Some(it_id))
                     .filter(|u| is_valid_resolved_image_uri(u))
@@ -10083,9 +10286,7 @@ fn overlay_image_lightbox(
                 loaded_dims.set(None);
                 cur_idx.set(idx);
                 reset_zoom();
-                if s.is_live_connected_untracked() {
-                    live_api::resolve_file_media_url_priority(s, it_id, "original", &it_mime, true);
-                }
+                pf_film(idx);
             })
             .w(px(40.0))
             .h(px(40.0))
@@ -14172,7 +14373,7 @@ pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
     let lkey = computed(move || {
         let vf = s.viewport_flags_memo.get();
         let chrome = s.viewport_chrome_memo.get();
-        let is_media = s.overlay.with(|ov| {
+        let is_media_viewer = s.overlay.with(|ov| {
             matches!(
                 ov,
                 Some(
@@ -14182,12 +14383,29 @@ pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
                 )
             )
         });
+        let is_media_staging = s.overlay.with(|ov| matches!(ov, Some(AO::MediaStaging)));
         let q3 = vf.text_scale_pct;
         let q6 = chrome.controls_side;
-        if is_media {
+        if is_media_viewer {
             // Keep ImageLightbox & VideoPlayer mounted across phone rotation & safe-area
             // updates so video playback never restarts from 0:00 and zoom stays intact.
             return (false, false, vf.is_touch, q3, q6, 0, 0, 0, false);
+        }
+        if is_media_staging {
+            // Keep MediaStaging mounted across phone rotation & safe-area updates so mobile
+            // caption IME focus is never dropped, while still adapting when crossing desktop
+            // <-> compact shell breakpoints.
+            return (
+                vf.is_compact_shell,
+                false,
+                vf.is_touch,
+                q3,
+                q6,
+                0,
+                0,
+                0,
+                false,
+            );
         }
         let q5 = vf.is_compact_overlay;
         let q2 = chrome.titlebar_height.round() as i32;
@@ -14795,7 +15013,13 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 s.t("composerConfirmLocalFileCta"),
                 false,
                 p,
-                move || s.overlay.set(None),
+                move || {
+                    if s.media_staging.with_untracked(Option::is_some) {
+                        s.overlay.set(Some(ActiveOverlay::MediaStaging));
+                    } else {
+                        s.overlay.set(None);
+                    }
+                },
                 move || {
                     s.overlay.set(None);
                     crate::composer::execute_confirmed_local_file_upload(

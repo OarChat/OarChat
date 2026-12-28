@@ -68,4 +68,6 @@ pub use viewport_profile::{
     K_MOBILE_TOP_BAR_HEIGHT, K_PHONE_LANDSCAPE_MAX_HEIGHT, K_THREE_PANE_BREAKPOINT, ShellSizeClass,
     VerticalBarSide, ViewportProfile, WindowChromeInsets, WindowControlsSide,
 };
-pub use zoomable_viewport::ZoomViewportState;
+pub use zoomable_viewport::{
+    GALLERY_SLIDE_GAP, GallerySwipeAxis, GallerySwipeRelease, GallerySwipeState, ZoomViewportState,
+};

@@ -2409,6 +2409,7 @@ compact_items! {
             }
             if let Some(uid) = creds_user_id {
                 store.current_user_id.set(Some(uid));
+                store.hydrate_emoji_memory_for_user(Some(uid));
                 crate::local_cache::bind_cache_owner_for_origin(uid, &effective_origin);
             }
             return (next_sgen, false);
@@ -2428,6 +2429,7 @@ compact_items! {
             if store.current_user_id.get_untracked() != Some(uid) {
                 store.current_user_id.set(Some(uid));
             }
+            store.hydrate_emoji_memory_for_user(Some(uid));
             crate::local_cache::bind_cache_owner_for_origin(uid, &effective_origin);
             if disk_matches_creds
                 && store.apply_verified_local_boot_snapshot(uid, &effective_base)
