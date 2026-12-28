@@ -34,7 +34,7 @@ use oarchat_ui::{
     oarchat_confirm_dialog, oarchat_context_menu_card, oarchat_dialog, oarchat_dialog_dismissible,
     oarchat_filter_chip, oarchat_input, oarchat_sheet_inset_card, oarchat_switch,
     oarchat_switch_visual, oarchat_tooltip, skeleton_pulse, tide_icon as ico, ui_card, ui_col,
-    ui_divider, ui_pressable, ui_row, ui_txt, vertical_feed_fade,
+    ui_divider, ui_eyebrow, ui_heading, ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -293,7 +293,10 @@ fn tc_px(s: S, desk: f32, touch: f32) -> impl Fn() -> Points + Copy + 'static {
     move || px([desk, touch][is_touch_or_compact(s) as usize])
 }
 fn txt(c: impl Rx<SS>, sz: f32, col: Col) -> Text {
-    text(c).text_size(px(sz)).text_color(col)
+    text(c)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(col)
 }
 fn boxed(rad: f32, bg: Col, bc: Col) -> View {
     view().rounded(px(rad)).bg(bg).bdr(bc)
@@ -994,8 +997,12 @@ fn render_thread_msg_card(
         let (buid, mut row) = (m_uid.or(sid), ui_row(5.0).w_full().flex_wrap().child(nm_b));
         if webhook {
             let bt = boxed(4.0, P::accent_soft(), P::accent_border()).pad_xy(4.5, 1.0);
-            let u3 =
-                bt.child(ui_txt(s.t("nshBotBadge"), 9.0, BLD, P::accent()).font_family(F::MONO));
+            let u3 = bt.child(
+                ui_txt(s.t("nshBotBadge"), 10.5, BLD, P::accent())
+                    .font_family(F::MONO)
+                    .line_height(px(14.0))
+                    .letter_spacing(px(0.4)),
+            );
             row = row.child(u3);
         }
         let is_internal_only = s
@@ -1013,8 +1020,11 @@ fn render_thread_msg_card(
                 .bg(P::amber_soft())
                 .border_1()
                 .border_color(P::amber_border())
-                .child(ico(Ic::Lock, 9.5, P::amber_text()))
-                .child(ui_txt(s.t("internalNoteBadge"), 9.5, SB, P::amber_text()));
+                .child(ico(Ic::Lock, 10.0, P::amber_text()))
+                .child(
+                    ui_txt(s.t("internalNoteBadge"), 10.5, SB, P::amber_text())
+                        .line_height(px(14.0)),
+                );
             row = row.child(pill);
         }
         let mut row = append_sender_badges(row, buid, &r_ttl, &r_st)
@@ -1733,7 +1743,7 @@ fn thread_reply_composer(s: S) -> View {
                 .center()
                 .child(
                     text(lbl)
-                        .text_size(px(13.5))
+                        .text_size(px(13.0))
                         .font_weight(SB)
                         .text_color(move || [P::ink2(), P::accent()][a3() as usize]),
                 );
@@ -3441,12 +3451,12 @@ fn dm_hero_group_card(s: S, p: VP, cid: Uuid, narrow: bool, card_bg: Col) -> Vie
         }
     }));
 
-    let ttl_el = ui_txt(
+    let ttl_el = ui_heading(
         move || SharedString::from(live_nm.get()),
         T::TITLE,
-        BLD,
         P::ink(),
     )
+    .font_weight(BLD)
     .line_height(px(22.0))
     .truncate();
     let sum_el = txt(
@@ -3642,15 +3652,19 @@ fn dm_quick_strip(s: S, cid: Uuid, touch: bool, narrow: bool) -> View {
                     .rounded(px(R::FULL))
                     .bg(P::subtle())
                     .center()
-                    .child(ui_txt(lbl, 10.5, SB, P::ink3()).tabular_nums())
+                    .child(ui_txt(lbl, 11.0, SB, P::ink3()).tabular_nums())
             }));
         let lbl = ui_txt(
             s.t(lk),
-            if touch { T::CAPTION } else { 11.5 },
+            if touch { T::CAPTION } else { T::MICRO },
             MED,
             P::ink2(),
         )
-        .line_height(px(15.0))
+        .line_height(px(if touch {
+            T::CAPTION_LINE_HEIGHT_PX
+        } else {
+            T::MICRO_LINE_HEIGHT_PX
+        }))
         .max_w(relative(1.0))
         .truncate();
         b.c2(top_ic, lbl)
@@ -3766,7 +3780,7 @@ fn dm_notify_section(s: S, cid: Uuid, touch: bool) -> View {
                 }
             });
             let lbl_el = text(s.t(lk))
-                .text_size(px(14.5))
+                .text_size(px(14.0))
                 .line_height(px(20.0))
                 .font_weight(MED)
                 .text_color(move || {
@@ -4113,7 +4127,7 @@ fn dm_tools_section(s: S, cid: Uuid, is_group: bool, touch: bool) -> View {
         });
         let z0 = ui_txt(
             s.t("dmPinTopTitle"),
-            [13.5, 14.0][touch as usize],
+            [13.0, 14.0][touch as usize],
             SB,
             P::ink(),
         )
@@ -4565,10 +4579,10 @@ fn ch_readonly_tab(c: ChCtx, orig_nm: &str, orig_tp: &str, ro_prv: bool, cat_pic
     });
     let q4 = ui_txt(hdl, 14.0, SB, P::ink()).truncate();
     let nm_row = srow("channelName", q4, Some(nm_b));
-    let q5 = txt(tp_disp, 13.5, [P::ink3(), P::ink()][has_tp as usize]);
+    let q5 = txt(tp_disp, 13.0, [P::ink3(), P::ink()][has_tp as usize]);
     let (tp_row, p_i) = (srow("channelSettingsTopicLabel", q5, tp_b), ro_prv as usize);
     let q6 = s.t(["channelSettingsPublicBadge", "channelSettingsPrivateBadge"][p_i]);
-    let u1 = ui_txt(q6, 13.5, SB, P::ink());
+    let u1 = ui_txt(q6, 13.0, SB, P::ink());
     let q7 = s.t(["channelSettingsPublicDesc", "channelSettingsPrivateDesc"][p_i]);
     let u2 = txt(q7, T::MICRO, P::ink3());
     let (vis_col, q8) = (grow_col(2.0).c2(u1, u2), [Ic::Hash, Ic::Lock][p_i]);
@@ -4671,7 +4685,7 @@ fn tool_row(
     cb: impl Act,
 ) -> View {
     let t = touch as usize;
-    let z0 = ui_txt(ttl, [13.5, 14.0][t], SB, P::ink()).truncate();
+    let z0 = ui_txt(ttl, [13.0, 14.0][t], SB, P::ink()).truncate();
     let z1 = txt(sub, T::MICRO, P::ink3()).truncate();
     let info = grow_col(2.0).overflow_hidden().c2(z0, z1);
     let z2 = icon_tile(34.0, R::SM, ic, 15.0, P::ink2(), false);
@@ -4810,7 +4824,7 @@ fn ch_manage_tab(c: ChCtx, orig_nm: &str, orig_kind: &str) -> View {
     } else {
         let drow = |ttl: String, dsc: String, btn: View| {
             let z2 = s0(btn);
-            let cp = grow_col(2.0).child(ui_txt(ttl, 13.5, SB, P::ink()));
+            let cp = grow_col(2.0).child(ui_txt(ttl, 13.0, SB, P::ink()));
             let cp = cp.child(txt(dsc, T::MICRO, P::ink3()));
             let u4 = ui_row(12.0).w_full().pad_xy(14.0, 12.0).justify_between();
             u4.c2(cp, z2)
@@ -5634,21 +5648,13 @@ fn ch_kind_icon(k: &str) -> Ic {
     }
 }
 fn picker_menu_section_header(id: &str, title: String, top_divider: bool) -> View {
-    let hdr = view()
+    view()
         .test_id(id)
         .w_full()
         .px(px(10.0))
-        .pt(px(if top_divider { 7.0 } else { 6.0 }))
+        .pt(px(if top_divider { 14.0 } else { 6.0 }))
         .pb(px(3.0))
-        .child(ui_txt(title, 11.0, SB, P::ink3()).line_height(px(15.0)));
-    if top_divider {
-        ui_col(0.0)
-            .w_full()
-            .child(view().w_full().px(px(6.0)).pt(px(3.0)).child(ui_divider()))
-            .child(hdr)
-    } else {
-        hdr
-    }
+        .child(ui_eyebrow(title, P::ink3()))
 }
 fn palette_menu_row(tid: &str, rh: f32, ic: Ic, lbl: String, sel: bool, cb: impl Act) -> View {
     let z0 = ui_txt(lbl, 13.0, [NRM, SB][sel as usize], P::ink()).truncate();
@@ -5920,7 +5926,7 @@ fn pal_feed_item(
                         .bg(P::accent_soft())
                         .child(ui_txt(
                             s.t("mentionsThreadReplyTag"),
-                            10.0,
+                            11.0,
                             MED,
                             P::accent(),
                         )),
@@ -6213,7 +6219,7 @@ fn palette_results_body(s: S, mob: bool, hints: bool, data_m: Pm, vis_m: Vm) -> 
 fn palette_desktop_footer(s: S) -> View {
     let kc = |cap: Option<&'static str>, ic: Option<Ic>, lk: &'static str| {
         let g = ic.map_or_else(
-            || view().child(ui_txt(cap.unwrap_or(""), 10.0, SB, P::ink2()).font_family(F::MONO)),
+            || view().child(ui_txt(cap.unwrap_or(""), 11.0, SB, P::ink2()).font_family(F::MONO)),
             |i| view().child(ico(i, 11.0, P::ink2())),
         );
         let b = boxed(4.0, P::surface(), P::line_strong())
@@ -7101,7 +7107,7 @@ fn create_channel_member_picker(s: S, p: VP, touch: bool) -> View {
             items,
             (6, row_min_h, list_h, 0.0),
             |(_, m, _)| format!("cc-m-{}", m.id),
-            move |(idx, m, py)| {
+            move |(_idx, m, py)| {
                 let uid = m.id;
                 let nm = m.display_name.clone();
                 let is_guest = m.role == "guest";
@@ -7151,7 +7157,7 @@ fn create_channel_member_picker(s: S, p: VP, touch: bool) -> View {
                             .child(
                                 ui_txt(
                                     s.t("createChannelMembersGuestBadge"),
-                                    T::scaled(10.5, p.text_scale),
+                                    T::scaled(11.0, p.text_scale),
                                     MED,
                                     P::ink3(),
                                 )
@@ -7222,15 +7228,8 @@ fn create_channel_member_picker(s: S, p: VP, touch: bool) -> View {
                 .child(info)
                 .child(checkbox);
 
-                if *idx + 1 < total_rows {
-                    ui_col(0.0)
-                        .key(format!("cc-row-{uid}"))
-                        .w_full()
-                        .child(row)
-                        .child(ui_divider())
-                } else {
-                    row.key(format!("cc-row-{uid}"))
-                }
+                let _ = total_rows;
+                row.key(format!("cc-row-{uid}"))
             },
         )
     });
@@ -7501,8 +7500,8 @@ fn plus_big_tile(
     cb: impl Act,
 ) -> View {
     let (acc, bg, bdr) = colors;
-    let title = ui_txt(s.t(lk), 13.5, SB, P::ink()).truncate();
-    let sub = txt(s.t(sub_k), 11.5, P::ink3()).truncate();
+    let title = ui_txt(s.t(lk), 13.0, SB, P::ink()).truncate();
+    let sub = txt(s.t(sub_k), 11.0, P::ink3()).truncate();
     let labels = ui_col(2.0).w_full().c2(title, sub);
     let icon = view()
         .flex_shrink_0()
@@ -7609,7 +7608,7 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
                     )
                     .child(ui_col(2.0).flex_1().min_w(px(0.0)).c2(
                         ui_txt(s.t("avatarBrowseFiles"), 14.0, SB, P::ink()).truncate(),
-                        txt(s.t("mobilePlusFilesSubtitle"), 11.5, P::ink3()).truncate(),
+                        txt(s.t("mobilePlusFilesSubtitle"), 11.0, P::ink3()).truncate(),
                     )),
             )
             .child(ico(Ic::ChevronRight, 16.0, P::ink3()));
@@ -7689,7 +7688,7 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
                         &[("limit", &limit_lbl), ("max", &max_s)],
                     ))
                 },
-                11.5,
+                11.0,
                 MED,
                 P::ink3(),
             )
@@ -8338,7 +8337,7 @@ fn preview_dark_desktop_header(
                         .flex_shrink(1.0)
                         .overflow_hidden()
                         .child(
-                            txt(format!("\u{00B7} {m}"), 11.5, P::lightbox_ink_muted())
+                            txt(format!("\u{00B7} {m}"), 11.0, P::lightbox_ink_muted())
                                 .tabular_nums()
                                 .truncate(),
                         )
@@ -8394,7 +8393,7 @@ fn preview_dark_desktop_header(
         let titles = grow_col(1.0)
             .overflow_hidden()
             .child(
-                ui_txt(move || SS::from(title_fn()), 13.5, SB, P::lightbox_ink())
+                ui_txt(move || SS::from(title_fn()), 13.0, SB, P::lightbox_ink())
                     .truncate()
                     .line_height(px(17.0)),
             )
@@ -8404,7 +8403,7 @@ fn preview_dark_desktop_header(
                     view()
                 } else {
                     view().overflow_hidden().child(
-                        txt(m, 11.5, P::lightbox_ink_muted())
+                        txt(m, 11.0, P::lightbox_ink_muted())
                             .tabular_nums()
                             .truncate()
                             .line_height(px(15.0)),
@@ -8888,7 +8887,7 @@ fn overlay_image_lightbox(
             .items_center()
             .gap(px(6.0))
             .child(ico(Ic::RefreshCw, 13.0, P::lightbox_ink()))
-            .child(ui_txt(s.t("mediaTapToRetry"), 12.5, MED, P::lightbox_ink()));
+            .child(ui_txt(s.t("mediaTapToRetry"), 12.0, MED, P::lightbox_ink()));
             view()
                 .key("lb-error")
                 .w(px([360.0, 260.0][is_mobile as usize]))
@@ -8911,8 +8910,8 @@ fn overlay_image_lightbox(
         } else if has_msrc.get() {
             let ci_e = ci_err.clone();
             let ci_l = ci_load.clone();
-            let wrap_key = active_fid
-                .map_or_else(|| "lb-img-url".to_string(), |id| format!("lb-img-{id}"));
+            let wrap_key =
+                active_fid.map_or_else(|| "lb-img-url".to_string(), |id| format!("lb-img-{id}"));
             let mut lb_wrap = view().key(wrap_key).w_full().h_full().center();
             if !s.reduce_motion_memo.get_untracked()
                 && let Some(id) = active_fid
@@ -9422,7 +9421,7 @@ fn overlay_image_lightbox(
                         .child(
                             ui_txt(
                                 move || SS::from(format!("{} / {gallery_len}", cur_idx.get() + 1)),
-                                11.5,
+                                11.0,
                                 SB,
                                 P::lightbox_ink(),
                             )
@@ -10175,7 +10174,7 @@ fn overlay_image_lightbox(
                         SS::from(format!("{pct}% \u{00B7} {deg_v}\u{00B0}"))
                     }
                 },
-                11.5,
+                11.0,
                 SB,
                 P::lightbox_ink_muted(),
             )
@@ -10253,7 +10252,7 @@ fn overlay_image_lightbox(
                 .child(
                     ui_txt(
                         move || SS::from(format!("{} / {gallery_len}", cur_idx.get() + 1)),
-                        11.5,
+                        11.0,
                         MED,
                         P::lightbox_ink_muted(),
                     )
@@ -10372,9 +10371,9 @@ fn overlay_image_lightbox(
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .justify_between()
-                            .child(txt(k, 11.5, P::lightbox_ink_muted()).flex_shrink_0())
+                            .child(txt(k, 11.0, P::lightbox_ink_muted()).flex_shrink_0())
                             .child(
-                                ui_txt(v, 11.5, MED, P::lightbox_ink())
+                                ui_txt(v, 11.0, MED, P::lightbox_ink())
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .text_right()
@@ -10451,7 +10450,7 @@ fn overlay_image_lightbox(
                             .justify_between()
                             .child(ui_txt(
                                 s.tr("mediaDetailsTitle"),
-                                12.5,
+                                12.0,
                                 SB,
                                 P::lightbox_ink(),
                             ))
@@ -10606,7 +10605,7 @@ fn file_segmented_toggle(
             b = b.min_h(px(44.0));
         }
         b.child(
-            ui_txt(s.t(key), [11.5, 13.0][touch_sized as usize], SB, P::ink3())
+            ui_txt(s.t(key), [11.0, 13.0][touch_sized as usize], SB, P::ink3())
                 .text_color(move || [P::ink3(), P::ink()][(selected.get() == idx) as usize]),
         )
     };
@@ -10752,7 +10751,7 @@ fn file_preview_ov(
             )
             .truncate(),
         )
-        .child(txt(sub.clone(), 11.5, P::ink3()).tabular_nums().truncate());
+        .child(txt(sub.clone(), 11.0, P::ink3()).tabular_nums().truncate());
 
     let mut hdr = ui_row(0.0)
         .test_id("file-preview-header")
@@ -10923,7 +10922,7 @@ fn file_preview_ov(
                             .auto_correct(false)
                             .flex_1()
                             .h(px(28.0))
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .text_color(P::ink())
                             .placeholder(s.tr("mediaFileSearchPlaceholder"))
                             .value(move || search_query.get())
@@ -10942,7 +10941,7 @@ fn file_preview_ov(
                                             "mediaFileSearchCount",
                                             &[("count", &c.to_string())],
                                         ),
-                                        11.5,
+                                        11.0,
                                         if c > 0 { P::accent() } else { P::ink3() },
                                     )
                                     .tabular_nums(),
@@ -11248,7 +11247,7 @@ fn file_preview_ov(
                     .child(ui_txt(name.clone(), 16.0, SB, P::ink()).text_center())
                     .child(pills)
                     .child(
-                        txt(s.t("nshFilePreviewUnsupportedHint"), 12.5, P::ink3())
+                        txt(s.t("nshFilePreviewUnsupportedHint"), 12.0, P::ink3())
                             .line_height(px(19.0))
                             .text_center(),
                     )
@@ -11422,13 +11421,13 @@ fn file_preview_ov(
                         .py(px(3.0))
                         .bg(P::accent_soft())
                         .child(
-                            txt(format!("{:>4}", idx + 1), 11.5, P::ink3())
+                            txt(format!("{:>4}", idx + 1), 11.0, P::ink3())
                                 .font_family(F::MONO)
                                 .tabular_nums()
                                 .flex_shrink_0(),
                         )
                         .child(
-                            txt(line.to_string(), 12.5, P::ink())
+                            txt(line.to_string(), 12.0, P::ink())
                                 .font_family(F::MONO)
                                 .line_height(px(20.0))
                                 .select_text(),
@@ -11491,7 +11490,7 @@ fn file_preview_ov(
                         .into_element(),
                 )
             } else {
-                let mono = txt(btxt, 12.5, P::ink2())
+                let mono = txt(btxt, 12.0, P::ink2())
                     .font_family(F::MONO)
                     .line_height(px(20.0))
                     .select_text();
@@ -12083,7 +12082,7 @@ fn overlay_video_player(
                                 .gap(px(8.0))
                                 .child(ico(Ic::Play, 14.0, P::lightbox_ink()))
                                 .child(
-                                    ui_txt(s.tr("videoLoadingLabel"), 12.5, MED, P::lightbox_ink())
+                                    ui_txt(s.tr("videoLoadingLabel"), 12.0, MED, P::lightbox_ink())
                                         .truncate(),
                                 ),
                         ),
@@ -12155,7 +12154,7 @@ fn overlay_video_player(
                         } else {
                             backend.to_string()
                         },
-                        11.5,
+                        11.0,
                         P::lightbox_ink_muted(),
                     )
                     .line_height(px(18.0))
@@ -12442,7 +12441,7 @@ fn overlay_video_player(
         .child(
             ui_txt(
                 move || SS::from(rate_label()),
-                11.5,
+                11.0,
                 SB,
                 P::lightbox_ink_soft(),
             )
@@ -12538,8 +12537,8 @@ fn overlay_web_share_ready(
             ui_col(2.0)
                 .flex_1()
                 .min_w(px(0.0))
-                .child(ui_txt(name.clone(), 13.5, SB, P::ink()).truncate())
-                .child(txt(sub, 11.5, P::ink3()).tabular_nums().truncate()),
+                .child(ui_txt(name.clone(), 13.0, SB, P::ink()).truncate())
+                .child(txt(sub, 11.0, P::ink3()).tabular_nums().truncate()),
         );
     let body = ui_col(12.0)
         .w_full()
@@ -12672,7 +12671,7 @@ fn overlay_forward_attachment(
                         } else {
                             badge.short_label.clone()
                         },
-                        11.5,
+                        11.0,
                         P::ink3(),
                     )
                     .tabular_nums()
@@ -12732,7 +12731,7 @@ fn overlay_forward_attachment(
                 .w_full()
                 .py(px(24.0))
                 .center()
-                .child(txt(s.tr("mediaForwardNoTargets"), 12.5, P::ink3()));
+                .child(txt(s.tr("mediaForwardNoTargets"), 12.0, P::ink3()));
         }
 
         let mut rows: Vec<ForwardTargetRow> = Vec::with_capacity(channels.len() + dms.len() + 2);
@@ -12785,22 +12784,14 @@ fn overlay_forward_attachment(
                         .border_b_1()
                         .border_color(P::line())
                         .justify_between()
+                        .child(ui_eyebrow(title.clone(), P::ink3()))
                         .child(
-                            ui_txt(
-                                title.clone(),
-                                if touch { 12.0 } else { 11.5 },
-                                SB,
-                                P::ink3(),
-                            )
-                            .line_height(px(16.0)),
-                        )
-                        .child(
-                            txt(count.to_string(), 11.0, P::ink4())
+                            txt(count.to_string(), T::MICRO, P::ink4())
                                 .tabular_nums()
-                                .line_height(px(15.0)),
+                                .line_height(px(T::MICRO_LINE_HEIGHT_PX)),
                         );
                     if *top_divider {
-                        ui_col(0.0).w_full().child(ui_divider()).child(hdr)
+                        view().w_full().pt(px(10.0)).child(hdr)
                     } else {
                         hdr
                     }
@@ -12886,7 +12877,7 @@ fn overlay_forward_attachment(
                     .hover(|st| st.bg(P::subtle()))
                     .child(
                         ui_row(10.0).min_w(px(0.0)).flex_1().child(lead).child(
-                            ui_txt(label, if touch { 14.5 } else { 13.5 }, MED, P::ink())
+                            ui_txt(label, if touch { 14.0 } else { 13.0 }, MED, P::ink())
                                 .line_height(px(if touch { 20.0 } else { 19.0 }))
                                 .truncate(),
                         ),
@@ -13304,7 +13295,7 @@ fn overlay_channel_webhooks(cx: Cx) -> View {
         .justify_center()
         .child(
             text(s.t(key))
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .font_weight(SB)
                 .text_color(move || {
                     if s.channel_integrations_tab.get() == idx {
@@ -13508,7 +13499,7 @@ fn overlay_channel_webhooks(cx: Cx) -> View {
                             .child(ui_txt(s.t("emailInboxEnableLabel"), 13.0, SB, P::ink()))
                             .child(
                                 text(s.t("emailInboxEnableHint"))
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .line_height(px(16.0))
                                     .text_color(P::ink3()),
                             ),
@@ -13551,12 +13542,12 @@ fn overlay_channel_webhooks(cx: Cx) -> View {
                     .bg(P::subtle())
                     .border_1()
                     .border_color(P::line())
-                    .child(ui_txt(s.t("emailInboxAddressLabel"), 11.5, SB, P::ink3()))
+                    .child(ui_txt(s.t("emailInboxAddressLabel"), 11.0, SB, P::ink3()))
                     .child(
                         text(addr_display)
                             .test_id("channel-email-inbox-address")
                             .font_family(F::MONO)
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .line_height(px(18.0))
                             .text_color(if loaded { P::ink() } else { P::ink3() })
                             .selectable(loaded),
@@ -13600,7 +13591,7 @@ fn overlay_channel_webhooks(cx: Cx) -> View {
                             .child(ui_txt(s.t("emailInboxAllowReplyLabel"), 13.0, SB, P::ink()))
                             .child(
                                 text(s.t("emailInboxAllowReplyHint"))
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .line_height(px(16.0))
                                     .text_color(P::ink3()),
                             ),
@@ -14215,11 +14206,8 @@ fn details_card(rows: Vec<View>) -> View {
         return view();
     }
     let c = boxed(10.0, P::subtle(), P::line()).w_full();
-    let mut c = c.overflow_hidden().flex_col();
-    for (i, r) in rows.into_iter().enumerate() {
-        if i > 0 {
-            c = c.child(ui_divider());
-        }
+    let mut c = c.overflow_hidden().flex_col().py(px(4.0)).gap(px(4.0));
+    for r in rows {
         c = c.child(r);
     }
     c
@@ -14248,7 +14236,7 @@ fn overlay_member_profile(cx: Cx, uid: Uuid) -> View {
     let mut nrow = ui_row(6.0).flex_wrap().child(z0);
     if let Some(rl) = rlbl {
         let u1 = boxed(5.0, P::amber_soft(), P::amber_border());
-        let u2 = ui_txt(rl, 10.5, SB, P::amber_text());
+        let u2 = ui_txt(rl, 11.0, SB, P::amber_text());
         let u1 = u1.pad_xy(6.5, 2.0).child(u2);
         nrow = nrow.child(u1);
     }
@@ -14275,7 +14263,7 @@ fn overlay_member_profile(cx: Cx, uid: Uuid) -> View {
     let irow = |ic: Ic, lk: &'static str, val: String| {
         let z7 = ui_txt(val, 13.0, MED, P::ink()).truncate();
         let u3 = ui_row(9.0).w_full().pad_xy(11.0, 8.0);
-        let z6 = ui_txt(s.t(lk), 10.5, MED, P::ink3());
+        let z6 = ui_txt(s.t(lk), 11.0, MED, P::ink3());
         let z5 = grow_col(1.5).c2(z6, z7);
         u3.c2(ico(ic, 14.0, P::ink3()), z5)
     };
@@ -15645,7 +15633,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 &[("provider", prov_name)],
             );
             let dlg_sub = text(s.tr("settingsIntegrationsDialogSub"))
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(P::ink3());
             oarchat_ui::oarchat_rich_dialog_reactive(
@@ -15919,7 +15907,7 @@ impl InvLay {
             V::Primary | V::Accent => SB,
             _ => MED,
         };
-        b.child(ui_txt(lbl, [13.5, 14.5][c], fw, fg).truncate())
+        b.child(ui_txt(lbl, [13.0, 14.0][c], fw, fg).truncate())
     }
     fn opt(self, id: &str, ic: Ic, lbl: String, sel: bool, cb: impl Act) -> View {
         let (c, t, ap) = (self.compact as usize, self.touch as usize, self.ap);
@@ -16022,7 +16010,7 @@ impl InvLay {
                 })
             })
             .center()
-            .child(ui_txt(lbl, [12.0, 12.5][c], fw, fg))
+            .child(ui_txt(lbl, [12.0, 12.0][c], fw, fg))
     }
     fn role_btn(self, rsig: Sig<String>, can_adm: bool) -> View {
         let s = self.s;
@@ -16111,7 +16099,7 @@ impl InvLay {
                 .w_full()
                 .justify_between()
                 .items_center()
-                .c2(ui_txt(s.tr("inviteRoleLabel"), 12.5, MED, P::ink2()), chips)
+                .c2(ui_txt(s.tr("inviteRoleLabel"), 12.0, MED, P::ink2()), chips)
         });
         let exp_row = dynamic(move || {
             let cur = lttl.get();
@@ -16126,7 +16114,7 @@ impl InvLay {
                     ))
                 });
             ui_row(8.0).w_full().justify_between().items_center().c2(
-                ui_txt(s.tr("inviteExpiryLabel"), 12.5, MED, P::ink2()),
+                ui_txt(s.tr("inviteExpiryLabel"), 12.0, MED, P::ink2()),
                 chips,
             )
         });
@@ -16146,7 +16134,7 @@ impl InvLay {
                 ))
             });
             ui_row(8.0).w_full().justify_between().items_center().c2(
-                ui_txt(s.tr("inviteMaxUsesLabel"), 12.5, MED, P::ink2()),
+                ui_txt(s.tr("inviteMaxUsesLabel"), 12.0, MED, P::ink2()),
                 chips,
             )
         });
@@ -16209,7 +16197,7 @@ impl InvLay {
             };
             b.child(ui_txt(
                 s.tr("inviteCreateWithRules"),
-                12.5,
+                12.0,
                 MED,
                 if busy { P::ink3() } else { P::ink() },
             ))
@@ -16262,7 +16250,7 @@ fn invite_email_chips_view(s: S) -> View {
             s.invite_email_banner.set(None);
         });
         let rm = rm.child(ico(Ic::Close, 13.0, P::ink3()));
-        let u0 = ui_txt(em, 12.5, MED, [P::red(), P::ink()][v]);
+        let u0 = ui_txt(em, 12.0, MED, [P::red(), P::ink()][v]);
         let pill = boxed(
             R::XS,
             [P::red_soft(), P::subtle()][v],
@@ -16560,7 +16548,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 .gap(px(7.0))
                 .c2(
                     view().flex_shrink_0().child(ico(Ic::Link, 14.0, P::ink3())),
-                    ui_txt(short_url, 12.5, MED, P::ink2())
+                    ui_txt(short_url, 12.0, MED, P::ink2())
                         .font_family(F::MONO)
                         .flex_1()
                         .min_w(px(0.0))
@@ -16569,8 +16557,8 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 );
 
             let code_hdr = ui_row(8.0).w_full().justify_between().c2(
-                ui_txt(s.tr("inviteShortCodeLabel"), 11.5, MED, P::ink3()),
-                ui_txt(s.tr("inviteTapToCopyHint"), 11.5, NRM, P::ink4()),
+                ui_txt(s.tr("inviteShortCodeLabel"), 11.0, MED, P::ink3()),
+                ui_txt(s.tr("inviteTapToCopyHint"), 11.0, NRM, P::ink4()),
             );
             let left_col = ui_col(10.0).flex_1().min_w(px(0.0)).overflow_hidden().c2(
                 ui_col(4.0).w_full().c2(code_hdr, code_row),
@@ -16578,7 +16566,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                     url_row
                 } else {
                     ui_col(4.0).w_full().c2(
-                        ui_txt(s.tr("inviteLinkLabel"), 11.5, MED, P::ink3()),
+                        ui_txt(s.tr("inviteLinkLabel"), 11.0, MED, P::ink3()),
                         url_row,
                     )
                 },
@@ -16631,7 +16619,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                     .gap(px(10.0))
                     .c2(
                         invite_qr_svg_view(s, mob_qr_url, 152.0, 10.0, R::MD, lay.rm),
-                        txt(s.tr("inviteQrInlineHint"), 12.5, P::ink2()),
+                        txt(s.tr("inviteQrInlineHint"), 12.0, P::ink2()),
                     )
             });
 
@@ -16660,7 +16648,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                         } else {
                             "inviteEditRules"
                         }),
-                        [12.5, 13.0][c],
+                        [12.0, 13.0][c],
                         MED,
                         P::accent(),
                     ),
@@ -16805,7 +16793,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                         } else {
                             "inviteEditRules"
                         }),
-                        [12.5, 13.0][c],
+                        [12.0, 13.0][c],
                         MED,
                         P::accent(),
                     ),
@@ -16840,7 +16828,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             .cursor(Cursor::Text)
             .w_full()
             .min_h(px([36.0, 40.0][c]))
-            .text_size(px([13.5, 14.0][c]))
+            .text_size(px([13.0, 14.0][c]))
             .text_color(P::ink())
             .placeholder(s.tr("inviteByEmailHint"))
             .value(move || s.invite_email_input.get())
@@ -16889,7 +16877,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
                 } else {
                     "inviteAddNoteToggle"
                 }),
-                [12.5, 13.0][c],
+                [12.0, 13.0][c],
                 MED,
                 P::ink2(),
             ))
@@ -16988,7 +16976,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             .c4(
                 ui_txt(
                     s.tr_args("inviteQrTitle", &[("name", &ws_for_qr)]),
-                    14.5,
+                    14.0,
                     SB,
                     P::ink(),
                 )
@@ -17055,7 +17043,7 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
             let esc = boxed(R::XS, P::surface(), P::line_strong())
                 .pad_xy(5.5, 2.0)
                 .child(ui_txt("ESC", 10.0, SB, P::ink2()).tabular_nums());
-            ui_row(6.0).c2(esc, txt(s.tr("close"), 11.5, P::ink3()))
+            ui_row(6.0).c2(esc, txt(s.tr("close"), 11.0, P::ink3()))
         };
         let right = ui_pressable("invite-manage-history", move || {
             batch(|| {
@@ -17518,20 +17506,20 @@ fn overlay_request_personal_export(cx: Cx) -> View {
         .w_full()
         .overflow_hidden()
         .flex_col()
+        .py(px(4.0))
+        .gap(px(4.0))
         .child(export_toggle_row(
             "dlg-gdpr-msgs",
             s.tr("exportPersonalIncMsgs"),
             None,
             inc_msgs,
         ))
-        .child(ui_divider())
         .child(export_toggle_row(
             "dlg-gdpr-files",
             s.tr("exportPersonalIncFiles"),
             None,
             inc_files,
         ))
-        .child(ui_divider())
         .child(export_toggle_row(
             "dlg-gdpr-profile",
             s.tr("exportPersonalIncProfile"),
@@ -18905,7 +18893,7 @@ fn overlay_upload_quota_blocked(
                     view().w_full().px(px(12.0)).py(px(7.0)).child(
                         ui_txt(
                             s.tr_args("uploadQuotaMoreFiles", &[("count", &extra_s)]),
-                            11.5,
+                            11.0,
                             MED,
                             P::ink3(),
                         )
@@ -18957,7 +18945,7 @@ fn overlay_upload_quota_blocked(
                             MED,
                             P::ink3(),
                         ))
-                        .child(ui_txt(plan_lbl, 13.5, SB, P::ink()).line_height(px(18.0))),
+                        .child(ui_txt(plan_lbl, 13.0, SB, P::ink()).line_height(px(18.0))),
                 );
             }
             metric_row = metric_row.child(
@@ -18965,7 +18953,7 @@ fn overlay_upload_quota_blocked(
                     .min_w(px(0.0))
                     .child(ui_txt(s.t("uploadQuotaLimitLabel"), 11.0, MED, P::ink3()))
                     .child(
-                        ui_txt(limit_lbl.clone(), 13.5, SB, P::ink())
+                        ui_txt(limit_lbl.clone(), 13.0, SB, P::ink())
                             .font_family(oarchat_theme::TideFontFamilies::MONO)
                             .tabular_nums()
                             .line_height(px(18.0)),
@@ -19000,7 +18988,7 @@ fn overlay_upload_quota_blocked(
                     .justify_between()
                     .child(ui_txt(
                         s.t("uploadQuotaStorageUsedLabel"),
-                        11.5,
+                        11.0,
                         MED,
                         P::ink3(),
                     ))
@@ -19027,12 +19015,12 @@ fn overlay_upload_quota_blocked(
                         .items_center()
                         .child(ui_txt(
                             s.t("uploadQuotaRemainingLabel"),
-                            11.5,
+                            11.0,
                             MED,
                             P::ink3(),
                         ))
                         .child(
-                            ui_txt(rem_s, 11.5, SB, P::red_text())
+                            ui_txt(rem_s, 11.0, SB, P::red_text())
                                 .font_family(oarchat_theme::TideFontFamilies::MONO)
                                 .tabular_nums(),
                         ),
@@ -19044,12 +19032,12 @@ fn overlay_upload_quota_blocked(
                             .items_center()
                             .child(ui_txt(
                                 s.t("uploadQuotaRequiredLabel"),
-                                11.5,
+                                11.0,
                                 MED,
                                 P::ink3(),
                             ))
                             .child(
-                                ui_txt(req_s, 11.5, SB, P::ink2())
+                                ui_txt(req_s, 11.0, SB, P::ink2())
                                     .font_family(oarchat_theme::TideFontFamilies::MONO)
                                     .tabular_nums(),
                             ),
@@ -19111,7 +19099,7 @@ fn overlay_upload_quota_blocked(
             text(hint_txt)
                 .test_id("upload-quota-hint")
                 .w_full()
-                .text_size(px(T::scaled(12.5, p.text_scale)))
+                .text_size(px(T::scaled(12.0, p.text_scale)))
                 .line_height(px(T::scaled_line_height(18.5, p.text_scale)))
                 .text_color(P::ink2()),
         );
@@ -19210,7 +19198,7 @@ fn overlay_upload_quota_blocked(
     };
 
     let sub_el = text(s.t(sub_key))
-        .text_size(px(T::scaled(12.5, p.text_scale)))
+        .text_size(px(T::scaled(12.0, p.text_scale)))
         .line_height(px(T::scaled_line_height(18.0, p.text_scale)))
         .text_color(P::ink2())
         .into_element();

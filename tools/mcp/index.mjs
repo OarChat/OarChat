@@ -12,12 +12,62 @@
 
 import readline from 'node:readline';
 
-const API_URL = (process.env.OARCHAT_PULSE_API_URL || process.env.PVUV_API_URL || '').trim().replace(/\/+$/, '');
+const RAW_API_URL = (process.env.OARCHAT_PULSE_API_URL || process.env.PVUV_API_URL || '').trim();
 const API_TOKEN = (process.env.OARCHAT_PULSE_TOKEN || process.env.PVUV_TOKEN || '').trim();
 const DEFAULT_WORKSPACE_ID = (process.env.OARCHAT_WORKSPACE_ID || '').trim();
 
-const SITE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SITE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const VALID_PERIODS = new Set(['today', '24h', '7d', '30d', '90d']);
+const VALID_VERDICTS = new Set(['clean', 'suspect', 'bot', 'crawler']);
+const VALID_DIMENSIONS = new Set([
+  'source',
+  'sources',
+  'referrer',
+  'page',
+  'pages',
+  'channel',
+  'channels',
+  'country',
+  'countries',
+  'region',
+  'regions',
+  'city',
+  'cities',
+  'device',
+  'devices',
+  'browser',
+  'browsers',
+  'os',
+  'screen',
+  'screens',
+  'utm_source',
+  'utm_campaign',
+  'campaign',
+  'campaigns',
+  'utm_medium',
+  'medium',
+  'ft_source',
+  'event',
+  'events',
+]);
+
+const CROSS_FILTER_SCHEMA_PROPS = {
+  source: { type: 'string' },
+  page: { type: 'string' },
+  country: { type: 'string' },
+  region: { type: 'string' },
+  city: { type: 'string' },
+  device: { type: 'string' },
+  browser: { type: 'string' },
+  os: { type: 'string' },
+  screen: { type: 'string' },
+  channel: { type: 'string' },
+  utm_source: { type: 'string' },
+  utm_campaign: { type: 'string' },
+  utm_medium: { type: 'string' },
+  ft_source: { type: 'string' },
+};
 
 const TOOLS = [
   {
@@ -39,24 +89,41 @@ const TOOLS = [
       properties: {
         site_id: { type: 'string' },
         period: { type: 'string', enum: ['today', '24h', '7d', '30d', '90d'], default: '7d' },
-        source: { type: 'string' },
-        page: { type: 'string' },
-        country: { type: 'string' },
-        device: { type: 'string' },
+        ...CROSS_FILTER_SCHEMA_PROPS,
       },
     },
   },
   {
     name: 'pulse_breakdown',
-    description: 'Get top dimension breakdown (source, page, channel, country, device, browser, os, utm_campaign, event, ft_source).',
+    description: 'Get top dimension breakdown (source, page, channel, country, region, city, device, browser, os, screen, utm_source, utm_campaign, utm_medium, event, ft_source).',
     inputSchema: {
       type: 'object',
       required: ['site_id', 'dimension'],
       properties: {
         site_id: { type: 'string' },
-        dimension: { type: 'string' },
+        dimension: {
+          type: 'string',
+          enum: [
+            'source',
+            'page',
+            'channel',
+            'country',
+            'region',
+            'city',
+            'device',
+            'browser',
+            'os',
+            'screen',
+            'utm_source',
+            'utm_campaign',
+            'utm_medium',
+            'ft_source',
+            'event',
+          ],
+        },
         period: { type: 'string', enum: ['today', '24h', '7d', '30d', '90d'], default: '7d' },
-        limit: { type: 'integer', default: 15 },
+        limit: { type: 'integer', default: 15, minimum: 1, maximum: 50 },
+        ...CROSS_FILTER_SCHEMA_PROPS,
       },
     },
   },
@@ -80,6 +147,7 @@ const TOOLS = [
       required: ['site_id'],
       properties: {
         site_id: { type: 'string' },
+        period: { type: 'string', enum: ['today', '24h', '7d', '30d', '90d'], default: '7d' },
       },
     },
   },
@@ -104,7 +172,7 @@ const TOOLS = [
       properties: {
         site_id: { type: 'string' },
         verdict: { type: 'string', enum: ['clean', 'suspect', 'bot', 'crawler'] },
-        limit: { type: 'integer', default: 25 },
+        limit: { type: 'integer', default: 25, minimum: 1, maximum: 100 },
       },
     },
   },
@@ -131,7 +199,7 @@ class InvalidParamsError extends Error {
 function validateSiteId(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   if (!SITE_ID_RE.test(s)) {
-    throw new InvalidParamsError('Invalid site_id: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$');
+    throw new InvalidParamsError('Invalid site_id: must match ^[a-zA-Z0-9_-]{1,64}$');
   }
   return s;
 }
@@ -144,18 +212,65 @@ function validateWorkspaceId(raw) {
   return s;
 }
 
+function validatePeriod(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return '7d';
+  const p = String(raw).trim().toLowerCase();
+  if (!VALID_PERIODS.has(p)) {
+    throw new InvalidParamsError('Invalid period: must be one of today, 24h, 7d, 30d, 90d');
+  }
+  return p;
+}
+
+function validateDimension(raw) {
+  const d = typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : 'source';
+  if (!VALID_DIMENSIONS.has(d)) {
+    throw new InvalidParamsError(`Invalid dimension: ${d}`);
+  }
+  return d;
+}
+
+function extractCrossFilters(args) {
+  const out = {};
+  for (const key of Object.keys(CROSS_FILTER_SCHEMA_PROPS)) {
+    if (args[key] !== undefined && args[key] !== null && String(args[key]).trim() !== '') {
+      out[key] = String(args[key]).trim();
+    }
+  }
+  return out;
+}
+
+function resolveSafeApiUrl(rawBase, endpointPath) {
+  let base;
+  try {
+    base = new URL(rawBase);
+  } catch {
+    throw new Error('Invalid OARCHAT_PULSE_API_URL: must be a valid http(s) URL');
+  }
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') {
+    throw new Error('Invalid OARCHAT_PULSE_API_URL protocol: only https:// or http:// are allowed');
+  }
+  base.search = '';
+  base.hash = '';
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const cleanEndpoint = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  base.pathname = `${basePath}${cleanEndpoint}`;
+  return base;
+}
+
 async function pulseFetch(path, params = {}) {
-  if (!API_URL || !API_TOKEN) {
+  if (!RAW_API_URL || !API_TOKEN) {
     throw new Error('Missing OARCHAT_PULSE_API_URL (or PVUV_API_URL) / OARCHAT_PULSE_TOKEN (or PVUV_TOKEN)');
   }
-  const url = new URL(API_URL + path);
+  const url = resolveSafeApiUrl(RAW_API_URL, path);
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && String(v).trim() !== '') {
       url.searchParams.set(k, String(v));
     }
   }
+  // `redirect: 'error'` prevents Authorization Bearer tokens from leaking across HTTP redirects.
   const res = await fetch(url, {
     method: 'GET',
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${API_TOKEN}`,
       Accept: 'application/json',
@@ -183,48 +298,63 @@ async function handleToolCall(name, rawArgs) {
     case 'pulse_overview': {
       const sid = validateSiteId(args.site_id);
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/overview`, {
-        period: args.period || '7d',
-        source: args.source,
-        page: args.page,
-        country: args.country,
-        device: args.device,
+        period: validatePeriod(args.period),
+        ...extractCrossFilters(args),
       });
     }
     case 'pulse_breakdown': {
       const sid = validateSiteId(args.site_id);
+      const lim =
+        args.limit !== undefined && args.limit !== null
+          ? Math.max(1, Math.min(50, parseInt(String(args.limit), 10) || 15))
+          : 15;
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/breakdown`, {
-        dimension: args.dimension || 'source',
-        period: args.period || '7d',
-        limit: args.limit || 15,
+        dimension: validateDimension(args.dimension),
+        period: validatePeriod(args.period),
+        limit: lim,
+        ...extractCrossFilters(args),
       });
     }
     case 'pulse_quality': {
       const sid = validateSiteId(args.site_id);
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/quality`, {
-        period: args.period || '7d',
+        period: validatePeriod(args.period),
       });
     }
     case 'pulse_adguard': {
       const sid = validateSiteId(args.site_id);
-      return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/adguard`);
+      return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/adguard`, {
+        period: validatePeriod(args.period),
+      });
     }
     case 'pulse_vitals': {
       const sid = validateSiteId(args.site_id);
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/vitals`, {
-        period: args.period || '7d',
+        period: validatePeriod(args.period),
       });
     }
     case 'pulse_visitors': {
       const sid = validateSiteId(args.site_id);
+      let verdict;
+      if (args.verdict !== undefined && args.verdict !== null && String(args.verdict).trim() !== '') {
+        verdict = String(args.verdict).trim().toLowerCase();
+        if (!VALID_VERDICTS.has(verdict)) {
+          throw new InvalidParamsError('Invalid verdict: must be clean, suspect, bot, or crawler');
+        }
+      }
+      const lim =
+        args.limit !== undefined && args.limit !== null
+          ? Math.max(1, Math.min(100, parseInt(String(args.limit), 10) || 25))
+          : 25;
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/visitors`, {
-        verdict: args.verdict,
-        limit: args.limit || 25,
+        verdict,
+        limit: lim,
       });
     }
     case 'pulse_ranking': {
       const ws = validateWorkspaceId(args.workspace_id);
       return pulseFetch(`/v1/workspaces/${encodeURIComponent(ws)}/analytics/ranking`, {
-        period: args.period || '7d',
+        period: validatePeriod(args.period),
       });
     }
     default:

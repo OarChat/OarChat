@@ -4,13 +4,16 @@
  * Mirrors the recommended Caddy first-party reverse proxy:
  *   - Routes `https://oarchat.com/_pulse/*` -> `https://api.oarchat.com/_pulse/*`
  *   - Injects `X-Oar-Proxy-Token` from Cloudflare Pages encrypted secret `OARCHAT_PULSE_PROXY_TOKEN`
+ *     (ONLY on ingest/verify requests, never on public static `/f.js` fetches)
  *   - Injects `X-Oar-Client-IP` (`CF-Connecting-IP`) and `X-Oar-Client-HTTP-Version` (`request.cf.httpProtocol`)
  *   - Strictly allowlists Pulse collection routes (`/f.js`, `/in`, `/v`, `/:site/in`, `/:site/v`)
  *     and strips caller-supplied cookies, auth headers, and spoofed proxy headers.
  */
 
 const DEFAULT_PULSE_ORIGIN = 'https://api.oarchat.com';
-const SITE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
+const SITE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_POST_BODY_BYTES = 64 * 1024;
+const UPSTREAM_TIMEOUT_MS = 5000;
 
 const FORWARDED_REQUEST_HEADERS = [
   'user-agent',
@@ -91,6 +94,7 @@ export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
       const val = request.headers.get(name);
       if (val) out.set(name, val);
     }
+    return out;
   }
 
   const proxyToken =
@@ -110,6 +114,20 @@ export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
   return out;
 }
 
+function failOpenVerifyResponse(originHeader) {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Access-Control-Allow-Origin': originHeader || '*',
+    Vary: 'Origin',
+  });
+  return new Response(JSON.stringify({ ok: true, reason: 'proxy_fail_open' }), {
+    status: 200,
+    headers,
+  });
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   const method = request.method.toUpperCase();
@@ -125,27 +143,73 @@ export async function onRequest(context) {
     return new Response(null, { status: resolved.status, headers });
   }
 
+  const originHeader = (request.headers.get('origin') || '').trim();
+  const isScriptGet = resolved.path === '/_pulse/f.js';
+  const isVerifyEndpoint =
+    method === 'POST' &&
+    (resolved.path === '/_pulse/v' || /^\/_pulse\/[^/]+\/v$/.test(resolved.path));
+
+  const init = {
+    method,
+    headers: buildPulseUpstreamHeaders(request, env, isScriptGet),
+    redirect: 'manual',
+  };
+
+  if (method === 'POST') {
+    const declaredLen = parseInt(request.headers.get('content-length') || '0', 10);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_POST_BODY_BYTES) {
+      return new Response('payload_too_large', {
+        status: 413,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    const bodyBuf = await request.arrayBuffer();
+    if (bodyBuf.byteLength > MAX_POST_BODY_BYTES) {
+      return new Response('payload_too_large', {
+        status: 413,
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    init.body = bodyBuf;
+  }
+
   const origin = (
     env && typeof env.OARCHAT_PULSE_ORIGIN === 'string' && env.OARCHAT_PULSE_ORIGIN.trim()
       ? env.OARCHAT_PULSE_ORIGIN.trim()
       : DEFAULT_PULSE_ORIGIN
   ).replace(/\/+$/, '');
-
   const upstreamUrl = `${origin}${resolved.path}`;
-  const isScriptGet = resolved.path === '/_pulse/f.js';
-  const upstreamHeaders = buildPulseUpstreamHeaders(request, env, isScriptGet);
 
-  const init = {
-    method,
-    headers: upstreamHeaders,
-    redirect: 'manual',
-  };
-  if (method === 'POST') {
-    init.body = await request.arrayBuffer();
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    init.signal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
   }
 
   const fetchImpl = (env && env.__PULSE_FETCH) || fetch;
-  const upstreamRes = await fetchImpl(upstreamUrl, init);
+  let upstreamRes;
+  try {
+    upstreamRes = await fetchImpl(upstreamUrl, init);
+  } catch {
+    if (isVerifyEndpoint) {
+      return failOpenVerifyResponse(originHeader);
+    }
+    return new Response('upstream_unavailable', {
+      status: 502,
+      headers: {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  if (isVerifyEndpoint && upstreamRes.status >= 500) {
+    return failOpenVerifyResponse(originHeader);
+  }
 
   const respHeaders = new Headers();
   for (const name of FORWARDED_RESPONSE_HEADERS) {
@@ -153,7 +217,7 @@ export async function onRequest(context) {
     if (val) respHeaders.set(name, val);
   }
   respHeaders.set('X-Content-Type-Options', 'nosniff');
-  if (!isScriptGet) {
+  if (!isScriptGet || upstreamRes.status >= 400) {
     respHeaders.set('Cache-Control', 'no-store');
   }
 

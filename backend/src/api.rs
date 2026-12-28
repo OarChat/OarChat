@@ -1211,7 +1211,7 @@ fn request_ip(headers: &HeaderMap) -> String {
     audit::client_ip(headers).unwrap_or_else(|| "unknown".to_string())
 }
 
-fn check_ip_blacklist(state: &AppState, ip: &str) -> ApiResult<()> {
+pub(crate) fn check_ip_blacklist(state: &AppState, ip: &str) -> ApiResult<()> {
     if ip == "unknown" || ip.is_empty() {
         return Ok(());
     }

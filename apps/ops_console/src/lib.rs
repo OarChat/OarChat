@@ -1782,7 +1782,7 @@ fn render_authed_shell(state: OpsConsoleState) -> View {
                 .child(
                     ui_col(0.0)
                         .child(txt_sb("OarChat Ops", T::SUBHEAD, P::ink()))
-                        .child(txt("Official Ops Console", 10.5, P::ink3())),
+                        .child(txt("Official Ops Console", T::MICRO, P::ink3())),
                 ),
         )
         .child(env_pill);
@@ -1822,7 +1822,7 @@ fn render_authed_shell(state: OpsConsoleState) -> View {
                     .bg(P::keycap_bg())
                     .border_1()
                     .border_color(P::line_strong())
-                    .child(mono("⌘K", 10.0, P::ink3())),
+                    .child(mono("⌘K", T::MICRO, P::ink3())),
             )
         },
     );
@@ -1989,8 +1989,8 @@ fn render_authed_shell(state: OpsConsoleState) -> View {
                 .child(txt_sb(name, T::CAPTION, P::ink()).truncate())
                 .child(
                     ui_row(4.0)
-                        .child(mono(role, 10.0, P::ink3()))
-                        .child(txt("·", 10.0, P::ink3()))
+                        .child(mono(role, T::MICRO, P::ink3()))
+                        .child(txt("·", T::MICRO, P::ink3()))
                         .child(txt(
                             if mfa { "MFA 已启用" } else { "未绑 MFA" },
                             10.0,

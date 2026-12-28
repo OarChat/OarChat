@@ -350,7 +350,8 @@ media_fns! {
     pub fn rasterize_svg_to_png(svg_markup: &str, size: u32) -> Option<Vec<u8>> => {
         let dim = size.clamp(64, 512);
         let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt, &resolvers).ok()?;
         let sz = tree.size();
         if sz.width() <= 0.0 || sz.height() <= 0.0 {
             return None;
@@ -969,7 +970,12 @@ pub fn make_thumbnail_data_uri(mime: &str, bytes: &[u8], max_dim: u32) -> Option
 /// Self-contained Pure Rust Baseline DCT JPEG encoder (4:4:4 YCbCr, ISO/IEC 10918-1 Annex K).
 /// Used as a single-pass compact JPEG fallback on Windows, Linux, and Web so Standard-mode
 /// compression and rotated JPEGs never bloat into multi-megabyte PNGs.
-pub(crate) fn encode_jpeg_baseline(w: u32, h: u32, rgba: &[u8], quality_f32: f32) -> Option<Vec<u8>> {
+pub(crate) fn encode_jpeg_baseline(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    quality_f32: f32,
+) -> Option<Vec<u8>> {
     let (uw, uh) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
     if uw == 0 || uh == 0 || uw > 65535 || uh > 65535 {
         return None;
@@ -1066,14 +1072,14 @@ pub(crate) fn encode_jpeg_baseline(w: u32, h: u32, rgba: &[u8], quality_f32: f32
 
     // Precompute cosine table for exact 2D separable 8x8 FDCT
     let mut cos_tbl = [[0.0_f32; 8]; 8];
-    for u in 0..8 {
+    for (u, row) in cos_tbl.iter_mut().enumerate() {
         let alpha = if u == 0 {
             std::f32::consts::FRAC_1_SQRT_2 * 0.5
         } else {
             0.5
         };
-        for x in 0..8 {
-            cos_tbl[u][x] = alpha * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = alpha * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
         }
     }
 
@@ -1345,7 +1351,11 @@ pub fn transform_staged_image_bytes(
         if turns == 0 && encoded.len() >= bytes.len() {
             return None;
         }
-        return Some((format!("{base_stem}.jpg"), "image/jpeg".to_string(), encoded));
+        return Some((
+            format!("{base_stem}.jpg"),
+            "image/jpeg".to_string(),
+            encoded,
+        ));
     }
     let cap = (w as usize).saturating_mul(h as usize).saturating_mul(2) + 256;
     let encoded = encode_png(w, h, &rgba, cap)?;
@@ -2317,7 +2327,8 @@ mod web_avatar {
         let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
         let dim = size.clamp(64, 512);
         let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt, &resolvers).ok()?;
         let sz = tree.size();
         if sz.width() <= 0.0 || sz.height() <= 0.0 {
             return None;
@@ -2944,7 +2955,12 @@ mod tests {
         let svg = oarchat_theme::PRESET_AVATARS[0].svg_markup();
         let full_png = rasterize_svg_to_png(svg, 128).expect("full svg render");
         let (_, _, full_rgba) = decode_png_rgba(&full_png).expect("decode full svg png");
-        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+        let tree = resvg::usvg::Tree::from_str(
+            svg,
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .unwrap();
         let sz = tree.size();
         let tf = tiny_skia::Transform::from_scale(128.0 / sz.width(), 128.0 / sz.height());
         let mut pm = tiny_skia::Pixmap::new(128, 128).unwrap();

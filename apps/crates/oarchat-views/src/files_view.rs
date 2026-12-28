@@ -47,7 +47,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -586,7 +589,7 @@ fn render_files_header(
         move || {
             let lbl =
                 move || SharedString::from(att::format_file_size(view_data.get().total_bytes));
-            tc(lbl, 11.5, P::ink3()).flex_shrink_0().tabular_nums()
+            tc(lbl, 11.0, P::ink3()).flex_shrink_0().tabular_nums()
         },
     );
 
@@ -932,7 +935,7 @@ fn render_files_toolbar(
         .flex_1()
         .min_w(px(0.0))
         .bg(P::transparent())
-        .text_size(px(if touch { 13.5 } else { 12.5 }))
+        .text_size(px(if touch { 13.0 } else { 12.0 }))
         .text_color(P::ink())
         .placeholder(store.tr("filesSearchHint"))
         .value(move || store.files_search_query.get())
@@ -1361,7 +1364,7 @@ pub(crate) fn render_file_thumbnail_square(
     }
 
     let inner = if badge.is_code_glyph {
-        tb("{ }", 11.5, badge.fg)
+        tb("{ }", 11.0, badge.fg)
             .font_family(TideFontFamilies::MONO)
             .into_element()
     } else {
@@ -1496,7 +1499,7 @@ fn render_grid_banner(
                         .border_1()
                         .border_color(P::lightbox_border())
                         .child(
-                            tsb(fmt_lbl, 9.5, P::lightbox_ink_soft())
+                            tsb(fmt_lbl, 11.0, P::lightbox_ink_soft())
                                 .font_family(TideFontFamilies::MONO),
                         ),
                 );
@@ -1521,7 +1524,7 @@ fn render_grid_banner(
                                     .bg(P::surface())
                                     .border_1()
                                     .border_color(border)
-                                    .child(tsb(short_lbl.clone(), 10.0, fg)),
+                                    .child(tsb(short_lbl.clone(), 11.0, fg)),
                             ),
                     )
                     .into_element()
@@ -1759,7 +1762,7 @@ fn render_file_list_row(
                 .py(px(1.0))
                 .rounded(px(R::XS))
                 .bg(P::paper2())
-                .child(tc(store.tr("filesUnattachedBadge"), 9.5, P::ink3())),
+                .child(tc(store.tr("filesUnattachedBadge"), 11.0, P::ink3())),
         );
     }
 
@@ -1767,7 +1770,7 @@ fn render_file_list_row(
         .flex_1()
         .min_w(px(0.0))
         .child(title_row)
-        .child(tc(meta_text, 11.5, P::ink3()).truncate().tabular_nums());
+        .child(tc(meta_text, 11.0, P::ink3()).truncate().tabular_nums());
 
     let f_tap = file.clone();
     let main_tap_base = ui_pressable(&format!("files-row-{fid}"), move || {
@@ -2104,7 +2107,7 @@ fn render_file_grid_card(
         .gap(px(2.5))
         .child(att::extension_preserving_filename(&file.name, 12.5))
         .child(tc(sub1, 11.0, P::ink3()).truncate())
-        .child(tc(sub2, 10.5, P::ink3()).truncate().tabular_nums());
+        .child(tc(sub2, 11.0, P::ink3()).truncate().tabular_nums());
 
     let f_ctx = file.clone();
     let ctx_ov = when(
@@ -2486,7 +2489,7 @@ pub fn files_pane_view(store: ClientStore) -> View {
                                                 .filter(|s| !s.trim().is_empty())
                                                 .unwrap_or_else(|| store.tr("errFilesLoadFailed"))
                                         },
-                                        12.5,
+                                        12.0,
                                         P::red_text(),
                                     )
                                     .flex_1()

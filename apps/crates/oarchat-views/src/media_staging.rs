@@ -1908,12 +1908,12 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                     .max_w_full()
                     .child(tide_icon(I::Hash, 12.5, P::lightbox_ink_muted()))
                     .child(
-                        ui_txt(dest_label, 12.5, FontWeight::SEMIBOLD, P::lightbox_ink())
+                        ui_txt(dest_label, 12.0, FontWeight::SEMIBOLD, P::lightbox_ink())
                             .truncate(),
                     )
             } else {
                 ui_row(4.0).items_center().max_w_full().child(
-                    ui_txt(dest_label, 12.5, FontWeight::SEMIBOLD, P::lightbox_ink()).truncate(),
+                    ui_txt(dest_label, 12.0, FontWeight::SEMIBOLD, P::lightbox_ink()).truncate(),
                 )
             };
             view()
@@ -2106,7 +2106,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
         );
 
         let meta_row = |k: String, v: String, mono: bool| {
-            let mut val_txt = ui_txt(v, 11.5, FontWeight::MEDIUM, P::lightbox_ink_soft())
+            let mut val_txt = ui_txt(v, 11.0, FontWeight::MEDIUM, P::lightbox_ink_soft())
                 .tabular_nums()
                 .truncate();
             if mono {
@@ -2118,7 +2118,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 .justify_between()
                 .child(ui_txt(
                     k,
-                    11.5,
+                    11.0,
                     FontWeight::NORMAL,
                     P::lightbox_ink_muted(),
                 ))
@@ -2282,7 +2282,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 .child(
                     ui_txt(
                         cur.name.clone(),
-                        13.5,
+                        13.0,
                         FontWeight::MEDIUM,
                         P::lightbox_ink_soft(),
                     )
@@ -2356,7 +2356,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                         .items_center()
                         .child(tide_icon(I::Video, 12.5, P::lightbox_ink()))
                         .child(
-                            ui_txt(dur_lbl, 11.5, FontWeight::SEMIBOLD, P::lightbox_ink())
+                            ui_txt(dur_lbl, 11.0, FontWeight::SEMIBOLD, P::lightbox_ink())
                                 .font_family(F::MONO)
                                 .tabular_nums(),
                         ),
@@ -2498,7 +2498,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                             .pointer_events(PointerEvents::None)
                             .child(ui_txt(
                                 s.tr("mediaStagingCleanViewHint"),
-                                11.5,
+                                11.0,
                                 FontWeight::MEDIUM,
                                 P::lightbox_ink_soft(),
                             )),
@@ -2554,7 +2554,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                                     .child(
                                         ui_txt(
                                             s.tr("mediaStagingPreparingTitle"),
-                                            12.5,
+                                            12.0,
                                             FontWeight::SEMIBOLD,
                                             P::lightbox_ink(),
                                         )
@@ -2963,7 +2963,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             .child(
                 ui_txt(
                     size_summary,
-                    11.5,
+                    11.0,
                     FontWeight::MEDIUM,
                     P::lightbox_ink_soft(),
                 )
@@ -2992,7 +2992,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                             .items_center()
                             .justify_between()
                             .child(
-                                ui_txt(msg, 11.5, FontWeight::MEDIUM, P::obsidian_sheet_amber_fg())
+                                ui_txt(msg, 11.0, FontWeight::MEDIUM, P::obsidian_sheet_amber_fg())
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .line_height(px(16.0)),
@@ -3527,7 +3527,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                         .child(
                             ui_txt(
                                 format!("{} / {total}", active_idx + 1),
-                                11.5,
+                                11.0,
                                 FontWeight::SEMIBOLD,
                                 P::lightbox_ink(),
                             )
@@ -3794,7 +3794,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                         .child(
                             ui_txt(
                                 (idx + 1).to_string(),
-                                9.5,
+                                11.0,
                                 FontWeight::BOLD,
                                 P::lightbox_ink(),
                             )
@@ -4045,7 +4045,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             .justify_between()
             .child(ui_row(10.0).items_center().child(quality_seg).child(size_group))
             .child(
-                ui_txt(spec_hint, 11.5, FontWeight::NORMAL, P::ink3())
+                ui_txt(spec_hint, 11.0, FontWeight::NORMAL, P::ink3())
                     .font_family(F::MONO)
                     .truncate(),
             );
@@ -4090,7 +4090,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                         .border_color(P::amber_border())
                         .child(ui_txt(
                             s.tr("mediaStagingSwitchToStandard"),
-                            11.5,
+                            11.0,
                             FontWeight::SEMIBOLD,
                             P::amber_text(),
                         )),
@@ -4126,7 +4126,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                 .w_full()
                 .paste_max_size(move || s.effective_max_upload_bytes())
                 .value(move || s.media_staging_caption.get())
-                .text_size(px(13.5))
+                .text_size(px(13.0))
                 .text_color(P::ink())
                 .placeholder(s.tr("mediaStagingDesktopCaptionPlaceholder"))
                 .on_focus(move |_: &()| caption_focused.set(true))
@@ -4153,7 +4153,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             .bg(P::keycap_bg())
             .border_1()
             .border_color(P::line_strong())
-            .child(ui_txt(k, 10.5, FontWeight::SEMIBOLD, P::ink2()).font_family(F::MONO))
+            .child(ui_txt(k, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(F::MONO))
     };
 
     let cap_ref_stash = caption_ref;
@@ -4194,7 +4194,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     .child(keycap("→"))
                     .child(ui_txt(
                         s.tr("mediaStagingKbdNavigate"),
-                        11.5,
+                        11.0,
                         FontWeight::NORMAL,
                         P::ink3(),
                     )),
@@ -4205,7 +4205,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     .child(keycap(send_shortcut))
                     .child(ui_txt(
                         s.tr("mediaStagingKbdSend"),
-                        11.5,
+                        11.0,
                         FontWeight::NORMAL,
                         P::ink3(),
                     )),
@@ -4216,7 +4216,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     .child(keycap("Esc"))
                     .child(ui_txt(
                         s.tr("mediaStagingKbdCancel"),
-                        11.5,
+                        11.0,
                         FontWeight::NORMAL,
                         P::ink3(),
                     )),

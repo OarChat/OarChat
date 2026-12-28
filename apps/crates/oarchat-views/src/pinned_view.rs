@@ -55,7 +55,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -323,7 +326,7 @@ fn render_attachment_only_strip(
                     .border_1()
                     .border_color(P::line()),
             )
-            .child(tsb(extra, 10.5, P::ink3()).tabular_nums()),
+            .child(tsb(extra, 11.0, P::ink3()).tabular_nums()),
         );
     }
     row
@@ -358,7 +361,7 @@ fn render_inline_attachment_chip(
         .overflow_hidden()
         .child(thumb)
         .child(
-            tm(name_str, 11.5, P::ink())
+            tm(name_str, 11.0, P::ink())
                 .line_height(px(15.0))
                 .flex_1()
                 .min_w(px(0.0))
@@ -373,7 +376,7 @@ fn render_inline_attachment_chip(
     if attachments.len() > 1 {
         let extra = format!("+{}", attachments.len() - 1);
         chip = chip.child(
-            tsb(extra, 10.5, P::accent())
+            tsb(extra, 11.0, P::accent())
                 .line_height(px(15.0))
                 .flex_shrink_0()
                 .tabular_nums(),
@@ -520,7 +523,7 @@ fn empty_pinned_state(store: ClientStore, compact: bool) -> View {
             )
             .child(
                 view().pt(px(5.0)).child(
-                    tc(store.tr("pinnedHint"), 12.5, P::ink3())
+                    tc(store.tr("pinnedHint"), 12.0, P::ink3())
                         .text_center()
                         .line_height(px(18.0)),
                 ),
@@ -750,7 +753,7 @@ fn render_pinned_card_inner(
                     .bg(P::accent_soft())
                     .child(tide_icon(I::Threads, 12.0, P::accent()))
                     .child(
-                        tsb(reply_lbl, 11.5, P::accent())
+                        tsb(reply_lbl, 11.0, P::accent())
                             .line_height(px(15.0))
                             .tabular_nums(),
                     ),
@@ -773,7 +776,7 @@ fn render_pinned_card_inner(
                 ui_row(3.0)
                     .flex_shrink_0()
                     .child(
-                        tm(store.tr("pinnedViewOriginal"), 11.5, P::ink3())
+                        tm(store.tr("pinnedViewOriginal"), 11.0, P::ink3())
                             .text_color(hint_fg)
                             .line_height(px(15.0)),
                     )
@@ -843,7 +846,7 @@ fn render_desktop_pinned_card(
     .gap(px(3.5))
     .tooltip(oarchat_tooltip(store.t("jumpToMessage")))
     .child(tide_icon(I::ArrowUpRight, 13.0, P::ink2()))
-    .child(tm(store.tr("pinnedJumpShort"), 11.5, P::ink2()).line_height(px(14.0)));
+    .child(tm(store.tr("pinnedJumpShort"), 11.0, P::ink2()).line_height(px(14.0)));
 
     let unpin_btn = center_v(
         ui_pressable(&format!("pinned-unpin-{mid}"), move || {

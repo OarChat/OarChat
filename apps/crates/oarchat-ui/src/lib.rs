@@ -27,7 +27,7 @@ pub use color::{TideAdaptivePalette, adaptive, to_nsh_color};
 pub use controls::{
     OarChatButtonVariant, TextSignal, oarchat_action_button, oarchat_badge, oarchat_button,
     oarchat_filter_chip, oarchat_input, oarchat_switch, oarchat_switch_visual, oarchat_tooltip,
-    ui_card, ui_col, ui_divider, ui_icon_btn, ui_pressable, ui_row, ui_txt,
+    ui_card, ui_col, ui_divider, ui_eyebrow, ui_heading, ui_icon_btn, ui_pressable, ui_row, ui_txt,
 };
 pub use dialog::{
     ContextMenuAction, OarChatDialogBannerTone, OarChatDialogIconTone, oarchat_confirm_dialog,

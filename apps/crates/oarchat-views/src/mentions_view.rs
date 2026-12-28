@@ -47,7 +47,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -869,7 +872,7 @@ pub(crate) fn render_triage_attachment_chip(
         );
     if msg.attachments.len() > 1 {
         let extra = format!("+{}", msg.attachments.len() - 1);
-        chip = chip.child(tsb(extra, 10.5, P::ink3()).flex_shrink_0().tabular_nums());
+        chip = chip.child(tsb(extra, 11.0, P::ink3()).flex_shrink_0().tabular_nums());
     }
     Some(chip)
 }
@@ -1114,14 +1117,14 @@ fn render_desktop_mention_row(
                     .border_color(P::line()),
             )
             .child(
-                tsb(ch_label, 11.5, P::ink2())
+                tsb(ch_label, 11.0, P::ink2())
                     .line_height(px(15.0))
                     .truncate(),
             ),
         );
     }
     ctx_left = ctx_left.child(
-        tc(store.tr("mobileMentionedYou"), 11.5, P::ink3())
+        tc(store.tr("mobileMentionedYou"), 11.0, P::ink3())
             .line_height(px(15.0))
             .flex_shrink_0(),
     );
@@ -1166,7 +1169,7 @@ fn render_desktop_mention_row(
 
     let av = render_sender_avatar(store, &msg, &sender, av_url.as_deref(), 36.0);
     let mut sender_line = ui_row(6.0).w_full().overflow_hidden().child(
-        tsb(sender, T::scaled(14.5, text_scale), P::ink())
+        tsb(sender, T::scaled(14.0, text_scale), P::ink())
             .line_height(px(T::scaled_line_height(20.0, text_scale)))
             .min_w(px(0.0))
             .truncate(),
@@ -1422,7 +1425,7 @@ fn render_mobile_mention_card(
                     .border_color(P::line()),
             )
             .child(
-                tsb(ch_label, 11.5, P::ink2())
+                tsb(ch_label, 11.0, P::ink2())
                     .line_height(px(15.0))
                     .truncate(),
             ),
@@ -1431,7 +1434,7 @@ fn render_mobile_mention_card(
     ctx_left = ctx_left.child(
         tsb(
             store.tr("mobileMentionedYou"),
-            11.5,
+            11.0,
             if is_unread { P::accent() } else { P::ink3() },
         )
         .line_height(px(15.0))
@@ -1447,7 +1450,7 @@ fn render_mobile_mention_card(
                     .rounded(px(4.0))
                     .bg(P::accent_soft()),
             )
-            .child(tm(store.tr("mentionsThreadReplyTag"), 10.5, P::accent()).line_height(px(14.0))),
+            .child(tm(store.tr("mentionsThreadReplyTag"), 11.0, P::accent()).line_height(px(14.0))),
         );
     }
 
@@ -1472,7 +1475,7 @@ fn render_mobile_mention_card(
             ui_row(2.0)
                 .flex_shrink_0()
                 .child(
-                    tc(time_s, 11.5, P::ink3())
+                    tc(time_s, 11.0, P::ink3())
                         .line_height(px(15.0))
                         .tabular_nums()
                         .flex_shrink_0(),
@@ -1483,7 +1486,7 @@ fn render_mobile_mention_card(
     let av = render_sender_avatar(store, &msg, &sender, av_url.as_deref(), 34.0);
     let is_touch = store.viewport.get_untracked().is_touch;
     let mut sender_line = ui_row(6.0).w_full().min_w(px(0.0)).flex_wrap().child(
-        tsb(sender, T::scaled(14.5, text_scale), P::ink())
+        tsb(sender, T::scaled(14.0, text_scale), P::ink())
             .line_height(px(T::scaled_line_height(19.0, text_scale)))
             .min_w(px(0.0))
             .truncate(),
@@ -1821,7 +1824,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
             .items_center()
             .gap(px(5.0))
             .child(tide_icon(I::Check, 13.5, P::ink2()))
-            .child(tm(store.tr("threadsMarkAllRead"), 12.5, P::ink2()))
+            .child(tm(store.tr("threadsMarkAllRead"), 12.0, P::ink2()))
         });
 
         let right = ui_row(6.0)

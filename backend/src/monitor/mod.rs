@@ -52,6 +52,14 @@ pub(crate) fn rule_dedup_key(rule_id: &str) -> String {
     format!("rule:{rule_id}")
 }
 
+pub(crate) fn severity_badge_label(severity: &str) -> &'static str {
+    match severity {
+        "crit" => "CRITICAL",
+        "info" => "INFO",
+        _ => "WARNING",
+    }
+}
+
 /// Transitions any muted incidents on active (non-suspended, non-frozen, non-deleted) nodes whose
 /// `muted_until` deadline has passed back to `open`.
 pub(crate) async fn unmute_expired_incidents(
@@ -74,6 +82,53 @@ pub(crate) async fn unmute_expired_incidents(
            AND i.muted_until <= $1",
     )
     .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Workspace-scoped mute expiry transition used on `GET` read paths so reading one workspace
+/// never triggers cross-workspace table scans or writes when no muted incident has expired.
+pub(crate) async fn unmute_expired_incidents_for_workspace(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let has_due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM monitor_incidents i
+             WHERE i.workspace_id = $1
+               AND i.status = 'muted'
+               AND i.muted_until IS NOT NULL
+               AND i.muted_until <= $2
+         )",
+    )
+    .bind(workspace_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    if !has_due {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE monitor_incidents i
+         SET status = 'open', muted_until = NULL
+         FROM monitor_nodes n
+         JOIN workspaces w ON w.id = n.workspace_id
+         LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id
+         WHERE i.workspace_id = $2
+           AND w.id = $2
+           AND i.node_id = n.id
+           AND w.suspended_at IS NULL
+           AND (wq.lifecycle_status IS NULL OR wq.lifecycle_status <> 'read_only_frozen')
+           AND n.deleted_at IS NULL
+           AND i.status = 'muted'
+           AND i.muted_until IS NOT NULL
+           AND i.muted_until <= $1",
+    )
+    .bind(now)
+    .bind(workspace_id)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
@@ -182,14 +237,16 @@ pub(crate) fn clamp_nonneg(v: f64) -> f64 {
     if !v.is_finite() || v < 0.0 { 0.0 } else { v }
 }
 
-/// Computes live status from heartbeat recency (scaled by agent report interval) and resource pressure.
-pub(crate) fn compute_live_status(
+/// Computes live status from heartbeat recency (scaled by agent report interval), resource pressure,
+/// and active probe health (`has_down_probe`).
+pub(crate) fn compute_live_status_with_probes(
     stored_status: &str,
     last_seen_at: Option<DateTime<Utc>>,
     report_interval_secs: i32,
     cpu_pct: f64,
     ram_pct: f64,
     disk_pct: f64,
+    has_down_probe: bool,
 ) -> String {
     let Some(seen) = last_seen_at else {
         return "pending".to_string();
@@ -199,7 +256,8 @@ pub(crate) fn compute_live_status(
     if age_secs > grace || (stored_status == "offline" && age_secs > (grace / 2).max(30)) {
         return "offline".to_string();
     }
-    if cpu_pct >= WARN_CPU_THRESHOLD
+    if has_down_probe
+        || cpu_pct >= WARN_CPU_THRESHOLD
         || ram_pct >= WARN_RAM_THRESHOLD
         || disk_pct >= WARN_DISK_THRESHOLD
     {
@@ -208,36 +266,127 @@ pub(crate) fn compute_live_status(
     "online".to_string()
 }
 
-/// Seeds the workspace's default 6 Beacon alert rules atomically and idempotently once per workspace.
-/// Concurrent first accesses never create duplicates, and intentionally deleting all rules will
-/// never cause them to be re-created.
+#[allow(dead_code)]
+pub(crate) fn compute_live_status(
+    stored_status: &str,
+    last_seen_at: Option<DateTime<Utc>>,
+    report_interval_secs: i32,
+    cpu_pct: f64,
+    ram_pct: f64,
+    disk_pct: f64,
+) -> String {
+    compute_live_status_with_probes(
+        stored_status,
+        last_seen_at,
+        report_interval_secs,
+        cpu_pct,
+        ram_pct,
+        disk_pct,
+        false,
+    )
+}
+
+/// Seeds the workspace's default 7 Beacon alert rules atomically and idempotently once per workspace,
+/// and performs a one-time idempotent backfill of the `probe_down` default rule for pre-existing
+/// workspaces seeded before `0088_server_monitor_probe_down_seed.sql`.
+/// Concurrent first accesses never create duplicates, `read_only_frozen` / suspended workspaces are
+/// never mutated on `GET`, and intentionally deleting rules will never cause them to resurrect.
 pub(crate) async fn ensure_default_rules(pool: &PgPool, workspace_id: Uuid) -> ApiResult<()> {
-    let already_seeded: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM monitor_workspace_state WHERE workspace_id = $1)",
+    let state_row: Option<(bool,)> = sqlx::query_as(
+        "SELECT (probe_down_rule_seeded_at IS NOT NULL)
+         FROM monitor_workspace_state
+         WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    if state_row == Some((true,)) {
+        return Ok(());
+    }
+
+    let writable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM workspaces w
+             LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id
+             WHERE w.id = $1
+               AND w.suspended_at IS NULL
+               AND (wq.lifecycle_status IS NULL OR wq.lifecycle_status <> 'read_only_frozen')
+         )",
     )
     .bind(workspace_id)
     .fetch_one(pool)
     .await?;
-    if already_seeded {
+    if !writable {
         return Ok(());
     }
 
     let mut tx = pool.begin().await?;
-    let claimed: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO monitor_workspace_state (workspace_id)
-         VALUES ($1)
+    if crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id)
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let claimed_initial: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO monitor_workspace_state (workspace_id, probe_down_rule_seeded_at)
+         VALUES ($1, now())
          ON CONFLICT (workspace_id) DO NOTHING
          RETURNING workspace_id",
     )
     .bind(workspace_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if claimed.is_none() {
+
+    let insert_default_probe_down_in_tx =
+        async |tx: &mut sqlx::Transaction<'_, sqlx::Postgres>| -> Result<(), sqlx::Error> {
+            let should_backfill: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM monitor_alert_rules WHERE workspace_id = $1)
+                    AND NOT EXISTS(
+                        SELECT 1 FROM monitor_alert_rules
+                        WHERE workspace_id = $1 AND metric_kind = 'probe_down'
+                    )",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if should_backfill {
+                let id = format!("mrule-def-{}-probe_down", workspace_id.simple());
+                sqlx::query(
+                    "INSERT INTO monitor_alert_rules
+                     (id, workspace_id, name, metric_kind, threshold, duration_secs, severity, enabled)
+                     VALUES ($1, $2, 'Endpoint Probe Down', 'probe_down', 1.0, 0, 'crit', TRUE)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(&id)
+                .bind(workspace_id)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Ok(())
+        };
+
+    if claimed_initial.is_none() {
+        // Pre-existing workspace whose `monitor_workspace_state` row was created before `0088`:
+        // atomically claim the one-time `probe_down` backfill so deleted rules never resurrect.
+        let claimed_backfill: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE monitor_workspace_state
+             SET probe_down_rule_seeded_at = now()
+             WHERE workspace_id = $1 AND probe_down_rule_seeded_at IS NULL
+             RETURNING workspace_id",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed_backfill.is_some() {
+            insert_default_probe_down_in_tx(&mut tx).await?;
+        }
         tx.commit().await?;
         return Ok(());
     }
 
-    // Preserve pre-existing workspaces that already had rules before `monitor_workspace_state` existed.
+    // Preserve pre-existing workspaces that already had rules before `monitor_workspace_state` existed,
+    // while still performing the one-time `probe_down` backfill if they had the original 6 rules.
     let existing: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM monitor_alert_rules WHERE workspace_id = $1)",
     )
@@ -245,6 +394,7 @@ pub(crate) async fn ensure_default_rules(pool: &PgPool, workspace_id: Uuid) -> A
     .fetch_one(&mut *tx)
     .await?;
     if existing {
+        insert_default_probe_down_in_tx(&mut tx).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -262,6 +412,7 @@ pub(crate) async fn ensure_default_rules(pool: &PgPool, workspace_id: Uuid) -> A
             "crit",
             true,
         ),
+        ("Endpoint Probe Down", "probe_down", 1.0, 0, "crit", true),
         (
             "SSL Certificate Expiring",
             "ssl_expiry",
@@ -393,10 +544,11 @@ pub(crate) async fn unbind_alert_channels_in_tx(
     Ok(())
 }
 
-/// Builds a `MonitorNodeSummaryDto` from a SQL row + recent CPU sparkline samples.
-pub(crate) fn node_summary_from_row(
+/// Builds a `MonitorNodeSummaryDto` from a SQL row + recent CPU sparkline samples + active probe state.
+pub(crate) fn node_summary_from_row_with_probes(
     row: &sqlx::postgres::PgRow,
     spark_cpu: Vec<f64>,
+    has_down_probe: bool,
 ) -> MonitorNodeSummaryDto {
     let stored_status: String = row.get("status");
     let last_seen_at: Option<DateTime<Utc>> = row.get("last_seen_at");
@@ -407,13 +559,14 @@ pub(crate) fn node_summary_from_row(
     let ram_pct: f64 = row.get("ram_pct");
     let disk_pct: f64 = row.get("disk_pct");
     let group_key: String = row.get("group_key");
-    let status = compute_live_status(
+    let status = compute_live_status_with_probes(
         &stored_status,
         last_seen_at,
         report_interval_secs,
         cpu_pct,
         ram_pct,
         disk_pct,
+        has_down_probe,
     );
     let is_off = status == "offline";
     let now = Utc::now();
@@ -471,6 +624,13 @@ pub(crate) fn node_summary_from_row(
         created_at: row.get("created_at"),
         spark_cpu,
     }
+}
+
+pub(crate) fn node_summary_from_row(
+    row: &sqlx::postgres::PgRow,
+    spark_cpu: Vec<f64>,
+) -> MonitorNodeSummaryDto {
+    node_summary_from_row_with_probes(row, spark_cpu, false)
 }
 
 /// Posts a server-generated Beacon alert card into a target workspace channel using a dedicated

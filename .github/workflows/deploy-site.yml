@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: '1.99.1'
+  RUST_TOOLCHAIN: '1.101.0'
   PUBLIC_SITE_URL: 'https://oarchat.com'
   PUBLIC_APP_URL: 'https://app.oarchat.com'
   PUBLIC_API_BASE_URL: 'https://api.oarchat.com'

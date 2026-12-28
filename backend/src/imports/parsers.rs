@@ -4953,6 +4953,33 @@ pub fn parse_oarchat_archive_with_limits(
                 extra_map.insert(key.to_string(), val.clone());
             }
         }
+        if let Some(card_val) = m.body.get("analytics_card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(card_val.clone())
+        {
+            let clean_opt = |o: Option<String>, max: usize| {
+                o.map(|s| crate::analytics::scoring::truncate_clean_text(&s, max))
+                    .filter(|s| !s.is_empty())
+            };
+            if card.redacted {
+                card = oarchat_protocol::AnalyticsCardDto::redacted_placeholder();
+            } else {
+                card.site_id = clean_opt(card.site_id, 64);
+                card.site_name = clean_opt(card.site_name, 80);
+                card.card_kind = match card.card_kind.as_str() {
+                    "alert" | "ai_report" | "visitor_evidence" | "snapshot" => card.card_kind,
+                    _ => "snapshot".to_string(),
+                };
+                card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 160);
+                card.badge = clean_opt(card.badge, 40);
+                card.summary = crate::analytics::scoring::truncate_clean_text(&card.summary, 400);
+                card.visitor_id = clean_opt(card.visitor_id, 64);
+                card.target_section = clean_opt(card.target_section, 32);
+            }
+            if let Ok(clean_card_val) = serde_json::to_value(card) {
+                extra_map.insert("analytics_card".to_string(), clean_card_val);
+            }
+        }
         let pinned_by = pin_by_msg.get(&m.id).copied();
         archive.push_message_budgeted(
             NormalizedMessage {

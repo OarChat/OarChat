@@ -62,16 +62,158 @@ pub(crate) fn build_install_command(
     let token_q = posix_shell_single_quote(&clean_token);
     let script_url_q = posix_shell_single_quote(&format!("{clean_base}/v1/monitor/install.sh"));
     match platform {
-        MonitorInstallPlatform::Linux => {
-            format!("curl -fsSL {script_url_q} | sudo sh -s -- --server {base_q} --token {token_q}")
+        MonitorInstallPlatform::Linux | MonitorInstallPlatform::Macos => {
+            format!(
+                "curl -fsSL {script_url_q} | OARCHAT_SERVER={base_q} OARCHAT_AGENT_TOKEN={token_q} sudo -E sh"
+            )
         }
         MonitorInstallPlatform::Docker => format!(
-            "docker run -d --name oarchat-agent --restart unless-stopped --net=host --pid=host -v /:/host:ro -e OARCHAT_SERVER={base_q} -e OARCHAT_AGENT_TOKEN={token_q} ghcr.io/oarchat/agent:latest"
-        ),
-        MonitorInstallPlatform::Macos => format!(
-            "OARCHAT_SERVER={base_q} OARCHAT_AGENT_TOKEN={token_q} oarchat-agent --interval 10"
+            "docker run -d --name oarchat-agent --restart unless-stopped --net=host --pid=host -v /:/host:ro -v /var/run/docker.sock:/var/run/docker.sock:ro -e OARCHAT_HOST_ROOT=/host -e OARCHAT_SERVER={base_q} -e OARCHAT_AGENT_TOKEN={token_q} ghcr.io/oarchat/agent:latest"
         ),
     }
+}
+
+fn render_group_chips_picker(
+    store: ClientStore,
+    id_prefix: &'static str,
+    group_sig: Signal<String>,
+    vp: ViewportProfile,
+) -> AnyElement {
+    dynamic(move || {
+        let group_now = group_sig.get();
+        ui_row(6.0)
+            .flex_wrap()
+            .child(oarchat_filter_chip(
+                &format!("{id_prefix}-prod"),
+                store.tr("beaconFilterProd"),
+                signal(group_now == "prod"),
+                vp,
+                move || group_sig.set("prod".to_string()),
+            ))
+            .child(oarchat_filter_chip(
+                &format!("{id_prefix}-db"),
+                store.tr("beaconFilterDb"),
+                signal(group_now == "db"),
+                vp,
+                move || group_sig.set("db".to_string()),
+            ))
+            .child(oarchat_filter_chip(
+                &format!("{id_prefix}-edge"),
+                store.tr("beaconFilterEdge"),
+                signal(group_now == "edge"),
+                vp,
+                move || group_sig.set("edge".to_string()),
+            ))
+            .child(oarchat_filter_chip(
+                &format!("{id_prefix}-other"),
+                store.tr("beaconFilterGeneral"),
+                signal(group_now == "other"),
+                vp,
+                move || group_sig.set("other".to_string()),
+            ))
+    })
+}
+
+fn render_scrollable_alert_channel_chips(
+    store: ClientStore,
+    id_prefix: &'static str,
+    ch_sig: Signal<Option<uuid::Uuid>>,
+    vp: ViewportProfile,
+) -> AnyElement {
+    dynamic(move || {
+        let channels = store.channels.get();
+        let selected_ch = ch_sig.get();
+        let mut row = ui_row(6.0).flex_wrap().child(oarchat_filter_chip(
+            &format!("{id_prefix}-none"),
+            store.tr("beaconRuleChannelUnbound"),
+            signal(selected_ch.is_none()),
+            vp,
+            move || ch_sig.set(None),
+        ));
+        for ch in channels.iter().filter(|c| !c.is_direct()) {
+            let cid = ch.id;
+            row = row.child(oarchat_filter_chip(
+                &format!("{id_prefix}-{cid}"),
+                format!("#{}", ch.name),
+                signal(selected_ch == Some(cid)),
+                vp,
+                move || ch_sig.set(Some(cid)),
+            ));
+        }
+        scroll()
+            .w_full()
+            .max_h(px(140.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(true)
+            .child(row)
+    })
+}
+
+fn render_destructive_confirm_dialog<F>(
+    store: ClientStore,
+    dialog_id: &'static str,
+    title: &str,
+    body_msg: String,
+    confirm_label: String,
+    vp: ViewportProfile,
+    dismiss: impl Fn() + Copy + 'static,
+    on_confirm: F,
+) -> View
+where
+    F: Fn() + Clone + 'static,
+{
+    let mon = store.monitor;
+    let body = text(body_msg)
+        .text_size(px(vp.ui_body_size()))
+        .text_color(P::ink2());
+    let cancel_ref = element_ref();
+    let cancel_id = format!("{dialog_id}-cancel");
+    let confirm_id = format!("{dialog_id}-confirm");
+    let cbtn = oarchat_button(&cancel_id, store.tr("cancel"), V::Secondary, vp, dismiss)
+        .element_ref(&cancel_ref)
+        .border_2()
+        .border_color(P::selection_border())
+        .focus(|s| s.border_color(P::accent()));
+    effect(move || cancel_ref.focus());
+
+    let stack_actions = vp.is_compact_overlay() && (vp.width <= 360.0 || vp.text_scale > 1.1);
+    let ok_btn = dynamic(move || {
+        let busy = mon.busy.get();
+        let cb = on_confirm.clone();
+        let mut b = oarchat_action_button(
+            &confirm_id,
+            None,
+            confirm_label.clone(),
+            V::Danger,
+            vp,
+            !busy,
+            stack_actions,
+            false,
+            move || {
+                if vp.is_touch || cfg!(any(target_os = "ios", target_os = "android")) {
+                    nsh_core::prelude::haptic(nsh_core::Haptic::Notification(
+                        nsh_core::HapticNotification::Warning,
+                    ));
+                }
+                cb();
+            },
+        );
+        if stack_actions {
+            b = b.w_full();
+        }
+        b
+    });
+    let footer = if stack_actions {
+        ui_col(8.0).w_full().child(ok_btn).child(cbtn.w_full())
+    } else {
+        ui_row(8.0)
+            .w_full()
+            .flex_wrap()
+            .justify_end()
+            .child(cbtn)
+            .child(ok_btn)
+    };
+    oarchat_dialog_dismissible(dialog_id, title, None, vp, || true, dismiss, body, footer)
 }
 
 pub fn render_monitor_modal(store: ClientStore) -> AnyElement {
@@ -205,55 +347,14 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
 
                 // Keep text inputs statically mounted outside reactive channel/chip subscriptions
                 // so incoming workspace messages or chip toggles never blur inputs or break IME.
-                let group_row = dynamic(move || {
-                    let group_now = mon.add_group_key.get();
-                    ui_row(6.0)
-                        .flex_wrap()
-                        .child(oarchat_filter_chip(
-                            "beacon-grp-prod",
-                            store.tr("beaconFilterProd"),
-                            signal(group_now == "prod"),
-                            vp,
-                            move || mon.add_group_key.set("prod".to_string()),
-                        ))
-                        .child(oarchat_filter_chip(
-                            "beacon-grp-db",
-                            store.tr("beaconFilterDb"),
-                            signal(group_now == "db"),
-                            vp,
-                            move || mon.add_group_key.set("db".to_string()),
-                        ))
-                        .child(oarchat_filter_chip(
-                            "beacon-grp-edge",
-                            store.tr("beaconFilterEdge"),
-                            signal(group_now == "edge"),
-                            vp,
-                            move || mon.add_group_key.set("edge".to_string()),
-                        ))
-                });
-
-                let ch_row = dynamic(move || {
-                    let channels = store.channels.get();
-                    let selected_ch = mon.add_alert_channel_id.get();
-                    let mut row = ui_row(6.0).flex_wrap().child(oarchat_filter_chip(
-                        "beacon-add-ch-none",
-                        store.tr("beaconRuleChannelUnbound"),
-                        signal(selected_ch.is_none()),
-                        vp,
-                        move || mon.add_alert_channel_id.set(None),
-                    ));
-                    for ch in channels.iter().filter(|c| !c.is_direct()).take(5) {
-                        let cid = ch.id;
-                        row = row.child(oarchat_filter_chip(
-                            &format!("beacon-add-ch-{cid}"),
-                            format!("#{}", ch.name),
-                            signal(selected_ch == Some(cid)),
-                            vp,
-                            move || mon.add_alert_channel_id.set(Some(cid)),
-                        ));
-                    }
-                    row
-                });
+                let group_row =
+                    render_group_chips_picker(store, "beacon-grp", mon.add_group_key, vp);
+                let ch_row = render_scrollable_alert_channel_chips(
+                    store,
+                    "beacon-add-ch",
+                    mon.add_alert_channel_id,
+                    vp,
+                );
 
                 ui_col(12.0)
                     .w_full()
@@ -359,69 +460,108 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 footer,
             )
         }
-        MonitorModal::ConfirmDeleteNode { node_id, node_name } => {
-            let msg = store.tr_args("beaconDeleteBody", &[("name", &node_name)]);
-            let body = text(msg)
-                .text_size(px(vp.ui_body_size()))
-                .text_color(P::ink2());
-            let cancel_ref = element_ref();
-            let cbtn = oarchat_button(
-                "beacon-delete-node-confirm-cancel",
-                store.tr("cancel"),
-                V::Secondary,
+        MonitorModal::EditNode { node_id } => {
+            let group_row =
+                render_group_chips_picker(store, "beacon-edit-grp", mon.edit_group_key, vp);
+            let ch_row = render_scrollable_alert_channel_chips(
+                store,
+                "beacon-edit-ch",
+                mon.edit_alert_channel_id,
                 vp,
-                dismiss,
-            )
-            .element_ref(&cancel_ref)
-            .border_2()
-            .border_color(P::selection_border())
-            .focus(|s| s.border_color(P::accent()));
-            effect(move || cancel_ref.focus());
-
-            let nid = node_id;
-            let nname = node_name;
-            let stack_actions =
-                vp.is_compact_overlay() && (vp.width <= 360.0 || vp.text_scale > 1.1);
-            let ok_btn = dynamic(move || {
-                let busy = mon.busy.get();
-                let nid_c = nid.clone();
-                let nname_c = nname.clone();
-                let mut b = oarchat_action_button(
-                    "beacon-delete-node-confirm-confirm",
-                    None,
-                    store.tr("beaconDeleteConfirm"),
-                    V::Danger,
-                    vp,
-                    !busy,
-                    stack_actions,
-                    false,
-                    move || {
-                        if vp.is_touch || cfg!(any(target_os = "ios", target_os = "android")) {
-                            nsh_core::prelude::haptic(nsh_core::Haptic::Notification(
-                                nsh_core::HapticNotification::Warning,
-                            ));
-                        }
-                        monitor_api::delete_node(store, nid_c.clone(), nname_c.clone());
-                    },
+            );
+            let body = ui_col(12.0)
+                .w_full()
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconFieldName"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(
+                            oarchat_input(
+                                "beacon-edit-name",
+                                mon.edit_name,
+                                &store.tr("beaconFieldNamePlaceholder"),
+                                vp,
+                                false,
+                            )
+                            .w_full(),
+                        ),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconFieldRegion"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(
+                            oarchat_input(
+                                "beacon-edit-region",
+                                mon.edit_region,
+                                &store.tr("beaconFieldRegionPlaceholder"),
+                                vp,
+                                false,
+                            )
+                            .w_full(),
+                        ),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconFieldGroup"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(group_row),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconFieldAlertChannel"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(ch_row),
                 );
-                if stack_actions {
-                    b = b.w_full();
-                }
-                b
-            });
-            let footer = if stack_actions {
-                ui_col(8.0).w_full().child(ok_btn).child(cbtn.w_full())
-            } else {
-                ui_row(8.0)
-                    .w_full()
-                    .flex_wrap()
-                    .justify_end()
-                    .child(cbtn)
-                    .child(ok_btn)
-            };
+
+            let footer = ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .child(oarchat_button(
+                    "beacon-edit-cancel",
+                    store.tr("cancel"),
+                    V::Secondary,
+                    vp,
+                    dismiss,
+                ))
+                .child(dynamic(move || {
+                    let nid = node_id.clone();
+                    oarchat_action_button(
+                        "beacon-edit-submit",
+                        None,
+                        store.tr("beaconSaveChanges"),
+                        V::Primary,
+                        vp,
+                        !mon.busy.get(),
+                        false,
+                        false,
+                        move || monitor_api::update_node(store, nid.clone()),
+                    )
+                }));
+
             oarchat_dialog_dismissible(
-                "beacon-delete-node-confirm",
-                &store.tr("beaconDeleteTitle"),
+                "beacon-edit-node-dialog",
+                &store.tr("beaconDialogEditTitle"),
                 None,
                 vp,
                 || true,
@@ -430,12 +570,296 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 footer,
             )
         }
+        MonitorModal::ConfirmDeleteNode { node_id, node_name } => {
+            let msg = store.tr_args("beaconDeleteBody", &[("name", &node_name)]);
+            render_destructive_confirm_dialog(
+                store,
+                "beacon-delete-node-confirm",
+                &store.tr("beaconDeleteTitle"),
+                msg,
+                store.tr("beaconDeleteConfirm"),
+                vp,
+                dismiss,
+                move || monitor_api::delete_node(store, node_id.clone(), node_name.clone()),
+            )
+        }
+        MonitorModal::ConfirmDeleteProbe {
+            node_id,
+            probe_id,
+            probe_name,
+        } => {
+            let msg = store.tr_args("beaconProbeDeleteBody", &[("name", &probe_name)]);
+            render_destructive_confirm_dialog(
+                store,
+                "beacon-delete-probe-confirm",
+                &store.tr("beaconProbeDeleteTitle"),
+                msg,
+                store.tr("beaconProbeDeleteConfirm"),
+                vp,
+                dismiss,
+                move || {
+                    monitor_api::delete_probe(
+                        store,
+                        node_id.clone(),
+                        probe_id.clone(),
+                        probe_name.clone(),
+                    )
+                },
+            )
+        }
+        MonitorModal::EditRule { rule_id } => {
+            let is_create = rule_id.is_none();
+            let title_key = if is_create {
+                "beaconRuleDialogAddTitle"
+            } else {
+                "beaconRuleDialogEditTitle"
+            };
+
+            let metric_picker = dynamic(move || {
+                let cur_kind = mon.rule_metric_kind.get();
+                let mut row = ui_row(6.0).flex_wrap();
+                for (kind, label_key, def_th, def_dur) in [
+                    ("cpu", "beaconRuleMetricCpu", "85", "300"),
+                    ("ram", "beaconRuleMetricRam", "90", "300"),
+                    ("disk", "beaconRuleMetricDisk", "85", "60"),
+                    ("offline", "beaconRuleMetricOffline", "60", "60"),
+                    ("container_restart", "beaconRuleMetricContainer", "2", "600"),
+                    ("probe_down", "beaconRuleMetricProbeDown", "1", "0"),
+                    ("ssl_expiry", "beaconRuleMetricSsl", "14", "0"),
+                ] {
+                    row = row.child(oarchat_filter_chip(
+                        &format!("beacon-rule-kind-{kind}"),
+                        store.tr(label_key),
+                        signal(cur_kind == kind),
+                        vp,
+                        move || {
+                            if is_create {
+                                batch(|| {
+                                    mon.rule_metric_kind.set(kind.to_string());
+                                    mon.rule_threshold.set(def_th.to_string());
+                                    mon.rule_duration_secs.set(def_dur.to_string());
+                                });
+                            }
+                        },
+                    ));
+                }
+                row
+            });
+
+            let sev_picker = dynamic(move || {
+                let cur_sev = mon.rule_severity.get();
+                ui_row(6.0)
+                    .flex_wrap()
+                    .child(oarchat_filter_chip(
+                        "beacon-rule-sev-crit",
+                        store.tr("beaconSevCrit"),
+                        signal(cur_sev == "crit"),
+                        vp,
+                        move || mon.rule_severity.set("crit".to_string()),
+                    ))
+                    .child(oarchat_filter_chip(
+                        "beacon-rule-sev-warn",
+                        store.tr("beaconSevWarn"),
+                        signal(cur_sev == "warn"),
+                        vp,
+                        move || mon.rule_severity.set("warn".to_string()),
+                    ))
+                    .child(oarchat_filter_chip(
+                        "beacon-rule-sev-info",
+                        store.tr("beaconSevInfo"),
+                        signal(cur_sev == "info"),
+                        vp,
+                        move || mon.rule_severity.set("info".to_string()),
+                    ))
+            });
+
+            let ch_row = render_scrollable_alert_channel_chips(
+                store,
+                "beacon-rule-ch",
+                mon.rule_channel_id,
+                vp,
+            );
+
+            let mut body = ui_col(10.0).w_full().child(
+                ui_col(5.0)
+                    .w_full()
+                    .child(ui_txt(
+                        store.tr("beaconRuleNameLabel"),
+                        T::CAPTION,
+                        FontWeight::SEMIBOLD,
+                        P::ink2(),
+                    ))
+                    .child(
+                        oarchat_input(
+                            "beacon-rule-name",
+                            mon.rule_name,
+                            &store.tr("beaconRuleNamePlaceholder"),
+                            vp,
+                            false,
+                        )
+                        .w_full(),
+                    ),
+            );
+            if is_create {
+                body = body.child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconRuleMetricLabel"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(metric_picker),
+                );
+            }
+            body = body
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .flex_wrap()
+                        .child(
+                            ui_col(5.0)
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .child(ui_txt(
+                                    store.tr("beaconRuleThreshold"),
+                                    T::CAPTION,
+                                    FontWeight::SEMIBOLD,
+                                    P::ink2(),
+                                ))
+                                .child(
+                                    oarchat_input(
+                                        "beacon-rule-threshold",
+                                        mon.rule_threshold,
+                                        "85",
+                                        vp,
+                                        false,
+                                    )
+                                    .w_full(),
+                                ),
+                        )
+                        .child(
+                            ui_col(5.0)
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .child(ui_txt(
+                                    format!("{} (s)", store.tr("beaconRuleDuration")),
+                                    T::CAPTION,
+                                    FontWeight::SEMIBOLD,
+                                    P::ink2(),
+                                ))
+                                .child(
+                                    oarchat_input(
+                                        "beacon-rule-duration",
+                                        mon.rule_duration_secs,
+                                        "300",
+                                        vp,
+                                        false,
+                                    )
+                                    .w_full(),
+                                ),
+                        )
+                        .child(
+                            ui_col(5.0)
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .child(ui_txt(
+                                    store.tr("beaconRuleCooldownLabel"),
+                                    T::CAPTION,
+                                    FontWeight::SEMIBOLD,
+                                    P::ink2(),
+                                ))
+                                .child(
+                                    oarchat_input(
+                                        "beacon-rule-cooldown",
+                                        mon.rule_cooldown_secs,
+                                        "900",
+                                        vp,
+                                        false,
+                                    )
+                                    .w_full(),
+                                ),
+                        ),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconRuleSeverityLabel"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(sev_picker),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconRuleChannelLabel"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(ch_row),
+                );
+
+            let footer = ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .child(oarchat_button(
+                    "beacon-rule-cancel",
+                    store.tr("cancel"),
+                    V::Secondary,
+                    vp,
+                    dismiss,
+                ))
+                .child(dynamic(move || {
+                    let rid = rule_id.clone();
+                    oarchat_action_button(
+                        "beacon-rule-submit",
+                        None,
+                        store.tr("beaconSaveChanges"),
+                        V::Primary,
+                        vp,
+                        !mon.busy.get(),
+                        false,
+                        false,
+                        move || monitor_api::save_alert_rule(store, rid.clone()),
+                    )
+                }));
+
+            oarchat_dialog_dismissible(
+                "beacon-edit-rule-dialog",
+                &store.tr(title_key),
+                None,
+                vp,
+                || true,
+                dismiss,
+                body,
+                footer,
+            )
+        }
+        MonitorModal::ConfirmDeleteRule { rule_id, rule_name } => {
+            let msg = store.tr_args("beaconRuleDeleteBody", &[("name", &rule_name)]);
+            render_destructive_confirm_dialog(
+                store,
+                "beacon-delete-rule-confirm",
+                &store.tr("beaconRuleDeleteTitle"),
+                msg,
+                store.tr("beaconRuleDeleteConfirm"),
+                vp,
+                dismiss,
+                move || monitor_api::delete_alert_rule(store, rule_id.clone(), rule_name.clone()),
+            )
+        }
         MonitorModal::ShareChannel { node_id } => {
             let ch_picker = dynamic(move || {
                 let channels = store.channels.get();
                 let selected_ch = mon.share_channel_id.get();
                 let mut ch_list = ui_col(4.0).w_full();
-                for ch in channels.iter().filter(|c| !c.is_direct()).take(12) {
+                for ch in channels.iter().filter(|c| !c.is_direct()) {
                     let cid = ch.id;
                     let is_sel = selected_ch == Some(cid);
                     ch_list = ch_list.child(
@@ -554,12 +978,12 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
             )
         }
         MonitorModal::AddProbe { node_id } => {
-            let body = dynamic(move || {
+            let kind_row = dynamic(move || {
                 let k = mon.probe_kind.get();
-                let kind_row = ui_row(6.0)
+                ui_row(6.0)
                     .child(oarchat_filter_chip(
                         "beacon-probe-https",
-                        "HTTPS",
+                        "HTTP / HTTPS",
                         signal(k == "https"),
                         vp,
                         move || mon.probe_kind.set("https".to_string()),
@@ -570,61 +994,64 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         signal(k == "tcp"),
                         vp,
                         move || mon.probe_kind.set("tcp".to_string()),
-                    ));
-                ui_col(12.0)
-                    .w_full()
-                    .child(
-                        ui_col(5.0)
-                            .w_full()
-                            .child(ui_txt(
-                                store.tr("beaconProbeName"),
-                                T::CAPTION,
-                                FontWeight::SEMIBOLD,
-                                P::ink2(),
-                            ))
-                            .child(
-                                oarchat_input(
-                                    "beacon-probe-name",
-                                    mon.probe_name,
-                                    "HTTPS API Health",
-                                    vp,
-                                    false,
-                                )
-                                .w_full(),
-                            ),
-                    )
-                    .child(
-                        ui_col(5.0)
-                            .w_full()
-                            .child(ui_txt(
-                                store.tr("beaconProbeTarget"),
-                                T::CAPTION,
-                                FontWeight::SEMIBOLD,
-                                P::ink2(),
-                            ))
-                            .child(
-                                oarchat_input(
-                                    "beacon-probe-target",
-                                    mon.probe_target,
-                                    "https://api.example.com/healthz",
-                                    vp,
-                                    false,
-                                )
-                                .w_full(),
-                            ),
-                    )
-                    .child(
-                        ui_col(5.0)
-                            .w_full()
-                            .child(ui_txt(
-                                store.tr("beaconProbeKind"),
-                                T::CAPTION,
-                                FontWeight::SEMIBOLD,
-                                P::ink2(),
-                            ))
-                            .child(kind_row),
-                    )
+                    ))
             });
+            // Keep inputs outside reactive `probe_kind` dynamic so toggling chips never unmounts inputs,
+            // while driving `beacon-probe-target`'s placeholder reactively from `mon.probe_kind`.
+            let body = ui_col(12.0)
+                .w_full()
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconProbeName"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(
+                            oarchat_input(
+                                "beacon-probe-name",
+                                mon.probe_name,
+                                &store.tr("beaconProbeNamePlaceholder"),
+                                vp,
+                                false,
+                            )
+                            .w_full(),
+                        ),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconProbeTarget"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(
+                            oarchat_input("beacon-probe-target", mon.probe_target, "", vp, false)
+                                .placeholder(move || {
+                                    if mon.probe_kind.get() == "tcp" {
+                                        store.tr("beaconProbeTargetTcpPlaceholder")
+                                    } else {
+                                        store.tr("beaconProbeTargetHttpsPlaceholder")
+                                    }
+                                })
+                                .w_full(),
+                        ),
+                )
+                .child(
+                    ui_col(5.0)
+                        .w_full()
+                        .child(ui_txt(
+                            store.tr("beaconProbeKind"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(kind_row),
+                );
 
             let footer = ui_row(8.0)
                 .w_full()
@@ -664,14 +1091,23 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
         }
         MonitorModal::MobileNodeSheet { node_id } => {
             let is_admin = store.is_workspace_admin_or_owner();
-            let (node_name, node_region) = mon
+            let node_opt = mon
                 .overview
                 .with_untracked(|ov| {
                     ov.as_ref()
-                        .and_then(|o| o.nodes.iter().find(|n| n.id == node_id))
-                        .map(|n| (n.name.clone(), n.region.clone()))
+                        .and_then(|o| o.nodes.iter().find(|n| n.id == node_id).cloned())
                 })
-                .unwrap_or_else(|| (node_id.clone(), String::new()));
+                .or_else(|| {
+                    mon.node_detail.with_untracked(|det| {
+                        det.as_ref()
+                            .filter(|d| d.node.id == node_id)
+                            .map(|d| d.node.clone())
+                    })
+                });
+            let (node_name, node_region, is_muted) = node_opt
+                .as_ref()
+                .map(|n| (n.name.clone(), n.region.clone(), n.muted_until.is_some()))
+                .unwrap_or_else(|| (node_id.clone(), String::new(), false));
 
             let nid_share = node_id.clone();
             let mut primary_rows = vec![SheetRow::action(
@@ -693,19 +1129,38 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
             )];
 
             if is_admin {
+                if let Some(node_for_edit) = node_opt {
+                    primary_rows.push(SheetRow::action(
+                        "beacon-mobile-node-sheet-edit",
+                        I::Edit,
+                        store.tr("beaconEditNode"),
+                        move || {
+                            mon.open_edit_node_modal(&node_for_edit);
+                        },
+                    ));
+                }
+
                 let nid_mute = node_id.clone();
                 let nname_mute = node_name.clone();
                 primary_rows.push(SheetRow::action(
                     "beacon-mobile-node-sheet-mute",
                     I::BellOff,
-                    store.tr("beaconMute1h"),
+                    store.tr(if is_muted {
+                        "beaconUnmute"
+                    } else {
+                        "beaconMute1h"
+                    }),
                     move || {
                         mon.close_modal();
-                        monitor_api::mute_node_one_hour(
-                            store,
-                            nid_mute.clone(),
-                            nname_mute.clone(),
-                        );
+                        if is_muted {
+                            monitor_api::unmute_node(store, nid_mute.clone(), nname_mute.clone());
+                        } else {
+                            monitor_api::mute_node_one_hour(
+                                store,
+                                nid_mute.clone(),
+                                nname_mute.clone(),
+                            );
+                        }
                     },
                 ));
 

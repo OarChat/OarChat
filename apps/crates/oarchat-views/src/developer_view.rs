@@ -851,7 +851,7 @@ fn render_bot_avatar_picker(store: ClientStore, p: ViewportProfile) -> View {
                                 )
                                 .child(
                                     text(store.tr("devBotAvatarHint"))
-                                        .text_size(px(11.5))
+                                        .text_size(px(11.0))
                                         .line_height(px(16.0))
                                         .text_color(P::ink3()),
                                 ),
@@ -903,7 +903,7 @@ fn render_scope_chips(scopes: &[String], max_visible: usize) -> View {
                 .rounded(px(6.0))
                 .bg(P::subtle())
                 .child(
-                    ui_txt(sc.clone(), 10.5, FontWeight::MEDIUM, P::ink2()).font_family(F::MONO),
+                    ui_txt(sc.clone(), 11.0, FontWeight::MEDIUM, P::ink2()).font_family(F::MONO),
                 ),
         );
     }
@@ -917,7 +917,7 @@ fn render_scope_chips(scopes: &[String], max_visible: usize) -> View {
                 .border_color(P::line_strong())
                 .child(ui_txt(
                     format!("+{}", scopes.len() - max_visible),
-                    10.5,
+                    11.0,
                     FontWeight::MEDIUM,
                     P::ink3(),
                 )),
@@ -1151,7 +1151,7 @@ fn render_bot_card(
                     .child(
                         ui_txt(
                             lbl,
-                            12.5,
+                            12.0,
                             FontWeight::MEDIUM,
                             if danger { P::red() } else { P::ink2() },
                         )
@@ -1199,7 +1199,7 @@ fn render_bot_card(
             .hover(|s| s.bg(P::red_soft()))
             .child(ui_txt(
                 store.tr("devBotRevoke"),
-                12.5,
+                12.0,
                 FontWeight::MEDIUM,
                 P::red(),
             ));
@@ -1243,7 +1243,7 @@ fn render_bot_card(
             .items_center()
             .justify_between()
             .child(meta_row)
-            .child(ui_txt(last_used_label, 11.5, FontWeight::NORMAL, P::ink3()));
+            .child(ui_txt(last_used_label, 11.0, FontWeight::NORMAL, P::ink3()));
 
         card = card.child(top_row).child(footer_strip);
     }
@@ -1301,7 +1301,7 @@ fn render_slash_card(
                 .child(
                     ui_txt(
                         lbl,
-                        10.5,
+                        11.0,
                         FontWeight::MEDIUM,
                         if ok { P::green_text() } else { P::red() },
                     )
@@ -1416,7 +1416,7 @@ fn render_slash_card(
                     .child(
                         ui_txt(
                             lbl,
-                            12.5,
+                            12.0,
                             FontWeight::MEDIUM,
                             if danger { P::red() } else { P::ink2() },
                         )
@@ -1464,7 +1464,7 @@ fn render_slash_card(
             .hover(|s| s.bg(P::red_soft()))
             .child(ui_txt(
                 store.tr("delete"),
-                12.5,
+                12.0,
                 FontWeight::MEDIUM,
                 P::red(),
             ));
@@ -1509,7 +1509,7 @@ fn render_slash_card(
             .child(
                 ui_txt(
                     cmd.callback_url.clone(),
-                    11.5,
+                    11.0,
                     FontWeight::NORMAL,
                     P::ink3(),
                 )
@@ -1518,7 +1518,7 @@ fn render_slash_card(
                 .min_w(px(0.0))
                 .truncate(),
             )
-            .child(ui_txt(vis_label, 11.5, FontWeight::NORMAL, P::ink3()));
+            .child(ui_txt(vis_label, 11.0, FontWeight::NORMAL, P::ink3()));
 
         card = card.child(top_row).child(footer_strip);
     }
@@ -1536,7 +1536,7 @@ fn render_code_block(code: String) -> View {
                 view().p(px(12.0)).child(
                     text(code)
                         .font_family(F::MONO)
-                        .text_size(px(11.5))
+                        .text_size(px(11.0))
                         .line_height(px(18.0))
                         .text_color(P::ink2())
                         .selectable(true),
@@ -1624,7 +1624,7 @@ pub(crate) fn desktop_developer_header_actions(store: ClientStore) -> View {
         .child(tide_icon(I::Sparkles, 13.5, P::accent()))
         .child(ui_txt(
             store.tr("devCopyForAiBtn"),
-            12.5,
+            12.0,
             FontWeight::SEMIBOLD,
             P::accent(),
         ));
@@ -1654,7 +1654,7 @@ pub(crate) fn desktop_developer_header_actions(store: ClientStore) -> View {
         ))
         .child(ui_txt(
             store.tr("devOpenDocsBtn"),
-            12.5,
+            12.0,
             FontWeight::MEDIUM,
             if docs_open { P::accent() } else { P::ink() },
         ));
@@ -1699,7 +1699,7 @@ pub(crate) fn mobile_developer_header_actions(store: ClientStore) -> View {
         .child(tide_icon(I::Plus, 13.5, P::on_brand()))
         .child(ui_txt(
             store.tr("devMobileNewBtn"),
-            12.5,
+            12.0,
             FontWeight::SEMIBOLD,
             P::on_brand(),
         ));
@@ -1768,7 +1768,7 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                                         .child(
                                             ui_txt(
                                                 "llms.txt",
-                                                10.0,
+                                                11.0,
                                                 FontWeight::SEMIBOLD,
                                                 P::accent(),
                                             )
@@ -2007,7 +2007,7 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                 .items_center()
                 .justify_between()
                 .child(
-                    ui_txt(base_url, 11.5, FontWeight::MEDIUM, P::ink())
+                    ui_txt(base_url, 11.0, FontWeight::MEDIUM, P::ink())
                         .font_family(F::MONO)
                         .flex_1()
                         .min_w(px(0.0))
@@ -2043,7 +2043,7 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
         .child(
             ui_txt(
                 "Authorization: Bearer oar_bot_live_...",
-                11.5,
+                11.0,
                 FontWeight::MEDIUM,
                 P::ink(),
             )
@@ -2082,9 +2082,9 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                 .items_center()
                 .gap(px(5.0))
                 .child(tide_icon(I::Hash, 11.0, P::accent()))
-                .child(ui_txt(cname.clone(), 11.5, FontWeight::MEDIUM, P::ink()))
+                .child(ui_txt(cname.clone(), 11.0, FontWeight::MEDIUM, P::ink()))
                 .child(
-                    ui_txt(format!("{short_id}…"), 10.5, FontWeight::NORMAL, P::ink3())
+                    ui_txt(format!("{short_id}…"), 11.0, FontWeight::NORMAL, P::ink3())
                         .font_family(F::MONO),
                 )
                 .child(tide_icon(I::Copy, 11.0, P::ink3())),
@@ -2129,7 +2129,7 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                             .py(px(2.0))
                             .rounded(px(5.0))
                             .bg(bg)
-                            .child(ui_txt(method, 10.0, FontWeight::BOLD, fg).font_family(F::MONO)),
+                            .child(ui_txt(method, 11.0, FontWeight::BOLD, fg).font_family(F::MONO)),
                     )
                     .child(ui_txt(path, 12.0, FontWeight::SEMIBOLD, P::ink()).font_family(F::MONO))
                     .child(
@@ -2139,7 +2139,7 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                             .rounded(px(5.0))
                             .bg(P::subtle())
                             .child(
-                                ui_txt(scope, 10.5, FontWeight::MEDIUM, P::ink2())
+                                ui_txt(scope, 11.0, FontWeight::MEDIUM, P::ink2())
                                     .font_family(F::MONO),
                             ),
                     ),
@@ -2467,7 +2467,7 @@ pub(crate) fn developer_docs_drawer_overlay(store: ClientStore) -> View {
                                         .child(
                                             ui_txt(
                                                 "llms.txt",
-                                                10.0,
+                                                11.0,
                                                 FontWeight::SEMIBOLD,
                                                 P::accent(),
                                             )
@@ -2646,7 +2646,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                     .child(
                         ui_txt(
                             store.tr(key),
-                            13.5,
+                            13.0,
                             if active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -2673,7 +2673,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                             .child(
                                 ui_txt(
                                     count.to_string(),
-                                    10.5,
+                                    11.0,
                                     FontWeight::SEMIBOLD,
                                     if active { P::accent() } else { P::ink3() },
                                 )
@@ -2886,7 +2886,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                             .child(
                                                 ui_txt(
                                                     ep_badge,
-                                                    10.5,
+                                                    11.0,
                                                     FontWeight::MEDIUM,
                                                     P::ink3(),
                                                 )
@@ -2992,7 +2992,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                     .child(tide_icon(I::Shield, 14.0, P::accent()))
                                     .child(ui_txt(
                                         store.tr("devSlashSignRefHeading"),
-                                        12.5,
+                                        12.0,
                                         FontWeight::SEMIBOLD,
                                         P::ink(),
                                     )),
@@ -3053,7 +3053,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                     .rounded(px(5.0))
                                     .bg(P::accent_soft())
                                     .child(
-                                        ui_txt("llms.txt", 10.0, FontWeight::SEMIBOLD, P::accent())
+                                        ui_txt("llms.txt", 11.0, FontWeight::SEMIBOLD, P::accent())
                                             .font_family(F::MONO),
                                     ),
                             ),
@@ -3084,7 +3084,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                 .child(tide_icon(I::Sparkles, 13.5, P::accent()))
                                 .child(ui_txt(
                                     store.tr("devCopyForAiBtn"),
-                                    12.5,
+                                    12.0,
                                     FontWeight::SEMIBOLD,
                                     P::accent(),
                                 )),
@@ -3107,7 +3107,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                 .child(tide_icon(I::BookOpen, 13.5, P::ink2()))
                                 .child(ui_txt(
                                     store.tr("devOpenDocsBtn"),
-                                    12.5,
+                                    12.0,
                                     FontWeight::MEDIUM,
                                     P::ink(),
                                 )),
@@ -3177,7 +3177,7 @@ fn render_bot_channel_picker(store: ClientStore, touch: bool, prefix: &'static s
                     12.0,
                     if selected { P::accent() } else { P::ink3() },
                 ))
-                .child(ui_txt(cname, 12.5, FontWeight::MEDIUM, P::ink())),
+                .child(ui_txt(cname, 12.0, FontWeight::MEDIUM, P::ink())),
             );
         }
         let mut col = ui_col(6.0)
@@ -3187,7 +3187,7 @@ fn render_bot_channel_picker(store: ClientStore, touch: bool, prefix: &'static s
         if sel_cnt == 0 {
             col = col.child(
                 text(store.tr("devBotChannelsEmptyWarning"))
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .line_height(px(16.0))
                     .text_color(P::ink3()),
             );
@@ -3247,7 +3247,7 @@ pub(crate) fn overlay_create_bot(store: ClientStore, p: ViewportProfile) -> View
             })
             .items_center()
             .justify_center()
-            .child(ui_txt(sc, 11.5, FontWeight::MEDIUM, P::ink()).font_family(F::MONO));
+            .child(ui_txt(sc, 11.0, FontWeight::MEDIUM, P::ink()).font_family(F::MONO));
             row = row.child(chip);
         }
         row
@@ -3577,7 +3577,7 @@ pub(crate) fn overlay_edit_bot(store: ClientStore, bot_id: Uuid, p: ViewportProf
             })
             .items_center()
             .justify_center()
-            .child(ui_txt(sc, 11.5, FontWeight::MEDIUM, P::ink()).font_family(F::MONO));
+            .child(ui_txt(sc, 11.0, FontWeight::MEDIUM, P::ink()).font_family(F::MONO));
             row = row.child(chip);
         }
         row
@@ -4043,7 +4043,7 @@ pub(crate) fn overlay_slash_secret_once(
             text(secret)
                 .test_id("slash-secret-once-value")
                 .font_family(F::MONO)
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(P::ink())
                 .selectable(true),

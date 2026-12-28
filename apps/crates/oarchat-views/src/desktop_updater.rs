@@ -655,8 +655,8 @@ pub fn direct_installer_fallback_url(
             "https://github.com/{GITHUB_REPO}/releases/download/v{clean_ver}/OarChat-{clean_ver}-windows-{arch}-setup.exe"
         );
     }
-    if let Some(u) = explicit
-        .filter(|u| is_trusted_official_website_url(u) || is_trusted_github_release_url(u))
+    if let Some(u) =
+        explicit.filter(|u| is_trusted_official_website_url(u) || is_trusted_github_release_url(u))
     {
         return u.to_string();
     }
@@ -744,13 +744,13 @@ pub fn format_update_bytes(bytes: u64) -> String {
     const GB: f64 = 1_000_000_000.0;
     let b = bytes as f64;
     if b >= GB {
-        format!("{:.2} GB", b / GB)
+        format!("{:.2}\u{00A0}GB", b / GB)
     } else if b >= MB {
-        format!("{:.1} MB", b / MB)
+        format!("{:.1}\u{00A0}MB", b / MB)
     } else if b >= KB {
-        format!("{:.0} KB", b / KB)
+        format!("{:.0}\u{00A0}KB", b / KB)
     } else {
-        format!("{bytes} B")
+        format!("{bytes}\u{00A0}B")
     }
 }
 
@@ -3017,8 +3017,8 @@ mod engine {
             && info.can_install
             && runtime_signing_configured()
         {
-            let (prompt, verified_avail, packaged) = global::<UpdaterRuntime>()
-                .with_untracked(|rt| {
+            let (prompt, verified_avail, packaged) =
+                global::<UpdaterRuntime>().with_untracked(|rt| {
                     (
                         rt.prompt.clone(),
                         rt.verified_available.clone(),
@@ -3533,10 +3533,7 @@ mod mobile_engine {
                         .set(DesktopUpdateState::UpToDate {
                             current_version: cur_ver.clone(),
                         });
-                    if matches!(
-                        store.overlay.get_untracked(),
-                        Some(Ov::DesktopUpdateDialog)
-                    ) {
+                    if matches!(store.overlay.get_untracked(), Some(Ov::DesktopUpdateDialog)) {
                         store.close_overlay();
                     }
                     store.show_toast(
@@ -3885,10 +3882,7 @@ mod mobile_engine {
                             .set(DesktopUpdateState::UpToDate {
                                 current_version: cur_ver.clone(),
                             });
-                        if matches!(
-                            store.overlay.get_untracked(),
-                            Some(Ov::DesktopUpdateDialog)
-                        ) {
+                        if matches!(store.overlay.get_untracked(), Some(Ov::DesktopUpdateDialog)) {
                             store.close_overlay();
                         }
                         store.show_toast(
@@ -4891,7 +4885,10 @@ fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
     ui_txt(s, sz, FontWeight::SEMIBOLD, c)
 }
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn oarchat_app_icon_squircle(size_pt: f32) -> View {
@@ -5365,10 +5362,10 @@ pub fn desktop_updater_sidebar_card(store: ClientStore, lpad: f32, rpad: f32) ->
                             .rounded(px(R::FULL))
                             .bg(dot_color),
                     )
-                    .child(tsb(title_txt, 12.5, P::ink()).truncate().tabular_nums()),
+                    .child(tsb(title_txt, 12.0, P::ink()).truncate().tabular_nums()),
             )
             .child(
-                tc(sub_txt, 11.5, sub_color)
+                tc(sub_txt, 11.0, sub_color)
                     .line_height(px(16.0))
                     .truncate()
                     .tabular_nums(),
@@ -5599,7 +5596,7 @@ fn render_markdown_blocks(blocks: &[MarkdownBlock], compact: bool) -> View {
                 col = col.child(render_markdown_blocks(inner, compact));
             }
             MarkdownBlock::MathBlock(m) => {
-                col = col.child(tc(m.clone(), 12.5, P::ink2()));
+                col = col.child(tc(m.clone(), 12.0, P::ink2()));
             }
             MarkdownBlock::Table(_) => {}
         }
@@ -5658,7 +5655,7 @@ fn render_release_notes_box(
                     .or_else(|| t.strip_prefix("## "))
                     .or_else(|| t.strip_prefix("# "))
                 {
-                    col = col.child(tsb(h.to_string(), 13.5, P::ink()).line_height(px(20.0)));
+                    col = col.child(tsb(h.to_string(), 13.0, P::ink()).line_height(px(20.0)));
                 } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
                     col = col.child(
                         ui_row(9.0)
@@ -5787,7 +5784,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                 .w_full()
                 .flex_wrap()
                 .items_center()
-                .child(tm(version_label, 12.5, P::ink2()).tabular_nums());
+                .child(tm(version_label, 12.0, P::ink2()).tabular_nums());
             if let Some(ref i) = info {
                 if let Some(sz) = i.download_size {
                     let sz_s = format_update_bytes(sz);
@@ -5799,9 +5796,9 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                     row = row.child(
                         ui_row(5.0)
                             .items_center()
-                            .child(tc("·", 12.5, P::ink4()))
+                            .child(tc("·", 12.0, P::ink4()))
                             .child(
-                                tc(lbl, 12.5, P::ink3())
+                                tc(lbl, 12.0, P::ink3())
                                     .test_id("updater-badge-size")
                                     .tabular_nums(),
                             ),
@@ -5811,9 +5808,9 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                     row = row.child(
                         ui_row(5.0)
                             .items_center()
-                            .child(tc("·", 12.5, P::ink4()))
+                            .child(tc("·", 12.0, P::ink4()))
                             .child(
-                                tc(i.platform_label.clone(), 12.5, P::ink3())
+                                tc(i.platform_label.clone(), 12.0, P::ink3())
                                     .test_id("updater-badge-platform"),
                             ),
                     );
@@ -5834,7 +5831,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                         .child(tide_icon(I::Shield, 11.5, P::green_text()))
                         .child(tm(
                             store.tr("updaterDialogSignedBadge"),
-                            11.5,
+                            11.0,
                             P::green_text(),
                         ));
                     row = row.child(verified);
@@ -5861,7 +5858,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                     .border_color(P::line())
                     .items_center()
                     .child(
-                        tc(store.tr("updaterSettingsDescChecking"), 12.5, P::ink2())
+                        tc(store.tr("updaterSettingsDescChecking"), 12.0, P::ink2())
                             .line_height(px(19.0))
                             .flex_1(),
                     ),
@@ -5896,7 +5893,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                                 .items_center()
                                 .child(tm(
                                     store.tr("updaterDialogDownloadingStatus"),
-                                    12.5,
+                                    12.0,
                                     P::ink(),
                                 ))
                                 .child(tm(pct_lbl, 12.0, P::ink2()).tabular_nums()),
@@ -5927,7 +5924,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                             P::green_text(),
                         )))
                         .child(
-                            tc(banner_txt, 12.5, P::green_text())
+                            tc(banner_txt, 12.0, P::green_text())
                                 .line_height(px(19.0))
                                 .flex_1(),
                         ),
@@ -5954,7 +5951,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                             P::amber_text(),
                         )))
                         .child(
-                            tc(store.tr(key), 12.5, P::amber_text())
+                            tc(store.tr(key), 12.0, P::amber_text())
                                 .line_height(px(19.0))
                                 .flex_1(),
                         ),
@@ -5977,7 +5974,7 @@ pub fn desktop_updater_dialog_view(store: ClientStore) -> View {
                         P::red_text(),
                     )))
                     .child(
-                        tc(message, 12.5, P::red_text())
+                        tc(message, 12.0, P::red_text())
                             .line_height(px(19.0))
                             .flex_1(),
                     ),
@@ -6483,7 +6480,7 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
                 tsb(store.tr("updaterSettingsAppName"), title_sz, P::ink()).line_height(px(22.0)),
             )
             .child(
-                tm(format!("v{cur_ver}"), 12.5, P::ink3())
+                tm(format!("v{cur_ver}"), 12.0, P::ink3())
                     .test_id("about-update-current-version-pill")
                     .tabular_nums(),
             );
@@ -6655,7 +6652,7 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
                             .w_full()
                             .justify_between()
                             .child(tc(prog_lbl, 12.0, P::ink2()))
-                            .child(tm(bytes_lbl, 11.5, P::ink3()).tabular_nums()),
+                            .child(tm(bytes_lbl, 11.0, P::ink3()).tabular_nums()),
                     )
                     .child(progress_bar_track(pct)),
             );
@@ -6921,7 +6918,7 @@ pub fn mobile_updater_settings_card(store: ClientStore, _narrow_row: bool) -> Vi
             .flex_wrap()
             .child(tsb(store.tr("updaterSettingsAppName"), 15.0, P::ink()).line_height(px(22.0)))
             .child(
-                tm(format!("v{cur_ver}"), 12.5, P::ink3())
+                tm(format!("v{cur_ver}"), 12.0, P::ink3())
                     .test_id("mobile-update-current-version")
                     .tabular_nums(),
             );
@@ -6983,7 +6980,7 @@ pub fn mobile_updater_settings_card(store: ClientStore, _narrow_row: bool) -> Vi
                         ui_row(8.0)
                             .w_full()
                             .justify_between()
-                            .child(tc(prog_lbl, 12.5, P::ink2()).tabular_nums())
+                            .child(tc(prog_lbl, 12.0, P::ink2()).tabular_nums())
                             .child(tm(bytes_lbl, 12.0, P::ink3()).tabular_nums()),
                     )
                     .child(progress_bar_track(pct)),
@@ -7089,10 +7086,10 @@ mod tests {
 
     #[test]
     fn formats_update_sizes_and_percentages_cleanly() {
-        assert_eq!(format_update_bytes(512), "512 B");
-        assert_eq!(format_update_bytes(850_000), "850 KB");
-        assert_eq!(format_update_bytes(4_200_000), "4.2 MB");
-        assert_eq!(format_update_bytes(1_250_000_000), "1.25 GB");
+        assert_eq!(format_update_bytes(512), "512\u{00A0}B");
+        assert_eq!(format_update_bytes(850_000), "850\u{00A0}KB");
+        assert_eq!(format_update_bytes(4_200_000), "4.2\u{00A0}MB");
+        assert_eq!(format_update_bytes(1_250_000_000), "1.25\u{00A0}GB");
         assert_eq!(download_percent(2_100_000, Some(4_200_000)), Some(50));
         assert_eq!(download_percent(5_000_000, Some(4_200_000)), Some(100));
         assert_eq!(download_percent(100, Some(0)), None);
@@ -7837,11 +7834,19 @@ mod tests {
             OFFICIAL_DOWNLOAD_URL
         );
         assert!(is_trusted_official_website_url(OFFICIAL_DOWNLOAD_URL));
-        assert!(is_trusted_official_website_url("https://oarchat.com/download"));
+        assert!(is_trusted_official_website_url(
+            "https://oarchat.com/download"
+        ));
         assert!(is_trusted_official_website_url(OFFICIAL_CHANGELOG_URL));
-        assert!(!is_trusted_official_website_url("http://oarchat.com/download/"));
-        assert!(!is_trusted_official_website_url("https://oarchat.com.evil.example/download/"));
-        assert!(!is_trusted_official_website_url("https://oarchat.com/download/../evil"));
+        assert!(!is_trusted_official_website_url(
+            "http://oarchat.com/download/"
+        ));
+        assert!(!is_trusted_official_website_url(
+            "https://oarchat.com.evil.example/download/"
+        ));
+        assert!(!is_trusted_official_website_url(
+            "https://oarchat.com/download/../evil"
+        ));
         assert!(!is_semver_newer("1.0.2", "1.0.2"));
         assert!(!is_semver_newer("1.0.2", "1.0.3"));
 

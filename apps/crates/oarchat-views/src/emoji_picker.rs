@@ -68,6 +68,7 @@ ep_fns! {
             s.emoji_picker_for_thread.set(false);
             s.composer_emoji_open.set(false);
             s.thread_emoji_open.set(false);
+            s.support.emoji_picker_open.set(false);
             s.emoji_search_query.set(String::new());
             if s.overlay.get_untracked() == Some(ActiveOverlay::EmojiPicker) {
                 s.overlay.set(None);
@@ -257,7 +258,7 @@ ep_fns! {
         let ht = ui_txt(move || {
             let (q, cnt, cat, rec, _) = gm.get();
             if q { s.tr_args("emojiSearchResultsHeader", &[("count", &cnt.to_string())]) } else { s.t(cat.label_key(rec)).to_string() }
-        }, 11.5, FontWeight::SEMIBOLD, P::ink3()).flex_1().min_w(px(0.0)).truncate();
+        }, 11.0, FontWeight::SEMIBOLD, P::ink3()).flex_1().min_w(px(0.0)).truncate();
         let mut hdr = ui_row(8.0).w_full().pl(px([11.0, 14.0][m])).pr(px([11.0, 10.0][m])).pt(px([7.0, 4.0][m])).pb(px(4.0)).justify_between().child(ht);
         if mob {
             hdr = hdr.child(when(move || !open.get(), move || render_skin_tone_control(s, open, true)));
@@ -279,7 +280,7 @@ ep_fns! {
                     let rm = computed(move || gm.with(|(_, _, _, _, r)| r.get(pos.index()).cloned()));
                     view().w_full().child(dynamic(move || match rm.get() {
                         Some(GridRow::Hdr(k)) => view().key("emoji-hdr").w_full().px(px(pad + 3.0)).pt(px(10.0)).pb(px(5.0))
-                            .child(ui_txt(move || s.t(k), 11.5, FontWeight::SEMIBOLD, P::ink3())),
+                            .child(ui_txt(move || s.t(k), 11.0, FontWeight::SEMIBOLD, P::ink3())),
                         Some(GridRow::Row(px, e)) => render_emoji_row(s, &e, (cols, pad), mob, hov, hover_gate, px).key("emoji-row"),
                         None => view().key("emoji-none"),
                     }))
@@ -323,6 +324,17 @@ pub fn handle_emoji_selected(store: ClientStore, raw_glyph: &str) {
         // `toggle_reaction` records emoji memory when adding a reaction (and avoids
         // double-counting or artificially boosting when toggling an existing reaction off).
         store.toggle_reaction(mid, raw_glyph);
+    } else if store.support.emoji_picker_open.get_untracked()
+        || (store.rail_view.get_untracked() == crate::state::RailView::Support
+            && store.overlay.get_untracked() == Some(ActiveOverlay::EmojiPicker))
+    {
+        store.record_recent_emoji(raw_glyph);
+        store.trigger_haptic(nsh_core::Haptic::Selection);
+        let cur = store.support.composer_draft.get_untracked();
+        store
+            .support
+            .composer_draft
+            .set(format!("{cur}{raw_glyph}"));
     } else if store.emoji_picker_for_thread.get_untracked()
         || store.thread_emoji_open.get_untracked()
     {
@@ -407,7 +419,7 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
         .pb(px(4.0))
         .justify_between()
         .child(
-            ui_txt(move || store.t(title_key), 15.5, FontWeight::BOLD, P::ink())
+            ui_txt(move || store.t(title_key), 15.0, FontWeight::BOLD, P::ink())
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate(),

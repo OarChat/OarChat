@@ -12,9 +12,9 @@ default = []
 shader = ["nsh-core/shader"]
 
 [dependencies]
-nsh-core = { version = "=0.11.0", features = ["svg"] }
+nsh-core = { version = "=0.11.1", features = ["svg"] }
 oarchat-theme = { path = "../oarchat-theme" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nsh-engine = { version = "=0.11.0", default-features = false }
-nsh-testing = { version = "=0.11.0", default-features = false }
+nsh-engine = { version = "=0.11.1", default-features = false }
+nsh-testing = { version = "=0.11.1", default-features = false }

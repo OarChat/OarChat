@@ -50,6 +50,7 @@ pub(super) fn tm(
 ) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(c)
 }
@@ -152,7 +153,10 @@ pub(super) fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) 
 }
 
 pub(super) fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 pub(super) fn center_v(v: View) -> View {

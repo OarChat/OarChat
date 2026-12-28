@@ -1169,7 +1169,7 @@ pub fn render_compact_message_link_pill(s: ClientStore, url: String, touch: bool
     }
 
     let pill = pill.child(tide_icon(I::Link, 12.5, P::accent())).child(
-        ui_txt(lbl, 12.5, FontWeight::MEDIUM, P::accent())
+        ui_txt(lbl, 12.0, FontWeight::MEDIUM, P::accent())
             .min_w(px(0.0))
             .truncate(),
     );
@@ -1286,7 +1286,7 @@ fn render_card(
                 .flex_shrink_0()
                 .child(ui_txt(
                     s.t("linkExpandPreview"),
-                    11.5,
+                    11.0,
                     FontWeight::MEDIUM,
                     P::ink3(),
                 ))
@@ -1476,7 +1476,7 @@ fn render_card(
         };
 
         let mut text_stack = ui_col(2.0).flex_1().min_w(px(0.0)).child(meta_row).child(
-            ui_txt(title_str, [13.0, 13.5][t], title_weight, P::ink())
+            ui_txt(title_str, [13.0, 13.0][t], title_weight, P::ink())
                 .line_height(px(if is_social_body_only {
                     [19.0, 19.5][t]
                 } else {

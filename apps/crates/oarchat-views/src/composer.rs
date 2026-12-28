@@ -1306,7 +1306,7 @@ comp_fns! {
             .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key)))).child(tile)
     };
     fn mobile_thumb_text_chip(id: &str, lbl: &'static str, act: impl Fn() -> bool + Copy + 'static, tip: impl Fn() -> SharedString + 'static, cb: impl Fn() + 'static) -> View => {
-        let txt = text(lbl).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD)
+        let txt = text(lbl).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
             .text_color(move || [P::ink2(), P::accent()][act() as usize]);
         let tile = view().min_w(px(38.0)).h(px(36.0)).px(px(10.0)).rounded(px(10.0))
             .bg(move || [P::surface(), P::accent_soft()][act() as usize]).border_1()
@@ -1693,7 +1693,7 @@ comp_fns! {
               .child(tide_icon(I::FileCode, 13.0, move || [P::ink3(), P::accent()][s.markdown_source_mode.get() as usize]))
               .child(ui_txt(
                   move || s.tr(if s.markdown_source_mode.get() { "composerMarkdownSourceMode" } else { "composerMarkdownWysiwygMode" }),
-                  11.5, FontWeight::MEDIUM, P::ink3(),
+                  11.0, FontWeight::MEDIUM, P::ink3(),
               ).text_color(move || [P::ink3(), P::accent()][s.markdown_source_mode.get() as usize]));
             let h_prv = h.clone();
             let prv = ui_pressable("composer-preview-toggle", move || {
@@ -1715,7 +1715,7 @@ comp_fns! {
                 }))
                 .child(ui_txt(
                     move || s.tr(if s.composer_preview_mode.get() { "hidePreview" } else { "showPreview" }),
-                    11.5, FontWeight::MEDIUM, P::ink3(),
+                    11.0, FontWeight::MEDIUM, P::ink3(),
                 ).text_color(move || [P::ink3(), P::accent()][s.composer_preview_mode.get() as usize]));
             let bar = ui_row(6.0).test_id("composer-format-bar").w_full().px(px(12.0)).py(px(6.0))
                 .bg(P::subtle()).border_b_1().border_color(P::line()).justify_between()
@@ -2035,7 +2035,7 @@ comp_fns! {
             .bg(P::surface()).border_1().border_color(P::accent_border())
             .hover(|st| st.bg(P::accent_soft()))
             .child(tide_icon(I::FileCode, 12.5, P::accent()))
-            .child(ui_txt(s.t("composerConvertPasteToFile"), 11.5, FontWeight::SEMIBOLD, P::accent()));
+            .child(ui_txt(s.t("composerConvertPasteToFile"), 11.0, FontWeight::SEMIBOLD, P::accent()));
         let conv_btn = ui_pressable("composer-convert-paste-btn", move || {
             convert_large_paste_to_attachment(s, p_conv.clone());
         }).flex_shrink_0().min_h(px(hit_h)).items_center().justify_center().child(conv_inner);
@@ -2465,7 +2465,7 @@ comp_fns! {
                                 .items_center().justify_center()
                                 .child(tide_icon(sp.icon, 14.5, move || [P::ink2(), P::accent()][(sel_idx.get() == idx) as usize]));
                             let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
-                                .child(ui_txt(sp.hint, 10.5, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
+                                .child(ui_txt(sp.hint, 11.0, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
                             let info = ui_col(1.0).flex_1().min_w(px(0.0))
                                 .child(ui_txt(s.t(sp.tk), 13.0, FontWeight::SEMIBOLD, P::ink()).truncate())
                                 .child(text(s.t(sp.dk)).truncate().text_size(px(11.0)).text_color(P::ink3()));
@@ -2509,7 +2509,7 @@ comp_fns! {
                                 .items_center().justify_center()
                                 .child(tide_icon(I::Code, 14.0, P::accent()));
                             let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
-                                .child(ui_txt(s.t("slashCommandCustomTag"), 10.0, FontWeight::SEMIBOLD, P::accent()));
+                                .child(ui_txt(s.t("slashCommandCustomTag"), 11.0, FontWeight::SEMIBOLD, P::accent()));
                             let info = ui_col(1.0).flex_1().min_w(px(0.0))
                                 .child(ui_txt(cmd_hint, 13.0, FontWeight::SEMIBOLD, P::ink()).font_family(TideFontFamilies::MONO).truncate())
                                 .child(text(cmd_desc).truncate().text_size(px(11.0)).text_color(P::ink3()));
@@ -3701,7 +3701,7 @@ comp_fns! {
                 .hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][store.formatting_bar_open.get() as usize]))
                 .tooltip(oarchat_tooltip(move || SharedString::from(store.tr(if store.formatting_bar_open.get() { "hideFormatting" } else { "showFormatting" }))))
                 .items_center().justify_center()
-                .child(text("Aa").text_size(px(if touch { 14.5 } else { 12.5 })).font_weight(FontWeight::SEMIBOLD)
+                .child(text("Aa").text_size(px(if touch { 14.0 } else { 12.0 })).font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || [P::ink3(), P::accent()][store.formatting_bar_open.get() as usize]));
             let left = ui_row(3.0)
                 .child(when(move || !is_editing(), mk_attach))
@@ -3866,7 +3866,7 @@ comp_fns! {
                             .border_1()
                             .border_color(P::line())
                             .child(
-                                ui_txt(k, 10.5, FontWeight::SEMIBOLD, P::ink3())
+                                ui_txt(k, 11.0, FontWeight::SEMIBOLD, P::ink3())
                                     .font_family(TideFontFamilies::MONO)
                                     .line_height(px(13.0)),
                             ),

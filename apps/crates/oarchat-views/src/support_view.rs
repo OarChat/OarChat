@@ -4,7 +4,7 @@
 //! - Mobile Home Hub ceramic card (`mobile_hub_support_card`) + native NavStack Queue & Chat screens.
 
 use crate::settings::copy_clip;
-use crate::state::{ClientStore, RailView, SettingsSection};
+use crate::state::{ActiveOverlay, ClientStore, RailView, SettingsSection, reactive_user_avatar};
 use crate::support_api::{
     build_embed_snippet, download_support_attachment, ensure_support_attachment_image_uri,
     fetch_support_sessions, pick_and_upload_support_attachment, rotate_support_hmac_secret,
@@ -13,27 +13,36 @@ use crate::support_api::{
     toggle_support_enabled, update_support_session,
 };
 use crate::support_state::{SupportComposerMode, SupportQueueFilter};
-use crate::{row_hover_wash, row_press_wash};
-use nsh_core::element::ImageSrc;
+use crate::{icon_btn_press_wash, row_hover_wash, row_press_wash};
+use chrono::{DateTime, Local, Utc};
+use nsh_core::element::{ImageSrc, input};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
-use oarchat_i18n::formatters::{format_bytes, format_local_short_datetime};
+use oarchat_i18n::formatters::{
+    format_bytes, format_chat_time, format_date_divider, format_local_short_datetime,
+    format_search_timestamp,
+};
+use oarchat_markdown::MarkdownMode;
 use oarchat_protocol::support::{
     SupportAttachmentDto, SupportMessageDto, SupportRoutingMode, SupportSenderKind,
     SupportSessionDto, SupportSessionStatus, SupportWidgetPosition, UpdateSupportSessionRequest,
 };
 use oarchat_theme::{TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    ContextMenuAction, K_VERTICAL_FEED_FADE_PT, OarChatButtonVariant as BVar,
-    OarChatDialogBannerTone as BTone, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
-    oarchat_action_button, oarchat_badge, oarchat_button, oarchat_confirm_dialog,
-    oarchat_dialog_banner, oarchat_input, oarchat_modal_sheet, oarchat_switch_visual,
-    oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, vertical_feed_fade,
+    BottomSheetSpec, ContextMenuAction, K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT,
+    OarChatButtonVariant as BVar, OarChatDialogBannerTone as BTone, OarChatScrollExt, SheetHeader,
+    SheetSurfaceTone, TideAdaptivePalette as P, TideIcon as I, enter_hover_bar, enter_popover,
+    oarchat_action_button, oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button,
+    oarchat_confirm_dialog, oarchat_dialog_banner, oarchat_input, oarchat_modal_sheet,
+    oarchat_sheet_inset_card, oarchat_switch_visual, oarchat_tooltip, tide_avatar, tide_icon,
+    ui_col, ui_divider, ui_eyebrow, ui_pressable, ui_row, vertical_feed_fade,
 };
 use uuid::Uuid;
 
 fn tm(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(c)
 }
@@ -41,17 +50,22 @@ fn tm(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<Adaptive
 fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c)
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn tmono(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::NORMAL)
         .text_color(c)
         .font_family(F::MONO)
@@ -79,47 +93,172 @@ fn group_section(title: impl IntoReactive<SharedString>, content: View) -> View 
         .child(content)
 }
 
-fn initial_char(name: &str) -> String {
-    name.trim()
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string())
+fn agent_avatar_view(
+    store: ClientStore,
+    uid: Option<Uuid>,
+    name: &str,
+    sz: f32,
+    circle: bool,
+    show_presence: bool,
+) -> View {
+    let fallback_url = uid.and_then(|id| {
+        store
+            .member_index_memo
+            .with_untracked(|ix| ix.by_id(id).and_then(|m| m.avatar_url.clone()))
+    });
+    reactive_user_avatar(
+        store,
+        uid,
+        name,
+        fallback_url.as_deref(),
+        sz,
+        circle,
+        if show_presence { uid } else { None },
+    )
 }
 
-fn avatar_tile(init: String, sz: f32, accent: bool, online: Option<bool>) -> View {
-    let (bg, fg) = if accent {
-        (P::accent_soft(), P::accent())
+fn visitor_avatar_view(name: &str, sz: f32, online: Option<bool>) -> View {
+    tide_avatar(name, None, sz, false, online)
+}
+
+fn format_queue_session_time(loc: oarchat_i18n::Locale, dt: DateTime<Utc>) -> String {
+    let local_dt = dt.with_timezone(&Local);
+    let local_now = Local::now();
+    if local_dt.date_naive() == local_now.date_naive() {
+        format_chat_time(dt)
     } else {
-        (P::subtle(), P::ink2())
-    };
-    let mut av = view()
-        .relative()
-        .flex_shrink_0()
-        .w(px(sz))
-        .h(px(sz))
-        .rounded(px(R::MD))
-        .bg(bg)
-        .border_1()
-        .border_color(P::line())
-        .items_center()
-        .justify_center()
-        .child(tsb(init, (sz * 0.40).max(11.0), fg));
-    if let Some(is_on) = online {
-        av = av.child(
-            view()
-                .absolute()
-                .right(px(-2.0))
-                .bottom(px(-2.0))
-                .w(px(9.0))
-                .h(px(9.0))
-                .rounded(px(R::FULL))
-                .bg(if is_on { P::green_dot() } else { P::ink4() })
-                .border_2()
-                .border_color(P::surface()),
-        );
+        format_local_short_datetime(loc, dt)
     }
-    av
+}
+
+/// Converts backend-stored UTC `"HH:MM"` page-trail timestamps into the client's local
+/// timezone `"HH:MM"` using an explicit offset in seconds (preserving non-`HH:MM` values).
+fn format_utc_hhmm_with_offset(raw: &str, offset_secs: i32) -> String {
+    let trimmed = raw.trim();
+    let Some((h_str, m_str)) = trimmed.split_once(':') else {
+        return trimmed.to_string();
+    };
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return trimmed.to_string();
+    }
+    let (Ok(h), Ok(m)) = (h_str.parse::<i32>(), m_str.parse::<i32>()) else {
+        return trimmed.to_string();
+    };
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return trimmed.to_string();
+    }
+    let total_mins = (h * 60 + m + offset_secs / 60).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
+}
+
+fn format_utc_hhmm_to_local(raw: &str) -> String {
+    let offset_secs = Local::now().offset().local_minus_utc();
+    format_utc_hhmm_with_offset(raw, offset_secs)
+}
+
+fn extract_ua_major(ua: &str, token: &str) -> Option<String> {
+    let idx = ua.find(token)?;
+    let rest = &ua[idx + token.len()..];
+    let ver: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!ver.is_empty()).then_some(ver)
+}
+
+/// Condenses raw `Mozilla/5.0 (...)` User-Agent strings into calm scannable `OS · Browser`
+/// labels while leaving already-concise device labels untouched.
+fn summarize_user_agent(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    if !trimmed.starts_with("Mozilla/") && trimmed.len() <= 36 {
+        return trimmed.to_string();
+    }
+    let os = if trimmed.contains("iPhone") || trimmed.contains("iPad") || trimmed.contains("iPod") {
+        "iOS"
+    } else if trimmed.contains("Android") {
+        "Android"
+    } else if trimmed.contains("Macintosh") || trimmed.contains("Mac OS X") {
+        "macOS"
+    } else if trimmed.contains("Windows") {
+        "Windows"
+    } else if trimmed.contains("Linux") {
+        "Linux"
+    } else {
+        ""
+    };
+    let browser = if let Some(v) = extract_ua_major(trimmed, "Edg/") {
+        format!("Edge {v}")
+    } else if let Some(v) = extract_ua_major(trimmed, "Chrome/") {
+        format!("Chrome {v}")
+    } else if let Some(v) = extract_ua_major(trimmed, "Firefox/") {
+        format!("Firefox {v}")
+    } else if trimmed.contains("Safari/") {
+        extract_ua_major(trimmed, "Version/")
+            .map(|v| format!("Safari {v}"))
+            .unwrap_or_else(|| "Safari".to_string())
+    } else {
+        String::new()
+    };
+    match (os.is_empty(), browser.is_empty()) {
+        (false, false) => format!("{os} · {browser}"),
+        (false, true) => os.to_string(),
+        (true, false) => browser,
+        (true, true) => trimmed.to_string(),
+    }
+}
+
+fn display_referrer_short(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    let no_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    no_scheme
+        .strip_prefix("www.")
+        .unwrap_or(no_scheme)
+        .to_string()
+}
+
+/// 1:1 parity with main chat `message_stream.rs` 5-minute consecutive sender collapsing.
+fn should_collapse_support_message(
+    prev: Option<&SupportMessageDto>,
+    cur: &SupportMessageDto,
+) -> bool {
+    if cur.is_internal || cur.sender_kind == SupportSenderKind::Internal {
+        return false;
+    }
+    let Some(p) = prev else {
+        return false;
+    };
+    if p.is_internal || p.sender_kind == SupportSenderKind::Internal {
+        return false;
+    }
+    if p.sender_kind != cur.sender_kind {
+        return false;
+    }
+    let same_sender = match cur.sender_kind {
+        SupportSenderKind::Agent => {
+            p.agent_user_id.is_some() && p.agent_user_id == cur.agent_user_id
+                || (p.agent_user_id.is_none()
+                    && cur.agent_user_id.is_none()
+                    && p.author_name == cur.author_name)
+        }
+        SupportSenderKind::Visitor => p.author_name == cur.author_name,
+        SupportSenderKind::Internal => false,
+    };
+    if !same_sender {
+        return false;
+    }
+    let p_local = p.created_at.with_timezone(&Local);
+    let c_local = cur.created_at.with_timezone(&Local);
+    if p_local.date_naive() != c_local.date_naive() {
+        return false;
+    }
+    let delta = (cur.created_at - p.created_at).num_seconds();
+    (0..=300).contains(&delta)
 }
 
 fn pill_badge(label: String, bg: AdaptiveColor, fg: AdaptiveColor) -> View {
@@ -227,6 +366,7 @@ fn duty_toggle_chip(store: ClientStore, id: &'static str) -> If {
 
 fn filtered_sessions(store: ClientStore) -> Vec<SupportSessionDto> {
     let filter = store.support.queue_filter.get();
+    let query = store.support.queue_search.with(|q| q.trim().to_lowercase());
     let me = store.current_user_id.get();
     store.support.sessions.with(|list| {
         list.iter()
@@ -239,6 +379,14 @@ fn filtered_sessions(store: ClientStore) -> Vec<SupportSessionDto> {
                 }
                 SupportQueueFilter::Open => s.status == SupportSessionStatus::Open,
                 SupportQueueFilter::Resolved => s.status == SupportSessionStatus::Resolved,
+            })
+            .filter(|s| {
+                query.is_empty()
+                    || s.visitor_name.to_lowercase().contains(&query)
+                    || s.visitor_email.to_lowercase().contains(&query)
+                    || s.current_page.to_lowercase().contains(&query)
+                    || s.last_message_preview.to_lowercase().contains(&query)
+                    || s.tags.iter().any(|t| t.to_lowercase().contains(&query))
             })
             .cloned()
             .collect()
@@ -687,11 +835,13 @@ pub(crate) fn live_support_settings_section(store: ClientStore) -> View {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .items_center()
-                                .child(avatar_tile(
-                                    initial_char(&m.display_name),
+                                .child(agent_avatar_view(
+                                    store,
+                                    Some(uid),
+                                    &m.display_name,
                                     32.0,
-                                    is_agent,
-                                    Some(m.online),
+                                    false,
+                                    true,
                                 ))
                                 .child(
                                     ui_col(2.0).flex_1().min_w(px(0.0)).child(title_row).child(
@@ -1575,15 +1725,63 @@ pub(crate) fn mobile_hub_support_group_row(store: ClientStore) -> If {
 // 3. Shared Support Queue + Conversation + Visitor Inspector Workbench
 // ============================================================================
 
+fn queue_search_bar(store: ClientStore, mobile: bool) -> View {
+    let sup = store.support;
+    let h_px = if mobile { 40.0 } else { 32.0 };
+    let search_inp = input()
+        .test_id(if mobile {
+            "support-mobile-queue-search"
+        } else {
+            "support-desktop-queue-search"
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .bg(P::transparent())
+        .value(move || sup.queue_search.get())
+        .placeholder(move || store.tr("supportQueueSearchPlaceholder"))
+        .text_size(px(if mobile { T::BODY_DESKTOP } else { T::CAPTION }))
+        .text_color(P::ink())
+        .on_change(move |v: &str| sup.queue_search.set(v.to_string()));
+    let clear_btn = when(
+        move || !sup.queue_search.with(|q| q.trim().is_empty()),
+        move || {
+            ui_pressable("support-queue-search-clear", move || {
+                sup.queue_search.set(String::new());
+            })
+            .w(px(if mobile { 32.0 } else { 22.0 }))
+            .h(px(if mobile { 32.0 } else { 22.0 }))
+            .rounded(px(R::FULL))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(row_hover_wash()))
+            .child(tide_icon(I::Close, 12.0, P::ink3()))
+        },
+    );
+    ui_row(7.0)
+        .w_full()
+        .h(px(h_px))
+        .px(px(10.0))
+        .rounded(px(if mobile { R::MD } else { R::SM }))
+        .bg(if mobile { P::surface() } else { P::subtle() })
+        .border_1()
+        .border_color(P::line())
+        .transition()
+        .focus_within(|s| s.bg(P::surface()).border_color(P::accent_border()))
+        .items_center()
+        .child(tide_icon(I::Search, 13.5, P::ink3()))
+        .child(search_inp)
+        .child(clear_btn)
+}
+
 fn queue_filter_bar(store: ClientStore) -> View {
     let sup = store.support;
     let is_compact = move || store.viewport_flags_memo.get().is_compact_shell;
     let tab_btn = |id: &'static str, f: SupportQueueFilter, key: &'static str| {
         let active = move || sup.queue_filter.get() == f;
-        let label = move || {
-            let base = store.t(key);
+        let count_memo = computed(move || {
             let me = store.current_user_id.get();
-            let count = sup.sessions.with(|list| match f {
+            sup.sessions.with(|list| match f {
                 SupportQueueFilter::Unassigned => list
                     .iter()
                     .filter(|s| s.status == SupportSessionStatus::Open && s.assignee_id.is_none())
@@ -1601,36 +1799,63 @@ fn queue_filter_bar(store: ClientStore) -> View {
                     .filter(|s| s.status == SupportSessionStatus::Open)
                     .count(),
                 SupportQueueFilter::Resolved => 0,
-            });
-            if count > 0 {
-                SharedString::from(format!("{base} {count}"))
-            } else {
-                SharedString::from(base)
-            }
-        };
+            })
+        });
         ui_pressable(id, move || sup.queue_filter.set(f))
             .flex_1()
-            .min_h(move || px(if is_compact() { 44.0 } else { 30.0 }))
-            .px(px(6.0))
-            .rounded(px(R::XS))
+            .min_w(px(0.0))
+            .min_h(move || px(if is_compact() { 40.0 } else { 28.0 }))
+            .px(px(5.0))
+            .rounded(move || px(if is_compact() { R::MD } else { R::XS }))
+            .flex_row()
+            .gap(px(3.0))
             .items_center()
             .justify_center()
             .bg(move || {
                 if active() {
-                    P::surface()
+                    P::active_pill()
                 } else {
                     P::transparent()
                 }
             })
-            .child(tsb(label, T::MICRO, move || {
-                if active() { P::ink() } else { P::ink2() }
-            }))
+            .border_1()
+            .border_color(move || {
+                if active() {
+                    P::line()
+                } else {
+                    P::transparent()
+                }
+            })
+            .child(
+                tsb(
+                    move || store.tr(key),
+                    T::MICRO,
+                    move || {
+                        if active() { P::ink() } else { P::ink2() }
+                    },
+                )
+                .truncate(),
+            )
+            .child(when(
+                move || count_memo.get() > 0,
+                move || {
+                    tsb(
+                        move || SharedString::from(count_memo.get().to_string()),
+                        10.5,
+                        move || {
+                            if active() { P::accent() } else { P::ink3() }
+                        },
+                    )
+                    .line_height(px(14.0))
+                    .tabular_nums()
+                },
+            ))
     };
 
-    ui_row(3.0)
+    ui_row(2.0)
         .w_full()
         .p(px(3.0))
-        .rounded(px(R::SM))
+        .rounded(move || px(if is_compact() { R::LG } else { R::SM }))
         .bg(P::well())
         .child(tab_btn(
             "support-filter-unassigned",
@@ -1657,8 +1882,9 @@ fn queue_filter_bar(store: ClientStore) -> View {
 fn queue_list_view(store: ClientStore, mobile_push: bool) -> Scroll {
     let sup = store.support;
     let body = dynamic(move || {
-        let _loc = store.locale.get();
+        let loc = store.locale.get();
         let err_msg = sup.sessions_error.get();
+        let has_search = !sup.queue_search.with(|q| q.trim().is_empty());
         let items = filtered_sessions(store);
         let active_id = sup.active_session_id.get();
 
@@ -1671,17 +1897,25 @@ fn queue_list_view(store: ClientStore, mobile_push: bool) -> Scroll {
                     BTone::Error,
                 ));
             }
-            return empty.child(
-                ui_col(8.0)
-                    .w_full()
-                    .py(px(64.0))
-                    .items_center()
-                    .child(tide_icon(I::Headset, 28.0, P::ink4()))
-                    .child(tc(store.t("supportQueueEmpty"), T::CAPTION, P::ink3())),
-            );
+            let empty_key = if has_search {
+                "supportQueueSearchEmpty"
+            } else {
+                "supportQueueEmpty"
+            };
+            let empty_card = ui_col(8.0)
+                .w_full()
+                .py(px(56.0))
+                .items_center()
+                .child(tide_icon(I::Headset, 26.0, P::ink4()))
+                .child(tc(store.t(empty_key), T::CAPTION, P::ink3()));
+            return if mobile_push {
+                empty.child(card_box().child(empty_card))
+            } else {
+                empty.child(empty_card)
+            };
         }
 
-        let mut root_col = ui_col(4.0).w_full();
+        let mut root_col = ui_col(if mobile_push { 8.0 } else { 2.0 }).w_full();
         if let Some(err) = err_msg {
             root_col = root_col.child(oarchat_dialog_banner(
                 "support-sessions-error-banner",
@@ -1690,101 +1924,216 @@ fn queue_list_view(store: ClientStore, mobile_push: bool) -> Scroll {
             ));
         }
 
+        if mobile_push {
+            // Mobile L2: calm grouped ceramic card with 1px inset dividers (1:1 mobile_dms_list_view)
+            let grouped = items
+                .into_iter()
+                .enumerate()
+                .fold(card_box(), |card, (idx, s)| {
+                    let sid = s.id;
+                    let vname = display_visitor_name(store, &s.visitor_name);
+                    let assignee_name = agent_name_for(store, s.assignee_id);
+                    let time_str = format_queue_session_time(loc, s.last_message_at);
+                    let has_unread = s.unread_count > 0;
+
+                    let mut name_row = ui_row(4.0).flex_1().min_w(px(0.0)).items_center().child(
+                        tsb(vname.clone(), T::BODY_MOBILE, P::ink())
+                            .line_height(px(21.0))
+                            .truncate(),
+                    );
+                    if s.verified {
+                        name_row = name_row.child(tide_icon(I::Check, 13.0, P::accent()));
+                    }
+
+                    let top_row = ui_row(6.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(name_row)
+                        .child(tc(time_str, T::MICRO, P::ink3()).tabular_nums());
+
+                    let preview = if has_unread {
+                        tm(s.last_message_preview.clone(), T::SUBHEAD, P::ink())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                    } else {
+                        tc(s.last_message_preview.clone(), T::SUBHEAD, P::ink2())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                    };
+
+                    let mut trailing_meta = ui_row(5.0).flex_shrink_0().items_center();
+                    if has_unread {
+                        trailing_meta =
+                            trailing_meta.child(oarchat_badge(s.unread_count.to_string(), true));
+                    } else if let Some(aname) = assignee_name {
+                        trailing_meta = trailing_meta.child(tc(aname, T::MICRO, P::ink3()));
+                    } else {
+                        trailing_meta = trailing_meta.child(pill_badge(
+                            store.t("supportFilterUnassigned").to_string(),
+                            P::amber_soft(),
+                            P::amber_text(),
+                        ));
+                    }
+
+                    let bottom_row = ui_row(6.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(preview)
+                        .child(trailing_meta);
+
+                    let row_btn = ui_pressable(&format!("support-session-{sid}"), move || {
+                        select_support_session(store, sid, true);
+                    })
+                    .w_full()
+                    .min_h(px(66.0))
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .hover(|st| st.bg(row_hover_wash()))
+                    .active(|st| st.bg(row_press_wash()))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(11.0))
+                    .child(visitor_avatar_view(&vname, 38.0, Some(s.visitor_online)))
+                    .child(
+                        ui_col(3.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(top_row)
+                            .child(bottom_row),
+                    )
+                    .child(tide_icon(I::ChevronRight, 15.0, P::ink4()));
+
+                    if idx > 0 {
+                        let inset_div = view()
+                            .w_full()
+                            .pl(px(63.0))
+                            .child(view().w_full().h(px(1.0)).bg(P::line()));
+                        card.child(inset_div).child(row_btn)
+                    } else {
+                        card.child(row_btn)
+                    }
+                });
+            return root_col.child(grouped);
+        }
+
+        // Desktop sidebar rows: calm active_pill + 1px line (1:1 workspace_channel_sidebar)
         items.into_iter().fold(root_col, |col, s| {
             let sid = s.id;
             let is_active = active_id == Some(sid);
             let vname = display_visitor_name(store, &s.visitor_name);
             let assignee_name = agent_name_for(store, s.assignee_id);
-            let time_str = format_local_short_datetime(store.locale.get(), s.last_message_at);
+            let time_str = format_queue_session_time(loc, s.last_message_at);
+            let has_unread = s.unread_count > 0;
+
+            let mut name_row = ui_row(4.0).flex_1().min_w(px(0.0)).items_center().child(
+                tsb(vname.clone(), T::SUBHEAD, P::ink())
+                    .line_height(px(18.0))
+                    .truncate(),
+            );
+            if s.verified {
+                name_row = name_row.child(tide_icon(I::Check, 12.5, P::accent()));
+            }
 
             let top_row = ui_row(6.0)
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(
-                    tsb(vname.clone(), T::SUBHEAD, P::ink())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate(),
-                )
+                .child(name_row)
                 .child(tc(time_str, T::MICRO, P::ink3()).tabular_nums());
 
-            let preview = tc(s.last_message_preview.clone(), T::CAPTION, P::ink2())
-                .w_full()
-                .truncate();
-
-            let mut meta_right = ui_row(5.0).items_center();
-            if let Some(aname) = assignee_name {
-                meta_right = meta_right.child(pill_badge(aname, P::subtle(), P::ink2()));
+            let preview_el = if has_unread {
+                tm(s.last_message_preview.clone(), T::CAPTION, P::ink())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
             } else {
-                meta_right = meta_right.child(pill_badge(
+                tc(s.last_message_preview.clone(), T::CAPTION, P::ink2())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+            };
+
+            let preview_row = ui_row(6.0)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(preview_el)
+                .child(when(
+                    move || has_unread,
+                    move || oarchat_badge(s.unread_count.to_string(), true),
+                ));
+
+            let assignee_meta = if let Some(aname) = assignee_name {
+                tc(aname, T::MICRO, P::ink3())
+                    .flex_shrink_0()
+                    .into_element()
+            } else {
+                pill_badge(
                     store.t("supportFilterUnassigned").to_string(),
                     P::amber_soft(),
                     P::amber_text(),
-                ));
-            }
-            if s.unread_count > 0 {
-                meta_right = meta_right.child(oarchat_badge(s.unread_count.to_string(), true));
-            }
+                )
+                .into_element()
+            };
 
             let meta_row = ui_row(6.0)
                 .w_full()
                 .items_center()
                 .justify_between()
                 .child(
-                    view()
+                    tmono(s.current_page.clone(), 10.5, P::ink3())
+                        .line_height(px(14.0))
+                        .flex_1()
                         .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(R::XS))
-                        .bg(P::subtle())
-                        .border_1()
-                        .border_color(P::line())
-                        .child(tmono(s.current_page.clone(), 10.5, P::ink3()).truncate()),
+                        .truncate(),
                 )
-                .child(meta_right.flex_shrink_0());
+                .child(assignee_meta);
 
-            let row_btn = ui_pressable(&format!("support-session-{sid}"), move || {
-                select_support_session(store, sid, mobile_push);
+            let mut row_btn = ui_pressable(&format!("support-session-{sid}"), move || {
+                select_support_session(store, sid, false);
             })
             .w_full()
-            .p(px(10.0))
+            .px(px(10.0))
+            .py(px(9.0))
             .rounded(px(R::MD))
             .bg(if is_active {
-                P::selection_card_bg()
-            } else if mobile_push {
-                P::surface()
+                P::active_pill()
             } else {
                 P::transparent()
             })
             .border_1()
             .border_color(if is_active {
-                P::selection_border()
-            } else if mobile_push {
                 P::line()
             } else {
                 P::transparent()
             })
-            .hover(|st| st.bg(row_hover_wash()))
+            .hover(move |st| {
+                st.bg(if is_active {
+                    P::active_pill()
+                } else {
+                    row_hover_wash()
+                })
+            })
             .active(|st| st.bg(row_press_wash()))
             .flex_row()
             .items_start()
             .gap(px(9.0))
-            .child(avatar_tile(
-                initial_char(&vname),
-                34.0,
-                s.verified,
-                Some(s.visitor_online),
-            ))
+            .child(visitor_avatar_view(&vname, 34.0, Some(s.visitor_online)))
             .child(
-                ui_col(4.0)
+                ui_col(3.0)
                     .flex_1()
                     .min_w(px(0.0))
                     .child(top_row)
-                    .child(preview)
+                    .child(preview_row)
                     .child(meta_row),
             );
+            if is_active {
+                row_btn = row_btn.shadow_2xs();
+            }
             col.child(row_btn)
         })
     });
@@ -1906,7 +2255,26 @@ fn message_attachments_view(store: ClientStore, atts: &[SupportAttachmentDto]) -
                     });
                 col.child(
                     ui_pressable(&format!("support-att-img-{aid}"), move || {
-                        download_support_attachment(store, att_dl.clone());
+                        let cached_uri = sup
+                            .attachment_image_uris
+                            .with_untracked(|m| m.get(&aid).cloned())
+                            .filter(|u| !u.is_empty());
+                        if let Some(uri) = cached_uri {
+                            // Directly reuse main chat zoomable ImageLightbox overlay.
+                            store.overlay.set(Some(ActiveOverlay::ImageLightbox {
+                                file_id: None,
+                                title: att_dl.file_name.clone(),
+                                url: Some(uri),
+                                size_bytes: att_dl.size_bytes.max(0) as u64,
+                                width: None,
+                                height: None,
+                                gallery: Vec::new(),
+                                index: 0,
+                                origin: None,
+                            }));
+                        } else {
+                            download_support_attachment(store, att_dl.clone());
+                        }
                     })
                     .rounded(px(R::MD))
                     .overflow_hidden()
@@ -1946,35 +2314,161 @@ fn message_attachments_view(store: ClientStore, atts: &[SupportAttachmentDto]) -
         })
 }
 
-fn message_item_view(store: ClientStore, msg: &SupportMessageDto) -> View {
-    let time_str = format_local_short_datetime(store.locale.get(), msg.created_at);
-    let body_sz = if store.viewport_flags_memo.get().is_compact_shell {
-        T::CHAT_BODY_MOBILE
-    } else {
-        T::CHAT_BODY_DESKTOP
-    };
-    let body_lh = if store.viewport_flags_memo.get().is_compact_shell {
-        24.0
-    } else {
-        23.0
-    };
+#[derive(Clone, PartialEq)]
+struct SupportRowDisplay {
+    msg: SupportMessageDto,
+    date_label: Option<String>,
+    collapsed_sender: bool,
+    first_after_group: bool,
+}
+
+fn message_hover_bar_view(
+    store: ClientStore,
+    msg_id: Uuid,
+    author_label: String,
+    body_text: String,
+    reduce_motion: bool,
+) -> View {
+    let sup = store.support;
+    let can_public = sup.can_reply_publicly_untracked();
+    let copy_body = body_text.clone();
+    let quote_body = body_text;
+    let quote_author = author_label;
+
+    let copy_btn = ui_pressable(&format!("support-msg-copy-{msg_id}"), move || {
+        copy_clip(store, copy_body.clone(), "supportMsgCopiedToast");
+    })
+    .h(px(24.0))
+    .px(px(6.0))
+    .rounded(px(R::XS))
+    .flex_row()
+    .items_center()
+    .gap(px(4.0))
+    .hover(|s| s.bg(row_hover_wash()))
+    .active(|s| s.bg(icon_btn_press_wash()))
+    .child(tide_icon(I::Copy, 12.0, P::ink2()))
+    .child(tm(store.t("supportMsgCopyAction"), T::MICRO, P::ink2()).line_height(px(14.0)));
+
+    let mut bar = ui_row(2.0)
+        .test_id(&format!("support-hover-bar-{msg_id}"))
+        .h(px(30.0))
+        .px(px(4.0))
+        .rounded(px(9.0))
+        .bg(P::active_pill())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_sm()
+        .items_center()
+        .child(copy_btn);
+
+    if can_public && !quote_body.trim().is_empty() {
+        let quote_btn = ui_pressable(&format!("support-msg-quote-{msg_id}"), move || {
+            let snippet = quote_body.replace('\n', " ");
+            batch(|| {
+                sup.composer_mode.set(SupportComposerMode::Internal);
+                sup.composer_draft
+                    .set(format!("> {quote_author}: {snippet}\n"));
+                sup.canned_open.set(false);
+                sup.emoji_picker_open.set(false);
+            });
+            store.toast_info("supportMsgQuotedToInternalToast");
+        })
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(R::XS))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .hover(|s| s.bg(row_hover_wash()))
+        .active(|s| s.bg(icon_btn_press_wash()))
+        .child(tide_icon(I::Lock, 12.0, P::ink2()))
+        .child(
+            tm(
+                store.t("supportMsgQuoteInternalAction"),
+                T::MICRO,
+                P::ink2(),
+            )
+            .line_height(px(14.0)),
+        );
+        bar = bar
+            .child(view().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(P::line()))
+            .child(quote_btn);
+    }
+
+    enter_hover_bar(bar, reduce_motion)
+}
+
+fn message_item_view(store: ClientStore, row: &SupportRowDisplay) -> View {
+    let msg = &row.msg;
+    let vp = store.viewport.get_untracked();
+    let vf = store.viewport_flags_memo.get_untracked();
+    let touch = vf.is_touch_or_compact;
+    let body_sz = vp.chat_body_size();
+    let body_lh = vp.chat_line_height_px();
+    let sender_sz = T::scaled(
+        if vp.is_touch {
+            T::CHAT_SENDER_MOBILE
+        } else {
+            T::CHAT_SENDER_DESKTOP
+        },
+        vp.text_scale,
+    );
+    let time_str = format_chat_time(msg.created_at);
     let author_label = if msg.author_name.trim().is_empty() {
         store.t("supportVisitorAnonymous").to_string()
     } else {
         msg.author_name.clone()
     };
 
-    if msg.is_internal || msg.sender_kind == SupportSenderKind::Internal {
+    let hov = signal(false);
+    let show_hover = !vp.is_touch;
+    let msg_id = msg.id;
+    let hover_author = author_label.clone();
+    let hover_body = msg.body.clone();
+    let reduce_motion = vp.reduce_motion;
+    let collapsed = row.collapsed_sender;
+
+    let hover_bar = when(
+        move || show_hover && hov.get(),
+        move || {
+            let bar = message_hover_bar_view(
+                store,
+                msg_id,
+                hover_author.clone(),
+                hover_body.clone(),
+                reduce_motion,
+            );
+            bar.absolute()
+                .top(px(if collapsed { -6.0 } else { 2.0 }))
+                .right(px(8.0))
+        },
+    );
+
+    let row_el = if msg.is_internal || msg.sender_kind == SupportSenderKind::Internal {
         let mut content = ui_col(4.0).flex_1().min_w(px(0.0)).child(
             ui_row(6.0)
+                .flex_wrap()
                 .items_center()
-                .child(tsb(author_label.clone(), T::SUBHEAD, P::ink()))
-                .child(pill_badge(
-                    store.t("supportInternalNoteBadge").to_string(),
-                    P::surface(),
-                    P::amber_text(),
-                ))
-                .child(tc(time_str, T::MICRO, P::ink3()).tabular_nums()),
+                .child(tsb(author_label.clone(), sender_sz, P::ink()))
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .bg(P::surface())
+                        .border_1()
+                        .border_color(P::amber_border())
+                        .child(
+                            tsb(
+                                store.t("supportInternalNoteBadge"),
+                                T::MICRO,
+                                P::amber_text(),
+                            )
+                            .line_height(px(14.0)),
+                        ),
+                )
+                .child(tc(time_str, T::CAPTION, P::ink3()).tabular_nums()),
         );
         if !msg.body.is_empty() {
             content = content.child(internal_note_body_view(&msg.body, body_sz, body_lh));
@@ -1982,52 +2476,149 @@ fn message_item_view(store: ClientStore, msg: &SupportMessageDto) -> View {
         if !msg.attachments.is_empty() {
             content = content.child(message_attachments_view(store, &msg.attachments));
         }
-        return ui_row(10.0)
+        ui_row(11.0)
+            .relative()
             .w_full()
-            .p(px(12.0))
+            .mt(px(6.0))
+            .mb(px(4.0))
+            .p(px(11.0))
             .rounded(px(R::MD))
             .bg(P::amber_soft())
             .border_1()
             .border_color(P::amber_border())
             .items_start()
-            .child(avatar_tile(initial_char(&author_label), 30.0, false, None))
-            .child(content);
-    }
-
-    let is_agent = msg.sender_kind == SupportSenderKind::Agent;
-    let role_badge = if is_agent {
-        store.t("supportAgentRole")
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if show_hover {
+                    hov.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if show_hover {
+                    hov.set(false);
+                }
+            })
+            .child(agent_avatar_view(
+                store,
+                msg.agent_user_id,
+                &author_label,
+                32.0,
+                false,
+                false,
+            ))
+            .child(content)
+            .child(hover_bar)
     } else {
-        store.t("supportVisitorRole")
+        let is_agent = msg.sender_kind == SupportSenderKind::Agent;
+        let mut content = ui_col(2.0).flex_1().min_w(px(0.0));
+        if !collapsed {
+            let mut meta_row = ui_row(6.0).w_full().flex_wrap().items_center().child(tsb(
+                author_label.clone(),
+                sender_sz,
+                P::ink(),
+            ));
+            if is_agent {
+                meta_row = meta_row.child(
+                    view()
+                        .flex_shrink_0()
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .bg(P::accent_soft())
+                        .child(
+                            tm(store.t("supportAgentRole"), T::MICRO, P::accent())
+                                .line_height(px(14.0)),
+                        ),
+                );
+            }
+            meta_row = meta_row.child(tc(time_str.clone(), T::CAPTION, P::ink3()).tabular_nums());
+            content = content.child(meta_row);
+        }
+        if !msg.body.is_empty() {
+            // Directly reuse main chat Markdown body renderer (bold, 0.88em inline code,
+            // code blocks, links, readable 680px desktop measure, touch-safe selection).
+            let parsed_body = crate::message_stream::render_parsed_message_body_with_suffix(
+                store,
+                msg.id,
+                msg.body.clone(),
+                body_sz,
+                body_lh,
+                vp.text_scale,
+                false,
+                !vp.is_touch,
+                None,
+                msg.attachments.is_empty(),
+                None,
+            );
+            content = content.child(parsed_body);
+        }
+        if !msg.attachments.is_empty() {
+            content = content.child(message_attachments_view(store, &msg.attachments));
+        }
+
+        let gutter: AnyElement = if collapsed {
+            view()
+                .w(px(32.0))
+                .h(px(body_lh.min(24.0)))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(when(
+                    move || show_hover && hov.get(),
+                    move || {
+                        tc(time_str.clone(), 10.5, P::ink4())
+                            .line_height(px(14.0))
+                            .tabular_nums()
+                    },
+                ))
+                .into_element()
+        } else if is_agent {
+            agent_avatar_view(store, msg.agent_user_id, &author_label, 32.0, false, false)
+                .into_element()
+        } else {
+            visitor_avatar_view(&author_label, 32.0, None).into_element()
+        };
+
+        let mut r = ui_row(11.0)
+            .relative()
+            .w_full()
+            .px(px(if touch { 6.0 } else { 8.0 }))
+            .py(px(if collapsed { 2.5 } else { 4.0 }))
+            .rounded(px(9.0))
+            .items_start()
+            .bg(move || {
+                if show_hover && hov.get() {
+                    row_hover_wash()
+                } else {
+                    P::transparent()
+                }
+            })
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if show_hover {
+                    hov.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if show_hover {
+                    hov.set(false);
+                }
+            })
+            .child(gutter)
+            .child(content)
+            .child(hover_bar);
+        if row.first_after_group {
+            r = r.mt(px(6.0));
+        }
+        r
     };
 
-    let mut content = ui_col(3.0).flex_1().min_w(px(0.0)).child(
-        ui_row(6.0)
-            .items_center()
-            .child(tsb(author_label.clone(), T::SUBHEAD, P::ink()))
-            .child(pill_badge(role_badge.to_string(), P::subtle(), P::ink2()))
-            .child(tc(time_str, T::MICRO, P::ink3()).tabular_nums()),
-    );
-    if !msg.body.is_empty() {
-        content = content.child(tc(msg.body.clone(), body_sz, P::ink()).line_height(px(body_lh)));
+    if let Some(ref date_lbl) = row.date_label {
+        ui_col(0.0)
+            .w_full()
+            .child(crate::message_stream::date_divider(date_lbl))
+            .child(row_el)
+    } else {
+        row_el
     }
-    if !msg.attachments.is_empty() {
-        content = content.child(message_attachments_view(store, &msg.attachments));
-    }
-
-    ui_row(10.0)
-        .w_full()
-        .px(px(6.0))
-        .py(px(4.0))
-        .rounded(px(R::MD))
-        .items_start()
-        .child(avatar_tile(
-            initial_char(&author_label),
-            32.0,
-            is_agent,
-            None,
-        ))
-        .child(content)
 }
 
 fn trailing_mention_query(draft: &str) -> Option<String> {
@@ -2045,9 +2636,10 @@ fn trailing_mention_query(draft: &str) -> Option<String> {
     Some(after.to_string())
 }
 
-fn composer_view(store: ClientStore, sid: Uuid) -> View {
+fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
     let sup = store.support;
     let vp_init = store.viewport.get_untracked();
+    let box_ref = element_ref();
     let input_ref = element_ref();
     let composing = signal(false);
     let can_public = move || sup.can_reply_publicly();
@@ -2066,6 +2658,9 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
             }
             if sup.mention_picker_open.get_untracked() {
                 sup.mention_picker_open.set(false);
+            }
+            if sup.emoji_picker_open.get_untracked() {
+                sup.emoji_picker_open.set(false);
             }
             return;
         }
@@ -2110,7 +2705,7 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .min_h(move || px(if is_touch_or_compact() { 44.0 } else { 28.0 }))
+        .min_h(move || px(if mobile { 32.0 } else { 24.0 }))
         .px(px(9.0))
         .rounded(px(R::XS))
         .opacity(move || {
@@ -2126,16 +2721,26 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
             } else if is_int {
                 P::amber_soft()
             } else {
-                P::accent_soft()
+                P::surface()
             }
         })
-        .child(tide_icon(icon, 13.0, move || {
+        .border_1()
+        .border_color(move || {
+            if !active() {
+                P::transparent()
+            } else if is_int {
+                P::amber_border()
+            } else {
+                P::line()
+            }
+        })
+        .child(tide_icon(icon, 12.5, move || {
             if !active() {
                 P::ink3()
             } else if is_int {
                 P::amber_text()
             } else {
-                P::accent()
+                P::ink()
             }
         }))
         .child(tsb(
@@ -2147,7 +2752,7 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                 } else if is_int {
                     P::amber_text()
                 } else {
-                    P::accent()
+                    P::ink()
                 }
             },
         ))
@@ -2175,10 +2780,11 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                 .w_full()
                 .mb(px(6.0))
                 .p(px(6.0))
-                .rounded(px(R::MD))
-                .bg(P::surface())
+                .rounded(px(12.0))
+                .bg(P::menu_surface())
                 .border_1()
                 .border_color(P::amber_border())
+                .shadow_md()
                 .child(
                     tsb(
                         store.t("supportMentionPickerTitle"),
@@ -2199,7 +2805,6 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                     let mid = m.id;
                     let mname = m.display_name.clone();
                     let mrole = role_label(store, &m.role);
-                    let m_online = m.online;
                     let focus_back = input_ref;
                     box_col = box_col.child(
                         ui_pressable(&format!("support-mention-pick-{mid}"), move || {
@@ -2233,11 +2838,13 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                         .child(
                             ui_row(8.0)
                                 .items_center()
-                                .child(avatar_tile(
-                                    initial_char(&m.display_name),
+                                .child(agent_avatar_view(
+                                    store,
+                                    Some(mid),
+                                    &m.display_name,
                                     24.0,
-                                    false,
-                                    Some(m_online),
+                                    true,
+                                    true,
                                 ))
                                 .child(tm(m.display_name, T::CAPTION, P::ink())),
                         )
@@ -2245,7 +2852,7 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                     );
                 }
             }
-            box_col
+            enter_popover(box_col, vp_init.reduce_motion)
         },
     );
 
@@ -2278,14 +2885,15 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                 ))
                 .child(tc(store.t(body_k), T::MICRO, P::ink2()).truncate())
             };
-            ui_col(2.0)
+            let card = ui_col(2.0)
                 .w_full()
                 .mb(px(6.0))
                 .p(px(6.0))
-                .rounded(px(R::MD))
-                .bg(P::surface())
+                .rounded(px(12.0))
+                .bg(P::menu_surface())
                 .border_1()
                 .border_color(P::line_strong())
+                .shadow_md()
                 .child(
                     tsb(store.t("supportCannedRepliesTitle"), T::MICRO, P::ink3())
                         .px(px(8.0))
@@ -2308,6 +2916,29 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                     "/sso",
                     "supportCannedSsoTitle",
                     "supportCannedSsoBody",
+                ));
+            enter_popover(card, vp_init.reduce_motion)
+        },
+    );
+
+    // Directly reuse main chat full searchable Emoji Picker popover on desktop
+    let emoji_pop = when(
+        move || !mobile && sup.emoji_picker_open.get(),
+        move || {
+            let vp_now = store.viewport.get_untracked();
+            overlay()
+                .anchor(&box_ref)
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .offset(Points(8.0))
+                .margin(Points(12.0))
+                .on_press_outside(move |_: &Point<Points>| sup.emoji_picker_open.set(false))
+                .on_cancel(move |_: &()| {
+                    store.mark_escape_consumed();
+                    sup.emoji_picker_open.set(false);
+                })
+                .child(crate::emoji_picker::desktop_emoji_popover_surface(
+                    store, vp_now,
                 ))
         },
     );
@@ -2315,7 +2946,7 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
     let pending_atts_bar = when(
         move || sup.is_uploading_attachment() || !sup.pending_attachments.with(Vec::is_empty),
         move || {
-            let mut row = ui_row(6.0).w_full().flex_wrap().px(px(10.0)).pt(px(8.0));
+            let mut row = ui_row(6.0).w_full().flex_wrap().px(px(12.0)).pt(px(8.0));
             if sup.is_uploading_attachment() {
                 row = row.child(pill_badge(
                     store.t("supportAttachmentUploading").to_string(),
@@ -2367,6 +2998,88 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
         },
     );
 
+    // Selection-aware multiline Markdown formatting (`oarchat_markdown::apply_markdown`),
+    // matching main chat `composer_editor.rs` + keyboard shortcuts (`mod+b/i/e`, `mod+enter`).
+    let init_u16 = sup
+        .composer_draft
+        .with_untracked(|d| d.encode_utf16().count());
+    let local_sel: Signal<(usize, usize)> = signal((init_u16, init_u16));
+    let has_native_sel: Stored<bool> = stored(false);
+    let last_native_sel: Stored<(usize, usize)> = stored((init_u16, init_u16));
+    let controlled_sel: Signal<(u32, u32)> = signal((init_u16 as u32, init_u16 as u32));
+    let focused = signal(false);
+    effect(move || {
+        let sel = local_sel.get();
+        if sel != last_native_sel.get() {
+            last_native_sel.replace(sel);
+            controlled_sel.set((sel.0 as u32, sel.1 as u32));
+        }
+    });
+
+    let apply_md_mode = move |mode: MarkdownMode| {
+        let cur = sup.composer_draft.get_untracked();
+        let mut sel = if has_native_sel.get() {
+            local_sel.get_untracked()
+        } else {
+            let e = cur.encode_utf16().count();
+            (e, e)
+        };
+        if sel == (0, 0) && !cur.is_empty() {
+            let e = cur.encode_utf16().count();
+            sel = (e, e);
+        }
+        let r = oarchat_markdown::apply_markdown(&cur, sel.0, sel.1, mode);
+        has_native_sel.replace(true);
+        batch(|| {
+            sup.composer_draft.set(r.message);
+            local_sel.set((r.sel_start_u16, r.sel_end_u16));
+        });
+        input_ref.focus();
+    };
+
+    // Optional compact Markdown formatting bar toggled via `Aa` on desktop
+    let fmt_bar = when(
+        move || !mobile && sup.formatting_bar_open.get(),
+        move || {
+            let mk_fmt = |id: &'static str, ic: I, tip_k: &'static str, mode: MarkdownMode| {
+                ui_pressable(id, move || apply_md_mode(mode))
+                    .w(px(26.0))
+                    .h(px(24.0))
+                    .rounded(px(R::XS))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(row_hover_wash()))
+                    .tooltip(oarchat_tooltip(move || SharedString::from(store.tr(tip_k))))
+                    .child(tide_icon(ic, 13.0, P::ink2()))
+            };
+            ui_row(2.0)
+                .w_full()
+                .px(px(12.0))
+                .py(px(4.0))
+                .border_b_1()
+                .border_color(P::line())
+                .items_center()
+                .child(mk_fmt(
+                    "support-fmt-bold",
+                    I::Bold,
+                    "bold",
+                    MarkdownMode::Bold,
+                ))
+                .child(mk_fmt(
+                    "support-fmt-italic",
+                    I::Italic,
+                    "italic",
+                    MarkdownMode::Italic,
+                ))
+                .child(mk_fmt(
+                    "support-fmt-code",
+                    I::Code,
+                    "inlineCode",
+                    MarkdownMode::Code,
+                ))
+        },
+    );
+
     let ph_reactive = move || {
         if is_internal() {
             store.tr("supportInternalPlaceholder")
@@ -2382,38 +3095,118 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
         }
     };
 
-    let composer_input = oarchat_input(
-        "support-composer-input",
-        sup.composer_draft,
-        "",
-        vp_init,
-        false,
-    )
-    .placeholder(ph_reactive)
-    .element_ref(&input_ref)
-    .w_full()
-    .border_color(P::transparent())
-    .bg(P::transparent())
-    .on_composition_change(move |c: &nsh_core::element::Composition| {
-        composing.set(c.composing);
-    })
-    .on_submit(move |_: &str| {
-        if composing.get_untracked() {
-            return;
-        }
-        send_now();
-    });
+    let is_touch_kb = vp_init.is_touch;
+    let body_sz = vp_init.chat_body_size();
+    let body_lh = vp_init.chat_line_height_px();
+    let key_opts = KeyOptions {
+        when: When::Always,
+        for_focus: true,
+        ..Default::default()
+    };
+    let composer_shortcuts = when(
+        move || focused.get() && !composing.get(),
+        move || {
+            on_key_with("mod+b", key_opts, move |_| {
+                apply_md_mode(MarkdownMode::Bold)
+            });
+            on_key_with("mod+i", key_opts, move |_| {
+                apply_md_mode(MarkdownMode::Italic)
+            });
+            on_key_with("mod+e", key_opts, move |_| {
+                apply_md_mode(MarkdownMode::Code)
+            });
+            on_key_with("mod+enter", key_opts, move |_| {
+                if !composing.get_untracked() {
+                    send_now();
+                }
+            });
+            view()
+        },
+    );
 
+    // Multiline editor matching main chat's `Shift+Enter` newline, `store.enter_to_send`,
+    // `Cmd/Ctrl+Enter`, and CJK IME `commit_composition()` guarantees.
+    let composer_input = view().w_full().child(composer_shortcuts).child(
+        input()
+            .test_id("support-composer-input")
+            .element_ref(&input_ref)
+            .multiline(true)
+            .w_full()
+            .min_h(px(if mobile { 36.0 } else { 42.0 }))
+            .max_h(px(140.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(P::transparent())
+            .text_size(px(body_sz))
+            .line_height(px(body_lh))
+            .text_color(P::ink())
+            .value(move || sup.composer_draft.get())
+            .selected_range(move || {
+                let max_u16 = sup.composer_draft.with(|d| d.encode_utf16().count()) as u32;
+                let (s, e) = controlled_sel.get();
+                (s.min(max_u16), e.min(max_u16))
+            })
+            .placeholder(ph_reactive)
+            .submit_behavior(move || {
+                if !is_touch_kb
+                    && store.enter_to_send.get()
+                    && !sup.canned_open.get()
+                    && !sup.mention_picker_open.get()
+                {
+                    SubmitBehavior::Submit
+                } else {
+                    SubmitBehavior::Newline
+                }
+            })
+            .on_focus(move |_: &()| focused.set(true))
+            .on_blur(move |_: &()| focused.set(false))
+            .on_change(move |v: &str| {
+                sup.composer_draft.set(v.to_string());
+            })
+            .on_selection_change(move |sel: &nsh_core::element::Selection| {
+                let ns = (sel.start as usize, sel.end as usize);
+                has_native_sel.replace(true);
+                last_native_sel.replace(ns);
+                if local_sel.get_untracked() != ns {
+                    local_sel.set(ns);
+                }
+            })
+            .on_composition_change(move |c: &nsh_core::element::Composition| {
+                composing.set(c.composing);
+            })
+            .on_submit(move |_: &str| {
+                if !is_touch_kb
+                    && !composing.get_untracked()
+                    && !sup.canned_open.get_untracked()
+                    && !sup.mention_picker_open.get_untracked()
+                    && store.enter_to_send.get_untracked()
+                {
+                    send_now();
+                }
+            }),
+    );
+
+    // Calm recessed mode pill bar (no harsh full-width horizontal split line)
     let mode_bar = ui_row(8.0)
         .w_full()
         .px(px(10.0))
-        .py(px(7.0))
-        .border_b_1()
-        .border_color(P::line())
+        .pt(px(7.0))
+        .pb(px(2.0))
         .items_center()
         .justify_between()
         .child(
-            ui_row(4.0)
+            ui_row(2.0)
+                .p(px(2.0))
+                .rounded(px(R::SM))
+                .bg(move || {
+                    if is_internal() {
+                        P::amber_soft()
+                    } else if mobile {
+                        P::well()
+                    } else {
+                        P::subtle()
+                    }
+                })
                 .items_center()
                 .child(mode_tab(
                     "support-mode-public",
@@ -2429,7 +3222,7 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                 )),
         )
         .child(when(
-            move || store.viewport.get().width >= 420.0,
+            move || !mobile && store.viewport.get().width >= 520.0,
             move || {
                 tc(
                     move || {
@@ -2440,137 +3233,339 @@ fn composer_view(store: ClientStore, sid: Uuid) -> View {
                         }
                     },
                     T::MICRO,
-                    P::ink3(),
+                    move || {
+                        if is_internal() {
+                            P::amber_text()
+                        } else {
+                            P::ink3()
+                        }
+                    },
                 )
                 .truncate()
             },
         ));
 
     let mention_focus_ref = input_ref;
-    let tool_sz = move || px(if is_touch_or_compact() { 44.0 } else { 32.0 });
+    let tool_sz = move || {
+        px(if mobile || is_touch_or_compact() {
+            40.0
+        } else {
+            26.0
+        })
+    };
+    let attach_btn = if mobile {
+        ui_pressable("support-attach-btn", move || {
+            pick_and_upload_support_attachment(store);
+        })
+        .w(px(40.0))
+        .h(px(40.0))
+        .rounded(px(R::SM))
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(row_hover_wash()))
+        .tooltip(oarchat_tooltip(store.t("supportAttachBtnTooltip")))
+        .child(tide_icon(I::Plus, 17.5, P::ink2()))
+    } else {
+        // Matches main chat circular 26x26 `+` attach trigger
+        ui_pressable("support-attach-btn", move || {
+            pick_and_upload_support_attachment(store);
+        })
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded(px(R::FULL))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::line())
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(P::well()).border_color(P::line_strong()))
+        .tooltip(oarchat_tooltip(store.t("supportAttachBtnTooltip")))
+        .child(tide_icon(I::Plus, 14.5, P::ink2()))
+    };
+
+    let slash_btn = ui_pressable("support-canned-toggle", move || {
+        sup.mention_picker_open.set(false);
+        sup.emoji_picker_open.set(false);
+        sup.canned_open.set(!sup.canned_open.get_untracked());
+    })
+    .w(tool_sz)
+    .h(tool_sz)
+    .rounded(px(if mobile { R::SM } else { R::XS }))
+    .bg(move || {
+        if sup.canned_open.get() {
+            P::subtle()
+        } else {
+            P::transparent()
+        }
+    })
+    .items_center()
+    .justify_center()
+    .hover(|s| s.bg(row_hover_wash()))
+    .tooltip(oarchat_tooltip(store.t("supportCannedRepliesTitle")))
+    .child(tmono("/", if mobile { 15.0 } else { 13.0 }, P::ink2()).font_weight(FontWeight::BOLD));
+
+    let aa_btn = when(
+        move || !mobile,
+        move || {
+            ui_pressable("support-format-btn", move || {
+                sup.formatting_bar_open
+                    .set(!sup.formatting_bar_open.get_untracked());
+            })
+            .w(tool_sz)
+            .h(tool_sz)
+            .rounded(px(R::XS))
+            .bg(move || {
+                if sup.formatting_bar_open.get() {
+                    P::accent_soft()
+                } else {
+                    P::transparent()
+                }
+            })
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(row_hover_wash()))
+            .tooltip(oarchat_tooltip(move || {
+                SharedString::from(store.tr(if sup.formatting_bar_open.get() {
+                    "hideFormatting"
+                } else {
+                    "showFormatting"
+                }))
+            }))
+            .child(tsb("Aa", 12.0, move || {
+                if sup.formatting_bar_open.get() {
+                    P::accent()
+                } else {
+                    P::ink3()
+                }
+            }))
+        },
+    );
+
+    let mention_btn = when(can_public, move || {
+        ui_pressable("support-mention-internal-btn", move || {
+            sup.composer_mode.set(SupportComposerMode::Internal);
+            sup.canned_open.set(false);
+            sup.emoji_picker_open.set(false);
+            let cur = sup.composer_draft.get_untracked();
+            if !cur.ends_with('@') {
+                let next = if cur.is_empty() || cur.ends_with(' ') {
+                    format!("{cur}@")
+                } else {
+                    format!("{cur} @")
+                };
+                sup.composer_draft.set(next);
+            }
+            sup.mention_query.set(String::new());
+            sup.mention_picker_open.set(true);
+            mention_focus_ref.focus();
+        })
+        .w(tool_sz)
+        .h(tool_sz)
+        .rounded(px(if mobile { R::SM } else { R::XS }))
+        .bg(move || {
+            if sup.mention_picker_open.get() {
+                P::amber_soft()
+            } else {
+                P::transparent()
+            }
+        })
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(row_hover_wash()))
+        .tooltip(oarchat_tooltip(store.t("supportMentionInternalBtnTooltip")))
+        .child(tide_icon(
+            I::At,
+            if mobile { 17.0 } else { 14.0 },
+            move || {
+                if is_internal() {
+                    P::amber_text()
+                } else {
+                    P::ink2()
+                }
+            },
+        ))
+    });
+
+    let emoji_btn = ui_pressable("support-emoji-btn", move || {
+        sup.canned_open.set(false);
+        sup.mention_picker_open.set(false);
+        if mobile {
+            batch(|| {
+                store.emoji_target_message_id.set(None);
+                store.emoji_picker_for_thread.set(false);
+                store.emoji_picker_for_status.set(false);
+                store.emoji_search_query.set(String::new());
+                store.emoji_category.set(0);
+                store.overlay.set(Some(ActiveOverlay::EmojiPicker));
+            });
+        } else {
+            let next = !sup.emoji_picker_open.get_untracked();
+            if next {
+                batch(|| {
+                    store.emoji_target_message_id.set(None);
+                    store.emoji_picker_for_thread.set(false);
+                    store.emoji_picker_for_status.set(false);
+                    store.emoji_search_query.set(String::new());
+                    store.emoji_category.set(0);
+                });
+            }
+            sup.emoji_picker_open.set(next);
+        }
+    })
+    .w(tool_sz)
+    .h(tool_sz)
+    .rounded(px(if mobile { R::SM } else { R::XS }))
+    .bg(move || {
+        if !mobile && sup.emoji_picker_open.get() {
+            P::accent_soft()
+        } else {
+            P::transparent()
+        }
+    })
+    .items_center()
+    .justify_center()
+    .hover(|s| s.bg(row_hover_wash()))
+    .tooltip(oarchat_tooltip(move || {
+        SharedString::from(store.tr("emoji"))
+    }))
+    .child(tide_icon(
+        I::Smile,
+        if mobile { 17.5 } else { 14.5 },
+        move || {
+            if !mobile && sup.emoji_picker_open.get() {
+                P::accent()
+            } else {
+                P::ink2()
+            }
+        },
+    ));
+
+    let can_send = move || {
+        composing.get()
+            || sup.composer_draft.with(|d| !d.trim().is_empty())
+            || !sup.pending_attachments.with(Vec::is_empty)
+    };
+    let is_uploading = move || sup.sending_message.get() || sup.is_uploading_attachment();
+    // Directly reuse main chat iconic circular `↑` send orb (`brand_surface` for public, `amber` for internal note)
+    let send_orb = crate::attachments::render_composer_send_button_toned(
+        "support-send-btn",
+        store,
+        can_send,
+        is_uploading,
+        || false,
+        is_internal,
+        mobile,
+        send_now,
+    );
+
+    let kbd_hint = when(
+        move || !mobile && store.viewport.get().width >= 600.0,
+        move || {
+            tc(
+                move || {
+                    if store.enter_to_send.get() {
+                        store.tr("nshComposerHint")
+                    } else {
+                        store.tr("modEnterToSend")
+                    }
+                },
+                T::MICRO,
+                P::ink3(),
+            )
+            .truncate()
+        },
+    );
+
     let foot_bar = ui_row(8.0)
         .w_full()
-        .px(px(10.0))
-        .pb(px(8.0))
+        .pl(px(if mobile { 6.0 } else { 10.0 }))
+        .pr(px(if mobile { 4.0 } else { 8.0 }))
+        .pt(px(2.0))
+        .pb(px(if mobile { 4.0 } else { 8.0 }))
         .items_center()
         .justify_between()
         .child(
-            ui_row(4.0)
+            ui_row(if mobile { 0.0 } else { 4.0 })
                 .items_center()
-                .child(
-                    ui_pressable("support-attach-btn", move || {
-                        pick_and_upload_support_attachment(store);
-                    })
-                    .w(tool_sz)
-                    .h(tool_sz)
-                    .rounded(px(R::SM))
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(row_hover_wash()))
-                    .tooltip(oarchat_tooltip(store.t("supportAttachBtnTooltip")))
-                    .child(tide_icon(I::Plus, 15.0, P::ink2())),
-                )
-                .child(
-                    ui_pressable("support-canned-toggle", move || {
-                        sup.mention_picker_open.set(false);
-                        sup.canned_open.set(!sup.canned_open.get_untracked());
-                    })
-                    .w(tool_sz)
-                    .h(tool_sz)
-                    .rounded(px(R::SM))
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(row_hover_wash()))
-                    .child(tmono("/", T::SUBHEAD, P::ink2())),
-                )
-                .child(when(can_public, move || {
-                    ui_pressable("support-mention-internal-btn", move || {
-                        sup.composer_mode.set(SupportComposerMode::Internal);
-                        sup.canned_open.set(false);
-                        let cur = sup.composer_draft.get_untracked();
-                        if !cur.ends_with('@') {
-                            let next = if cur.is_empty() || cur.ends_with(' ') {
-                                format!("{cur}@")
-                            } else {
-                                format!("{cur} @")
-                            };
-                            sup.composer_draft.set(next);
-                        }
-                        sup.mention_query.set(String::new());
-                        sup.mention_picker_open.set(true);
-                        mention_focus_ref.focus();
-                    })
-                    .w(tool_sz)
-                    .h(tool_sz)
-                    .rounded(px(R::SM))
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(row_hover_wash()))
-                    .tooltip(oarchat_tooltip(store.t("supportMentionInternalBtnTooltip")))
-                    .child(tide_icon(I::At, 14.0, move || {
-                        if is_internal() {
-                            P::amber_text()
-                        } else {
-                            P::ink2()
-                        }
-                    }))
-                })),
+                .child(attach_btn)
+                .child(slash_btn)
+                .child(aa_btn)
+                .child(mention_btn)
+                .child(emoji_btn),
         )
-        .child(dynamic(move || {
-            let vp_now = store.viewport.get();
-            let sending = sup.sending_message.get() || sup.is_uploading_attachment();
-            oarchat_action_button(
-                "support-send-btn",
-                Some(I::ArrowUp),
-                store.t("supportSendBtn"),
-                BVar::Soft,
-                vp_now,
-                !sending,
-                false,
-                false,
-                send_now,
-            )
-        }));
+        .child(ui_row(8.0).items_center().child(kbd_hint).child(send_orb));
 
-    let bottom_pad = move || {
-        let sb = store.viewport_chrome_memo.get().safe_bottom;
-        px(12.0 + sb.max(0.0))
-    };
-
-    ui_col(0.0)
+    let card = ui_col(0.0)
+        .element_ref(&box_ref)
         .w_full()
-        .px(px(14.0))
-        .pb(bottom_pad)
-        .child(mention_popover)
-        .child(canned_popover)
-        .child(
-            ui_col(0.0)
-                .w_full()
-                .rounded(px(R::MD))
-                .bg(move || {
-                    if is_internal() {
-                        P::amber_soft()
-                    } else {
-                        P::surface()
-                    }
-                })
-                .border_1()
-                .border_color(move || {
-                    if is_internal() {
-                        P::amber_border()
-                    } else {
-                        P::line_strong()
-                    }
-                })
-                .overflow_hidden()
-                .child(mode_bar)
-                .child(pending_atts_bar)
-                .child(view().px(px(4.0)).py(px(2.0)).child(composer_input))
-                .child(foot_bar),
-        )
+        .rounded(px(R::LG))
+        .bg(move || {
+            if is_internal() {
+                P::amber_soft()
+            } else if mobile {
+                P::subtle()
+            } else {
+                P::surface()
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if is_internal() {
+                P::amber_border()
+            } else {
+                P::line_strong()
+            }
+        })
+        .transition()
+        .focus_within(|s| s.border_color(P::accent_border()))
+        .overflow_hidden()
+        .child(mode_bar)
+        .child(fmt_bar)
+        .child(pending_atts_bar)
+        .child(view().px(px(6.0)).py(px(2.0)).child(composer_input))
+        .child(foot_bar);
+
+    if mobile {
+        // Matches main chat `mobile-composer-container`
+        let mob_pb = move || {
+            let kb = keyboard_height().0.max(0.0);
+            let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
+            px(if kb > 0.0 { kb + 8.0 } else { 10.0 + sb })
+        };
+        ui_col(0.0)
+            .flex_shrink_0()
+            .w_full()
+            .bg(P::surface())
+            .border_t_1()
+            .border_color(P::line())
+            .pl(move || px(12.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(12.0 + store.viewport_chrome_memo.get().safe_right))
+            .pt(px(8.0))
+            .pb(mob_pb)
+            .child(mention_popover)
+            .child(canned_popover)
+            .child(card)
+    } else {
+        ui_col(0.0)
+            .flex_shrink_0()
+            .w_full()
+            .px(px(18.0))
+            .pt(px(6.0))
+            .pb(px(14.0))
+            .child(mention_popover)
+            .child(canned_popover)
+            .child(emoji_pop)
+            .child(card.shadow_sm())
+    }
 }
 
-fn visitor_inspector_body(store: ClientStore, s: &SupportSessionDto) -> View {
+fn visitor_inspector_body(
+    store: ClientStore,
+    s: &SupportSessionDto,
+    is_mobile_sheet: bool,
+) -> View {
+    let sup = store.support;
+    let loc = store.locale.get();
     let kv_row = |k: String, v: String, mono: bool| {
         ui_row(8.0)
             .w_full()
@@ -2578,252 +3573,541 @@ fn visitor_inspector_body(store: ClientStore, s: &SupportSessionDto) -> View {
             .justify_between()
             .child(tc(k, T::CAPTION, P::ink3()).flex_shrink_0())
             .child(if mono {
-                tmono(v, T::CAPTION, P::ink()).truncate()
+                tmono(v, T::MICRO, P::ink())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_right()
+                    .truncate()
             } else {
-                tm(v, T::CAPTION, P::ink()).truncate()
+                tm(v, T::CAPTION, P::ink())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_right()
+                    .truncate()
             })
     };
 
-    let email_str = if s.visitor_email.trim().is_empty() {
-        store.t("supportInspectorNoEmail").to_string()
-    } else {
+    let has_email = !s.visitor_email.trim().is_empty();
+    let email_str = if has_email {
         s.visitor_email.clone()
+    } else {
+        store.t("supportInspectorNoEmail").to_string()
     };
     let auth_str = if s.verified {
         store.t("supportInspectorAuthHmac").to_string()
     } else {
         store.t("supportInspectorAuthAnon").to_string()
     };
-    let assignee_str = agent_name_for(store, s.assignee_id)
+    let assignee_name = agent_name_for(store, s.assignee_id);
+    let assignee_display = assignee_name
+        .clone()
         .unwrap_or_else(|| store.t("supportUnassignedLabel").to_string());
-
     let vname = display_visitor_name(store, &s.visitor_name);
-    let created_str = format_local_short_datetime(store.locale.get(), s.created_at);
+    let created_str = format_search_timestamp(loc, s.created_at, Utc::now(), false);
 
-    let id_card = ui_col(8.0)
+    // 1. Unified Identity (single clickable copyable email — zero duplication!)
+    let mut name_row = ui_row(6.0).w_full().min_w(px(0.0)).items_center().child(
+        tsb(vname.clone(), T::BODY_MOBILE, P::ink())
+            .line_height(px(20.0))
+            .truncate(),
+    );
+    if s.verified {
+        name_row = name_row.child(pill_badge(
+            store.t("supportVisitorVerified").to_string(),
+            P::accent_soft(),
+            P::accent(),
+        ));
+    } else {
+        name_row = name_row.child(pill_badge(
+            store.t("supportInspectorLeadBadge").to_string(),
+            P::subtle(),
+            P::ink2(),
+        ));
+    }
+
+    let email_el: AnyElement = if has_email {
+        let email_copy = s.visitor_email.clone();
+        ui_pressable("support-inspector-copy-email", move || {
+            copy_clip(
+                store,
+                email_copy.clone(),
+                "supportInspectorEmailCopiedToast",
+            );
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .py(px(1.0))
+        .rounded(px(R::XS))
+        .hover(|st| st.bg(row_hover_wash()))
+        .tooltip(oarchat_tooltip(store.t("supportInspectorCopyEmailTooltip")))
+        .child(tc(email_str, T::CAPTION, P::ink2()).truncate())
+        .child(tide_icon(I::Copy, 11.5, P::ink3()))
+        .into_element()
+    } else {
+        tc(email_str, T::CAPTION, P::ink3())
+            .truncate()
+            .into_element()
+    };
+
+    let identity_hdr = ui_row(10.0)
         .w_full()
-        .p(px(12.0))
-        .rounded(px(R::MD))
+        .items_center()
+        .child(visitor_avatar_view(&vname, 38.0, Some(s.visitor_online)))
+        .child(
+            ui_col(2.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(name_row)
+                .child(email_el),
+        );
+
+    let assignee_pill: AnyElement = if sup.can_reply_publicly() {
+        let mut pill = ui_pressable("support-inspector-assignee-pill", move || {
+            if is_mobile_sheet {
+                sup.mobile_inspector_sheet_open.set(false);
+                sup.mobile_assignee_sheet_open.set(true);
+            } else {
+                sup.desktop_assignee_menu_open
+                    .set(!sup.desktop_assignee_menu_open.get_untracked());
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .min_h(px(if is_mobile_sheet { 32.0 } else { 24.0 }))
+        .rounded(px(R::XS))
         .bg(P::subtle())
         .border_1()
         .border_color(P::line())
+        .hover(|st| st.bg(row_hover_wash()).border_color(P::line_strong()));
+        if let Some(ref aname) = assignee_name {
+            pill = pill.child(agent_avatar_view(
+                store,
+                s.assignee_id,
+                aname,
+                16.0,
+                true,
+                false,
+            ));
+        }
+        pill.child(tm(assignee_display, T::CAPTION, P::ink()).truncate())
+            .child(tide_icon(I::ChevronDown, 11.0, P::ink3()))
+            .into_element()
+    } else {
+        tm(assignee_display, T::CAPTION, P::ink())
+            .truncate()
+            .into_element()
+    };
+
+    let identity_meta = ui_col(7.0)
+        .w_full()
         .child(
-            ui_row(10.0)
+            ui_row(8.0)
+                .w_full()
                 .items_center()
-                .child(avatar_tile(
-                    initial_char(&vname),
-                    34.0,
-                    s.verified,
-                    Some(s.visitor_online),
-                ))
+                .justify_between()
                 .child(
-                    ui_col(2.0)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(tsb(vname, T::SUBHEAD, P::ink()).truncate())
-                        .child(tc(email_str.clone(), T::MICRO, P::ink3()).truncate()),
-                ),
+                    tc(store.t("supportInspectorAssignee"), T::CAPTION, P::ink3()).flex_shrink_0(),
+                )
+                .child(assignee_pill),
         )
-        .child(kv_row(
-            store.t("supportInspectorEmail").to_string(),
-            email_str,
-            false,
-        ))
         .child(kv_row(
             store.t("supportInspectorAuthMethod").to_string(),
             auth_str,
             false,
         ))
-        .child(kv_row(
-            store.t("supportInspectorAssignee").to_string(),
-            assignee_str,
-            false,
-        ))
-        .child(kv_row(
-            store.t("supportInspectorCreatedAt").to_string(),
-            created_str,
-            false,
-        ));
-
-    let trail_card = s.page_trail.iter().fold(
-        ui_col(6.0)
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(R::MD))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line()),
-        |col, item| {
-            col.child(
-                ui_row(8.0)
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        tmono(
-                            item.path.clone(),
-                            T::MICRO,
-                            if item.current { P::accent() } else { P::ink2() },
-                        )
-                        .truncate(),
-                    )
-                    .child(tc(item.time.clone(), T::MICRO, P::ink3()).tabular_nums()),
-            )
-        },
-    );
-
-    let env_card = ui_col(7.0)
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(R::MD))
-        .bg(P::subtle())
-        .border_1()
-        .border_color(P::line())
-        .child(kv_row(
-            store.t("supportInspectorPage").to_string(),
-            s.current_page.clone(),
-            true,
-        ))
-        .child(kv_row(
-            store.t("supportInspectorReferrer").to_string(),
-            if s.referrer.is_empty() {
-                "—".to_string()
-            } else {
-                s.referrer.clone()
-            },
-            false,
-        ))
-        .child(kv_row(
-            store.t("supportInspectorLocation").to_string(),
-            if s.location.is_empty() {
-                "—".to_string()
-            } else {
-                s.location.clone()
-            },
-            false,
-        ))
-        .child(kv_row(
-            store.t("supportInspectorDevice").to_string(),
-            if s.device.is_empty() {
-                "—".to_string()
-            } else {
-                s.device.clone()
-            },
-            false,
-        ));
-
-    let tags_row = s
-        .tags
-        .iter()
-        .fold(ui_row(6.0).w_full().flex_wrap(), |r, tag| {
-            r.child(pill_badge(tag.clone(), P::accent_soft(), P::accent()))
-        });
-
-    // Agent quick reassignment list (including "Return to unassigned pool")
-    let sid = s.id;
-    let cur_assignee = s.assignee_id;
-    let touch_row = store.viewport.get_untracked().is_touch
-        || store.viewport_flags_memo.get_untracked().is_compact_shell;
-    let row_min_h = if touch_row { 44.0 } else { 36.0 };
-    let agents = store
-        .support
-        .config
-        .with(|c| c.as_ref().map(|x| x.agents.clone()).unwrap_or_default());
-    let mut reassign_card = card_box().child(
-        ui_pressable(&format!("support-unassign-{sid}"), move || {
-            update_support_session(
-                store,
-                sid,
-                UpdateSupportSessionRequest {
-                    assignee_id: Some(None),
-                    ..Default::default()
-                },
-                Some("supportReturnedToPoolToast"),
-            );
-        })
-        .w_full()
-        .min_h(px(row_min_h))
-        .px(px(12.0))
-        .py(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .hover(|st| st.bg(row_hover_wash()))
-        .child(tm(store.t("supportReturnToPoolBtn"), T::CAPTION, P::ink2()))
-        .child(when(
-            move || cur_assignee.is_none(),
-            move || tide_icon(I::Check, 14.0, P::accent()),
-        )),
-    );
-    for a in agents {
-        let aid = a.user_id;
-        let selected = cur_assignee == Some(aid);
-        reassign_card =
-            reassign_card.child(ui_divider()).child(
-                ui_pressable(&format!("support-assign-{sid}-{aid}"), move || {
-                    update_support_session(
-                        store,
-                        sid,
-                        UpdateSupportSessionRequest {
-                            assignee_id: Some(Some(aid)),
-                            ..Default::default()
-                        },
-                        Some("supportSessionAssignedToast"),
-                    );
-                })
+        .child(
+            ui_row(8.0)
                 .w_full()
-                .min_h(px(row_min_h))
-                .px(px(12.0))
-                .py(px(10.0))
-                .flex_row()
                 .items_center()
                 .justify_between()
-                .hover(|st| st.bg(row_hover_wash()))
                 .child(
-                    ui_row(7.0)
-                        .items_center()
-                        .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg(
-                            if a.duty_online {
-                                P::green_dot()
-                            } else {
-                                P::ink4()
-                            },
-                        ))
-                        .child(tm(a.display_name, T::CAPTION, P::ink())),
+                    tc(store.t("supportInspectorCreatedAt"), T::CAPTION, P::ink3()).flex_shrink_0(),
                 )
-                .child(when(
-                    move || selected,
-                    move || tide_icon(I::Check, 14.0, P::accent()),
-                )),
-            );
+                .child(tm(created_str, T::CAPTION, P::ink()).tabular_nums()),
+        );
+
+    let identity_section = ui_col(12.0)
+        .w_full()
+        .child(identity_hdr)
+        .child(identity_meta);
+
+    let wrap_section = |inner: View| -> View {
+        if is_mobile_sheet {
+            oarchat_sheet_inset_card(SheetSurfaceTone::Ceramic, view().p(px(14.0)).child(inner))
+        } else {
+            inner
+        }
+    };
+
+    let mut out = ui_col(if is_mobile_sheet { 12.0 } else { 16.0 })
+        .w_full()
+        .child(wrap_section(identity_section));
+
+    // 2. Inline Interactive Tags (add/remove persisted via PATCH /support/sessions/:id)
+    let can_edit_tags = sup.can_reply_publicly();
+    if !s.tags.is_empty() || can_edit_tags {
+        let sid_tag = s.id;
+        let existing_tags = s.tags.clone();
+        let mut tags_row =
+            s.tags
+                .iter()
+                .enumerate()
+                .fold(ui_row(6.0).w_full().flex_wrap(), |r, (idx, tag)| {
+                    if can_edit_tags {
+                        let tags_after: Vec<String> = existing_tags
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != idx)
+                            .map(|(_, t)| t.clone())
+                            .collect();
+                        let chip = ui_row(4.0)
+                            .flex_shrink_0()
+                            .pl(px(8.0))
+                            .pr(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::accent_soft())
+                            .items_center()
+                            .child(tsb(tag.clone(), T::MICRO, P::accent()).line_height(px(15.0)))
+                            .child(
+                                ui_pressable(&format!("support-rm-tag-{idx}"), move || {
+                                    update_support_session(
+                                        store,
+                                        sid_tag,
+                                        UpdateSupportSessionRequest {
+                                            tags: Some(tags_after.clone()),
+                                            ..Default::default()
+                                        },
+                                        Some("supportTagsUpdatedToast"),
+                                    );
+                                })
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(R::FULL))
+                                .items_center()
+                                .justify_center()
+                                .hover(|st| st.bg(P::accent_soft_hover()))
+                                .tooltip(oarchat_tooltip(store.t("supportRemoveTagTooltip")))
+                                .child(tide_icon(
+                                    I::Close,
+                                    10.0,
+                                    P::accent(),
+                                )),
+                            );
+                        r.child(chip)
+                    } else {
+                        r.child(pill_badge(tag.clone(), P::accent_soft(), P::accent()))
+                    }
+                });
+
+        if can_edit_tags {
+            let tags_for_add = existing_tags.clone();
+            let add_slot = dynamic(move || {
+                if !sup.adding_tag.get() {
+                    return ui_pressable("support-add-tag-trigger", move || {
+                        sup.tag_draft.set(String::new());
+                        sup.adding_tag.set(true);
+                    })
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .min_h(px(if is_mobile_sheet { 32.0 } else { 23.0 }))
+                    .rounded(px(R::FULL))
+                    .border_1()
+                    .border_color(P::line_strong())
+                    .hover(|st| st.bg(P::accent_soft()).border_color(P::accent_border()))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        tm(store.t("supportInspectorAddTagBtn"), T::MICRO, P::ink3())
+                            .line_height(px(15.0)),
+                    )
+                    .into_element();
+                }
+                let tag_iref = element_ref();
+                let tag_composing = signal(false);
+                let base_tags = tags_for_add.clone();
+                let commit_tag = move || {
+                    tag_iref.commit_composition();
+                    tag_composing.set(false);
+                    let raw = sup.tag_draft.get_untracked();
+                    let clean = raw.trim().to_string();
+                    batch(|| {
+                        sup.adding_tag.set(false);
+                        sup.tag_draft.set(String::new());
+                    });
+                    if clean.is_empty() || base_tags.iter().any(|t| t == &clean) {
+                        return;
+                    }
+                    let mut next = base_tags.clone();
+                    next.push(clean);
+                    update_support_session(
+                        store,
+                        sid_tag,
+                        UpdateSupportSessionRequest {
+                            tags: Some(next),
+                            ..Default::default()
+                        },
+                        Some("supportTagsUpdatedToast"),
+                    );
+                };
+                let commit_submit = commit_tag.clone();
+                let tag_inp = input()
+                    .test_id("support-tag-input")
+                    .element_ref(&tag_iref)
+                    .flex_1()
+                    .min_w(px(76.0))
+                    .h(px(if is_mobile_sheet { 32.0 } else { 24.0 }))
+                    .px(px(8.0))
+                    .rounded(px(R::SM))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::accent_border())
+                    .text_size(px(T::MICRO))
+                    .text_color(P::ink())
+                    .value(move || sup.tag_draft.get())
+                    .placeholder(move || store.tr("supportInspectorAddTagPlaceholder"))
+                    .on_change(move |v: &str| sup.tag_draft.set(v.to_string()))
+                    .on_composition_change(move |c: &nsh_core::element::Composition| {
+                        tag_composing.set(c.composing);
+                    })
+                    .on_submit(move |_: &str| {
+                        if !tag_composing.get_untracked() {
+                            commit_submit();
+                        }
+                    });
+                ui_row(4.0)
+                    .w_full()
+                    .items_center()
+                    .child(tag_inp)
+                    .child(
+                        ui_pressable("support-tag-save-btn", commit_tag)
+                            .w(px(if is_mobile_sheet { 36.0 } else { 24.0 }))
+                            .h(px(if is_mobile_sheet { 32.0 } else { 24.0 }))
+                            .rounded(px(R::SM))
+                            .bg(P::brand_surface())
+                            .items_center()
+                            .justify_center()
+                            .child(tide_icon(I::Check, 12.0, P::on_brand())),
+                    )
+                    .child(
+                        ui_pressable("support-tag-cancel-btn", move || {
+                            batch(|| {
+                                sup.adding_tag.set(false);
+                                sup.tag_draft.set(String::new());
+                            });
+                        })
+                        .w(px(if is_mobile_sheet { 36.0 } else { 24.0 }))
+                        .h(px(if is_mobile_sheet { 32.0 } else { 24.0 }))
+                        .rounded(px(R::SM))
+                        .hover(|st| st.bg(row_hover_wash()))
+                        .items_center()
+                        .justify_center()
+                        .child(tide_icon(I::Close, 12.0, P::ink3())),
+                    )
+                    .into_element()
+            });
+            tags_row = tags_row.child(add_slot);
+        }
+
+        let tags_sec = ui_col(8.0)
+            .w_full()
+            .child(ui_eyebrow(store.t("supportInspectorTags"), P::ink3()))
+            .child(tags_row);
+        if !is_mobile_sheet {
+            out = out.child(ui_divider());
+        }
+        out = out.child(wrap_section(tags_sec));
     }
 
-    let mut out = ui_col(14.0)
+    // 3. Visual Page Journey Micro-Timeline
+    if !s.page_trail.is_empty() {
+        let trail_count = s.page_trail.len();
+        let trail_rows =
+            s.page_trail
+                .iter()
+                .enumerate()
+                .fold(ui_col(0.0).w_full(), |col, (idx, item)| {
+                    let is_last = idx + 1 == trail_count;
+                    let dot = view()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(R::FULL))
+                        .bg(if item.current {
+                            P::accent()
+                        } else {
+                            P::surface()
+                        })
+                        .border_1()
+                        .border_color(if item.current { P::accent() } else { P::ink4() });
+                    let rail = ui_col(0.0)
+                        .w(px(12.0))
+                        .items_center()
+                        .flex_shrink_0()
+                        .pt(px(5.0))
+                        .child(dot)
+                        .child(when(
+                            move || !is_last,
+                            move || {
+                                view()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .mt(px(2.0))
+                                    .bg(P::line_strong())
+                            },
+                        ));
+                    let row = ui_row(8.0)
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .pb(px(if is_last { 0.0 } else { 4.0 }))
+                        .child(
+                            ui_row(8.0)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .items_start()
+                                .child(rail)
+                                .child(
+                                    tmono(
+                                        item.path.clone(),
+                                        T::MICRO,
+                                        if item.current { P::accent() } else { P::ink2() },
+                                    )
+                                    .font_weight(if item.current {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate(),
+                                ),
+                        )
+                        .child(
+                            tc(format_utc_hhmm_to_local(&item.time), T::MICRO, P::ink3())
+                                .tabular_nums(),
+                        );
+                    col.child(row)
+                });
+
+        let trail_hdr = ui_row(8.0)
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(ui_eyebrow(store.t("supportInspectorTrail"), P::ink3()))
+            .child(
+                tc(
+                    store.tr_args(
+                        "supportInspectorTrailPages",
+                        &[("count", &trail_count.to_string())],
+                    ),
+                    T::MICRO,
+                    P::ink3(),
+                )
+                .tabular_nums(),
+            );
+        let trail_sec = ui_col(8.0).w_full().child(trail_hdr).child(trail_rows);
+        if !is_mobile_sheet {
+            out = out.child(ui_divider());
+        }
+        out = out.child(wrap_section(trail_sec));
+    }
+
+    // 4. Human-Readable Device & Environment (zero clipping; raw UA in tooltip)
+    let ua_summary = summarize_user_agent(&s.device);
+    let ua_raw = s.device.trim().to_string();
+    let device_val: AnyElement = if !ua_raw.is_empty() && ua_raw != ua_summary {
+        let raw_tip = store.tr_args("supportInspectorRawUaTooltip", &[("ua", &ua_raw)]);
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .justify_end()
+            .tooltip(oarchat_tooltip(raw_tip))
+            .child(tm(ua_summary, T::CAPTION, P::ink()).truncate())
+            .into_element()
+    } else {
+        tm(ua_summary, T::CAPTION, P::ink())
+            .flex_1()
+            .min_w(px(0.0))
+            .text_right()
+            .truncate()
+            .into_element()
+    };
+
+    let ref_short = display_referrer_short(&s.referrer);
+    let ref_raw = s.referrer.trim().to_string();
+    let ref_val: AnyElement = if ref_raw.starts_with("https://") || ref_raw.starts_with("http://") {
+        let open_u = ref_raw.clone();
+        ui_pressable("support-inspector-referrer", move || {
+            store.open_safe_external_url(&open_u);
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .justify_end()
+        .tooltip(oarchat_tooltip(ref_raw))
+        .child(tm(ref_short, T::CAPTION, P::accent()).truncate())
+        .into_element()
+    } else {
+        tm(ref_short, T::CAPTION, P::ink())
+            .flex_1()
+            .min_w(px(0.0))
+            .text_right()
+            .truncate()
+            .into_element()
+    };
+
+    let env_sec = ui_col(8.0)
         .w_full()
-        .child(group_section(store.t("supportInspectorIdentity"), id_card));
-    if !s.tags.is_empty() {
-        out = out.child(group_section(
-            store.t("supportInspectorTags"),
-            view()
+        .child(ui_eyebrow(store.t("supportInspectorDevice"), P::ink3()))
+        .child(
+            ui_col(7.0)
                 .w_full()
-                .p(px(10.0))
-                .rounded(px(R::MD))
-                .bg(P::subtle())
-                .border_1()
-                .border_color(P::line())
-                .child(tags_row),
-        ));
+                .child(kv_row(
+                    store.t("supportInspectorPage").to_string(),
+                    s.current_page.clone(),
+                    true,
+                ))
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            tc(store.t("supportInspectorReferrer"), T::CAPTION, P::ink3())
+                                .flex_shrink_0(),
+                        )
+                        .child(ref_val),
+                )
+                .child(kv_row(
+                    store.t("supportInspectorLocation").to_string(),
+                    if s.location.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        s.location.clone()
+                    },
+                    false,
+                ))
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            tc(store.t("supportInspectorDevice"), T::CAPTION, P::ink3())
+                                .flex_shrink_0(),
+                        )
+                        .child(device_val),
+                ),
+        );
+    if !is_mobile_sheet {
+        out = out.child(ui_divider());
     }
-    out = out
-        .child(group_section(store.t("supportInspectorTrail"), trail_card))
-        .child(group_section(store.t("supportInspectorDevice"), env_card));
-    if store.support.can_reply_publicly() {
-        out = out.child(group_section(
-            store.t("supportInspectorAssignee"),
-            reassign_card,
-        ));
-    }
-    out
+    out.child(wrap_section(env_sec))
 }
 
 fn chat_column_view(store: ClientStore, mobile: bool) -> View {
@@ -2856,91 +4140,86 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
             let vname = display_visitor_name(store, &s.visitor_name);
             let is_resolved = s.status == SupportSessionStatus::Resolved;
             let can_public = sup.can_reply_publicly();
-            // Use compact 44x44 icon actions across ALL mobile (`< 600pt`) widths so 320–599pt
-            // phones at 130% text scale never overflow the chat header.
-            let tight_mobile = mobile;
-            let assignee_label = match agent_name_for(store, s.assignee_id) {
-                Some(aname) => store.tr_args("supportAssignToAgent", &[("name", &aname)]),
-                None => store.t("supportUnassignedLabel").to_string(),
-            };
-
-            let mut hdr_left = ui_row(if tight_mobile { 6.0 } else { 10.0 })
-                .flex_1()
-                .min_w(px(0.0))
-                .items_center();
-            if mobile {
-                hdr_left = hdr_left.child(
-                    ui_pressable("support-mobile-chat-back", move || {
-                        sup.dismiss_all_popovers();
-                        store.pop_mobile_screen(move || {
-                            sup.mobile_chat_open.set(false);
-                        });
-                    })
-                    .w(px(44.0))
-                    .h(px(44.0))
-                    .flex_shrink_0()
-                    .rounded(px(R::MD))
-                    .items_center()
-                    .justify_center()
-                    .child(tide_icon(I::ArrowLeft, 18.0, P::ink())),
-                );
-            } else {
-                hdr_left = hdr_left.child(avatar_tile(
-                    initial_char(&vname),
-                    32.0,
-                    s.verified,
-                    Some(s.visitor_online),
-                ));
-            }
-
-            let mut title_row = ui_row(6.0).w_full().min_w(px(0.0)).items_center().child(
-                tsb(vname, T::BODY_DESKTOP, P::ink())
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate(),
-            );
-            if !tight_mobile {
-                if s.verified {
-                    title_row = title_row.child(pill_badge(
-                        store.t("supportVisitorVerified").to_string(),
-                        P::accent_soft(),
-                        P::accent(),
-                    ));
-                }
-                if is_resolved {
-                    title_row = title_row.child(pill_badge(
-                        store.t("supportSessionResolved").to_string(),
-                        P::green_soft(),
-                        P::green_text(),
-                    ));
-                }
-            }
+            let assignee_name = agent_name_for(store, s.assignee_id);
+            let assignee_label = assignee_name
+                .clone()
+                .unwrap_or_else(|| store.t("supportUnassignedLabel").to_string());
 
             let status_txt = if s.visitor_online {
                 store.t("supportVisitorBrowsing")
             } else {
                 store.t("supportVisitorOffline")
             };
-            let sub_text = if tight_mobile || s.location.trim().is_empty() {
+            let sub_text = if mobile || s.location.trim().is_empty() {
                 format!("{status_txt} · {}", s.current_page)
             } else {
                 format!("{status_txt} · {} · {}", s.current_page, s.location.trim())
             };
 
-            hdr_left = hdr_left.child(
-                ui_col(2.0)
+            let status_dot = view()
+                .flex_shrink_0()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(if s.visitor_online {
+                    P::green_dot()
+                } else {
+                    P::ink4()
+                });
+
+            let sub_row = ui_row(5.0)
+                .w_full()
+                .min_w(px(0.0))
+                .items_center()
+                .child(status_dot)
+                .child(tc(sub_text, T::CAPTION, P::ink3()).truncate());
+
+            if mobile {
+                // Mobile L3 top bar (1:1 mobile_channel_chat_page_view): Back + Title + Info + More
+                let hdr_left = ui_row(4.0)
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(title_row)
-                    .child(tc(sub_text, T::CAPTION, P::ink3()).truncate()),
-            );
+                    .items_center()
+                    .child(
+                        ui_pressable("support-mobile-chat-back", move || {
+                            sup.dismiss_all_popovers();
+                            store.pop_mobile_screen(move || {
+                                sup.mobile_chat_open.set(false);
+                            });
+                        })
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .flex_shrink_0()
+                        .rounded(px(R::MD))
+                        .items_center()
+                        .justify_center()
+                        .child(tide_icon(I::ArrowLeft, 19.0, P::ink())),
+                    )
+                    .child(
+                        ui_col(1.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                tsb(vname, T::BODY_MOBILE, P::ink())
+                                    .line_height(px(20.0))
+                                    .truncate(),
+                            )
+                            .child(sub_row),
+                    );
 
-            let mut hdr_right = ui_row(if tight_mobile { 2.0 } else { 6.0 })
-                .flex_shrink_0()
-                .items_center();
-
-            if can_public {
-                if tight_mobile {
+                let mut hdr_right = ui_row(0.0).flex_shrink_0().items_center().child(
+                    ui_pressable("support-mobile-info-btn", move || {
+                        sup.mobile_inspector_sheet_open.set(true);
+                    })
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(R::MD))
+                    .items_center()
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(store.t("supportInspectorTitle")))
+                    .child(tide_icon(I::Info, 19.0, P::ink2())),
+                );
+                if can_public {
                     hdr_right = hdr_right.child(
                         ui_pressable("support-header-assignee-btn", move || {
                             sup.mobile_assignee_sheet_open.set(true);
@@ -2950,70 +4229,281 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         .rounded(px(R::MD))
                         .items_center()
                         .justify_center()
-                        .tooltip(oarchat_tooltip(assignee_label))
-                        .child(tide_icon(I::Users, 18.0, P::ink2())),
+                        .tooltip(oarchat_tooltip(store.t("supportMoreActionsTooltip")))
+                        .child(tide_icon(I::MoreHoriz, 19.0, P::ink2())),
                     );
-                } else {
-                    let assignee_btn = ui_pressable("support-header-assignee-btn", move || {
-                        if mobile {
-                            sup.mobile_assignee_sheet_open.set(true);
+                }
+
+                let top_bar = ui_row(4.0)
+                    .w_full()
+                    .h(move || {
+                        px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top)
+                    })
+                    .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                    .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
+                    .bg(P::surface())
+                    .border_b_1()
+                    .border_color(P::line())
+                    .items_center()
+                    .justify_between()
+                    .child(hdr_left)
+                    .child(hdr_right);
+
+                if !can_public {
+                    return top_bar;
+                }
+
+                // Reuses main chat `mobile-pinned-strip` pattern: assignee pill + compact Resolve CTA
+                let strip_label = match assignee_name.as_deref() {
+                    Some(aname) => store.tr_args("supportMobileAssigneePrefix", &[("name", aname)]),
+                    None => store.t("supportUnassignedLabel").to_string(),
+                };
+                let mut assign_pill = ui_pressable("support-mobile-strip-assignee", move || {
+                    sup.mobile_assignee_sheet_open.set(true);
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(36.0))
+                .px(px(4.0))
+                .rounded(px(R::FULL))
+                .hover(|st| st.bg(row_hover_wash()))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0));
+                if let Some(ref aname) = assignee_name {
+                    assign_pill = assign_pill.child(agent_avatar_view(
+                        store,
+                        s.assignee_id,
+                        aname,
+                        20.0,
+                        true,
+                        false,
+                    ));
+                }
+                assign_pill = assign_pill
+                    .child(tm(strip_label, T::CAPTION, P::ink2()).truncate())
+                    .child(tide_icon(I::ChevronDown, 12.0, P::ink3()));
+
+                let resolve_action = move || {
+                    let next_status = if is_resolved {
+                        SupportSessionStatus::Open
+                    } else {
+                        SupportSessionStatus::Resolved
+                    };
+                    update_support_session(
+                        store,
+                        sid,
+                        UpdateSupportSessionRequest {
+                            status: Some(next_status),
+                            ..Default::default()
+                        },
+                        Some(if is_resolved {
+                            "supportSessionReopenedToast"
                         } else {
-                            sup.desktop_assignee_menu_open
-                                .set(!sup.desktop_assignee_menu_open.get_untracked());
-                        }
+                            "supportSessionResolvedToast"
+                        }),
+                    );
+                };
+                let resolve_pill = ui_pressable("support-resolve-btn", resolve_action)
+                    .flex_shrink_0()
+                    .min_h(px(32.0))
+                    .px(px(11.0))
+                    .rounded(px(R::FULL))
+                    .bg(if is_resolved {
+                        P::surface()
+                    } else {
+                        P::brand_surface()
+                    })
+                    .border_1()
+                    .border_color(if is_resolved {
+                        P::line_strong()
+                    } else {
+                        P::transparent()
                     })
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
-                    .max_w(px(180.0))
-                    .min_h(px(if mobile { 44.0 } else { 30.0 }))
-                    .px(px(10.0))
-                    .rounded(px(R::SM))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line())
-                    .hover(|st| st.bg(row_hover_wash()))
-                    .child(tm(assignee_label, T::CAPTION, P::ink2()).truncate())
-                    .child(tide_icon(I::ChevronDown, 13.0, P::ink3()));
-                    hdr_right = hdr_right.child(assignee_btn);
-                }
-            }
-
-            if mobile {
-                hdr_right = hdr_right.child(
-                    ui_pressable("support-mobile-info-btn", move || {
-                        sup.mobile_inspector_sheet_open.set(true);
-                    })
-                    .w(px(44.0))
-                    .h(px(44.0))
-                    .rounded(px(R::MD))
-                    .items_center()
-                    .justify_center()
-                    .child(tide_icon(I::Info, 18.0, P::ink2())),
-                );
-            } else {
-                hdr_right = hdr_right.child(
-                    ui_pressable("support-desktop-inspector-toggle", move || {
-                        if store.viewport.get_untracked().width < 1180.0 {
-                            sup.narrow_inspector_drawer_open
-                                .set(!sup.narrow_inspector_drawer_open.get_untracked());
+                    .gap(px(4.0))
+                    .child(tide_icon(
+                        if is_resolved { I::RotateCcw } else { I::Check },
+                        13.0,
+                        if is_resolved {
+                            P::ink2()
                         } else {
-                            sup.inspector_open.set(!sup.inspector_open.get_untracked());
-                        }
-                    })
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(R::SM))
-                    .border_1()
+                            P::on_brand()
+                        },
+                    ))
+                    .child(tsb(
+                        if is_resolved {
+                            store.t("supportMobileReopenShort")
+                        } else {
+                            store.t("supportMobileResolveShort")
+                        },
+                        T::MICRO,
+                        if is_resolved {
+                            P::ink2()
+                        } else {
+                            P::on_brand()
+                        },
+                    ));
+
+                let context_strip = ui_row(8.0)
+                    .w_full()
+                    .min_h(px(44.0))
+                    .pl(move || px(12.0 + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(12.0 + store.viewport_chrome_memo.get().safe_right))
+                    .py(px(4.0))
+                    .bg(P::subtle())
+                    .border_b_1()
                     .border_color(P::line())
                     .items_center()
-                    .justify_center()
-                    .hover(|st| st.bg(row_hover_wash()))
-                    .child(tide_icon(I::Info, 15.0, P::ink2())),
-                );
+                    .justify_between()
+                    .child(assign_pill)
+                    .child(resolve_pill);
+
+                return ui_col(0.0).w_full().child(top_bar).child(context_strip);
             }
 
-            // Single primary CTA in the chat header (Resolve / Reopen), hidden for collaborators
+            // Desktop 52px Chat Header (1:1 channel_island_header)
+            let mut title_row = ui_row(6.0).w_full().min_w(px(0.0)).items_center().child(
+                tsb(vname.clone(), T::BODY_DESKTOP, P::ink())
+                    .line_height(px(20.0))
+                    .truncate(),
+            );
+            if s.verified {
+                title_row = title_row.child(pill_badge(
+                    store.t("supportVisitorVerified").to_string(),
+                    P::accent_soft(),
+                    P::accent(),
+                ));
+            }
+            if is_resolved {
+                title_row = title_row.child(pill_badge(
+                    store.t("supportSessionResolved").to_string(),
+                    P::green_soft(),
+                    P::green_text(),
+                ));
+            }
+
+            let hdr_left = ui_row(10.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .child(visitor_avatar_view(&vname, 32.0, Some(s.visitor_online)))
+                .child(
+                    ui_col(1.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(title_row)
+                        .child(sub_row),
+                );
+
+            let mut hdr_right = ui_row(6.0).flex_shrink_0().items_center();
+
+            if can_public {
+                let menu_open = sup.desktop_assignee_menu_open.get();
+                let mut assignee_btn = ui_pressable("support-header-assignee-btn", move || {
+                    sup.desktop_assignee_menu_open
+                        .set(!sup.desktop_assignee_menu_open.get_untracked());
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .max_w(px(184.0))
+                .h(px(30.0))
+                .pl(px(if assignee_name.is_some() { 6.0 } else { 10.0 }))
+                .pr(px(9.0))
+                .rounded(px(R::SM))
+                .bg(if menu_open {
+                    P::accent_soft()
+                } else {
+                    P::subtle()
+                })
+                .border_1()
+                .border_color(if menu_open {
+                    P::accent_border()
+                } else {
+                    P::line()
+                })
+                .hover(|st| st.bg(row_hover_wash()).border_color(P::line_strong()));
+                if let Some(ref aname) = assignee_name {
+                    assignee_btn = assignee_btn.child(agent_avatar_view(
+                        store,
+                        s.assignee_id,
+                        aname,
+                        18.0,
+                        true,
+                        false,
+                    ));
+                }
+                assignee_btn = assignee_btn
+                    .child(
+                        tm(
+                            assignee_label,
+                            T::CAPTION,
+                            if menu_open { P::accent() } else { P::ink2() },
+                        )
+                        .truncate(),
+                    )
+                    .child(tide_icon(
+                        I::ChevronDown,
+                        12.5,
+                        if menu_open { P::accent() } else { P::ink3() },
+                    ));
+                hdr_right = hdr_right.child(assignee_btn);
+            }
+
+            // Active-state inspector toggle matching main chat `header_tool_btn`
+            let inspector_active = if vp.width < 1180.0 {
+                sup.narrow_inspector_drawer_open.get()
+            } else {
+                sup.inspector_open.get()
+            };
+            hdr_right = hdr_right.child(
+                ui_pressable("support-desktop-inspector-toggle", move || {
+                    if store.viewport.get_untracked().width < 1180.0 {
+                        sup.narrow_inspector_drawer_open
+                            .set(!sup.narrow_inspector_drawer_open.get_untracked());
+                    } else {
+                        sup.inspector_open.set(!sup.inspector_open.get_untracked());
+                    }
+                })
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(R::SM))
+                .bg(if inspector_active {
+                    P::accent_soft()
+                } else {
+                    P::transparent()
+                })
+                .border_1()
+                .border_color(if inspector_active {
+                    P::accent_border()
+                } else {
+                    P::transparent()
+                })
+                .items_center()
+                .justify_center()
+                .hover(move |st| {
+                    st.bg(if inspector_active {
+                        P::accent_soft()
+                    } else {
+                        P::subtle()
+                    })
+                })
+                .tooltip(oarchat_tooltip(store.t("supportInspectorToggleTooltip")))
+                .child(tide_icon(
+                    I::Columns,
+                    15.0,
+                    if inspector_active {
+                        P::accent()
+                    } else {
+                        P::ink2()
+                    },
+                )),
+            );
+
+            // Single Primary CTA in the viewport (Resolve / Reopen)
             if can_public {
                 let resolve_action = move || {
                     let next_status = if is_resolved {
@@ -3035,62 +4525,35 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         }),
                     );
                 };
-                if tight_mobile {
-                    let lbl = if is_resolved {
+                hdr_right = hdr_right.child(oarchat_action_button(
+                    "support-resolve-btn",
+                    Some(if is_resolved {
+                        I::RotateCcw
+                    } else {
+                        I::CheckCircle
+                    }),
+                    if is_resolved {
                         store.t("supportReopenBtn")
                     } else {
                         store.t("supportResolveBtn")
-                    };
-                    hdr_right = hdr_right.child(
-                        ui_pressable("support-resolve-btn", resolve_action)
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded(px(R::MD))
-                            .bg(if is_resolved {
-                                P::subtle()
-                            } else {
-                                P::brand_surface()
-                            })
-                            .items_center()
-                            .justify_center()
-                            .tooltip(oarchat_tooltip(lbl))
-                            .child(tide_icon(
-                                if is_resolved {
-                                    I::RotateCcw
-                                } else {
-                                    I::CheckCircle
-                                },
-                                18.0,
-                                if is_resolved { P::ink() } else { P::on_brand() },
-                            )),
-                    );
-                } else {
-                    hdr_right = hdr_right.child(oarchat_action_button(
-                        "support-resolve-btn",
-                        Some(I::CheckCircle),
-                        if is_resolved {
-                            store.t("supportReopenBtn")
-                        } else {
-                            store.t("supportResolveBtn")
-                        },
-                        if is_resolved {
-                            BVar::Secondary
-                        } else {
-                            BVar::Primary
-                        },
-                        vp,
-                        true,
-                        false,
-                        false,
-                        resolve_action,
-                    ));
-                }
+                    },
+                    if is_resolved {
+                        BVar::Secondary
+                    } else {
+                        BVar::Primary
+                    },
+                    vp,
+                    true,
+                    false,
+                    false,
+                    resolve_action,
+                ));
             }
 
-            ui_row(if tight_mobile { 6.0 } else { 10.0 })
+            ui_row(10.0)
                 .w_full()
-                .min_h(px(54.0))
-                .px(px(if tight_mobile { 8.0 } else { 14.0 }))
+                .h(px(52.0))
+                .px(px(18.0))
                 .border_b_1()
                 .border_color(P::line())
                 .items_center()
@@ -3099,35 +4562,129 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                 .child(hdr_right)
         });
 
-        let msgs_memo = computed(move || {
-            sup.messages_by_session
-                .with(|m| m.get(&sid).cloned().unwrap_or_default())
+        // Project messages with 1:1 main chat date dividers + 5-min consecutive sender grouping
+        let rows_memo = computed(move || {
+            let loc = store.locale.get();
+            let now = Utc::now();
+            sup.messages_by_session.with(|m| {
+                let list = m.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
+                let mut out = Vec::with_capacity(list.len());
+                let mut prev_day = None;
+                for (idx, msg) in list.iter().enumerate() {
+                    let prev = idx.checked_sub(1).and_then(|i| list.get(i));
+                    let cur_day = msg.created_at.with_timezone(&Local).date_naive();
+                    let date_label = if prev_day != Some(cur_day) {
+                        prev_day = Some(cur_day);
+                        Some(format_date_divider(loc, msg.created_at, now))
+                    } else {
+                        None
+                    };
+                    let collapsed_sender =
+                        date_label.is_none() && should_collapse_support_message(prev, msg);
+                    let first_after_group = !collapsed_sender && date_label.is_none() && idx > 0;
+                    out.push(SupportRowDisplay {
+                        msg: msg.clone(),
+                        date_label,
+                        collapsed_sender,
+                        first_after_group,
+                    });
+                }
+                out
+            })
         });
-        let stream = list(
-            move || msgs_memo.with(|v| v.len()),
+        let list_ref = element_ref();
+        let scrolled_up = signal(false);
+        let zero_unread = signal(0u32);
+        let stream_list = list(
+            move || rows_memo.with(|v| v.len()),
             move |pos: Position| {
-                let rm = computed(move || msgs_memo.with(|v| v.get(pos.index()).cloned()));
+                let rm = computed(move || rows_memo.with(|v| v.get(pos.index()).cloned()));
                 view()
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(5.0))
+                    .px(px(if mobile { 8.0 } else { 12.0 }))
                     .child(dynamic(move || {
-                        rm.get().map_or_else(view, |m| message_item_view(store, &m))
+                        rm.get().map_or_else(view, |r| message_item_view(store, &r))
                     }))
             },
         )
         .test_id("support-message-list")
+        .element_ref(&list_ref)
         .flex_1()
         .min_h(px(0.0))
         .w_full()
         .bounces(false)
         .oarchat_vertical_scroll_reactive(move || store.viewport_flags_memo.get().is_compact_shell)
-        .estimated_item_size(px(72.0))
+        .estimated_item_size(px(62.0))
         .follow_end(px(64.0))
         .follow_end_animated(move || !store.reduce_motion_memo.get())
+        .on_scroll(move |ev: &ScrollEvent| {
+            let dist = (ev.content_size.height.0 - (ev.offset.y.0 + ev.size.height.0)).max(0.0);
+            let up = dist > 140.0;
+            if scrolled_up.get_untracked() != up {
+                scrolled_up.set(up);
+            }
+        })
         .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT));
 
-        // Desktop inline Assignee dropdown popover (with "Return to unassigned pool")
+        // Directly reuse main chat frosted scroll-to-bottom orb when scrolled up.
+        let scroll_fab = when(
+            move || scrolled_up.get(),
+            move || {
+                crate::message_stream::render_scroll_to_bottom_fab(
+                    store,
+                    "support-scroll-to-bottom-pill",
+                    crate::message_stream::ScrollToBottomScope::Channel,
+                    zero_unread,
+                    move || {
+                        let len = rows_memo.with_untracked(|v| v.len());
+                        scrolled_up.set(false);
+                        if len > 0 {
+                            let anim = !store.reduce_motion_memo.get_untracked();
+                            list_ref.scroll_to_index(
+                                (len - 1) as u32,
+                                Percentage(1.0),
+                                px(0.0),
+                                anim,
+                            );
+                        }
+                    },
+                )
+            },
+        );
+        let stream = view()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .flex_col()
+            .child(stream_list)
+            .child(scroll_fab);
+
+        let resolved_notice = when(
+            move || {
+                sup.sessions.with(|list| {
+                    list.iter()
+                        .any(|s| s.id == sid && s.status == SupportSessionStatus::Resolved)
+                })
+            },
+            move || {
+                ui_row(6.0)
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(I::CheckCircle, 13.0, P::green_text()))
+                    .child(tc(
+                        store.t("supportSessionResolvedNotice"),
+                        T::MICRO,
+                        P::ink3(),
+                    ))
+            },
+        );
+
+        // Desktop inline Assignee dropdown popover (with real agent avatars + Return to pool)
         let desktop_assignee_overlay = when(
             move || !mobile && sup.desktop_assignee_menu_open.get(),
             move || {
@@ -3141,11 +4698,12 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                 });
                 let mut menu = ui_col(2.0)
                     .w(px(236.0))
-                    .p(px(6.0))
-                    .rounded(px(R::MD))
+                    .p(px(5.0))
+                    .rounded(px(12.0))
                     .bg(P::menu_surface())
                     .border_1()
                     .border_color(P::line_strong())
+                    .shadow_md()
                     .child(
                         ui_pressable("support-hdr-unassign", move || {
                             sup.desktop_assignee_menu_open.set(false);
@@ -3160,7 +4718,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                             );
                         })
                         .w_full()
-                        .px(px(10.0))
+                        .px(px(9.0))
                         .py(px(8.0))
                         .rounded(px(R::SM))
                         .hover(|st| st.bg(row_hover_wash()))
@@ -3191,24 +4749,32 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                             );
                         })
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
                         .rounded(px(R::SM))
                         .hover(|st| st.bg(row_hover_wash()))
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .child(
-                            ui_row(7.0)
+                            ui_row(8.0)
                                 .items_center()
+                                .child(agent_avatar_view(
+                                    store,
+                                    Some(aid),
+                                    &a.display_name,
+                                    20.0,
+                                    true,
+                                    false,
+                                ))
+                                .child(tm(a.display_name, T::CAPTION, P::ink()))
                                 .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg(
                                     if a.duty_online {
                                         P::green_dot()
                                     } else {
                                         P::ink4()
                                     },
-                                ))
-                                .child(tm(a.display_name, T::CAPTION, P::ink())),
+                                )),
                         )
                         .child(when(
                             move || selected,
@@ -3217,6 +4783,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                     );
                 }
 
+                let rm = store.viewport.get_untracked().reduce_motion;
                 view()
                     .absolute()
                     .inset_0()
@@ -3227,11 +4794,17 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(view().absolute().top(px(52.0)).right(px(14.0)).child(menu))
+                    .child(
+                        view()
+                            .absolute()
+                            .top(px(50.0))
+                            .right(px(18.0))
+                            .child(enter_popover(menu, rm)),
+                    )
             },
         );
 
-        // Medium desktop (600..1179pt) slide-over Visitor Inspector Drawer (separate signal, closed by default)
+        // Medium desktop (600..1179pt) slide-over Visitor Inspector Drawer (closed by default)
         let medium_inspector_drawer = when(
             move || {
                 !mobile
@@ -3244,7 +4817,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         .sessions
                         .with(|list| list.iter().find(|s| s.id == sid).cloned());
                     match session {
-                        Some(s) => visitor_inspector_body(store, &s),
+                        Some(s) => visitor_inspector_body(store, &s, false),
                         None => view(),
                     }
                 });
@@ -3272,8 +4845,8 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                             .child(
                                 ui_row(8.0)
                                     .w_full()
-                                    .min_h(px(54.0))
-                                    .px(px(14.0))
+                                    .h(px(52.0))
+                                    .px(px(16.0))
                                     .border_b_1()
                                     .border_color(P::line())
                                     .items_center()
@@ -3287,15 +4860,15 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                                         ui_pressable("support-medium-inspector-close", move || {
                                             sup.narrow_inspector_drawer_open.set(false);
                                         })
-                                        .w(px(32.0))
-                                        .h(px(32.0))
+                                        .w(px(30.0))
+                                        .h(px(30.0))
                                         .rounded(px(R::SM))
                                         .items_center()
                                         .justify_center()
                                         .hover(|st| st.bg(row_hover_wash()))
                                         .child(tide_icon(
                                             I::Close,
-                                            15.0,
+                                            14.0,
                                             P::ink2(),
                                         )),
                                     ),
@@ -3306,118 +4879,78 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                                     .min_h(px(0.0))
                                     .w_full()
                                     .bounces(false)
-                                    .child(view().p(px(14.0)).child(content)),
+                                    .child(view().p(px(16.0)).child(content)),
                             ),
                     )
             },
         );
 
-        // Mobile Visitor Inspector Bottom Sheet (with backdrop click-to-dismiss + 44pt close)
+        // Mobile Visitor Inspector Bottom Sheet — directly reuses `oarchat_bottom_sheet_overlay`
         let mobile_inspector_sheet = when(
             move || mobile && sup.mobile_inspector_sheet_open.get(),
             move || {
+                let vp_cur = store.viewport.get_untracked();
                 let content = dynamic(move || {
                     let session = sup
                         .sessions
                         .with(|list| list.iter().find(|s| s.id == sid).cloned());
                     match session {
-                        Some(s) => visitor_inspector_body(store, &s),
+                        Some(s) => visitor_inspector_body(store, &s, true),
                         None => view(),
                     }
                 });
-                view()
-                    .absolute()
-                    .inset_0()
-                    .flex_col()
-                    .justify_end()
-                    .child(
-                        ui_pressable("support-mobile-inspector-backdrop", move || {
-                            sup.mobile_inspector_sheet_open.set(false);
-                        })
-                        .absolute()
-                        .inset_0()
-                        .bg(P::backdrop()),
-                    )
-                    .child(
-                        view()
-                            .relative()
-                            .w_full()
-                            .max_h(px(560.0))
-                            .rounded_t(px(20.0))
-                            .bg(P::sheet_bg())
-                            .border_t_1()
-                            .border_color(P::line_strong())
-                            .flex_col()
-                            .child(
-                                ui_row(8.0)
-                                    .w_full()
-                                    .px(px(16.0))
-                                    .py(px(10.0))
-                                    .border_b_1()
-                                    .border_color(P::line())
-                                    .items_center()
-                                    .justify_between()
-                                    .child(tsb(
-                                        store.t("supportInspectorTitle"),
-                                        T::BODY_MOBILE,
-                                        P::ink(),
-                                    ))
-                                    .child(
-                                        ui_pressable("support-mobile-inspector-close", move || {
-                                            sup.mobile_inspector_sheet_open.set(false);
-                                        })
-                                        .min_w(px(44.0))
-                                        .min_h(px(44.0))
-                                        .px(px(10.0))
-                                        .rounded(px(R::SM))
-                                        .items_center()
-                                        .justify_center()
-                                        .child(tsb(
-                                            store.t("supportCloseSheetBtn"),
-                                            T::SUBHEAD,
-                                            P::accent(),
-                                        )),
-                                    ),
-                            )
-                            .child(
-                                scroll()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .w_full()
-                                    .bounces(false)
-                                    .child(
-                                        view()
-                                            .pt(px(14.0))
-                                            .px(px(14.0))
-                                            .pb(move || {
-                                                px(14.0
-                                                    + store
-                                                        .viewport_chrome_memo
-                                                        .get()
-                                                        .safe_bottom
-                                                        .max(0.0))
-                                            })
-                                            .child(content),
-                                    ),
-                            ),
-                    )
+                let spec = BottomSheetSpec::new("support-mobile-inspector-sheet")
+                    .header(SheetHeader::title_only(
+                        store.t("supportInspectorTitle"),
+                        None,
+                        Some("support-mobile-inspector-close".to_string()),
+                        store.t("supportCloseSheetBtn"),
+                    ))
+                    .custom_card(content);
+                oarchat_bottom_sheet_overlay(
+                    Some("support-mobile-inspector-backdrop"),
+                    Some("support-mobile-inspector-scrim"),
+                    spec,
+                    vp_cur,
+                    move || {
+                        let ch = store.viewport_chrome_memo.get();
+                        (ch.safe_left, ch.safe_right, ch.safe_bottom)
+                    },
+                    move || sup.mobile_inspector_sheet_open.set(false),
+                )
             },
         );
 
-        // Mobile native `oarchat_modal_sheet` Assignee Picker (Return to Pool + All Agents)
+        // Mobile native `oarchat_modal_sheet` Session Actions & Assignee Picker
         let mobile_assignee_sheet = when(
             move || mobile && sup.mobile_assignee_sheet_open.get(),
             move || {
                 let vp_cur = store.viewport.get_untracked();
+                let is_resolved_now = sup.sessions.with(|list| {
+                    list.iter()
+                        .any(|s| s.id == sid && s.status == SupportSessionStatus::Resolved)
+                });
                 let agents = sup
                     .config
                     .with(|c| c.as_ref().map(|x| x.agents.clone()).unwrap_or_default());
-                let mut actions = vec![ContextMenuAction {
-                    id: "__unassign__".to_string(),
-                    label: store.t("supportReturnToPoolBtn").to_string(),
-                    danger: false,
-                    divider_before: false,
-                }];
+                let mut actions = vec![
+                    ContextMenuAction {
+                        id: "__toggle_resolve__".to_string(),
+                        label: if is_resolved_now {
+                            store.t("supportReopenBtn").to_string()
+                        } else {
+                            store.t("supportResolveBtn").to_string()
+                        },
+                        danger: false,
+                        divider_before: false,
+                    },
+                    ContextMenuAction {
+                        id: "__unassign__".to_string(),
+                        label: store.t("supportReturnToPoolBtn").to_string(),
+                        danger: false,
+                        divider_before: true,
+                    },
+                ];
                 for (idx, a) in agents.into_iter().enumerate() {
                     actions.push(ContextMenuAction {
                         id: a.user_id.to_string(),
@@ -3434,7 +4967,26 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                     vp_cur,
                     move |selected_id| {
                         sup.mobile_assignee_sheet_open.set(false);
-                        if selected_id == "__unassign__" {
+                        if selected_id == "__toggle_resolve__" {
+                            let next_status = if is_resolved_now {
+                                SupportSessionStatus::Open
+                            } else {
+                                SupportSessionStatus::Resolved
+                            };
+                            update_support_session(
+                                store,
+                                sid,
+                                UpdateSupportSessionRequest {
+                                    status: Some(next_status),
+                                    ..Default::default()
+                                },
+                                Some(if is_resolved_now {
+                                    "supportSessionReopenedToast"
+                                } else {
+                                    "supportSessionResolvedToast"
+                                }),
+                            );
+                        } else if selected_id == "__unassign__" {
                             update_support_session(
                                 store,
                                 sid,
@@ -3484,7 +5036,8 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
             .child(header)
             .child(msg_error_banner)
             .child(stream)
-            .child(composer_view(store, sid))
+            .child(resolved_notice)
+            .child(composer_view(store, sid, mobile))
             .child(desktop_assignee_overlay)
             .child(medium_inspector_drawer)
             .child(mobile_inspector_sheet)
@@ -3499,15 +5052,12 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
 
 /// Mobile Level-2 Queue screen (`MobileRoute::Rail` when `RailView::Support`).
 pub fn support_mobile_queue_screen(store: ClientStore) -> View {
-    let top_inset = move || {
-        let t = store.viewport_chrome_memo.get().safe_top;
-        px(if t > 0.0 { t + 6.0 } else { 12.0 })
-    };
     let header = ui_row(8.0)
         .w_full()
-        .pt(top_inset)
-        .pb(px(10.0))
-        .px(px(12.0))
+        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+        .pl(move || px(6.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(12.0 + store.viewport_chrome_memo.get().safe_right))
         .bg(P::surface())
         .border_b_1()
         .border_color(P::line())
@@ -3565,17 +5115,21 @@ pub fn support_mobile_queue_screen(store: ClientStore) -> View {
         .bg(P::canvas())
         .child(header)
         .child(
-            view()
-                .px(px(12.0))
+            ui_col(8.0)
+                .w_full()
+                .pl(move || px(12.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(12.0 + store.viewport_chrome_memo.get().safe_right))
                 .pt(px(10.0))
-                .pb(px(6.0))
+                .pb(px(8.0))
+                .child(queue_search_bar(store, true))
                 .child(queue_filter_bar(store)),
         )
         .child(
             view()
                 .flex_1()
                 .min_h(px(0.0))
-                .px(px(12.0))
+                .pl(move || px(12.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(12.0 + store.viewport_chrome_memo.get().safe_right))
                 .pb(move || px(14.0 + store.viewport_chrome_memo.get().safe_bottom.max(0.0)))
                 .child(queue_list_view(store, true)),
         )
@@ -3583,14 +5137,9 @@ pub fn support_mobile_queue_screen(store: ClientStore) -> View {
 
 /// Mobile Level-3 Support Chat screen (`MobileRoute::SupportChat`).
 pub fn support_mobile_chat_screen(store: ClientStore) -> View {
-    let top_inset = move || {
-        let t = store.viewport_chrome_memo.get().safe_top;
-        px(if t > 0.0 { t } else { 8.0 })
-    };
     ui_col(0.0)
         .size_full()
         .bg(P::surface())
-        .pt(top_inset)
         .child(chat_column_view(store, true))
 }
 
@@ -3721,6 +5270,7 @@ fn render_support_queue_sidebar(
 
     styled
         .child(header_row)
+        .child(queue_search_bar(store, false))
         .child(queue_filter_bar(store))
         .child(queue_list_view(store, false))
         .child(footer_row)
@@ -3742,13 +5292,13 @@ fn render_support_inspector_col(store: ClientStore) -> impl IntoElement {
                         .with(|list| list.iter().find(|s| s.id == id).cloned())
                 });
                 match session {
-                    Some(s) => visitor_inspector_body(store, &s),
+                    Some(s) => visitor_inspector_body(store, &s, false),
                     None => view(),
                 }
             });
             ui_col(0.0)
                 .flex_shrink_0()
-                .w(px(292.0))
+                .w(px(300.0))
                 .h_full()
                 .border_l_1()
                 .border_color(P::line())
@@ -3756,8 +5306,8 @@ fn render_support_inspector_col(store: ClientStore) -> impl IntoElement {
                 .child(
                     ui_row(8.0)
                         .w_full()
-                        .min_h(px(54.0))
-                        .px(px(14.0))
+                        .h(px(52.0))
+                        .px(px(16.0))
                         .border_b_1()
                         .border_color(P::line())
                         .items_center()
@@ -3790,7 +5340,7 @@ fn render_support_inspector_col(store: ClientStore) -> impl IntoElement {
                         .min_h(px(0.0))
                         .w_full()
                         .bounces(false)
-                        .child(view().p(px(14.0)).child(content)),
+                        .child(view().p(px(16.0)).child(content)),
                 )
         },
     )
@@ -4128,5 +5678,86 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start SupportMobileChat320Fixture");
         app.wait_for("text:Very Long Mobile Visitor Name For Overflow Check")
             .expect("mobile chat renders header at 320px / 130% scale");
+    }
+
+    #[test]
+    fn summarizes_raw_user_agents_and_preserves_concise_labels() {
+        assert_eq!(
+            summarize_user_agent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "macOS · Chrome 131"
+        );
+        assert_eq!(
+            summarize_user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+            ),
+            "Windows · Edge 131"
+        );
+        assert_eq!(
+            summarize_user_agent(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 Version/18.2 Mobile/15E148 Safari/604.1"
+            ),
+            "iOS · Safari 18"
+        );
+        assert_eq!(summarize_user_agent("macOS Chrome"), "macOS Chrome");
+        assert_eq!(summarize_user_agent(""), "—");
+    }
+
+    #[test]
+    fn collapses_consecutive_public_messages_within_five_minutes_only() {
+        let sid = Uuid::new_v4();
+        let ws = Uuid::new_v4();
+        let base = Utc::now();
+        let mk =
+            |kind: SupportSenderKind, author: &str, agent: Option<Uuid>, internal: bool, dt| {
+                SupportMessageDto {
+                    id: Uuid::new_v4(),
+                    session_id: sid,
+                    workspace_id: ws,
+                    sender_kind: kind,
+                    agent_user_id: agent,
+                    author_name: author.to_string(),
+                    body: "hello".to_string(),
+                    attachments: Vec::new(),
+                    mentioned_user_ids: Vec::new(),
+                    is_internal: internal,
+                    created_at: dt,
+                }
+            };
+        let v1 = mk(SupportSenderKind::Visitor, "lala", None, false, base);
+        let v2 = mk(
+            SupportSenderKind::Visitor,
+            "lala",
+            None,
+            false,
+            base + chrono::Duration::seconds(90),
+        );
+        let v3 = mk(
+            SupportSenderKind::Visitor,
+            "lala",
+            None,
+            false,
+            base + chrono::Duration::seconds(360),
+        );
+        let note = mk(
+            SupportSenderKind::Internal,
+            "kaka",
+            Some(Uuid::new_v4()),
+            true,
+            base + chrono::Duration::seconds(100),
+        );
+        assert!(should_collapse_support_message(Some(&v1), &v2));
+        assert!(!should_collapse_support_message(Some(&v1), &v3));
+        assert!(!should_collapse_support_message(Some(&v1), &note));
+        assert!(!should_collapse_support_message(Some(&note), &v2));
+    }
+
+    #[test]
+    fn converts_utc_page_trail_hhmm_to_local_with_midnight_wrap() {
+        assert_eq!(format_utc_hhmm_with_offset("08:37", 8 * 3600), "16:37");
+        assert_eq!(format_utc_hhmm_with_offset("22:15", 8 * 3600), "06:15");
+        assert_eq!(format_utc_hhmm_with_offset("01:10", -5 * 3600), "20:10");
+        assert_eq!(format_utc_hhmm_with_offset("invalid", 8 * 3600), "invalid");
     }
 }

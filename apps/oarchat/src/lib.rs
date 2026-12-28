@@ -2,6 +2,36 @@
 
 pub mod shells;
 
+// Workaround for `nsh` 0.11.1 (fixed upstream in `longbridge/nsh#8541` for >= 0.11.2):
+// `nsh` 0.11.1 compiles pure-Rust web runtimes with `--cfg getrandom_backend="custom"` and
+// provides `env::__nsh_random_fill` in `nsh.js`, while `nsh-platform-web 0.11.1` does not yet
+// export `__getrandom_v03_custom`. Remove this shim when upgrading past `nsh 0.11.1`.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    getrandom_backend = "custom"
+))]
+mod nsh_web_getrandom_shim {
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn __nsh_random_fill(ptr: *mut u8, len: usize) -> i32;
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "Rust" fn __getrandom_v03_custom(
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<(), getrandom::Error> {
+        // SAFETY: `getrandom` supplies a writable buffer of `len` bytes, which `nsh.js`
+        // fills synchronously via `globalThis.crypto.getRandomValues`.
+        if unsafe { __nsh_random_fill(ptr, len) } == 0 {
+            Ok(())
+        } else {
+            Err(getrandom::Error::UNSUPPORTED)
+        }
+    }
+}
+
 use crate::shells::{desktop_island::desktop_island_shell, mobile_hub::mobile_hub_shell};
 use nsh_core::prelude::*;
 use oarchat_core::ParsedOarChatLink as Link;
@@ -410,12 +440,11 @@ fn sync_desktop_application_menu(
                     } else if target == RailView::Analytics {
                         store.open_workspace_app(oarchat_views::WorkspaceAppId::Pulse);
                     } else {
-                        if store.rail_view.get_untracked() == RailView::Apps {
-                            store.monitor.close_modal();
-                            store.monitor.dismiss_popovers();
-                            store.monitor.mobile_node_open.set(false);
-                            store.analytics.dismiss_active_modal();
-                            store.analytics.more_menu_open.set(false);
+                        if matches!(
+                            store.rail_view.get_untracked(),
+                            RailView::Apps | RailView::Analytics
+                        ) {
+                            store.dismiss_workspace_app_transient_overlays(true);
                         }
                         store.rail_view.set(target);
                     }
@@ -1844,6 +1873,10 @@ fn handle_global_escape(store: ClientStore) {
             store.mark_escape_consumed();
             let _ = store.analytics.dismiss_active_modal();
         },
+        store.has_mounted_pulse_popover_untracked() => {
+            store.mark_escape_consumed();
+            store.analytics.dismiss_popovers();
+        },
         store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
             && (!store.viewport_flags_memo.get_untracked().is_compact_shell
@@ -1974,6 +2007,10 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         let _ = store.analytics.dismiss_active_modal();
         return true;
     }
+    if compact_shell && store.has_mounted_pulse_popover_untracked() {
+        store.analytics.dismiss_popovers();
+        return true;
+    }
     if !compact_shell
         && store.settings_open.get_untracked()
         && store.settings_section.get_untracked() == oarchat_views::SettingsSection::Developer
@@ -1992,15 +2029,11 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.support.rotate_hmac_confirm_open.set(false);
         return true;
     }
-    if !store.settings_open.get_untracked()
+    !store.settings_open.get_untracked()
         && store.rail_view.get_untracked() == RailView::Support
         && store
             .support
             .dismiss_top_mounted_workbench_popover(vp_w, is_compact)
-    {
-        return true;
-    }
-    false
 }
 
 fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
@@ -2020,6 +2053,7 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
         || store.has_mounted_pulse_modal()
+        || (is_compact && store.has_mounted_pulse_popover())
         || (!is_compact
             && store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
@@ -2045,6 +2079,11 @@ fn handle_aux_back_button(store: ClientStore) {
         },
         store.has_mounted_pulse_modal_untracked() => {
             let _ = store.analytics.dismiss_active_modal();
+        },
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.has_mounted_pulse_popover_untracked() =>
+        {
+            store.analytics.dismiss_popovers();
         },
         store.settings_open.get_untracked()
             && store.settings_section.get_untracked() == oarchat_views::SettingsSection::LiveSupport
@@ -13760,9 +13799,14 @@ mod tests {
         mapp.wait_for("pulse-state modal=false an_more=true mon_more=true app=Some(Pulse)")
             .expect("first back must dismiss Pulse modal without popping AppsDetail");
 
-        // Second Back press pops MobileRoute::AppsDetail -> on_dismiss clears Pulse & Beacon popovers.
+        // Second Back press dismisses the mounted Pulse mobile bottom sheet (`an_more`) without popping AppsDetail.
         mapp.back()
-            .expect("second back pops AppsDetail to Apps Hub");
+            .expect("second back closes Pulse mobile bottom sheet");
+        mapp.wait_for("pulse-state modal=false an_more=false mon_more=true app=Some(Pulse)")
+            .expect("second back must dismiss Pulse mobile sheet without popping AppsDetail");
+
+        // Third Back press pops MobileRoute::AppsDetail -> on_dismiss clears remaining Beacon popovers and app.
+        mapp.back().expect("third back pops AppsDetail to Apps Hub");
         mapp.wait_for("pulse-state modal=false an_more=false mon_more=false app=None")
             .expect(
                 "MobileRoute::AppsDetail::on_dismiss must clear Pulse & Beacon popovers and app",

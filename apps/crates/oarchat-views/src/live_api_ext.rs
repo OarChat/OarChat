@@ -6564,10 +6564,10 @@ compact_items! {
         const GB: u64 = 1024 * 1024 * 1024;
         const MB: u64 = 1024 * 1024;
         if bytes >= GB && bytes.is_multiple_of(GB) {
-            format!("{} GB", bytes / GB)
+            format!("{}\u{00A0}GB", bytes / GB)
         } else {
             let mb = ((bytes as f64 / MB as f64).round() as u64).clamp(1, 100_000);
-            format!("{mb} MB")
+            format!("{mb}\u{00A0}MB")
         }
     }
 

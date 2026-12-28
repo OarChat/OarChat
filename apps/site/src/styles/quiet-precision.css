@@ -26,6 +26,16 @@
   unicode-range: U+0100-024F, U+0370-03FF, U+0400-04FF, U+1E00-1EFF, U+20A0-20CF;
 }
 
+/* Metric-calibrated fallback to prevent FOUT layout shift (CLS) during swap */
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial'), local('Helvetica Neue');
+  size-adjust: 107%;
+  ascent-override: 90%;
+  descent-override: 22%;
+  line-gap-override: 0%;
+}
+
 @font-face {
   font-family: 'IBM Plex Mono';
   src: url('/fonts/ibm-plex-mono-400.woff2') format('woff2');
@@ -53,14 +63,16 @@
 :root {
   color-scheme: light dark;
 
-  /* Global multi-language hybrid typography stack */
+  /* Global multi-language hybrid typography stack & canonical prose measures */
   --font-sans:
-    'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans',
-    'Apple SD Gothic Neo', 'Microsoft YaHei UI', 'Noto Sans CJK SC',
-    'Noto Sans', sans-serif;
+    'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans', 'Apple SD Gothic Neo', 'Microsoft YaHei UI',
+    'Noto Sans CJK SC', 'Noto Sans', sans-serif;
   --font-mono:
     'IBM Plex Mono', 'SF Mono', Menlo, Consolas, 'Cascadia Mono', 'PingFang SC',
     'Microsoft YaHei UI', 'Noto Sans CJK SC', monospace;
+  --measure-prose: 65ch;
+  --measure-cjk: 40ic;
 
   /* Light Mode — Alabaster & Carbon (Quiet Precision v5.0) */
   --ink: #141413;
@@ -300,27 +312,30 @@ html {
 :lang(zh-Hant),
 :lang(zh-TW) {
   --font-sans:
-    'Inter', -apple-system, BlinkMacSystemFont, 'PingFang TC', 'PingFang HK',
-    'Microsoft JhengHei UI', 'Noto Sans CJK TC', 'Noto Sans', sans-serif;
+    'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, 'PingFang TC',
+    'PingFang HK', 'Microsoft JhengHei UI', 'Noto Sans CJK TC', 'Noto Sans',
+    sans-serif;
 }
 
 :lang(zh-HK),
 :lang(zh-MO) {
   --font-sans:
-    'Inter', -apple-system, BlinkMacSystemFont, 'PingFang HK', 'PingFang TC',
-    'Microsoft JhengHei UI', 'Noto Sans CJK HK', 'Noto Sans', sans-serif;
+    'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, 'PingFang HK',
+    'PingFang TC', 'Microsoft JhengHei UI', 'Noto Sans CJK HK', 'Noto Sans',
+    sans-serif;
 }
 
 :lang(ja) {
   --font-sans:
-    'Inter', -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Yu Gothic UI',
-    'Noto Sans CJK JP', 'Noto Sans', sans-serif;
+    'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, 'Hiragino Sans',
+    'Yu Gothic UI', 'Noto Sans CJK JP', 'Noto Sans', sans-serif;
 }
 
 :lang(ko) {
   --font-sans:
-    'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo',
-    'Malgun Gothic', 'Noto Sans CJK KR', 'Noto Sans', sans-serif;
+    'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont,
+    'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans CJK KR', 'Noto Sans',
+    sans-serif;
 }
 
 html,
@@ -333,6 +348,7 @@ body {
   font-family: var(--font-sans);
   font-size: 15.5px;
   line-height: 1.65;
+  text-autospace: normal;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-x: clip;
@@ -375,11 +391,32 @@ html.dialog-open body {
   color: var(--ink);
 }
 
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+.hero-title {
+  text-wrap: auto;
+}
+
 code,
 pre,
 kbd,
 .mono {
   font-family: var(--font-mono);
+}
+
+p code,
+li code,
+dd code,
+blockquote code {
+  font-size: 0.88em;
 }
 
 .serif-quote {
@@ -458,6 +495,7 @@ summary:focus-visible {
   font-weight: 660;
   line-height: 1.1;
   letter-spacing: -0.036em;
+  text-wrap: balance;
   margin: 16px 0 18px;
   max-width: 840px;
 }
@@ -465,9 +503,18 @@ summary:focus-visible {
 .page-lead {
   font-size: 16px;
   color: var(--ink-2);
-  max-width: 660px;
+  max-width: min(660px, var(--measure-prose));
   margin: 0;
   line-height: 1.68;
+}
+
+:lang(zh) .page-lead,
+:lang(zh) .hero-subtitle,
+:lang(zh) .editorial-lead,
+:lang(ja) .page-lead,
+:lang(ja) .hero-subtitle,
+:lang(ja) .editorial-lead {
+  max-width: min(660px, var(--measure-cjk));
 }
 
 .section-kicker {
@@ -477,7 +524,7 @@ summary:focus-visible {
   gap: 4px 8px;
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--ink-3);
   margin-bottom: 14px;
@@ -491,6 +538,7 @@ summary:focus-visible {
   font-size: clamp(25px, 3.1vw, 36px);
   font-weight: 640;
   letter-spacing: -0.034em;
+  text-wrap: balance;
   margin: 0 0 14px;
   line-height: 1.18;
 }
@@ -1276,10 +1324,9 @@ summary:focus-visible {
 .hero-subtitle {
   font-size: 15px;
   color: var(--ink-2);
-  max-width: 680px;
+  max-width: min(680px, var(--measure-prose));
   margin: 0 0 20px;
   line-height: 1.62;
-  text-wrap: pretty;
 }
 
 /* Open Swiss-Editorial Engraved Compliance & Security Medallions (Zero Box-in-Box) */
@@ -8135,8 +8182,7 @@ summary:focus-visible {
   font-size: 15.5px;
   color: var(--ink-2);
   line-height: 1.7;
-  max-width: 620px;
-  text-wrap: pretty;
+  max-width: min(620px, var(--measure-prose));
 }
 
 /* Airy 2×2 Notion-Style Illustrated Feature Grid */

@@ -304,7 +304,7 @@ fn main_pwd_field(ctx: AuthCtx, is_new: bool, sub: impl Fn() + 'static) -> View 
 }
 
 fn field_group(lbl: &'static str, right: Option<View>, field: View) -> View {
-    let l = tm(lbl, 12.5, P::ink2());
+    let l = tm(lbl, 12.0, P::ink2());
     match right {
         Some(r) => {
             let h = ui_row(8.0).w_full().justify_between().child(l).child(r);
@@ -374,7 +374,7 @@ fn step_bars(step: u8) -> View {
     let s2 = (step == 2) as usize;
     let b1 = bar([P::accent(), P::accent_border()][s2]);
     let b2 = bar([P::well(), P::accent()][s2]);
-    let t = tm(["1 / 2", "2 / 2"][s2], 11.5, P::ink3()).tabular_nums();
+    let t = tm(["1 / 2", "2 / 2"][s2], 11.0, P::ink3()).tabular_nums();
     ui_row(6.0).child(ui_row(4.0).child(b1).child(b2)).child(t)
 }
 
@@ -503,7 +503,7 @@ fn render_magic_link_landing(
     .text_center();
     let sub = text(st.tr_args("magicLinkLandingSub", &[("email", &preview.email_hint)]))
         .mt(px(6.0))
-        .text_size(px(13.5))
+        .text_size(px(13.0))
         .line_height(px(20.0))
         .text_center()
         .text_color(P::ink3());
@@ -519,7 +519,7 @@ fn render_magic_link_landing(
                 .bg(P::subtle())
                 .border_1()
                 .border_color(P::line())
-                .child(tm(format!("#{ch}"), 12.5, P::ink2()).line_height(px(18.0))),
+                .child(tm(format!("#{ch}"), 12.0, P::ink2()).line_height(px(18.0))),
         );
     }
 
@@ -660,7 +660,7 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
         let s = text(sub_text)
             .test_id("auth-white-label-subtitle")
             .mt(px(6.0))
-            .text_size(px(13.5))
+            .text_size(px(13.0))
             .line_height(px(20.0))
             .text_center()
             .text_color(P::ink3());
@@ -748,7 +748,7 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
                 .child(dot(7.0, P::accent()))
                 .child(tsb(st.t("demoSandboxCardTitle"), 14.0, P::ink()).line_height(px(20.0)));
             let desc = text(sub)
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(P::ink2());
             ui_col(10.0)
@@ -983,7 +983,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     let back = back.active(|s| s.opacity(0.76)).flex_row();
     let back = back.items_center().gap(px(4.0));
     let back = back.child(tide_icon(TideIcon::ArrowLeft, 14.0, P::ink2()));
-    let back = back.child(tm(st.t("nshAuthChangeEmail"), 12.5, P::ink2()));
+    let back = back.child(tm(st.t("nshAuthChangeEmail"), 12.0, P::ink2()));
 
     let cool = move || st.auth_register_cooldown_secs.get() > 0;
     let rcur = move || {
@@ -1015,7 +1015,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     let rt = rt.tabular_nums();
     let rbtn = rbtn.child(rt.text_color(move || [P::accent(), P::ink3()][cool() as usize]));
 
-    let em_t = tsb(move || st.auth_email.get(), 12.5, P::ink()).truncate();
+    let em_t = tsb(move || st.auth_email.get(), 12.0, P::ink()).truncate();
     let em_l = ui_row(8.0).flex_1().min_w(px(0.0));
     let em_l = em_l.child(dot(7.0, P::green_dot())).child(em_t);
     let pill = ui_row(8.0).mt(px(14.0)).w_full().px(px(12.0)).py(px(8.0));
@@ -1033,7 +1033,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
 
     let full = move || st.auth_register_code.get().len() == 6;
     let ck = ["nshAuthEmailCodeHint", "nshAuthEmailCodeFilled"];
-    let ch_t = tm(move || st.t(ck[full() as usize]), 11.5, P::ink3());
+    let ch_t = tm(move || st.t(ck[full() as usize]), 11.0, P::ink3());
     let ch_h = view().child(ch_t.text_color(move || [P::ink3(), P::green()][full() as usize]));
     let tiles = otp_tiles(ctx, submit_step2);
     let otp = field_group(st.t("nshAuthEmailCodeLabel"), Some(ch_h), tiles);
@@ -1065,7 +1065,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     ];
     let ph = tm(
         move || st.t(sk[eval_password_strength(&st.auth_password.get())]),
-        11.5,
+        11.0,
         P::ink3(),
     );
     let bars = view().w_full().flex_row().gap(px(4.0));
@@ -1081,7 +1081,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     let mk = ["nshAuthPwdMatchOk", "nshAuthPwdMatchMismatch"];
     let cf_t = tm(
         move || if cs() == 0 { "" } else { st.t(mk[cs() - 1]) },
-        11.5,
+        11.0,
         P::ink3(),
     );
     let cf_h = view().child(cf_t.text_color(move || [P::ink3(), P::green(), P::red()][cs()]));
@@ -1191,7 +1191,7 @@ pub fn auth_screen(store: ClientStore) -> View {
                         .child(
                             text(store.t("nshAuthDevBadge"))
                                 .font_family(TideFontFamilies::MONO)
-                                .text_size(px(10.0))
+                                .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(P::ink2()),
                         )

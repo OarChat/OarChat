@@ -13,10 +13,13 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const TLS_INSPECT_TIMEOUT: Duration = Duration::from_secs(4);
+const TCP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
+const TLS_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
+const PROBE_OVERALL_BUDGET: Duration = Duration::from_secs(8);
 
 fn build_probe_http_client(allow_loopback: bool) -> reqwest::Client {
     reqwest::Client::builder()
+        .connect_timeout(TCP_ATTEMPT_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -143,7 +146,12 @@ pub fn validate_probe_target(
                     format!("Probe target blocked by SSRF policy: {reason}"),
                 )
             })?;
-            Ok(("https", parsed.to_string()))
+            let actual_kind = if parsed.scheme() == "http" {
+                "http"
+            } else {
+                "https"
+            };
+            Ok((actual_kind, parsed.to_string()))
         }
         "tcp" => {
             let (host, port) = parse_tcp_target(target).ok_or_else(|| {
@@ -177,15 +185,50 @@ pub async fn execute_probe(
     target: &str,
     allow_loopback: bool,
 ) -> ProbeCheckOutcome {
-    match probe_kind {
-        "tcp" => execute_tcp_probe(target, allow_loopback).await,
-        "https" => execute_https_probe(target, allow_loopback).await,
-        _ => ProbeCheckOutcome {
+    let fut = async {
+        match probe_kind {
+            "tcp" => execute_tcp_probe(target, allow_loopback).await,
+            "https" | "http" => execute_https_probe(target, allow_loopback).await,
+            _ => ProbeCheckOutcome {
+                status: "down",
+                bar: 0,
+                latency_ms: None,
+                ssl_days_left: None,
+            },
+        }
+    };
+    tokio::time::timeout(PROBE_OVERALL_BUDGET, fut)
+        .await
+        .unwrap_or(ProbeCheckOutcome {
             status: "down",
             bar: 0,
             latency_ms: None,
             ssl_days_left: None,
-        },
+        })
+}
+
+async fn execute_tcp_probe_addrs(
+    addrs: &[std::net::SocketAddr],
+    per_attempt: Duration,
+) -> ProbeCheckOutcome {
+    for &addr in addrs.iter().take(4) {
+        let attempt_started = Instant::now();
+        if let Ok(Ok(_stream)) = tokio::time::timeout(per_attempt, TcpStream::connect(addr)).await {
+            let ms = (attempt_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            let (status, bar) = if ms >= 1000.0 { ("warn", 2) } else { ("ok", 1) };
+            return ProbeCheckOutcome {
+                status,
+                bar,
+                latency_ms: Some(ms),
+                ssl_days_left: None,
+            };
+        }
+    }
+    ProbeCheckOutcome {
+        status: "down",
+        bar: 0,
+        latency_ms: None,
+        ssl_days_left: None,
     }
 }
 
@@ -223,27 +266,36 @@ async fn execute_tcp_probe(target: &str, allow_loopback: bool) -> ProbeCheckOutc
         };
     };
 
-    let started = Instant::now();
-    for addr in addrs.into_iter().take(4) {
-        if let Ok(Ok(_stream)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await
-        {
-            let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-            let (status, bar) = if ms >= 1000.0 { ("warn", 2) } else { ("ok", 1) };
-            return ProbeCheckOutcome {
-                status,
-                bar,
-                latency_ms: Some(ms),
-                ssl_days_left: None,
-            };
-        }
+    execute_tcp_probe_addrs(&addrs, TCP_ATTEMPT_TIMEOUT).await
+}
+
+async fn send_http_probe_measuring_single_rtt(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<(u16, f64), reqwest::Error> {
+    let head_started = Instant::now();
+    let head_resp = client.head(url.clone()).send().await?;
+    let head_code = head_resp.status();
+    drop(head_resp);
+    if head_code != reqwest::StatusCode::METHOD_NOT_ALLOWED
+        && head_code != reqwest::StatusCode::NOT_IMPLEMENTED
+    {
+        let ms = (head_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        return Ok((head_code.as_u16(), ms));
     }
 
-    ProbeCheckOutcome {
-        status: "down",
-        bar: 0,
-        latency_ms: None,
-        ssl_days_left: None,
-    }
+    // Reset timer before fallback GET so 405/501 endpoints do not double-count RTT,
+    // and request `Range: bytes=0-0` + drop immediately after status headers arrive.
+    let get_started = Instant::now();
+    let get_resp = client
+        .get(url.clone())
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await?;
+    let get_code = get_resp.status().as_u16();
+    drop(get_resp);
+    let ms = (get_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    Ok((get_code, ms))
 }
 
 async fn execute_https_probe(target: &str, allow_loopback: bool) -> ProbeCheckOutcome {
@@ -264,26 +316,28 @@ async fn execute_https_probe(target: &str, allow_loopback: bool) -> ProbeCheckOu
         };
     }
 
-    let ssl_days_left = if url.scheme() == "https" {
-        fetch_tls_cert_days_left(&url, allow_loopback).await
-    } else {
-        None
+    let client = probe_http_client(allow_loopback);
+    let tls_fut = async {
+        if url.scheme() == "https" {
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                fetch_tls_cert_days_left(&url, allow_loopback),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        }
     };
 
-    let client = probe_http_client(allow_loopback);
+    // Run TLS leaf expiry inspection concurrently with the HTTP probe so HTTPS probes
+    // do not pay serial double-handshake wall time.
+    let (ssl_days_left, http_res) =
+        tokio::join!(tls_fut, send_http_probe_measuring_single_rtt(client, &url));
 
-    let started = Instant::now();
-    let mut resp_res = client.head(url.clone()).send().await;
-    if let Ok(ref resp) = resp_res
-        && resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
-    {
-        resp_res = client.get(url.clone()).send().await;
-    }
-
-    match resp_res {
-        Ok(resp) => {
-            let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-            let code = resp.status().as_u16();
+    match http_res {
+        Ok((code, ms)) => {
             if code < 400 {
                 if ssl_days_left.is_some_and(|d| d <= 0) {
                     ProbeCheckOutcome {
@@ -400,12 +454,12 @@ async fn fetch_tls_cert_days_left(url: &reqwest::Url, allow_loopback: bool) -> O
         if let Ok(mut guard) = verifier.leaf_der.lock() {
             *guard = None;
         }
-        let Ok(Ok(tcp)) = tokio::time::timeout(TLS_INSPECT_TIMEOUT, TcpStream::connect(addr)).await
+        let Ok(Ok(tcp)) = tokio::time::timeout(TLS_ATTEMPT_TIMEOUT, TcpStream::connect(addr)).await
         else {
             continue;
         };
         if tokio::time::timeout(
-            TLS_INSPECT_TIMEOUT,
+            TLS_ATTEMPT_TIMEOUT,
             connector.connect(server_name.clone(), tcp),
         )
         .await
@@ -573,7 +627,18 @@ mod tests {
 
     #[test]
     fn validates_probe_targets_and_blocks_ssrf() {
-        assert!(validate_probe_target("https", "https://example.com/healthz", false).is_ok());
+        assert_eq!(
+            validate_probe_target("https", "https://example.com/healthz", false)
+                .unwrap()
+                .0,
+            "https"
+        );
+        assert_eq!(
+            validate_probe_target("https", "http://example.com/healthz", false)
+                .unwrap()
+                .0,
+            "http"
+        );
         assert!(validate_probe_target("tcp", "example.com:443", false).is_ok());
         assert!(validate_probe_target("tcp", "example.com:80", false).is_ok());
         assert!(validate_probe_target("icmp", "1.1.1.1", false).is_err());
@@ -620,5 +685,29 @@ mod tests {
         assert_eq!(parse_tcp_target("user@example.com:443"), None);
         assert_eq!(parse_tcp_target("example.com/path:443"), None);
         assert_eq!(parse_tcp_target("http://example.com:443"), None);
+    }
+
+    #[tokio::test]
+    async fn tcp_multi_ip_probe_measures_only_winning_addr_latency() {
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_handle = tokio::spawn(async move {
+            let _ = live_listener.accept().await;
+        });
+
+        // Closed/unreachable loopback port first (or simulated slow timeout via blackhole):
+        // bind and drop to get a closed port, or hold a saturated backlog / non-accepting addr.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let outcome =
+            execute_tcp_probe_addrs(&[closed_addr, live_addr], Duration::from_millis(200)).await;
+        let _ = accept_handle.await;
+        assert_eq!(outcome.status, "ok");
+        assert!(
+            outcome.latency_ms.unwrap_or(9999.0) < 150.0,
+            "winning address latency must not include prior failed address elapsed time: {outcome:?}"
+        );
     }
 }

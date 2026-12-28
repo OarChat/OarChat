@@ -8,7 +8,7 @@ use crate::{live_api, live_api_ext};
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_date;
 use oarchat_protocol::billing::{BillingOfferDto, WorkspaceBillingDto};
-use oarchat_theme::TideRadius as R;
+use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant as BVar, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
     ViewportProfile, oarchat_action_button, skeleton_pulse, tide_icon, ui_col, ui_divider,
@@ -28,7 +28,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -70,7 +73,7 @@ pub(crate) fn format_billing_money(currency: &str, amount_display: &str) -> Stri
 
 pub(crate) fn format_storage_bytes(bytes: i64) -> String {
     if bytes <= 0 {
-        return "0 B".to_string();
+        return "0\u{00A0}B".to_string();
     }
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -80,28 +83,28 @@ pub(crate) fn format_storage_bytes(bytes: i64) -> String {
     if b >= TB {
         let val = b / TB;
         if val >= 10.0 || (val - val.round()).abs() < 1e-9 {
-            format!("{val:.0} TB")
+            format!("{val:.0}\u{00A0}TB")
         } else {
-            format!("{val:.1} TB")
+            format!("{val:.1}\u{00A0}TB")
         }
     } else if b >= GB {
         let val = b / GB;
         if (val - val.round()).abs() < 1e-9 {
-            format!("{val:.0} GB")
+            format!("{val:.0}\u{00A0}GB")
         } else {
-            format!("{val:.1} GB")
+            format!("{val:.1}\u{00A0}GB")
         }
     } else if b >= MB {
         let val = b / MB;
         if val >= 100.0 || (val - val.round()).abs() < 1e-9 {
-            format!("{val:.0} MB")
+            format!("{val:.0}\u{00A0}MB")
         } else {
-            format!("{val:.1} MB")
+            format!("{val:.1}\u{00A0}MB")
         }
     } else if b >= KB {
-        format!("{:.0} KB", (b / KB).round())
+        format!("{:.0}\u{00A0}KB", (b / KB).round())
     } else {
-        format!("{bytes} B")
+        format!("{bytes}\u{00A0}B")
     }
 }
 
@@ -109,10 +112,10 @@ pub(crate) fn format_upload_limit_label(bytes: i64) -> String {
     const GIB: i64 = 1024 * 1024 * 1024;
     const MIB: f64 = 1024.0 * 1024.0;
     if bytes >= GIB && bytes % GIB == 0 {
-        return format!("{} GB", bytes / GIB);
+        return format!("{}\u{00A0}GB", bytes / GIB);
     }
     let mb = ((bytes as f64 / MIB).round() as i64).clamp(1, 100_000);
-    format!("{mb} MB")
+    format!("{mb}\u{00A0}MB")
 }
 
 fn billing_currency(billing: &WorkspaceBillingDto) -> String {
@@ -228,7 +231,7 @@ fn status_pill(
         .py(px(3.0))
         .rounded(px(R::FULL))
         .bg(bg)
-        .child(tsb(label, 11.5, fg).line_height(px(14.0)).tabular_nums());
+        .child(tsb(label, 11.0, fg).line_height(px(14.0)).tabular_nums());
     if !id.is_empty() {
         v = v.test_id(id);
     }
@@ -259,7 +262,7 @@ fn notice_banner(
         .flex_1()
         .min_w(px(0.0))
         .child(title_row)
-        .child(tc(body, 12.5, P::ink2()).line_height(px(18.0)));
+        .child(tc(body, 12.0, P::ink2()).line_height(px(18.0)));
 
     let content = view()
         .flex_1()
@@ -360,7 +363,7 @@ fn quota_metric_strip(horizontal: bool, items: [(&str, String, String); 3]) -> V
                 .flex_1()
                 .min_w(px(0.0))
                 .justify_center()
-                .child(tc(label, 11.5, P::ink3()).line_height(px(15.0)).truncate())
+                .child(tc(label, 11.0, P::ink3()).line_height(px(15.0)).truncate())
                 .child(val_txt);
             strip = strip.child(col);
         }
@@ -536,20 +539,20 @@ fn build_hero_overview_card(
         hero_title_group = hero_title_group.child(
             tc(
                 store.tr("settingsBillingSelfHostedHeroBody"),
-                12.5,
+                12.0,
                 P::ink2(),
             )
             .line_height(px(18.0)),
         );
     } else if let Some(hint) = period_hint {
         hero_title_group = hero_title_group.child(
-            tc(hint, 12.5, P::ink2())
+            tc(hint, 12.0, P::ink2())
                 .test_id("billing-period-hint")
                 .line_height(px(18.0)),
         );
     } else if wide_hero && billing.plan_tier == "free" {
         hero_title_group = hero_title_group.child(
-            tc(store.tr("settingsBillingFreeTagline"), 12.5, P::ink3()).line_height(px(18.0)),
+            tc(store.tr("settingsBillingFreeTagline"), 12.0, P::ink3()).line_height(px(18.0)),
         );
     }
     if let Some(pending) = sub
@@ -561,7 +564,7 @@ fn build_hero_overview_card(
         hero_title_group = hero_title_group.child(
             tc(
                 store.tr_args("settingsBillingPendingSwitch", &[("plan", &pending_name)]),
-                12.5,
+                12.0,
                 P::accent(),
             )
             .test_id("billing-pending-switch")
@@ -645,11 +648,11 @@ fn build_hero_overview_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    tm(store.tr("settingsBillingStorageLabel"), 12.5, P::ink())
+                    tm(store.tr("settingsBillingStorageLabel"), 12.0, P::ink())
                         .line_height(px(18.0)),
                 )
                 .child(
-                    tm(storage_summary, 12.5, P::ink2())
+                    tm(storage_summary, 12.0, P::ink2())
                         .test_id("billing-storage-summary")
                         .tabular_nums()
                         .line_height(px(18.0)),
@@ -866,8 +869,8 @@ fn founding_lock_banner(
             ui_col(2.0)
                 .flex_1()
                 .min_w(px(0.0))
-                .child(tsb(title, 13.5, P::ink()).line_height(px(19.0)))
-                .child(tc(body, 12.5, P::ink2()).line_height(px(18.0))),
+                .child(tsb(title, 13.0, P::ink()).line_height(px(19.0)))
+                .child(tc(body, 12.0, P::ink2()).line_height(px(18.0))),
         );
 
     let overlay_open = store.overlay.get().is_some();
@@ -943,7 +946,7 @@ fn plan_card(
         .justify_between()
         .items_center()
         .gap(px(8.0))
-        .child(tb(spec.title, 15.5, P::ink()).line_height(px(21.0)));
+        .child(tb(spec.title, 15.0, P::ink()).line_height(px(21.0)));
     if let Some((badge_lbl, accent)) = spec.badge {
         let (bg, fg) = if accent {
             (P::accent_soft(), P::accent())
@@ -963,7 +966,7 @@ fn plan_card(
                 .line_height(px(28.0)),
         )
         .child(
-            tc(spec.period_suffix, 12.5, P::ink3())
+            tc(spec.period_suffix, 12.0, P::ink3())
                 .pb(px(2.0))
                 .line_height(px(18.0)),
         );
@@ -977,7 +980,7 @@ fn plan_card(
         .child(price_left);
     if let Some(sub) = spec.sub_price {
         price_row = price_row.child(
-            tc(sub, 11.5, P::ink3())
+            tc(sub, 11.0, P::ink3())
                 .pb(px(2.0))
                 .tabular_nums()
                 .line_height(px(16.0)),
@@ -1003,7 +1006,7 @@ fn plan_card(
                     check_color,
                 )))
                 .child(
-                    tc(feat, 12.5, P::ink())
+                    tc(feat, 12.0, P::ink())
                         .flex_1()
                         .min_w(px(0.0))
                         .line_height(px(18.0)),
@@ -1022,7 +1025,7 @@ fn plan_card(
             view()
                 .w_full()
                 .pt(px(6.0))
-                .child(tc(spec.tagline, 12.5, P::ink2()).line_height(px(18.0))),
+                .child(tc(spec.tagline, 12.0, P::ink2()).line_height(px(18.0))),
         )
         .child(view().w_full().py(px(12.0)).child(ui_divider()))
         .child(feat_col);
@@ -1041,7 +1044,7 @@ fn plan_card(
                     P::ink3(),
                 )))
                 .child(
-                    tc(note, 11.5, P::ink3())
+                    tc(note, 11.0, P::ink3())
                         .flex_1()
                         .min_w(px(0.0))
                         .line_height(px(16.5)),
@@ -1097,7 +1100,7 @@ fn plan_card(
                     .border_1()
                     .border_color(P::line()),
             )
-            .child(tm(status_txt, 12.5, P::ink3()).line_height(px(17.0)))
+            .child(tm(status_txt, 12.0, P::ink3()).line_height(px(17.0)))
         };
         body = body.child(view().w_full().pt(px(16.0)).child(footer));
     }
@@ -1429,7 +1432,7 @@ fn build_plan_selection_section(
     let wide_grid = content_w >= 680.0;
 
     let section_title =
-        tsb(store.tr("settingsBillingCycleGroup"), 12.5, P::ink3()).line_height(px(18.0));
+        tsb(store.tr("settingsBillingCycleGroup"), 12.0, P::ink3()).line_height(px(18.0));
     let cycle_control = billing_cycle_segmented(store, is_yearly, !wide_header, touch);
 
     let header_block = if wide_header {
@@ -1661,7 +1664,7 @@ fn build_addon_section(
                             .child(tsb(title_str, 14.0, P::ink()).line_height(px(20.0)))
                             .child(price_pill),
                     )
-                    .child(tc(desc_str, 12.5, P::ink3()).line_height(px(18.0))),
+                    .child(tc(desc_str, 12.0, P::ink3()).line_height(px(18.0))),
             )
             .child(view().flex_shrink_0().child(trailing_or_footer))
     } else {
@@ -1673,14 +1676,14 @@ fn build_addon_section(
                     .w_full()
                     .child(icon_badge)
                     .child(
-                        tsb(title_str, 14.5, P::ink())
+                        tsb(title_str, 14.0, P::ink())
                             .flex_1()
                             .min_w(px(0.0))
                             .line_height(px(20.0)),
                     )
                     .child(price_pill),
             )
-            .child(tc(desc_str, 12.5, P::ink2()).line_height(px(18.0)))
+            .child(tc(desc_str, 12.0, P::ink2()).line_height(px(18.0)))
             .child(view().w_full().pt(px(2.0)).child(trailing_or_footer))
     };
 
@@ -1728,7 +1731,7 @@ fn build_addon_section(
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            tsb(store.tr("settingsBillingAddon500Title"), 13.5, P::ink())
+                            tsb(store.tr("settingsBillingAddon500Title"), 13.0, P::ink())
                                 .line_height(px(19.0)),
                         )
                         .child(p500_pill),
@@ -1814,7 +1817,7 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                     .gap(px(8.0))
                     .child(dot)
                     .child(
-                        tm(text_str, 12.5, P::ink2())
+                        tm(text_str, 12.0, P::ink2())
                             .flex_1()
                             .min_w(px(0.0))
                             .line_height(px(18.0))
@@ -1837,7 +1840,7 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                 .gap(px(8.0))
                 .child(dot)
                 .child(
-                    tm(text_str, 12.5, P::ink2())
+                    tm(text_str, 12.0, P::ink2())
                         .flex_1()
                         .min_w(px(0.0))
                         .line_height(px(18.0)),
@@ -1940,7 +1943,7 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                 .gap(px(8.0))
                 .child(dot)
                 .child(
-                    tm(msg, 12.5, text_color)
+                    tm(msg, 12.0, text_color)
                         .flex_1()
                         .min_w(px(0.0))
                         .line_height(px(18.0))
@@ -2101,7 +2104,7 @@ pub(crate) fn billing_section(store: ClientStore) -> View {
                     .w_full()
                     .p(px(16.0))
                     .items_start()
-                    .child(tc(err_msg, 13.5, P::ink2()).line_height(px(20.0)))
+                    .child(tc(err_msg, 13.0, P::ink2()).line_height(px(20.0)))
                     .child(oarchat_action_button(
                         "billing-retry-btn",
                         Some(I::RefreshCw),
@@ -2226,7 +2229,7 @@ pub(crate) fn billing_section(store: ClientStore) -> View {
     if !billing.can_manage_billing && !billing.self_hosted_unrestricted {
         col = col.child(
             view().w_full().px(px(4.0)).child(
-                tc(store.tr("settingsBillingOwnerOnlyHint"), 12.5, P::ink3())
+                tc(store.tr("settingsBillingOwnerOnlyHint"), 12.0, P::ink3())
                     .test_id("billing-owner-only-hint")
                     .line_height(px(18.0)),
             ),
@@ -2291,12 +2294,12 @@ fn build_push_relay_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    tsb(store.tr("settingsBillingPushRelayTitle"), 14.5, P::ink())
+                    tsb(store.tr("settingsBillingPushRelayTitle"), 14.0, P::ink())
                         .line_height(px(20.0)),
                 )
                 .child(price_pill),
         )
-        .child(tc(store.tr("settingsBillingPushRelayDesc"), 12.5, P::ink2()).line_height(px(18.0)));
+        .child(tc(store.tr("settingsBillingPushRelayDesc"), 12.0, P::ink2()).line_height(px(18.0)));
     if let Some(o) = offer
         && o.available
         && billing.billing_enabled
@@ -2391,7 +2394,7 @@ fn build_issued_licenses_card(
                     .child(
                         text(lic.license_blob.clone())
                             .font_family(oarchat_theme::TideFontFamilies::MONO)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .line_height(px(16.0))
                             .text_color(P::ink2()),
                     ),

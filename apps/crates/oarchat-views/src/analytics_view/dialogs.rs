@@ -28,6 +28,148 @@ fn copy_text(store: ClientStore, val: String) {
     });
 }
 
+fn build_alert_channel_picker(
+    store: ClientStore,
+    id_prefix: &'static str,
+    target_sig: Signal<Option<uuid::Uuid>>,
+    vp: ViewportProfile,
+) -> AnyElement {
+    let min_row_h = if vp.is_touch { 44.0 } else { 32.0 };
+    dynamic(move || {
+        let channels = store.ordered_regular_channels();
+        let selected = target_sig
+            .get()
+            .filter(|cid| channels.iter().any(|c| c.id == *cid));
+        let mut list = ui_col(4.0).w_full();
+
+        let none_active = selected.is_none();
+        list = list.child(
+            ui_pressable(&format!("{id_prefix}-none"), move || {
+                target_sig.set(None);
+            })
+            .w_full()
+            .min_h(px(min_row_h))
+            .px(px(10.0))
+            .rounded(px(R::SM))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .bg(if none_active {
+                P::accent_soft()
+            } else {
+                P::subtle()
+            })
+            .child(ui_txt(
+                store.tr("pulseAlertChannelNone"),
+                T::SUBHEAD,
+                if none_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                if none_active { P::accent() } else { P::ink2() },
+            )),
+        );
+
+        for ch in &channels {
+            let cid = ch.id;
+            let active = Some(cid) == selected;
+            list = list.child(
+                ui_pressable(&format!("{id_prefix}-{cid}"), move || {
+                    target_sig.set(Some(cid));
+                })
+                .w_full()
+                .min_h(px(min_row_h))
+                .px(px(10.0))
+                .rounded(px(R::SM))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .bg(if active {
+                    P::accent_soft()
+                } else {
+                    P::subtle()
+                })
+                .child(tide_icon(I::Hash, 14.0, P::ink3()))
+                .child(ui_txt(
+                    ch.name.clone(),
+                    T::SUBHEAD,
+                    if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    if active { P::accent() } else { P::ink() },
+                )),
+            );
+        }
+
+        scroll()
+            .max_h(px(140.0))
+            .w_full()
+            .bounces(false)
+            .child(list)
+    })
+}
+
+fn build_two_option_pills(
+    id_prefix: &'static str,
+    target_sig: Signal<String>,
+    opt_a: (&'static str, String),
+    opt_b: (&'static str, String),
+    vp: ViewportProfile,
+) -> AnyElement {
+    let min_h = if vp.is_touch { 44.0 } else { 32.0 };
+    dynamic(move || {
+        let cur = target_sig.get().to_ascii_lowercase();
+        let (val_a, ref label_a) = opt_a;
+        let (val_b, ref label_b) = opt_b;
+        let a_active = cur != val_b;
+        let make_pill = |id: String, val: &'static str, label: String, active: bool| {
+            ui_pressable(&id, move || {
+                target_sig.set(val.to_string());
+            })
+            .flex_1()
+            .min_h(px(min_h))
+            .px(px(10.0))
+            .rounded(px(R::SM))
+            .border_1()
+            .border_color(if active {
+                P::selection_border()
+            } else {
+                P::line()
+            })
+            .bg(if active { P::surface() } else { P::subtle() })
+            .items_center()
+            .justify_center()
+            .child(ui_txt(
+                label,
+                T::CAPTION,
+                if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                },
+                if active { P::ink() } else { P::ink2() },
+            ))
+        };
+        ui_row(8.0)
+            .w_full()
+            .child(make_pill(
+                format!("{id_prefix}-{val_a}"),
+                val_a,
+                label_a.clone(),
+                a_active,
+            ))
+            .child(make_pill(
+                format!("{id_prefix}-{val_b}"),
+                val_b,
+                label_b.clone(),
+                !a_active,
+            ))
+    })
+}
+
 fn code_block_box(store: ClientStore, id: &str, code: String, vp: ViewportProfile) -> View {
     let for_copy = code.clone();
     let copy_btn = oarchat_button(id, store.tr("pulseCopy"), V::Secondary, vp, move || {
@@ -43,6 +185,7 @@ fn code_block_box(store: ClientStore, id: &str, code: String, vp: ViewportProfil
         .child(
             text(code)
                 .text_size(px(T::CAPTION))
+                .line_height(px(T::CAPTION_LINE_HEIGHT_PX))
                 .text_color(P::ink())
                 .selectable(true),
         )
@@ -85,6 +228,8 @@ pub fn render_analytics_modal(store: ClientStore) -> AnyElement {
                 fp_hash,
                 ..
             } => format!("pulse-modal-bl-{ip_subnet_hash}-{fp_hash}"),
+            AnalyticsModal::ConfirmRevokeToken(tid) => format!("pulse-modal-rev-tok-{tid}"),
+            AnalyticsModal::ConfirmDeleteFunnel(fid) => format!("pulse-modal-del-fn-{fid}"),
             _ => format!("pulse-modal-{disc:?}"),
         };
 
@@ -115,20 +260,24 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
     match modal {
         AnalyticsModal::None => view().key("pulse-modal-none"),
         AnalyticsModal::CreateSite => {
+            let name_ref = element_ref();
+            let dom_ref = element_ref();
             let name_in = oarchat_input(
                 "pulse-create-name",
                 an.create_name,
                 &store.tr("pulseCreateSiteNamePlaceholder"),
                 vp,
                 false,
-            );
+            )
+            .element_ref(&name_ref);
             let dom_in = oarchat_input(
                 "pulse-create-domains",
                 an.create_domains,
                 &store.tr("pulseCreateSiteDomainsPlaceholder"),
                 vp,
                 false,
-            );
+            )
+            .element_ref(&dom_ref);
             let cf_row = ui_row(10.0)
                 .w_full()
                 .items_center()
@@ -156,23 +305,55 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     |_| {},
                 ));
 
-            let body = ui_col(12.0)
-                .w_full()
-                .child(ui_txt(
-                    store.tr("pulseSettingsNameLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(name_in)
-                .child(ui_txt(
-                    store.tr("pulseSettingsDomainsLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(dom_in)
-                .child(cf_row);
+            let body = scroll().max_h(px(420.0)).w_full().bounces(false).child(
+                ui_col(12.0)
+                    .w_full()
+                    .child(ui_txt(
+                        store.tr("pulseSettingsNameLabel"),
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        P::ink2(),
+                    ))
+                    .child(name_in)
+                    .child(ui_txt(
+                        store.tr("pulseSettingsDomainsLabel"),
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        P::ink2(),
+                    ))
+                    .child(dom_in)
+                    .child(cf_row)
+                    .child(ui_divider())
+                    .child(ui_txt(
+                        store.tr("pulseAlertChannelLabel"),
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        P::ink2(),
+                    ))
+                    .child(build_alert_channel_picker(
+                        store,
+                        "pulse-create-alert-ch",
+                        an.create_linked_channel_id,
+                        vp,
+                    ))
+                    .child(
+                        ui_row(10.0)
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(ui_txt(
+                                store.tr("pulsePushAlertsLabel"),
+                                T::SUBHEAD,
+                                FontWeight::MEDIUM,
+                                P::ink(),
+                            ))
+                            .child(oarchat_switch(
+                                "pulse-create-push-alerts",
+                                an.create_push_alerts,
+                                |_| {},
+                            )),
+                    ),
+            );
 
             let footer = ui_row(8.0)
                 .w_full()
@@ -194,13 +375,93 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         !an.create_site_busy.get(),
                         false,
                         false,
-                        move || analytics_api::create_site(store),
+                        move || {
+                            name_ref.commit_composition();
+                            dom_ref.commit_composition();
+                            analytics_api::create_site(store);
+                        },
                     )
                 }));
 
             oarchat_dialog_dismissible(
                 "pulse-dialog-create",
                 &store.tr("pulseCreateSiteTitle"),
+                None,
+                vp,
+                || true,
+                dismiss,
+                body,
+                footer,
+            )
+        }
+        AnalyticsModal::CreateFunnel => {
+            let fname_ref = element_ref();
+            let fsteps_ref = element_ref();
+            let fname_in = oarchat_input(
+                "pulse-funnel-name",
+                an.funnel_name_in,
+                &store.tr("pulseFunnelNamePlaceholder"),
+                vp,
+                false,
+            )
+            .element_ref(&fname_ref);
+            let fsteps_in = oarchat_input(
+                "pulse-funnel-steps",
+                an.funnel_steps_in,
+                "/, /pricing, event:signup_complete",
+                vp,
+                false,
+            )
+            .element_ref(&fsteps_ref);
+
+            let body = ui_col(12.0)
+                .w_full()
+                .child(ui_txt(
+                    store.tr("pulseFunnelNameLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(fname_in)
+                .child(ui_txt(
+                    store.tr("pulseFunnelStepsLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(fsteps_in);
+
+            let footer = ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .child(oarchat_button(
+                    "pulse-funnel-cancel",
+                    store.tr("pulseSettingsCancel"),
+                    V::Secondary,
+                    vp,
+                    dismiss,
+                ))
+                .child(dynamic(move || {
+                    oarchat_action_button(
+                        "pulse-funnel-submit",
+                        None,
+                        store.tr("pulseFunnelCreateSubmit"),
+                        V::Primary,
+                        vp,
+                        !an.funnel_busy.get(),
+                        false,
+                        false,
+                        move || {
+                            fname_ref.commit_composition();
+                            fsteps_ref.commit_composition();
+                            analytics_api::create_funnel(store);
+                        },
+                    )
+                }));
+
+            oarchat_dialog_dismissible(
+                "pulse-dialog-create-funnel",
+                &store.tr("pulseFunnelCreateTitle"),
                 None,
                 vp,
                 || true,
@@ -227,41 +488,88 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 })
             };
 
+            let name_ref = element_ref();
+            let dom_ref = element_ref();
+            let tz_ref = element_ref();
+            let adclient_ref = element_ref();
+            let ag_timeout_ref = element_ref();
+            let retain_ref = element_ref();
+            let ai_url_ref = element_ref();
+            let ai_model_ref = element_ref();
+            let ai_key_ref = element_ref();
+
             let name_in = oarchat_input(
                 "pulse-set-name",
                 an.settings_name_in,
                 &store.tr("pulseSettingsNameLabel"),
                 vp,
                 false,
-            );
+            )
+            .element_ref(&name_ref);
             let dom_in = oarchat_input(
                 "pulse-set-domains",
                 an.settings_domains_in,
                 &store.tr("pulseSettingsDomainsLabel"),
                 vp,
                 false,
-            );
+            )
+            .element_ref(&dom_ref);
+            let tz_in = oarchat_input(
+                "pulse-set-timezone",
+                an.settings_timezone_in,
+                "UTC",
+                vp,
+                false,
+            )
+            .element_ref(&tz_ref);
+            let adclient_in = oarchat_input(
+                "pulse-set-adclient",
+                an.settings_adclient_in,
+                "ca-pub-0000000000000000",
+                vp,
+                false,
+            )
+            .element_ref(&adclient_ref);
+            let ag_timeout_in = oarchat_input(
+                "pulse-set-adguard-timeout",
+                an.settings_adguard_timeout_in,
+                "350",
+                vp,
+                false,
+            )
+            .element_ref(&ag_timeout_ref);
+            let retain_in = oarchat_input(
+                "pulse-set-retain-days",
+                an.settings_retain_days_in,
+                "90",
+                vp,
+                false,
+            )
+            .element_ref(&retain_ref);
             let ai_url_in = oarchat_input(
                 "pulse-set-ai-url",
                 an.settings_ai_base_in,
                 "https://api.openai.com/v1",
                 vp,
                 false,
-            );
+            )
+            .element_ref(&ai_url_ref);
             let ai_model_in = oarchat_input(
                 "pulse-set-ai-model",
                 an.settings_ai_model_in,
                 "gpt-4o-mini",
                 vp,
                 false,
-            );
+            )
+            .element_ref(&ai_model_ref);
             let ai_key_in = oarchat_input(
                 "pulse-set-ai-key",
                 an.settings_ai_key_in,
                 "sk-...",
                 vp,
                 true,
-            );
+            )
+            .element_ref(&ai_key_ref);
 
             // Fixed-height status slot keeps inputs anchored and prevents blur/layout jump when `/settings` loads (Round-2 Low #22).
             let loading_slot = view().w_full().min_h(px(18.0)).child(dynamic(move || {
@@ -317,6 +625,34 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     P::ink2(),
                 ))
                 .child(dom_in)
+                .child(ui_txt(
+                    store.tr("pulseSettingsTimezoneLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(tz_in)
+                .child(ui_txt(
+                    store.tr("pulseSettingsAdclientLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(adclient_in)
+                .child(ui_txt(
+                    store.tr("pulseSettingsAdguardTimeoutLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(ag_timeout_in)
+                .child(ui_txt(
+                    store.tr("pulseSettingsRetainDaysLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(retain_in)
                 .child(
                     ui_row(8.0)
                         .w_full()
@@ -364,6 +700,62 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 )
                 .child(ui_divider())
                 .child(ui_txt(
+                    store.tr("pulseAlertChannelLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(build_alert_channel_picker(
+                    store,
+                    "pulse-set-alert-ch",
+                    an.settings_linked_channel_id_in,
+                    vp,
+                ))
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(ui_txt(
+                            store.tr("pulsePushAlertsLabel"),
+                            T::SUBHEAD,
+                            FontWeight::MEDIUM,
+                            P::ink(),
+                        ))
+                        .child(oarchat_switch(
+                            "pulse-set-push-alerts",
+                            an.settings_push_alerts_in,
+                            |_| {},
+                        )),
+                )
+                .child(ui_divider())
+                .child(ui_txt(
+                    store.tr("pulseSettingsAiProviderLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(build_two_option_pills(
+                    "pulse-set-ai-provider",
+                    an.settings_ai_provider_in,
+                    ("openai", store.tr("pulseSettingsAiProviderOpenai")),
+                    ("anthropic", store.tr("pulseSettingsAiProviderAnthropic")),
+                    vp,
+                ))
+                .child(ui_txt(
+                    store.tr("pulseSettingsAiLangLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(build_two_option_pills(
+                    "pulse-set-ai-lang",
+                    an.settings_ai_lang_in,
+                    ("en", store.tr("pulseSettingsAiLangEn")),
+                    ("zh", store.tr("pulseSettingsAiLangZh")),
+                    vp,
+                ))
+                .child(ui_txt(
                     store.tr("pulseSettingsAiBaseUrlLabel"),
                     T::CAPTION,
                     FontWeight::MEDIUM,
@@ -383,7 +775,43 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     FontWeight::MEDIUM,
                     P::ink2(),
                 ))
-                .child(ai_key_in);
+                .child(ai_key_in)
+                .child(dynamic(move || {
+                    let has_saved_key = an
+                        .site_settings
+                        .get()
+                        .zip(an.active_site_id.get())
+                        .is_some_and(|(st, sid)| st.site_id == sid && st.ai_has_api_key);
+                    if has_saved_key {
+                        ui_col(6.0)
+                            .w_full()
+                            .child(ui_txt(
+                                store.tr("pulseSettingsAiKeySavedHint"),
+                                T::CAPTION,
+                                FontWeight::NORMAL,
+                                P::green_text(),
+                            ))
+                            .child(
+                                ui_row(8.0)
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(ui_txt(
+                                        store.tr("pulseSettingsAiKeyClearLabel"),
+                                        T::SUBHEAD,
+                                        FontWeight::MEDIUM,
+                                        P::ink(),
+                                    ))
+                                    .child(oarchat_switch(
+                                        "pulse-set-clear-ai-key",
+                                        an.settings_clear_ai_key_in,
+                                        |_| {},
+                                    )),
+                            )
+                    } else {
+                        view().h(px(0.0))
+                    }
+                }));
 
             if is_admin {
                 body = body.child(ui_divider()).child(oarchat_button(
@@ -422,10 +850,21 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         store.tr("pulseSettingsSave"),
                         V::Primary,
                         vp,
-                        is_settings_ready(),
+                        is_settings_ready() && !an.save_settings_busy.get(),
                         false,
                         false,
-                        move || analytics_api::save_settings_draft(store),
+                        move || {
+                            name_ref.commit_composition();
+                            dom_ref.commit_composition();
+                            tz_ref.commit_composition();
+                            adclient_ref.commit_composition();
+                            ag_timeout_ref.commit_composition();
+                            retain_ref.commit_composition();
+                            ai_url_ref.commit_composition();
+                            ai_model_ref.commit_composition();
+                            ai_key_ref.commit_composition();
+                            analytics_api::save_settings_draft(store);
+                        },
                     )
                 }));
             }
@@ -443,19 +882,73 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
         }
         AnalyticsModal::Embed => {
             let is_admin = store.is_workspace_admin_or_owner();
+            let spa_row = ui_row(8.0)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(ui_txt(
+                    store.tr("pulseEmbedSpaLabel"),
+                    T::SUBHEAD,
+                    FontWeight::MEDIUM,
+                    P::ink(),
+                ))
+                .child(oarchat_switch(
+                    "pulse-embed-spa",
+                    an.embed_spa_enabled,
+                    |_| {},
+                ));
             let snippets_area = dynamic(move || {
                 let site = an.active_site();
+                let st = an.site_settings.get();
+                let spa_on = an.embed_spa_enabled.get();
                 let site_id = site
                     .as_ref()
                     .map_or_else(|| "site-id".to_string(), |s| s.id.clone());
-                let cf_attr = if site.as_ref().is_some_and(|s| s.consent_free) {
+                let is_cf = site.as_ref().is_some_and(|s| s.consent_free);
+                let cf_attr = if is_cf {
                     r#" data-consent-free="true""#
                 } else {
                     ""
                 };
+                let spa_attr = if spa_on { r#" data-spa="true""# } else { "" };
+                let hp_off = !is_cf
+                    && st
+                        .as_ref()
+                        .filter(|x| x.site_id == site_id)
+                        .is_some_and(|x| !x.honeypot_enabled);
+                let hp_attr = if hp_off {
+                    r#" data-honeypot="off""#
+                } else {
+                    ""
+                };
+                let ag_mode = site.as_ref().map_or("off", |s| s.adguard_mode.as_str());
+                let adclient = site
+                    .as_ref()
+                    .and_then(|s| s.adclient.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ag_timeout = st
+                    .as_ref()
+                    .filter(|x| x.site_id == site_id)
+                    .map(|x| x.adguard_timeout_ms)
+                    .unwrap_or(350);
+                let mut ag_attrs = String::new();
+                let mut need_adclient_hint = false;
+                if !is_cf && ag_mode != "off" {
+                    if let Some(ac) = adclient {
+                        ag_attrs.push_str(&format!(
+                            r#" data-adguard="{ag_mode}" data-adclient="{ac}""#
+                        ));
+                        if ag_timeout != 350 {
+                            ag_attrs.push_str(&format!(r#" data-adguard-timeout="{ag_timeout}""#));
+                        }
+                    } else {
+                        need_adclient_hint = true;
+                    }
+                }
                 let api_base = an.ingest_endpoint_base.get();
                 let direct_snippet = format!(
-                    r#"<script defer src="{api_base}/f.js" data-site="{site_id}" data-api="{api_base}"{cf_attr}></script>"#
+                    r#"<script defer src="{api_base}/f.js" data-site="{site_id}" data-api="{api_base}"{cf_attr}{spa_attr}{hp_attr}{ag_attrs}></script>"#
                 );
                 let proxy_tok = if is_admin {
                     an.last_created_proxy_secret
@@ -474,30 +967,51 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     "handle /_pulse/* {{\n  reverse_proxy {upstream_origin} {{\n    header_up Host {{upstream_hostport}}\n    header_up X-Oar-Proxy-Token \"{proxy_tok}\"\n    header_up X-Oar-Client-IP {{remote_host}}\n    header_up X-Oar-Client-HTTP-Version {{http.request.proto}}\n  }}\n}}"
                 );
 
-                ui_col(12.0)
-                    .w_full()
-                    .child(ui_txt(
-                        store.tr("pulseEmbedDirectTitle"),
-                        T::CAPTION,
-                        FontWeight::SEMIBOLD,
-                        P::ink2(),
-                    ))
-                    .child(code_block_box(
-                        store,
-                        "pulse-copy-direct",
-                        direct_snippet,
-                        vp,
-                    ))
-                    .child(ui_txt(
-                        store.tr("pulseEmbedCaddyTitle"),
-                        T::CAPTION,
-                        FontWeight::SEMIBOLD,
-                        P::ink2(),
-                    ))
-                    .child(code_block_box(store, "pulse-copy-caddy", caddy_snippet, vp))
+                let mut col = ui_col(12.0).w_full();
+                if need_adclient_hint {
+                    col = col.child(
+                        view()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(R::SM))
+                            .bg(P::amber_soft())
+                            .border_1()
+                            .border_color(P::amber_border())
+                            .child(ui_txt(
+                                store.tr("pulseEmbedAdguardNeedClientHint"),
+                                T::CAPTION,
+                                FontWeight::MEDIUM,
+                                P::amber_text(),
+                            )),
+                    );
+                }
+                col.child(ui_txt(
+                    store.tr("pulseEmbedDirectTitle"),
+                    T::CAPTION,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(code_block_box(
+                    store,
+                    "pulse-copy-direct",
+                    direct_snippet,
+                    vp,
+                ))
+                .child(ui_txt(
+                    store.tr("pulseEmbedCaddyTitle"),
+                    T::CAPTION,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(code_block_box(
+                    store,
+                    "pulse-copy-caddy",
+                    caddy_snippet,
+                    vp,
+                ))
             });
 
-            let mut body = ui_col(12.0).w_full().child(snippets_area);
+            let mut body = ui_col(12.0).w_full().child(spa_row).child(snippets_area);
             if is_admin {
                 body = body.child(dynamic(move || {
                     oarchat_action_button(
@@ -509,7 +1023,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         !an.proxy_secret_busy.get(),
                         false,
                         false,
-                        move || analytics_api::rotate_proxy_secret(store),
+                        move || an.modal.set(AnalyticsModal::ConfirmRotateProxySecret),
                     )
                 }));
             }
@@ -595,13 +1109,15 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     .child(ch_list)
             });
 
+            let note_ref = element_ref();
             let note_in = oarchat_input(
                 "pulse-share-note",
                 an.share_note,
                 &store.tr("pulseShareChannelNote"),
                 vp,
                 false,
-            );
+            )
+            .element_ref(&note_ref);
             let body = ui_col(10.0).w_full().child(ch_picker).child(note_in);
             let footer = ui_row(8.0)
                 .w_full()
@@ -623,7 +1139,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         !an.share_card_busy.get(),
                         false,
                         false,
-                        move || analytics_api::share_card_to_channel(store),
+                        move || {
+                            note_ref.commit_composition();
+                            analytics_api::share_card_to_channel(store);
+                        },
                     )
                 }));
 
@@ -677,7 +1196,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                                 !pub_busy,
                                 false,
                                 false,
-                                move || analytics_api::toggle_public_share(store, true, true),
+                                move || an.modal.set(AnalyticsModal::ConfirmRotatePublicShare),
                             ))
                             .child(oarchat_action_button(
                                 "pulse-pub-disable",
@@ -688,7 +1207,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                                 !pub_busy,
                                 false,
                                 false,
-                                move || analytics_api::toggle_public_share(store, false, false),
+                                move || an.modal.set(AnalyticsModal::ConfirmDisablePublicShare),
                             ))
                     } else {
                         ui_row(8.0).child(oarchat_action_button(
@@ -781,7 +1300,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                                 store.tr("pulseApiTokensRevoke"),
                                 V::DangerSoft,
                                 vp,
-                                move || analytics_api::revoke_api_token(store, tid),
+                                move || an.modal.set(AnalyticsModal::ConfirmRevokeToken(tid)),
                             ));
                         }
                         col = col.child(row);
@@ -792,13 +1311,15 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
 
             let mut body = ui_col(10.0).w_full().child(one_time_area);
             if is_admin {
+                let tok_name_ref = element_ref();
                 let name_in = oarchat_input(
                     "pulse-tok-name",
                     an.token_name_in,
                     &store.tr("pulseApiTokensNamePlaceholder"),
                     vp,
                     false,
-                );
+                )
+                .element_ref(&tok_name_ref);
                 body = body.child(
                     ui_row(8.0)
                         .w_full()
@@ -814,7 +1335,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                                 !an.create_token_busy.get(),
                                 false,
                                 false,
-                                move || analytics_api::create_api_token(store),
+                                move || {
+                                    tok_name_ref.commit_composition();
+                                    analytics_api::create_api_token(store);
+                                },
                             )
                         })),
                 );
@@ -871,12 +1395,69 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
             dismiss,
             move || analytics_api::delete_active_site(store),
         ),
+        AnalyticsModal::ConfirmRotateProxySecret => oarchat_confirm_dialog(
+            "pulse-confirm-rotate-secret",
+            &store.tr("pulseRotateSecretConfirmTitle"),
+            &store.tr("pulseRotateSecretConfirmBody"),
+            &store.tr("pulseSettingsCancel"),
+            &store.tr("pulseEmbedRotateSecret"),
+            true,
+            vp,
+            dismiss,
+            move || analytics_api::rotate_proxy_secret(store),
+        ),
+        AnalyticsModal::ConfirmRevokeToken(tid) => oarchat_confirm_dialog(
+            "pulse-confirm-revoke-token",
+            &store.tr("pulseRevokeTokenConfirmTitle"),
+            &store.tr("pulseRevokeTokenConfirmBody"),
+            &store.tr("pulseSettingsCancel"),
+            &store.tr("pulseApiTokensRevoke"),
+            true,
+            vp,
+            dismiss,
+            move || analytics_api::revoke_api_token(store, tid),
+        ),
+        AnalyticsModal::ConfirmRotatePublicShare => oarchat_confirm_dialog(
+            "pulse-confirm-rotate-share",
+            &store.tr("pulseRotateShareConfirmTitle"),
+            &store.tr("pulseRotateShareConfirmBody"),
+            &store.tr("pulseSettingsCancel"),
+            &store.tr("pulseSharePublicRotate"),
+            true,
+            vp,
+            dismiss,
+            move || analytics_api::toggle_public_share(store, true, true),
+        ),
+        AnalyticsModal::ConfirmDisablePublicShare => oarchat_confirm_dialog(
+            "pulse-confirm-disable-share",
+            &store.tr("pulseDisableShareConfirmTitle"),
+            &store.tr("pulseDisableShareConfirmBody"),
+            &store.tr("pulseSettingsCancel"),
+            &store.tr("pulseSharePublicDisable"),
+            true,
+            vp,
+            dismiss,
+            move || analytics_api::toggle_public_share(store, false, false),
+        ),
+        AnalyticsModal::ConfirmDeleteFunnel(fid) => oarchat_confirm_dialog(
+            "pulse-confirm-delete-funnel",
+            &store.tr("pulseFunnelDeleteConfirmTitle"),
+            &store.tr("pulseFunnelDeleteConfirmBody"),
+            &store.tr("pulseSettingsCancel"),
+            &store.tr("pulseFunnelDeleteBtn"),
+            true,
+            vp,
+            dismiss,
+            move || analytics_api::delete_funnel(store, fid),
+        ),
         AnalyticsModal::ConfirmBlocklist {
             ip_subnet_hash,
             fp_hash,
             subnet_kind,
         } => {
-            let ttl_in = oarchat_input("pulse-bl-ttl", an.blocklist_ttl_in, "24", vp, false);
+            let ttl_ref = element_ref();
+            let ttl_in = oarchat_input("pulse-bl-ttl", an.blocklist_ttl_in, "24", vp, false)
+                .element_ref(&ttl_ref);
             let body = ui_col(10.0)
                 .w_full()
                 .child(ui_txt(
@@ -911,20 +1492,30 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     vp,
                     dismiss,
                 ))
-                .child(oarchat_button(
-                    "pulse-bl-confirm",
-                    store.tr("pulseVisitorBlockBtn"),
-                    V::Danger,
-                    vp,
-                    move || {
-                        analytics_api::add_composite_blocklist(
-                            store,
-                            sub_c.clone(),
-                            fp_c.clone(),
-                            sk_c.clone(),
-                        );
-                    },
-                ));
+                .child(dynamic(move || {
+                    let sub_inner = sub_c.clone();
+                    let fp_inner = fp_c.clone();
+                    let sk_inner = sk_c.clone();
+                    oarchat_action_button(
+                        "pulse-bl-confirm",
+                        None,
+                        store.tr("pulseVisitorBlockBtn"),
+                        V::Danger,
+                        vp,
+                        !an.blocklist_busy.get(),
+                        false,
+                        false,
+                        move || {
+                            ttl_ref.commit_composition();
+                            analytics_api::add_composite_blocklist(
+                                store,
+                                sub_inner.clone(),
+                                fp_inner.clone(),
+                                sk_inner.clone(),
+                            );
+                        },
+                    )
+                }));
 
             oarchat_dialog_dismissible(
                 "pulse-dialog-blocklist",
@@ -1018,6 +1609,8 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                         if is_admin {
                             if let Some(sub_hash) = v.ip_subnet_hash.filter(|s| !s.is_empty()) {
                                 let fp_hash = v.fp_hash.unwrap_or_else(|| "*".to_string());
+                                let subnet_kind =
+                                    v.subnet_kind.unwrap_or_else(|| "v4_24".to_string());
                                 actions = actions.child(oarchat_button(
                                     "pulse-vis-block",
                                     store.tr("pulseVisitorBlockBtn"),
@@ -1027,7 +1620,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                                         an.modal.set(AnalyticsModal::ConfirmBlocklist {
                                             ip_subnet_hash: sub_hash.clone(),
                                             fp_hash: fp_hash.clone(),
-                                            subnet_kind: "v4_24".to_string(),
+                                            subnet_kind: subnet_kind.clone(),
                                         });
                                     },
                                 ));

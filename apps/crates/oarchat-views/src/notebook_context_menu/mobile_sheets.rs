@@ -875,7 +875,7 @@ pub(super) fn render_mobile_context_sheet(
                                 view().px(px(14.0)).pt(px(10.0)).pb(px(2.0)).child(
                                     ui_txt(
                                         store.tr("notebookCtxTurnInto"),
-                                        11.5,
+                                        11.0,
                                         FontWeight::SEMIBOLD,
                                         P::ink3(),
                                     )

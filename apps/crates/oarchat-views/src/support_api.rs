@@ -285,6 +285,9 @@ pub fn select_support_session(store: ClientStore, session_id: Uuid, open_mobile_
     batch(|| {
         sup.active_session_id.set(Some(session_id));
         sup.canned_open.set(false);
+        sup.emoji_picker_open.set(false);
+        sup.adding_tag.set(false);
+        sup.tag_draft.set(String::new());
         sup.mention_picker_open.set(false);
         sup.desktop_assignee_menu_open.set(false);
         if switching_session {

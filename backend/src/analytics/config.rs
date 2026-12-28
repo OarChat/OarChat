@@ -43,6 +43,9 @@ pub struct AnalyticsConfig {
     /// Optional dedicated ingest listener bind address (e.g. `0.0.0.0:8092`).
     /// When `None`, Pulse serves on the main API port under `/_pulse/*` (single-port PaaS friendly).
     pub ingest_bind: Option<String>,
+    /// Optional explicit public ingest base URL when `ingest_bind` is exposed via an external domain/port
+    /// (`ANALYTICS_PUBLIC_INGEST_URL`, e.g. `https://pulse.example.com`).
+    pub public_ingest_url: Option<String>,
     /// Dedicated public share host (e.g. `share.oarchat.com`) required before public read-only
     /// share links can be enabled. Must NOT equal the primary `APP_BASE_URL` host.
     pub public_share_host: Option<String>,
@@ -70,6 +73,7 @@ impl Default for AnalyticsConfig {
     fn default() -> Self {
         Self {
             ingest_bind: None,
+            public_ingest_url: None,
             public_share_host: None,
             ingest_pool_max: 2,
             query_pool_max: 4,
@@ -154,6 +158,17 @@ pub fn check_public_host_collision(
 impl AnalyticsConfig {
     pub fn from_env(app_base_url: &str, public_api_base_url: Option<&str>) -> Result<Self> {
         let ingest_bind = non_empty_env("ANALYTICS_INGEST_BIND");
+        let public_ingest_url = non_empty_env("ANALYTICS_PUBLIC_INGEST_URL")
+            .map(|u| u.trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        if let Some(ref raw_url) = public_ingest_url {
+            let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+                anyhow::anyhow!("ANALYTICS_PUBLIC_INGEST_URL must be a valid http(s) URL")
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                bail!("ANALYTICS_PUBLIC_INGEST_URL must use http:// or https://");
+            }
+        }
         let public_share_host = non_empty_env("ANALYTICS_PUBLIC_HOST").map(|raw| {
             // Accept either bare hostname (`share.example.com`) or full URL (`https://share.example.com`).
             if let Ok(u) = reqwest::Url::parse(&raw)
@@ -184,6 +199,7 @@ impl AnalyticsConfig {
 
         Ok(Self {
             ingest_bind,
+            public_ingest_url,
             public_share_host,
             ingest_pool_max,
             query_pool_max,
@@ -203,6 +219,28 @@ impl AnalyticsConfig {
         } else {
             "single_port_subrouter"
         }
+    }
+
+    /// Resolves the public base URL used in generated `<script src=".../f.js">` snippets.
+    pub fn resolve_ingest_endpoint_base(&self, public_api_base_url: &str) -> String {
+        if let Some(ref explicit) = self.public_ingest_url {
+            return explicit.trim_end_matches('/').to_string();
+        }
+        let trimmed_api = public_api_base_url.trim_end_matches('/');
+        if let Some(ref bind) = self.ingest_bind {
+            if let Some(port_str) = bind.rsplit(':').next()
+                && let Ok(port) = port_str.trim().parse::<u16>()
+                && let Ok(mut parsed) = reqwest::Url::parse(trimmed_api)
+            {
+                let _ = parsed.set_port(Some(port));
+                parsed.set_path("");
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return parsed.as_str().trim_end_matches('/').to_string();
+            }
+            return trimmed_api.to_string();
+        }
+        format!("{trimmed_api}/_pulse")
     }
 }
 

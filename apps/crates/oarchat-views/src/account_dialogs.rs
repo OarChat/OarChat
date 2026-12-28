@@ -32,7 +32,10 @@ fn center_v(v: View) -> View {
 }
 
 fn txt(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> Text {
-    text(c).text_size(px(sz)).text_color(col)
+    text(c)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(col)
 }
 
 fn footer_pair(p: ViewportProfile, left: View, right: View) -> View {
@@ -326,7 +329,7 @@ pub fn overlay_edit_profile_title(s: ClientStore, p: ViewportProfile) -> View {
     });
     let body = ui_col(0.0).w_full().child(field).child(err_slot);
     let sub = Some(
-        txt(s.t("settingsAccountTitleSubtitle"), 12.5, P::ink3())
+        txt(s.t("settingsAccountTitleSubtitle"), 12.0, P::ink3())
             .line_height(px(18.0))
             .into_element(),
     );
@@ -944,7 +947,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                     .child(
                         ui_txt(
                             lbl,
-                            T::scaled(if touch { 13.5 } else { 13.0 }, p.text_scale),
+                            T::scaled(if touch { 13.0 } else { 13.0 }, p.text_scale),
                             FontWeight::SEMIBOLD,
                             P::ink(),
                         )
@@ -955,7 +958,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                         .truncate(),
                     )
                     .child(
-                        txt(exp_lbl, T::scaled(11.5, p.text_scale), P::ink3())
+                        txt(exp_lbl, T::scaled(11.0, p.text_scale), P::ink3())
                             .line_height(px(T::scaled_line_height(14.0, p.text_scale)))
                             .truncate(),
                     ),
@@ -1217,7 +1220,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                 center_v(btn.min_h(px(44.0)).px(px(8.0)).rounded(px(R::SM))).child(
                     ui_txt(
                         s.t("settingsAccountStatusClear"),
-                        T::scaled(13.5, p.text_scale),
+                        T::scaled(13.0, p.text_scale),
                         FontWeight::MEDIUM,
                         P::red(),
                     )
@@ -1700,7 +1703,7 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
                         display_name
                     }
                 },
-                if narrow { 15.0 } else { 14.5 },
+                if narrow { 15.0 } else { 14.0 },
                 FontWeight::SEMIBOLD,
                 P::ink(),
             )
@@ -1892,7 +1895,7 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
         .child(view().w_full().pt(px(12.0)).child(grid));
 
     let sub = (!narrow).then(|| {
-        txt(s.t("avatarPickerSubtitle"), 12.5, P::ink3())
+        txt(s.t("avatarPickerSubtitle"), 12.0, P::ink3())
             .line_height(px(18.0))
             .into_element()
     });
@@ -2398,7 +2401,7 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
         footer_pair(p, cancel_b, apply_b)
     });
     let sub = Some(
-        txt(s.t("avatarCropDescription"), 12.5, P::ink3())
+        txt(s.t("avatarCropDescription"), 12.0, P::ink3())
             .line_height(px(18.0))
             .into_element(),
     );
@@ -2521,7 +2524,7 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
     };
 
     let sub = Some(
-        txt(s.t("nshVerifyEmailOtpSub"), 12.5, P::ink3())
+        txt(s.t("nshVerifyEmailOtpSub"), 12.0, P::ink3())
             .line_height(px(18.0))
             .into_element(),
     );
@@ -2600,7 +2603,7 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
                 .child(
                     ui_txt(
                         move || s.current_user_email.get(),
-                        12.5,
+                        12.0,
                         FontWeight::SEMIBOLD,
                         P::ink(),
                     )
@@ -2639,7 +2642,7 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
             let hint_k = ["nshVerifyOtpHint", "nshAuthEmailCodeFilled"];
             let hint = ui_txt(
                 move || s.t(hint_k[full() as usize]),
-                11.5,
+                11.0,
                 FontWeight::MEDIUM,
                 P::ink3(),
             )
@@ -2919,7 +2922,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
         ];
         let str_hint = ui_txt(
             move || s.t(sk[crate::auth::eval_password_strength(&s.password_new_input.get())]),
-            11.5,
+            11.0,
             FontWeight::MEDIUM,
             P::ink3(),
         );
@@ -2979,7 +2982,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
         let mk = ["nshAuthPwdMatchOk", "nshAuthPwdMatchMismatch"];
         let cfm_hint = ui_txt(
             move || if cs() == 0 { "" } else { s.t(mk[cs() - 1]) },
-            11.5,
+            11.0,
             FontWeight::MEDIUM,
             P::ink3(),
         )
@@ -3038,7 +3041,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
                 1 => "nshResetPwStep2Sub",
                 _ => "nshResetPwStep1Sub",
             };
-            txt(s.t(k), 12.5, P::ink3()).line_height(px(18.0))
+            txt(s.t(k), 12.0, P::ink3()).line_height(px(18.0))
         })
         .into_element(),
     );
@@ -3153,7 +3156,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
             .child(tide_icon(I::ArrowLeft, 14.0, P::ink2()))
             .child(ui_txt(
                 s.t("nshAuthChangeEmail"),
-                12.5,
+                12.0,
                 FontWeight::MEDIUM,
                 P::ink2(),
             ));
@@ -3175,7 +3178,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
                                 .bg(P::accent()),
                         ),
                 )
-                .child(ui_txt("2 / 2", 11.5, FontWeight::MEDIUM, P::ink3()).tabular_nums());
+                .child(ui_txt("2 / 2", 11.0, FontWeight::MEDIUM, P::ink3()).tabular_nums());
             let top_nav = ui_row(8.0)
                 .w_full()
                 .justify_between()
@@ -3267,7 +3270,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
                         .child(
                             ui_txt(
                                 move || s.auth_email.get(),
-                                12.5,
+                                12.0,
                                 FontWeight::SEMIBOLD,
                                 P::ink(),
                             )
@@ -3282,7 +3285,7 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
             let hint_k = ["nshVerifyOtpHint", "nshAuthEmailCodeFilled"];
             let otp_hint = ui_txt(
                 move || s.t(hint_k[full() as usize]),
-                11.5,
+                11.0,
                 FontWeight::MEDIUM,
                 P::ink3(),
             )
@@ -3429,7 +3432,7 @@ fn render_change_password_inner(s: ClientStore, p: ViewportProfile, verified: bo
     let sub = Some(
         txt(
             s.t("settingsAccountChangePasswordSubtitle"),
-            12.5,
+            12.0,
             P::ink3(),
         )
         .line_height(px(18.0))
@@ -3530,7 +3533,7 @@ fn render_change_password_inner(s: ClientStore, p: ViewportProfile, verified: bo
         .child(
             ui_txt(
                 s.tr_args("settingsAccountVerifiedEmailStrip", &[("email", &email)]),
-                12.5,
+                12.0,
                 FontWeight::MEDIUM,
                 P::ink2(),
             )
@@ -3814,7 +3817,7 @@ pub fn overlay_manage_sessions(s: ClientStore, p: ViewportProfile) -> View {
                 )
                 .child(ui_txt(
                     s.t("settingsAccountSessionCurrentBadge"),
-                    11.5,
+                    11.0,
                     FontWeight::SEMIBOLD,
                     P::green(),
                 ))
@@ -4019,7 +4022,7 @@ pub fn overlay_manage_sessions(s: ClientStore, p: ViewportProfile) -> View {
                     let info = ui_col(3.0)
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(ui_txt(title, 13.5, FontWeight::SEMIBOLD, P::ink()).truncate())
+                        .child(ui_txt(title, 13.0, FontWeight::SEMIBOLD, P::ink()).truncate())
                         .child(txt(sub, T::CAPTION, P::ink3()).tabular_nums().truncate());
                     let btn_vp = ViewportProfile {
                         is_touch: touch,
@@ -4134,7 +4137,7 @@ pub fn overlay_manage_sessions(s: ClientStore, p: ViewportProfile) -> View {
     });
 
     let sub = Some(
-        txt(s.t("settingsAccountSessionsDescription"), 12.5, P::ink3())
+        txt(s.t("settingsAccountSessionsDescription"), 12.0, P::ink3())
             .line_height(px(18.0))
             .into_element(),
     );

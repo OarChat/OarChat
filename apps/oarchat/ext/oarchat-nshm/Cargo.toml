@@ -31,7 +31,7 @@ legacy_keystore_alias = "oarchat_session_aes_gcm_key"
 
 [dependencies]
 base64 = "0.22"
-nsh-core = { version = "=0.11.0" }
+nsh-core = { version = "=0.11.1" }
 oarchat-core = { path = "../../../crates/oarchat-core" }
 oarchat-theme = { path = "../../../crates/oarchat-theme" }
 oarchat-ui = { path = "../../../crates/oarchat-ui" }
@@ -51,10 +51,10 @@ security-framework = "3.7"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-nsh-platform-apple = { version = "=0.11.0" }
-nsh-platform-ios = { version = "=0.11.0", default-features = false }
+nsh-platform-apple = { version = "=0.11.1" }
+nsh-platform-ios = { version = "=0.11.1", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1.1"
-nsh-platform-android = { version = "=0.11.0", default-features = false }
+nsh-platform-android = { version = "=0.11.1", default-features = false }

@@ -109,18 +109,20 @@ impl CrawlerIpDirectory {
 
         // 1. Check UA signature first to detect known crawler identities.
         // Tuple: (name, category, has_cidr_baseline)
+        // NOTE: `has_cidr_baseline` MUST only be true when we hold an authoritative prefix set
+        // (either embedded complete blocks like Googlebot/OpenAI or dynamically refreshed official feeds)
+        // so real Bingbot/Applebot/ClaudeBot/PerplexityBot/Baiduspider on unembedded subnets are not
+        // falsely penalized as `FLAG_SPOOFED_CRAWLER (+45)` when offline!
         let ua_identity: Option<(&'static str, &'static str, bool)> = if ua_l.contains("googlebot")
             || ua_l.contains("google-inspectiontool")
             || ua_l.contains("google-extended")
         {
             Some(("Googlebot", "search", true))
         } else if ua_l.contains("bingbot") || ua_l.contains("adidxbot") {
-            Some(("Bingbot", "search", true))
+            Some(("Bingbot", "search", self.has_dynamic_cidrs_for("Bingbot")))
         } else if ua_l.contains("oai-searchbot") {
             Some(("OAI-SearchBot", "ai", true))
         } else if ua_l.contains("chatgpt-user") {
-            // `ChatGPT-User` uses a distinct official IP list (`openai.com/chatgpt-user.json`)
-            // with no embedded offline baseline; only enforce CIDR baseline once refreshed.
             Some((
                 "ChatGPT-User",
                 "ai",
@@ -132,13 +134,21 @@ impl CrawlerIpDirectory {
             || ua_l.contains("claude-web")
             || ua_l.contains("anthropic-ai")
         {
-            Some(("ClaudeBot", "ai", true))
+            Some(("ClaudeBot", "ai", self.has_dynamic_cidrs_for("ClaudeBot")))
         } else if ua_l.contains("perplexitybot") || ua_l.contains("perplexity-user") {
-            Some(("PerplexityBot", "ai", true))
+            Some((
+                "PerplexityBot",
+                "ai",
+                self.has_dynamic_cidrs_for("PerplexityBot"),
+            ))
         } else if ua_l.contains("applebot") {
-            Some(("Applebot", "search", true))
+            Some(("Applebot", "search", self.has_dynamic_cidrs_for("Applebot")))
         } else if ua_l.contains("baiduspider") {
-            Some(("Baiduspider", "search", true))
+            Some((
+                "Baiduspider",
+                "search",
+                self.has_dynamic_cidrs_for("Baiduspider"),
+            ))
         } else if ua_l.contains("bytespider") {
             Some(("Bytespider", "ai", false))
         } else if ua_l.contains("duckduckbot") {
@@ -209,9 +219,29 @@ impl CrawlerIpDirectory {
                 "Googlebot",
                 "search",
             ),
+            (
+                "https://www.bing.com/toolbox/bingbot.json",
+                "Bingbot",
+                "search",
+            ),
+            (
+                "https://search.developer.apple.com/applebot.json",
+                "Applebot",
+                "search",
+            ),
             ("https://openai.com/gptbot.json", "GPTBot", "ai"),
             ("https://openai.com/searchbot.json", "OAI-SearchBot", "ai"),
             ("https://openai.com/chatgpt-user.json", "ChatGPT-User", "ai"),
+            (
+                "https://www.perplexity.ai/perplexitybot.json",
+                "PerplexityBot",
+                "ai",
+            ),
+            (
+                "https://www.perplexity.ai/perplexity-user.json",
+                "PerplexityBot",
+                "ai",
+            ),
         ];
 
         let mut loaded = Vec::new();
@@ -312,6 +342,9 @@ pub fn parse_user_agent(ua: &str) -> ParsedUserAgent {
 
     let browser = if l.contains("headlesschrome") {
         "HeadlessChrome"
+    } else if l.contains("micromessenger") {
+        // Must precede Chrome/Safari because WeChat WebView includes `Chrome/... Safari/... MicroMessenger/...`
+        "WeChat"
     } else if l.contains("edg/") || l.contains("edga/") || l.contains("edgios/") {
         "Edge"
     } else if l.contains("opr/") || l.contains("opera") {
@@ -322,8 +355,6 @@ pub fn parse_user_agent(ua: &str) -> ParsedUserAgent {
         "Chrome"
     } else if l.contains("safari/") && !l.contains("chrome") {
         "Safari"
-    } else if l.contains("micromessenger") {
-        "WeChat"
     } else if is_automation_ua {
         "Script/Bot"
     } else {
@@ -331,7 +362,17 @@ pub fn parse_user_agent(ua: &str) -> ParsedUserAgent {
     }
     .to_string();
 
-    let os = if l.contains("iphone") || l.contains("ipad") || l.contains("ios") {
+    // Avoid bare `l.contains("ios")` which falsely matches `"axios/1.7"`, `"nagios"`, `"helios"`.
+    let is_apple_ios = l.contains("iphone")
+        || l.contains("ipad")
+        || l.contains("ipod")
+        || l.contains("cpu os ")
+        || l.contains("like mac os x")
+        || l.contains("crios/")
+        || l.contains("fxios/")
+        || l.contains("edgios/");
+
+    let os = if is_apple_ios {
         "iOS"
     } else if l.contains("android") {
         "Android"
@@ -389,6 +430,76 @@ fn is_non_web_referrer_scheme(s: &str) -> bool {
         s.to_ascii_lowercase().as_str(),
         "about" | "data" | "javascript" | "mailto" | "vbscript" | "file" | "blob" | "tel" | "urn"
     )
+}
+
+pub fn host_matches_own_domain(host: &str, own_domain: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = h.trim_start_matches("www.");
+    let own_norm = own_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = own_norm.strip_prefix("*.") {
+        let suffix = suffix.trim_start_matches("www.");
+        !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}")))
+    } else {
+        let own = own_norm.trim_start_matches("www.");
+        !own.is_empty() && h == own
+    }
+}
+
+/// Normalizes a raw HTTP Referer URL against ALL configured `allowed_domains` for a site
+/// so cross-subdomain / multi-domain internal transitions classify as `"Direct"` rather than
+/// external self-referrals.
+pub fn normalize_referrer_host_for_domains(
+    raw: Option<&str>,
+    allowed_domains: &[String],
+    fallback_domain: &str,
+) -> (String, bool) {
+    let primary = allowed_domains
+        .first()
+        .map(String::as_str)
+        .unwrap_or(fallback_domain);
+    let (host, is_ai) = normalize_referrer_host(raw, primary);
+    if host != "Direct"
+        && allowed_domains
+            .iter()
+            .skip(1)
+            .any(|d| host_matches_own_domain(&host, d))
+    {
+        return ("Direct".to_string(), false);
+    }
+    (host, is_ai)
+}
+
+/// Normalizes an explicit `utm_source` tag (e.g. `"newsletter"`, `"github"`, `"https://partner.com/x"`).
+/// Preserves bare campaign source labels without mangling them as URLs, while extracting clean hostnames
+/// when the caller passed a full URL or domain.
+pub fn normalize_source_label(
+    raw_utm_source: &str,
+    allowed_domains: &[String],
+    fallback_domain: &str,
+) -> Option<(String, bool)> {
+    let trimmed: String = raw_utm_source
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('.') {
+        let (h, is_ai) =
+            normalize_referrer_host_for_domains(Some(&trimmed), allowed_domains, fallback_domain);
+        if h == "Direct" {
+            return None;
+        }
+        return Some((h, is_ai));
+    }
+    let clean = trimmed.to_ascii_lowercase();
+    let mapped_ai = matches!(
+        clean.as_str(),
+        "chatgpt" | "openai" | "perplexity" | "claude" | "gemini" | "copilot" | "deepseek"
+    );
+    Some((clean, mapped_ai))
 }
 
 /// Normalizes a raw HTTP Referer URL into a clean, bounded, control-char-free source host
@@ -486,15 +597,7 @@ pub fn normalize_referrer_host(raw: Option<&str>, own_domain: &str) -> (String, 
     let host_trimmed = cleaned.trim_end_matches('.').trim_start_matches("www.");
     let host: String = host_trimmed.chars().take(128).collect();
 
-    let own_norm = own_domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let is_own_domain = if let Some(suffix) = own_norm.strip_prefix("*.") {
-        let suffix = suffix.trim_start_matches("www.");
-        !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")))
-    } else {
-        let own = own_norm.trim_start_matches("www.");
-        !own.is_empty() && host == own
-    };
-    if host.is_empty() || is_own_domain {
+    if host.is_empty() || host_matches_own_domain(&host, own_domain) {
         return ("Direct".to_string(), false);
     }
     let is_ai = matches!(
@@ -754,6 +857,62 @@ mod tests {
         assert_eq!(
             normalize_referrer_host(Some("urn:isbn:0451450523"), "oarchat.com"),
             ("Direct".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn ua_parser_detects_wechat_on_android_and_does_not_misclassify_axios_as_ios() {
+        let wechat_android = parse_user_agent(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0.50",
+        );
+        assert_eq!(wechat_android.browser, "WeChat");
+        assert_eq!(wechat_android.os, "Android");
+        assert_eq!(wechat_android.device, "Mobile");
+
+        let axios = parse_user_agent("axios/1.7.7");
+        assert_ne!(axios.os, "iOS");
+        assert_eq!(axios.os, "Other");
+
+        let nagios = parse_user_agent("check_http/v2.4.0 (nagios-plugins 2.4.0)");
+        assert_ne!(nagios.os, "iOS");
+
+        let iphone = parse_user_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+        );
+        assert_eq!(iphone.os, "iOS");
+        assert_eq!(iphone.browser, "Safari");
+    }
+
+    #[test]
+    fn multi_domain_referrer_and_utm_source_label_normalization() {
+        let allowed = vec![
+            "oarchat.com".to_string(),
+            "docs.oarchat.io".to_string(),
+            "*.oarchat.app".to_string(),
+        ];
+        assert_eq!(
+            normalize_referrer_host_for_domains(
+                Some("https://docs.oarchat.io/guide"),
+                &allowed,
+                "oarchat.com"
+            ),
+            ("Direct".to_string(), false)
+        );
+        assert_eq!(
+            normalize_referrer_host_for_domains(
+                Some("https://eu.oarchat.app/chat"),
+                &allowed,
+                "oarchat.com"
+            ),
+            ("Direct".to_string(), false)
+        );
+        assert_eq!(
+            normalize_source_label("Newsletter", &allowed, "oarchat.com"),
+            Some(("newsletter".to_string(), false))
+        );
+        assert_eq!(
+            normalize_source_label("ChatGPT", &allowed, "oarchat.com"),
+            Some(("chatgpt".to_string(), true))
         );
     }
 }

@@ -79,7 +79,7 @@ pub(crate) fn render_structured_card_view(
                 .border_1()
                 .border_color(bd_b)
                 .child(
-                    ui_txt(b.clone(), 10.5, FontWeight::SEMIBOLD, fg_b)
+                    ui_txt(b.clone(), 11.0, FontWeight::SEMIBOLD, fg_b)
                         .font_family(F::MONO)
                         .line_height(px(14.0)),
                 ),
@@ -204,7 +204,7 @@ pub(crate) fn render_structured_card_view(
                             _ => P::ink3(),
                         };
                         tile = tile.child(
-                            ui_txt(d.clone(), 11.5, FontWeight::SEMIBOLD, d_tone)
+                            ui_txt(d.clone(), 11.0, FontWeight::SEMIBOLD, d_tone)
                                 .tabular_nums()
                                 .line_height(px(15.0)),
                         );
@@ -347,7 +347,7 @@ pub(crate) fn render_structured_card_view(
                 .gap(px(4.0))
                 .child(ui_txt(
                     store.t("cardOpenLink"),
-                    11.5,
+                    11.0,
                     FontWeight::MEDIUM,
                     P::accent(),
                 ))
@@ -438,7 +438,7 @@ fn render_email_card_view(
                         .items_center()
                         .child(tide_icon(I::Mail, 11.0, P::accent()))
                         .child(
-                            ui_txt(store.t("emailBadge"), 10.0, FontWeight::BOLD, P::accent())
+                            ui_txt(store.t("emailBadge"), 11.0, FontWeight::BOLD, P::accent())
                                 .font_family(F::MONO),
                         ),
                 )
@@ -781,7 +781,7 @@ pub(crate) fn render_ephemeral_dock(store: ClientStore) -> impl IntoElement {
                                         .child(tide_icon(I::EyeOff, 10.5, P::ink3()))
                                         .child(ui_txt(
                                             store.t("ephemeralOnlyVisibleToYou"),
-                                            10.5,
+                                            11.0,
                                             FontWeight::MEDIUM,
                                             P::ink3(),
                                         )),
@@ -799,7 +799,7 @@ pub(crate) fn render_ephemeral_dock(store: ClientStore) -> impl IntoElement {
                             .justify_center()
                             .child(ui_txt(
                                 store.t("ephemeralDismiss"),
-                                11.5,
+                                11.0,
                                 FontWeight::MEDIUM,
                                 P::ink2(),
                             )),
@@ -817,7 +817,7 @@ pub(crate) fn render_ephemeral_dock(store: ClientStore) -> impl IntoElement {
                     if !item.text.trim().is_empty() {
                         box_col = box_col.child(
                             text(item.text.clone())
-                                .text_size(px(13.5))
+                                .text_size(px(13.0))
                                 .line_height(px(20.0))
                                 .text_color(P::ink()),
                         );

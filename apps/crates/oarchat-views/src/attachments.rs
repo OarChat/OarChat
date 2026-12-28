@@ -302,10 +302,10 @@ att_fns! {
         (t, "")
     };
     pub fn format_file_size(bytes: u64) -> String => {
-        if bytes >= 1 << 30 { format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64) }
-        else if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64) }
-        else if bytes >= 1 << 10 { format!("{:.1} KB", bytes as f64 / 1024.0) }
-        else { format!("{bytes} B") }
+        if bytes >= 1 << 30 { format!("{:.2}\u{00A0}GB", bytes as f64 / (1u64 << 30) as f64) }
+        else if bytes >= 1 << 20 { format!("{:.1}\u{00A0}MB", bytes as f64 / (1u64 << 20) as f64) }
+        else if bytes >= 1 << 10 { format!("{:.1}\u{00A0}KB", bytes as f64 / 1024.0) }
+        else { format!("{bytes}\u{00A0}B") }
     };
     pub fn file_extension_lower(name: &str) -> String => split_filename_and_extension(name).1.trim_start_matches('.').to_ascii_lowercase();
     pub fn is_raster_image_attachment(name: &str, mime: &str) -> bool => {
@@ -466,7 +466,11 @@ att_fns! {
     pub fn file_emblem_box(b: &FileBadgeStyle, compact: bool, mini: bool) -> View => {
         if mini {
             let inner = if !b.short_label.is_empty() {
-                ui_txt(b.short_label.clone(), 9.5, FontWeight::BOLD, b.fg).font_family(TideFontFamilies::MONO).into_element()
+                ui_txt(b.short_label.clone(), 10.5, FontWeight::BOLD, b.fg)
+                    .font_family(TideFontFamilies::MONO)
+                    .line_height(px(13.0))
+                    .letter_spacing(px(0.3))
+                    .into_element()
             } else {
                 tide_icon(b.icon, 15.0, b.fg).into_element()
             };
@@ -475,7 +479,12 @@ att_fns! {
         }
         let mut inner = ui_col(2.0).items_center().justify_center().child(tide_icon(b.icon, [14.5, 15.0][compact as usize], b.fg));
         if !b.short_label.is_empty() {
-            inner = inner.child(ui_txt(b.short_label.clone(), 8.5, FontWeight::BOLD, b.fg).font_family(TideFontFamilies::MONO).line_height(px(10.0)));
+            inner = inner.child(
+                ui_txt(b.short_label.clone(), 10.0, FontWeight::BOLD, b.fg)
+                    .font_family(TideFontFamilies::MONO)
+                    .line_height(px(12.0))
+                    .letter_spacing(px(0.3)),
+            );
         }
         view().flex_shrink_0().w(px(40.0)).h(px(44.0)).rounded(px(9.0)).bg(b.bg).border_1().border_color(b.border).items_center().justify_center().child(inner)
     };
@@ -674,7 +683,7 @@ att_fns! {
                 .gap(px(6.0))
                 .child(tide_icon(I::RefreshCw, 20.0, P::ink3()))
                 .child(
-                    ui_txt(s.t("mediaImageFailedRetry"), 11.5, FontWeight::MEDIUM, P::ink3())
+                    ui_txt(s.t("mediaImageFailedRetry"), 11.0, FontWeight::MEDIUM, P::ink3())
                         .truncate(),
                 )
             } else if has_src.get() {
@@ -832,7 +841,7 @@ att_fns! {
                                         .child(tide_icon(I::EyeOff, 13.0, P::lightbox_ink()))
                                         .child(ui_txt(
                                             s.tr("mediaSpoilerRevealPill"),
-                                            11.5,
+                                            11.0,
                                             FontWeight::SEMIBOLD,
                                             P::lightbox_ink(),
                                         )),
@@ -1045,7 +1054,7 @@ att_fns! {
                     .rounded(px(5.5))
                     .bg(P::media_badge_bg())
                     .child(
-                        ui_txt(s.t("mediaLongImageBadge"), 10.0, FontWeight::BOLD, P::lightbox_ink())
+                        ui_txt(s.t("mediaLongImageBadge"), 11.0, FontWeight::BOLD, P::lightbox_ink())
                             .line_height(px(11.5)),
                     ),
             );
@@ -1298,7 +1307,7 @@ att_fns! {
             .border_1()
             .border_color(P::lightbox_border())
             .child(
-                ui_txt(chip_txt, 10.5, FontWeight::MEDIUM, P::lightbox_ink_soft())
+                ui_txt(chip_txt, 11.0, FontWeight::MEDIUM, P::lightbox_ink_soft())
                     .tabular_nums()
                     .line_height(px(13.0)),
             );
@@ -1392,7 +1401,7 @@ att_fns! {
                                     .child(tide_icon(I::EyeOff, 13.0, P::lightbox_ink()))
                                     .child(ui_txt(
                                         s.tr("mediaSpoilerRevealPill"),
-                                        11.5,
+                                        11.0,
                                         FontWeight::SEMIBOLD,
                                         P::lightbox_ink(),
                                     )),
@@ -1592,7 +1601,7 @@ att_fns! {
         }
         let info = ui_col(3.5).flex_1().min_w(px(0.0))
             .child(extension_preserving_filename(display_attachment_name(&att.name), [12.5, 13.0][t]))
-            .child(ui_row(8.0).child(wf).child(text(meta).truncate().text_size(px(10.5)).tabular_nums().text_color(P::ink3())));
+            .child(ui_row(8.0).child(wf).child(text(meta).truncate().text_size(px(11.0)).tabular_nums().text_color(P::ink3())));
         let mut row = ui_row([10.0, 6.0][t]).test_id(&format!("att-audio-{fid}")).w_full().max_w(px([400.0, 440.0][t])).rounded(px(12.0))
             .bg(P::subtle()).border_1().border_color(P::line()).hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
             .pl(px([10.0, 6.0][t])).pr(px([8.0, 4.0][t])).py(px([9.0, 5.0][t])).child(pbtn).child(info).child(ghost_download_button(s, fid, touch));
@@ -1623,7 +1632,7 @@ att_fns! {
             .child(file_emblem_box(&badge, touch, mini))
             .child(ui_col([3.0, 2.0][mini as usize]).flex_1().min_w(px(0.0))
                 .child(extension_preserving_filename(display_attachment_name(&att.name), [13.0, 13.5][t]))
-                .child(text(meta).truncate().text_size(px(11.5)).tabular_nums().text_color(P::ink3())));
+                .child(text(meta).truncate().text_size(px(11.0)).tabular_nums().text_color(P::ink3())));
         if touch && let Some(orig) = origin {
             let msg_id = orig.message_id;
             area = area.on_long_press(move |_: &()| {
@@ -1873,9 +1882,9 @@ fn staged_file_emblem(badge: &FileBadgeStyle, compact: bool, touch: bool, failed
         ui_txt(
             "{ }",
             if touch {
-                11.5
+                11.0
             } else if compact {
-                9.5
+                11.0
             } else {
                 11.0
             },
@@ -1902,9 +1911,10 @@ fn staged_file_emblem(badge: &FileBadgeStyle, compact: bool, touch: bool, failed
     let mut inner = ui_col(2.0).items_center().justify_center().child(glyph);
     if !badge.short_label.is_empty() && !compact {
         inner = inner.child(
-            ui_txt(badge.short_label.clone(), 8.5, FontWeight::BOLD, badge.fg)
+            ui_txt(badge.short_label.clone(), 10.0, FontWeight::BOLD, badge.fg)
                 .font_family(TideFontFamilies::MONO)
-                .line_height(px(9.5)),
+                .line_height(px(12.0))
+                .letter_spacing(px(0.3)),
         );
     }
     view()
@@ -1930,7 +1940,7 @@ fn staged_media_micro_pill(label: String) -> View {
         .rounded(px(4.5))
         .bg(P::media_badge_bg())
         .child(
-            ui_txt(label, 9.5, FontWeight::BOLD, P::lightbox_ink())
+            ui_txt(label, 11.0, FontWeight::BOLD, P::lightbox_ink())
                 .tabular_nums()
                 .line_height(px(11.5)),
         )
@@ -1944,15 +1954,15 @@ pub(crate) fn format_upload_bytes_progress(uploaded: u64, total: u64) -> String 
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let u = uploaded.min(total);
     if total >= 1024 * 1024 * 1024 {
-        format!("{:.2} / {:.2} GB", u as f64 / GB, total as f64 / GB)
+        format!("{:.2} / {:.2}\u{00A0}GB", u as f64 / GB, total as f64 / GB)
     } else if total >= 1024 * 1024 {
-        format!("{:.1} / {:.1} MB", u as f64 / MB, total as f64 / MB)
+        format!("{:.1} / {:.1}\u{00A0}MB", u as f64 / MB, total as f64 / MB)
     } else if total >= 1024 {
         let u_kb = (u as f64 / KB).round() as u64;
         let t_kb = ((total as f64 / KB).round() as u64).max(1);
-        format!("{u_kb} / {t_kb} KB")
+        format!("{u_kb} / {t_kb}\u{00A0}KB")
     } else {
-        format!("{u} / {total} B")
+        format!("{u} / {total}\u{00A0}B")
     }
 }
 
@@ -2126,11 +2136,11 @@ fn upload_card_emblem(
                     .justify_center()
                     .child(
                         text(move || format!("{}%", pct_memo.get().unwrap_or(5)))
-                            .text_size(px(if compact { 8.0 } else { 8.5 }))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(txt_fg)
                             .tabular_nums()
-                            .line_height(px(10.0)),
+                            .line_height(px(12.0)),
                     ),
             )
     };
@@ -2420,7 +2430,7 @@ fn render_staged_attachment_tile(
             meta_row = meta_row.child(
                 text(meta)
                     .truncate()
-                    .text_size(px(if touch { 11.5 } else { 11.0 }))
+                    .text_size(px(if touch { 11.0 } else { 11.0 }))
                     .tabular_nums()
                     .text_color(P::ink3()),
             );
@@ -2437,7 +2447,7 @@ fn render_staged_attachment_tile(
                 .border_1()
                 .border_color(P::green_border())
                 .child(
-                    ui_txt(instant_label, 9.5, FontWeight::MEDIUM, P::green_text())
+                    ui_txt(instant_label, 11.0, FontWeight::MEDIUM, P::green_text())
                         .line_height(px(11.5)),
                 );
             if !touch {
@@ -2607,7 +2617,7 @@ fn render_upload_item_tile(
                     } else {
                         "composerUploadReselectShort"
                     }),
-                    10.0,
+                    11.0,
                     FontWeight::BOLD,
                     P::red(),
                 ))
@@ -2633,11 +2643,11 @@ fn render_upload_item_tile(
                         .justify_center()
                         .child(
                             text(move || format!("{}%", pct_memo.get().unwrap_or(5)))
-                                .text_size(px(if compact { 8.5 } else { 9.5 }))
+                                .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(P::lightbox_ink())
                                 .tabular_nums()
-                                .line_height(px(11.0)),
+                                .line_height(px(12.0)),
                         ),
                 )
                 .into_element()
@@ -2823,7 +2833,7 @@ fn render_upload_item_tile(
         ))
         .child(
             text(status_text_fn)
-                .text_size(px(if touch { 11.5 } else { 11.0 }))
+                .text_size(px(if touch { 11.0 } else { 11.0 }))
                 .font_weight(if is_failed {
                     FontWeight::MEDIUM
                 } else {
@@ -2982,7 +2992,7 @@ fn render_add_more_tail_tile(
     if !compact {
         inner = inner.child(
             text(s.t("composerAddMoreShort"))
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || [P::ink3(), P::ink2()][hov.get() as usize]),
         );
@@ -3117,6 +3127,29 @@ pub fn render_composer_send_button_ext(
     is_mobile: bool,
     on_send: impl Fn() + 'static,
 ) -> View {
+    render_composer_send_button_toned(
+        id,
+        s,
+        can_send,
+        uploading,
+        is_editing,
+        || false,
+        is_mobile,
+        on_send,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_composer_send_button_toned(
+    id: &str,
+    s: ClientStore,
+    can_send: impl Fn() -> bool + Copy + 'static,
+    uploading: impl Fn() -> bool + Copy + 'static,
+    is_editing: impl Fn() -> bool + Copy + 'static,
+    amber_tone: impl Fn() -> bool + Copy + 'static,
+    is_mobile: bool,
+    on_send: impl Fn() + 'static,
+) -> View {
     let active_send = move || can_send() && !uploading();
     let tip = move || {
         SharedString::from(if uploading() {
@@ -3135,6 +3168,24 @@ pub fn render_composer_send_button_ext(
         }
     };
     let dur = move || M::duration(M::CONTROL_MS, s.reduce_motion_memo.get());
+    let active_bg = move || {
+        if !active_send() {
+            P::recessed_pill()
+        } else if amber_tone() {
+            P::amber()
+        } else {
+            P::brand_surface()
+        }
+    };
+    let active_hover_bg = move || {
+        if !active_send() {
+            P::recessed_pill()
+        } else if amber_tone() {
+            P::amber_text()
+        } else {
+            P::brand_surface_deep()
+        }
+    };
     if is_mobile {
         let icon_el = dynamic(move || {
             let ic = if is_editing() { I::Check } else { I::ArrowUp };
@@ -3146,7 +3197,7 @@ pub fn render_composer_send_button_ext(
             .w(px(36.0))
             .h(px(36.0))
             .rounded(px(R::FULL))
-            .bg(move || [P::recessed_pill(), P::brand_surface()][active_send() as usize])
+            .bg(active_bg)
             .border_1()
             .border_color(move || [P::line(), P::transparent()][active_send() as usize])
             .scale(move || if active_send() { 1.0_f32 } else { 0.94_f32 })
@@ -3196,7 +3247,7 @@ pub fn render_composer_send_button_ext(
         .w(px(30.0))
         .h(px(30.0))
         .rounded(px(R::FULL))
-        .bg(move || [P::recessed_pill(), P::brand_surface()][active_send() as usize])
+        .bg(active_bg)
         .border_1()
         .border_color(move || [P::line(), P::transparent()][active_send() as usize])
         .transition()
@@ -3208,9 +3259,7 @@ pub fn render_composer_send_button_ext(
             M::EASE_OUT_CUBIC[3],
         )
         .active(|st| st.opacity(0.90).scale(0.94))
-        .hover(move |st| {
-            st.bg(move || [P::recessed_pill(), P::brand_surface_deep()][active_send() as usize])
-        })
+        .hover(move |st| st.bg(active_hover_bg))
         .items_center()
         .justify_center()
         .tooltip(oarchat_tooltip(tip))
@@ -3463,7 +3512,7 @@ fn render_composer_attachment_tray_inner(
                                 s.tr_plural("composerUploadingSimple", cnt.max(1) as i64, &[])
                             }
                         })
-                        .text_size(px(if touch { 12.0 } else { 11.5 }))
+                        .text_size(px(if touch { 12.0 } else { 11.0 }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(P::ink2())
                         .tabular_nums()
@@ -3489,7 +3538,7 @@ fn render_composer_attachment_tray_inner(
                 .child(
                     ui_txt(
                         fail_lbl,
-                        if touch { 12.0 } else { 11.5 },
+                        if touch { 12.0 } else { 11.0 },
                         FontWeight::MEDIUM,
                         P::red(),
                     )
@@ -3514,7 +3563,7 @@ fn render_composer_attachment_tray_inner(
                 .justify_center()
                 .child(ui_txt(
                     s.tr("composerRetryAllUploads"),
-                    if touch { 11.5 } else { 11.0 },
+                    if touch { 11.0 } else { 11.0 },
                     FontWeight::SEMIBOLD,
                     P::red(),
                 ));
@@ -3532,7 +3581,7 @@ fn render_composer_attachment_tray_inner(
             left = left.child(
                 ui_txt(
                     sum_lbl,
-                    if touch { 12.0 } else { 11.5 },
+                    if touch { 12.0 } else { 11.0 },
                     FontWeight::MEDIUM,
                     P::ink2(),
                 )
@@ -3573,7 +3622,7 @@ fn render_composer_attachment_tray_inner(
             .justify_center()
             .child(
                 text(s.t("composerClearAttachments"))
-                    .text_size(px(if touch { 12.0 } else { 11.5 }))
+                    .text_size(px(if touch { 12.0 } else { 11.0 }))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || [P::ink3(), P::red()][clr_hov.get() as usize]),
             );
@@ -3581,7 +3630,7 @@ fn render_composer_attachment_tray_inner(
         }
         if show_count {
             right = right.child(
-                ui_txt(count_text, 11.5, FontWeight::MEDIUM, P::ink3())
+                ui_txt(count_text, 11.0, FontWeight::MEDIUM, P::ink3())
                     .test_id("composer-attachment-count")
                     .flex_shrink_0()
                     .tabular_nums(),

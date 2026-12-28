@@ -964,6 +964,72 @@ cfg_items! {
             let _ = db.purge_workspace_notebook_cache(workspace_id);
             true
         }
+
+        pub(crate) fn redact_restricted_cards_in_message_dto(dto: &mut MessageDto) -> bool {
+            let Some(obj) = dto.body.as_object_mut() else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(mon_val) = obj.get("monitor_card") {
+                let already_redacted = mon_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && mon_val.get("node_name").is_none()
+                    && mon_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::MonitorCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("monitor_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
+            if let Some(an_val) = obj.get("analytics_card") {
+                let already_redacted = an_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && an_val.get("site_name").is_none()
+                    && an_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::AnalyticsCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("analytics_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        pub(crate) fn apply_native_guest_card_scrub<S: LocalStore>(
+            db: &S,
+            workspace_id: Uuid,
+        ) -> usize {
+            let Ok(channels) = db.list_channels(workspace_id) else {
+                return 0;
+            };
+            let mut scrubbed_total = 0usize;
+            for ch in channels {
+                let Ok(mut msgs) = db.list_channel_messages(ch.id, 10_000) else {
+                    continue;
+                };
+                let mut modified = Vec::new();
+                for msg in &mut msgs {
+                    if redact_restricted_cards_in_message_dto(msg) {
+                        modified.push(msg.clone());
+                    }
+                }
+                if !modified.is_empty() {
+                    scrubbed_total += modified.len();
+                    let _ = db.upsert_messages(&modified);
+                }
+            }
+            scrubbed_total
+        }
         #[cfg(test)]
         fn apply_native_workspace_channel_sync<S: LocalStore>(
             io: &mut LocalDbIoState,
@@ -1257,6 +1323,46 @@ cfg_items! {
         type WorkspaceCategoryDtoUpdates = Vec<(Uuid, Vec<ChannelCategoryDto>)>;
         type ChannelRemovalCacheUpdates =
             (WorkspaceChannelDtoUpdates, WorkspaceCategoryDtoUpdates);
+        pub(crate) fn redact_restricted_cards_in_message_dto(dto: &mut MessageDto) -> bool {
+            let Some(obj) = dto.body.as_object_mut() else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(mon_val) = obj.get("monitor_card") {
+                let already_redacted = mon_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && mon_val.get("node_name").is_none()
+                    && mon_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::MonitorCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("monitor_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
+            if let Some(an_val) = obj.get("analytics_card") {
+                let already_redacted = an_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && an_val.get("site_name").is_none()
+                    && an_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::AnalyticsCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("analytics_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
+            changed
+        }
+
         #[derive(Default)]
         struct WebSessionCache {
             owner_user_id: Option<Uuid>,
@@ -3456,6 +3562,47 @@ pub fn update_cached_channel_read_seq(
         }
     }
 }
+/// Scrubs plaintext `monitor_card` and `analytics_card` fields from locally persisted messages
+/// belonging to `workspace_id` whenever the current user is downgraded to an external Guest.
+pub fn scrub_restricted_cards_for_guest_workspace(workspace_id: Uuid) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    cache_write! {
+        owner: None,
+        native |db, _io| {
+            let _ = apply_native_guest_card_scrub(db, workspace_id);
+        },
+        web |c| {
+            let mut ch_ids: Vec<Uuid> = c
+                .workspace_channels
+                .get(&workspace_id)
+                .map(|v| v.iter().map(|ch| ch.id).collect())
+                .unwrap_or_default();
+            if let Some(dtos) = c.workspace_channel_dtos.get(&workspace_id) {
+                for d in dtos {
+                    if !ch_ids.contains(&d.id) {
+                        ch_ids.push(d.id);
+                    }
+                }
+            }
+            for cid in ch_ids {
+                if let Some(msgs) = c.channel_dtos.get_mut(&cid) {
+                    let mut changed = false;
+                    for m in msgs.iter_mut() {
+                        if redact_restricted_cards_in_message_dto(m) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        web_idb_spawn_put_json(format!("ch_msgs:{cid}"), msgs.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
     if workspace_id.is_nil() {
         return;
@@ -7558,6 +7705,73 @@ mod tests {
             dto.body.get("transient_unlisted").is_none(),
             "non-allowlisted body fields must not leak through"
         );
+    }
+
+    #[test]
+    fn guest_downgrade_scrubs_cached_monitor_and_analytics_cards_in_local_store() {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let ws_id = Uuid::new_v4();
+        let ch_id = Uuid::new_v4();
+        store
+            .upsert_channels(&[sample_channel(ws_id, ch_id, "general")])
+            .unwrap();
+
+        let msg_id = Uuid::new_v4();
+        let msg = MessageDto {
+            id: msg_id,
+            channel_id: ch_id,
+            parent_id: None,
+            sender_id: Uuid::nil(),
+            sender_name: "OarChat Beacon".into(),
+            webhook: true,
+            seq: 1,
+            body: json!({
+                "text": "Server snapshot",
+                "monitor_card": {
+                    "redacted": false,
+                    "node_id": "node-secret",
+                    "node_name": "prod-db-secret-01",
+                    "card_kind": "snapshot",
+                    "severity": "crit",
+                    "title": "prod-db-secret-01 · 10.24.0.12",
+                    "summary": "CPU 98% · Disk 95%"
+                },
+                "analytics_card": {
+                    "redacted": false,
+                    "site_id": "site-secret",
+                    "site_name": "secret.acme.internal",
+                    "card_kind": "overview",
+                    "title": "Internal traffic",
+                    "summary": "12,400 UV"
+                }
+            }),
+            client_msg_id: msg_id,
+            created_at: Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store.upsert_messages(&[msg]).unwrap();
+
+        let scrubbed = apply_native_guest_card_scrub(&store, ws_id);
+        assert_eq!(scrubbed, 1);
+
+        let after = store.list_channel_messages(ch_id, 10).unwrap();
+        let raw = serde_json::to_string(&after[0].body).unwrap();
+        assert!(
+            !raw.contains("prod-db-secret-01")
+                && !raw.contains("10.24.0.12")
+                && !raw.contains("secret.acme.internal"),
+            "guest scrub must erase sensitive monitor_card & analytics_card fields from local cache: {raw}"
+        );
+        assert_eq!(after[0].body["monitor_card"]["redacted"], json!(true));
+        assert_eq!(after[0].body["analytics_card"]["redacted"], json!(true));
+        // Second call must be idempotent (0 rows rewritten)
+        assert_eq!(apply_native_guest_card_scrub(&store, ws_id), 0);
     }
 
     fn sample_channel(ws: Uuid, id: Uuid, name: &str) -> ChannelDto {

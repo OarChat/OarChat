@@ -915,13 +915,76 @@ fn compact_lowercase(s: &str) -> String {
         .collect()
 }
 
+fn has_dangerous_data_uri(compact: &str) -> bool {
+    let mut search = compact;
+    while let Some(pos) = search.find("data:") {
+        let after = &search[pos + 5..];
+        // A real `data:` URI immediately carries a MIME type, `;base64`, or `,` payload
+        // (`data:text/html,...`, `data:image/svg+xml,...`, `data:;base64,...`, `data:,hello`),
+        // whereas English prose (`"Traffic data:"` -> `after == ""`) has no inline URI payload.
+        if after.starts_with(',')
+            || after.starts_with(';')
+            || after.starts_with("text/")
+            || after.starts_with("image/")
+            || after.starts_with("application/")
+            || after.starts_with("audio/")
+            || after.starts_with("video/")
+            || after.starts_with("multipart/")
+            || after.starts_with("base64")
+        {
+            return true;
+        }
+        search = after;
+    }
+    false
+}
+
+fn has_protocol_relative_url(compact: &str) -> bool {
+    // Match leading `//host` or attribute/markdown `="//host`, `('//host`, `<//host` without
+    // falsely matching normal prose ratios like `"UV/PV"` across adjacent tokens.
+    let check_after = |after: &str| {
+        after
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'[')
+    };
+    if let Some(after) = compact.strip_prefix("//")
+        && check_after(after)
+    {
+        return true;
+    }
+    for prefix in ["=\"//", "='//", "=(//", "(//", "<//", "://"] {
+        if let Some(pos) = compact.find(prefix) {
+            let after = &compact[pos + prefix.len()..];
+            if prefix == "://" || check_after(after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn contains_dangerous_url_or_scheme(compact: &str) -> bool {
     compact.contains("http://")
         || compact.contains("https://")
         || compact.contains("javascript:")
-        || compact.contains("data:")
         || compact.contains("vbscript:")
-        || compact.contains("//")
+        || has_dangerous_data_uri(compact)
+        || has_protocol_relative_url(compact)
+}
+
+fn starts_with_obfuscated_dangerous_scheme(compact: &str) -> bool {
+    let stripped = compact.trim_start_matches(['(', '<', '"', '\'']);
+    stripped.starts_with("http://")
+        || stripped.starts_with("https://")
+        || stripped.starts_with("javascript:")
+        || stripped.starts_with("vbscript:")
+        || (stripped.starts_with("data:") && has_dangerous_data_uri(stripped))
+        || (stripped.starts_with("//")
+            && stripped[2..]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'['))
 }
 
 /// Strips all markdown/HTML/bare external URLs and dangerous URI schemes (`http://`, `https://`,
@@ -965,8 +1028,10 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
             })
             .collect();
 
-        // Catch whitespace-split dangerous schemes (e.g. `java\tscript:alert(1)`,
-        // `java script:alert(1)`, `vb script:foo`, `data :text/html,...`, `/ / evil.tld`).
+        // Catch whitespace-split dangerous schemes starting at token boundaries
+        // (e.g. `java\tscript:alert(1)`, `java script:alert(1)`, `h t t p s : / / evil.tld`,
+        // `data : text/html,...`, `/ / evil.tld`) WITHOUT concatenating benign prose words like
+        // `"Traffic data: 1,200 UV"` or `"UV/PV"` + `"/day"` into false positives.
         let mut line_words: Vec<&str> = Vec::with_capacity(tokens.len());
         let mut idx = 0usize;
         while idx < tokens.len() {
@@ -977,37 +1042,20 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
             }
             let mut acc = String::new();
             let mut matched_end: Option<usize> = None;
-            let limit = (idx + 16).min(tokens.len());
+            let limit = (idx + 14).min(tokens.len());
             for (end, tok) in tokens.iter().enumerate().take(limit).skip(idx) {
                 if *tok == "[link-removed]" {
                     break;
                 }
+                // Only join across whitespace if `idx` starts a plausible scheme prefix!
                 acc.push_str(&compact_lowercase(tok));
-                if contains_dangerous_url_or_scheme(&acc) {
+                if end > idx && starts_with_obfuscated_dangerous_scheme(&acc) {
                     matched_end = Some(end);
                     break;
                 }
             }
             if let Some(mut end) = matched_end {
-                // Shrink start forward so leading benign tokens before the obfuscated scheme survive.
-                let mut start = idx;
-                while start < end {
-                    let tail: String = tokens[start + 1..=end]
-                        .iter()
-                        .map(|t| compact_lowercase(t))
-                        .collect();
-                    if contains_dangerous_url_or_scheme(&tail) {
-                        start += 1;
-                    } else {
-                        break;
-                    }
-                }
-                for tok in &tokens[idx..start] {
-                    line_words.push(tok);
-                }
-                // If the matched obfuscated scheme ends right at `:` or `//`, also absorb the
-                // immediately following payload token (e.g. `java script : alert(1)`).
-                let span_compact: String = tokens[start..=end]
+                let span_compact: String = tokens[idx..=end]
                     .iter()
                     .map(|t| compact_lowercase(t))
                     .collect();
@@ -1502,8 +1550,9 @@ mod tests {
             );
         }
 
-        // Benign analytics summary text stays completely intact
-        let benign = "[Pulse] 120 UV on /docs/intro (92.5% clean)";
+        // Benign analytics summary text (including `data: ` colons and `UV/PV` slashes) stays completely intact
+        let benign =
+            "[Pulse] Traffic data: 1,200 UV on /docs/intro (UV/PV ratio: 0.92, clean/total: 92.5%)";
         assert_eq!(strip_external_links_from_ai_text(benign), benign);
     }
 }

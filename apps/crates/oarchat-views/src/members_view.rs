@@ -14,7 +14,7 @@ use nsh_core::PointerEvents;
 use nsh_core::element::{Composition, ElementRef, input};
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_short_datetime;
-use oarchat_theme::{TideFontFamilies as F, TideRadius as R};
+use oarchat_theme::{TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, OarChatButtonVariant as BVar, OarChatDialogBannerTone as BTone,
     OarChatScrollExt, PopoverAnimGuard, SheetHeader, SheetRow, TideAdaptivePalette as P,
@@ -38,7 +38,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -499,13 +502,13 @@ fn build_quick_invite_section(
                     .child(
                         tsb(
                             store.tr("inviteQuickShareTitle"),
-                            if narrow_card { 14.5 } else { 14.0 },
+                            if narrow_card { 14.0 } else { 14.0 },
                             P::ink(),
                         )
                         .line_height(px(20.0)),
                     )
                     .child(
-                        tc(store.tr("inviteQuickShareEmpty"), 12.5, P::ink3())
+                        tc(store.tr("inviteQuickShareEmpty"), 12.0, P::ink3())
                             .line_height(px(18.0)),
                     ),
             );
@@ -589,7 +592,7 @@ fn build_quick_invite_section(
                 .rounded(px(R::FULL))
                 .bg(P::green_dot()),
         )
-        .child(tm(store.tr("settingsInvitesStatusActive"), 11.5, P::green()).line_height(px(15.0)));
+        .child(tm(store.tr("settingsInvitesStatusActive"), 11.0, P::green()).line_height(px(15.0)));
 
     let copy_link_btn = if narrow_card {
         let vis = ui_row(5.0)
@@ -600,7 +603,7 @@ fn build_quick_invite_section(
             .border_1()
             .border_color(P::line_strong())
             .child(tide_icon(I::Copy, 13.5, P::ink2()))
-            .child(tsb(store.tr("inviteCopyLink"), 12.5, P::ink()).truncate());
+            .child(tsb(store.tr("inviteCopyLink"), 12.0, P::ink()).truncate());
         center_v(
             ui_pressable("quick-invite-copy", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -768,7 +771,7 @@ fn build_quick_invite_section(
         .items_center()
         .overflow_hidden()
         .child(
-            tb(code_val, 13.5, P::ink())
+            tb(code_val, 13.0, P::ink())
                 .flex_1()
                 .min_w(px(0.0))
                 .font_family(F::MONO)
@@ -834,7 +837,7 @@ fn build_quick_invite_section(
                             .child(active_dot),
                     )
                     .child(
-                        tc(summary_text, 11.5, P::ink3())
+                        tc(summary_text, 11.0, P::ink3())
                             .line_height(px(16.0))
                             .tabular_nums()
                             .truncate(),
@@ -869,7 +872,7 @@ fn build_quick_invite_section(
     )
     .tooltip(oarchat_tooltip(store.t("inviteCopyCode")))
     .child(
-        tsb(code_val, 12.5, P::ink())
+        tsb(code_val, 12.0, P::ink())
             .font_family(F::MONO)
             .tabular_nums(),
     );
@@ -898,14 +901,14 @@ fn build_quick_invite_section(
                     ui_row(8.0)
                         .w_full()
                         .child(
-                            tsb(store.tr("inviteQuickShareTitle"), 13.5, P::ink())
+                            tsb(store.tr("inviteQuickShareTitle"), 13.0, P::ink())
                                 .line_height(px(19.0))
                                 .truncate(),
                         )
                         .child(active_dot),
                 )
                 .child(
-                    tc(summary_text, 11.5, P::ink3())
+                    tc(summary_text, 11.0, P::ink3())
                         .line_height(px(16.0))
                         .tabular_nums()
                         .truncate(),
@@ -1025,7 +1028,7 @@ fn build_member_row(
                 .bg(P::subtle())
                 .border_1()
                 .border_color(P::line())
-                .child(tsb(store.tr("settingsMembersYou"), 10.5, P::ink3()).line_height(px(13.0))),
+                .child(tsb(store.tr("settingsMembersYou"), 11.0, P::ink3()).line_height(px(13.0))),
         );
     }
     if deactivated {
@@ -1066,7 +1069,7 @@ fn build_member_row(
     // Mobile / narrow card: full-width tappable row -> bottom OarChatModalSheet
     if narrow_card || touch_sized {
         let has_actions = can_change_role || can_remove;
-        let role_txt = tm(r_lbl, 12.5, P::ink3()).flex_shrink_0();
+        let role_txt = tm(r_lbl, 12.0, P::ink3()).flex_shrink_0();
         let role_view = if cur_role == "owner" {
             view()
                 .test_id(&format!("member-owner-badge-{uid}"))
@@ -1202,7 +1205,7 @@ fn build_member_row(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(tm(r_lbl, 12.5, P::ink()))
+        .child(tm(r_lbl, 12.0, P::ink()))
         .child(tide_icon(I::ChevronDown, 13.0, P::ink3()))
         .child(pop)
     } else if cur_role == "owner" {
@@ -1624,7 +1627,7 @@ fn build_invite_row(
     };
     let use_mono = !is_email && inv.has_code();
     let mut headline_txt =
-        tsb(headline, 13.5, if is_valid { P::ink() } else { P::ink3() }).line_height(px(19.0));
+        tsb(headline, 13.0, if is_valid { P::ink() } else { P::ink3() }).line_height(px(19.0));
     if use_mono {
         headline_txt = headline_txt.font_family(F::MONO).tabular_nums();
     }
@@ -1935,7 +1938,7 @@ fn build_invites_section(
         .child(
             tsb(
                 store.tr("inviteLinksAndRecordsTitle"),
-                if touch_sized { 14.0 } else { 13.5 },
+                if touch_sized { 14.0 } else { 13.0 },
                 P::ink(),
             )
             .flex_1()
@@ -1966,7 +1969,7 @@ fn build_invites_section(
 
     let mut hdr_right = ui_row(6.0).flex_shrink_0().pr(px(12.0));
     if narrow && !active_links.is_empty() {
-        hdr_right = hdr_right.child(tc(active_badge_txt, 12.5, P::ink3()).tabular_nums());
+        hdr_right = hdr_right.child(tc(active_badge_txt, 12.0, P::ink3()).tabular_nums());
     }
     if !narrow && can_manage {
         hdr_right = hdr_right.child(oarchat_action_button(
@@ -2396,7 +2399,7 @@ fn build_external_guests_section(
                         .line_height(px(21.0)),
                 )
                 .child(
-                    tc(store.t("settingsGuestsSectionSub"), 12.5, P::ink3()).line_height(px(18.0)),
+                    tc(store.t("settingsGuestsSectionSub"), 12.0, P::ink3()).line_height(px(18.0)),
                 ),
         )
         .child(invite_btn);
@@ -2439,7 +2442,7 @@ fn build_external_guests_section(
                 .bg(P::surface())
                 .border_1()
                 .border_color(P::selection_border())
-                .child(tsb(store.t(kind_key), 11.5, P::accent()).line_height(px(16.0)));
+                .child(tsb(store.t(kind_key), 11.0, P::accent()).line_height(px(16.0)));
 
             let mut ch_row = ui_row(6.0).flex_wrap().items_center();
             for ch in &g.channels {
@@ -2522,7 +2525,7 @@ fn build_external_guests_section(
                                         .child(tsb(dname, 14.0, P::ink()).line_height(px(20.0)))
                                         .child(kind_pill),
                                 )
-                                .child(tc(email, 12.5, P::ink3()).line_height(px(18.0))),
+                                .child(tc(email, 12.0, P::ink3()).line_height(px(18.0))),
                         )
                         .child(ui_row(8.0).flex_wrap().child(resend_btn).child(revoke_btn)),
                 )

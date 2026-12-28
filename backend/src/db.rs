@@ -585,6 +585,7 @@ pub async fn remove_workspace_member_with_outcome(
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     q_exec! { &mut *tx, "UPDATE workspace_invites SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
     q_exec! { &mut *tx, "UPDATE siem_audit_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
+    q_exec! { &mut *tx, "UPDATE analytics_api_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
     let target_email_lower: Option<String> =
         sc_opt! { &mut *tx, "SELECT lower(email) FROM users WHERE id = $1", target_user_id }?;
     q_exec! {
@@ -681,6 +682,7 @@ pub async fn set_workspace_role(
         if role == "member" {
             q_exec! { &mut *tx, "UPDATE workspace_invites SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
             q_exec! { &mut *tx, "UPDATE siem_audit_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
+            q_exec! { &mut *tx, "UPDATE analytics_api_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
             q_exec! { &mut *tx, "UPDATE guest_magic_links SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND consumed_at IS NULL AND revoked_at IS NULL", workspace_id, target_user_id }?;
             q_exec! {
                 &mut *tx,
@@ -2280,6 +2282,7 @@ pub async fn deactivate_workspace_member(
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     q_exec! { &mut *tx, "UPDATE workspace_invites SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
     q_exec! { &mut *tx, "UPDATE siem_audit_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
+    q_exec! { &mut *tx, "UPDATE analytics_api_tokens SET revoked_at = now() WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL", workspace_id, target_user_id }?;
     let target_email_lower: Option<String> =
         sc_opt! { &mut *tx, "SELECT lower(email) FROM users WHERE id = $1", target_user_id }?;
     q_exec! {

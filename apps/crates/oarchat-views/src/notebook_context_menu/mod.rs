@@ -73,7 +73,7 @@ pub(crate) fn note_card_drag_preview(title: String) -> View {
         .gap(px(7.0))
         .child(tide_icon(I::FileText, 13.5, P::accent()))
         .child(
-            ui_txt(title, 12.5, FontWeight::SEMIBOLD, P::ink())
+            ui_txt(title, 12.0, FontWeight::SEMIBOLD, P::ink())
                 .line_height(px(16.0))
                 .truncate(),
         )

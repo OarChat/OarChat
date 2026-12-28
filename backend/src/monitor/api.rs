@@ -6,11 +6,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::{attach_monitor_card, normalize_body_full_with_limits_and_card};
 use crate::monitor::{
     AGENT_TOKEN_PREFIX, DEFAULT_REPORT_INTERVAL_SECS, clamp_nonneg, clamp_pct,
-    clamp_report_interval, compute_live_status, effective_offline_grace_secs,
+    clamp_report_interval, compute_live_status_with_probes, effective_offline_grace_secs,
     ensure_alert_channel_bindable_in_tx, ensure_default_rules, generate_prefixed_id,
-    group_label_for, is_rule_in_cooldown, node_summary_from_row, normalize_group_key,
+    group_label_for, is_rule_in_cooldown, jobs::evaluate_probe_rules_for_node,
+    node_summary_from_row, node_summary_from_row_with_probes, normalize_group_key,
     post_system_monitor_card_to_channel, probes::validate_probe_target, random_token,
-    rule_dedup_key, sha256_hex, truncate_clean, unmute_expired_incidents,
+    rule_dedup_key, severity_badge_label, sha256_hex, truncate_clean,
+    unmute_expired_incidents_for_workspace,
 };
 use crate::state::AppState;
 use axum::Json;
@@ -29,7 +31,7 @@ use oarchat_protocol::{
 };
 use serde::Deserialize;
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -193,6 +195,69 @@ fn ingest_base_url(state: &AppState) -> String {
     }
 }
 
+async fn load_down_probe_nodes_for_workspace(
+    pool: &sqlx::PgPool,
+    workspace_id: Uuid,
+) -> ApiResult<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT node_id
+         FROM monitor_probes
+         WHERE workspace_id = $1 AND status = 'down'",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+async fn node_has_down_probe(pool: &sqlx::PgPool, node_id: &str) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM monitor_probes WHERE node_id = $1 AND status = 'down')",
+    )
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+fn validate_rule_threshold(metric_kind: &str, raw_threshold: f64) -> ApiResult<f64> {
+    if !raw_threshold.is_finite() {
+        return Err(ApiError::bad_request(
+            "monitor_rule_threshold_invalid",
+            "Alert rule threshold must be a finite number",
+        ));
+    }
+    match metric_kind {
+        "cpu" | "ram" | "disk" => {
+            if !(0.1..=100.0).contains(&raw_threshold) {
+                return Err(ApiError::bad_request(
+                    "monitor_rule_threshold_invalid",
+                    "Percentage alert threshold must be between 0.1 and 100",
+                ));
+            }
+            Ok(raw_threshold)
+        }
+        "offline" | "container_restart" | "probe_down" => {
+            if !(1.0..=86_400.0).contains(&raw_threshold) {
+                return Err(ApiError::bad_request(
+                    "monitor_rule_threshold_invalid",
+                    "Alert threshold must be between 1 and 86400",
+                ));
+            }
+            Ok(raw_threshold)
+        }
+        "ssl_expiry" => {
+            if !(0.0..=3650.0).contains(&raw_threshold) {
+                return Err(ApiError::bad_request(
+                    "monitor_rule_threshold_invalid",
+                    "SSL expiry threshold days must be between 0 and 3650",
+                ));
+            }
+            Ok(raw_threshold)
+        }
+        _ => Ok(clamp_nonneg(raw_threshold)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Fleet Overview & Node CRUD
 // ---------------------------------------------------------------------------
@@ -215,12 +280,14 @@ pub async fn get_fleet_overview(
     .await?;
 
     let mut sparks = load_sparklines_for_workspace(&state, workspace_id).await?;
+    let down_probe_nodes = load_down_probe_nodes_for_workspace(&state.db, workspace_id).await?;
     let mut nodes: Vec<MonitorNodeSummaryDto> = rows
         .iter()
         .map(|r| {
             let id: String = r.get("id");
             let sp = sparks.remove(&id).unwrap_or_default();
-            node_summary_from_row(r, sp)
+            let has_down = down_probe_nodes.contains(&id);
+            node_summary_from_row_with_probes(r, sp, has_down)
         })
         .collect();
 
@@ -242,7 +309,7 @@ pub async fn get_fleet_overview(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let _ = unmute_expired_incidents(&state.db, Utc::now()).await;
+    let _ = unmute_expired_incidents_for_workspace(&state.db, workspace_id, Utc::now()).await;
 
     let active_incident_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
@@ -491,7 +558,6 @@ pub async fn get_node_detail(
         .collect();
 
     let spark_cpu = load_sparkline_for_node(&state, &node_id).await?;
-    let node = node_summary_from_row(&row, spark_cpu);
 
     let partitions: Vec<MonitorDiskPartitionDto> =
         serde_json::from_value(row.get("partitions_json")).unwrap_or_default();
@@ -524,6 +590,8 @@ pub async fn get_node_detail(
             bars: serde_json::from_value(p.get("bars_json")).unwrap_or_default(),
         })
         .collect();
+    let has_down_probe = probes.iter().any(|p| p.status == "down");
+    let node = node_summary_from_row_with_probes(&row, spark_cpu, has_down_probe);
 
     Ok(Json(MonitorNodeDetailResponse {
         node,
@@ -619,7 +687,10 @@ pub async fn update_node(
     tx.commit().await?;
 
     let spark = load_sparkline_for_node(&state, &node_id).await?;
-    Ok(Json(node_summary_from_row(&row, spark)))
+    let has_down = node_has_down_probe(&state.db, &node_id).await?;
+    Ok(Json(node_summary_from_row_with_probes(
+        &row, spark, has_down,
+    )))
 }
 
 pub async fn delete_node(
@@ -821,8 +892,8 @@ pub async fn delete_probe(
     headers: HeaderMap,
 ) -> ApiResult<StatusCode> {
     let user_id = authenticate_user_session(&state, &headers).await?;
-    let workspace_id: Uuid =
-        sqlx::query_scalar("SELECT workspace_id FROM monitor_probes WHERE id = $1")
+    let (workspace_id, node_id): (Uuid, String) =
+        sqlx::query_as("SELECT workspace_id, node_id FROM monitor_probes WHERE id = $1")
             .bind(&probe_id)
             .fetch_optional(&state.db)
             .await?
@@ -836,6 +907,10 @@ pub async fn delete_probe(
         .bind(workspace_id)
         .execute(&state.db)
         .await?;
+
+    // Re-evaluate active probe & SSL rules so deleting a broken/expiring probe immediately
+    // resolves any incident that no longer has any breaching probe on this node.
+    let _ = evaluate_probe_rules_for_node(&state, workspace_id, &node_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -850,7 +925,7 @@ pub async fn list_alerts(
 ) -> ApiResult<Json<MonitorAlertsResponse>> {
     let _ = require_workspace_non_guest(&state, &headers, workspace_id).await?;
     ensure_default_rules(&state.db, workspace_id).await?;
-    let _ = unmute_expired_incidents(&state.db, Utc::now()).await;
+    let _ = unmute_expired_incidents_for_workspace(&state.db, workspace_id, Utc::now()).await;
 
     let inc_rows = sqlx::query(
         "SELECT i.*, n.name AS node_name, n.region AS node_region,
@@ -860,7 +935,7 @@ pub async fn list_alerts(
          LEFT JOIN channels c ON c.id = i.channel_id
          LEFT JOIN users u ON u.id = i.acked_by
          WHERE i.workspace_id = $1 AND i.status <> 'resolved'
-         ORDER BY CASE i.severity WHEN 'crit' THEN 0 ELSE 1 END, i.triggered_at DESC
+         ORDER BY CASE i.severity WHEN 'crit' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, i.triggered_at DESC
          LIMIT 100",
     )
     .bind(workspace_id)
@@ -938,7 +1013,7 @@ pub async fn create_alert_rule(
         ));
     }
     let metric_kind = match req.metric_kind.trim().to_ascii_lowercase().as_str() {
-        "offline" | "cpu" | "ram" | "disk" | "container_restart" | "ssl_expiry" => {
+        "offline" | "cpu" | "ram" | "disk" | "container_restart" | "ssl_expiry" | "probe_down" => {
             req.metric_kind.trim().to_ascii_lowercase()
         }
         _ => {
@@ -953,7 +1028,7 @@ pub async fn create_alert_rule(
         "info" => "info",
         _ => "warn",
     };
-    let threshold = clamp_nonneg(req.threshold);
+    let threshold = validate_rule_threshold(&metric_kind, req.threshold)?;
     let duration_secs = req.duration_secs.clamp(0, 86400);
     let cooldown_secs = req.cooldown_secs.unwrap_or(900).clamp(0, 86400);
     let enabled = req.enabled.unwrap_or(true);
@@ -1063,6 +1138,7 @@ pub async fn update_alert_rule(
     .await?
     .ok_or(ApiError::NotFound)?;
 
+    let metric_kind: String = existing.get("metric_kind");
     let mut name: String = existing.get("name");
     let mut threshold: f64 = existing.get("threshold");
     let mut duration_secs: i32 = existing.get("duration_secs");
@@ -1078,7 +1154,7 @@ pub async fn update_alert_rule(
         }
     }
     if let Some(th) = req.threshold {
-        threshold = clamp_nonneg(th);
+        threshold = validate_rule_threshold(&metric_kind, th)?;
     }
     if let Some(dur) = req.duration_secs {
         duration_secs = dur.clamp(0, 86400);
@@ -1117,6 +1193,22 @@ pub async fn update_alert_rule(
     .bind(cooldown_secs)
     .fetch_one(&mut *tx)
     .await?;
+
+    if !enabled {
+        let dedup_key = rule_dedup_key(&rule_id);
+        sqlx::query(
+            "UPDATE monitor_incidents
+             SET status = 'resolved', resolved_at = COALESCE(resolved_at, now())
+             WHERE workspace_id = $1
+               AND (rule_id = $2 OR dedup_key = $3)
+               AND status <> 'resolved'",
+        )
+        .bind(workspace_id)
+        .bind(&rule_id)
+        .bind(&dedup_key)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let channel_name = if let Some(ch_id) = channel_id {
         sqlx::query_scalar::<_, String>("SELECT name FROM channels WHERE id = $1")
@@ -1157,13 +1249,30 @@ pub async fn delete_alert_rule(
             .ok_or(ApiError::NotFound)?;
     require_workspace_admin_for_user(&state, user_id, workspace_id).await?;
     enforce_monitor_write_rate(&state, workspace_id, user_id).await?;
-    crate::billing::ensure_workspace_writable(&state.db, workspace_id).await?;
+
+    let mut tx = state.db.begin().await?;
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+
+    let dedup_key = rule_dedup_key(&rule_id);
+    sqlx::query(
+        "UPDATE monitor_incidents
+         SET status = 'resolved', resolved_at = COALESCE(resolved_at, now())
+         WHERE workspace_id = $1
+           AND (rule_id = $2 OR dedup_key = $3)
+           AND status <> 'resolved'",
+    )
+    .bind(workspace_id)
+    .bind(&rule_id)
+    .bind(&dedup_key)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query("DELETE FROM monitor_alert_rules WHERE id = $1 AND workspace_id = $2")
         .bind(&rule_id)
         .bind(workspace_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1361,7 +1470,8 @@ pub async fn share_monitor_card_to_channel(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
-        let summary_dto = node_summary_from_row(&row, Vec::new());
+        let has_down = node_has_down_probe(&state.db, node_id).await?;
+        let summary_dto = node_summary_from_row_with_probes(&row, Vec::new(), has_down);
         let sev = match summary_dto.status.as_str() {
             "offline" => "crit",
             "warn" => "warn",
@@ -1410,9 +1520,13 @@ pub async fn share_monitor_card_to_channel(
         .bind(workspace_id)
         .fetch_all(&state.db)
         .await?;
+        let down_probe_nodes = load_down_probe_nodes_for_workspace(&state.db, workspace_id).await?;
         let nodes: Vec<MonitorNodeSummaryDto> = rows
             .iter()
-            .map(|r| node_summary_from_row(r, Vec::new()))
+            .map(|r| {
+                let id: String = r.get("id");
+                node_summary_from_row_with_probes(r, Vec::new(), down_probe_nodes.contains(&id))
+            })
             .collect();
         let total = nodes.len();
         let online = nodes
@@ -1525,10 +1639,8 @@ pub async fn ingest_agent_telemetry(
     };
 
     let thash = sha256_hex(raw_token);
-    let node_row = sqlx::query(
-        "SELECT n.id, n.workspace_id, n.name, n.region, n.alert_channel_id, n.muted_until,
-                n.report_interval_secs, n.containers_json, n.container_events_json,
-                w.suspended_at
+    let auth_row: Option<(String, Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT n.id, n.workspace_id, w.suspended_at
          FROM monitor_nodes n
          JOIN workspaces w ON w.id = n.workspace_id
          WHERE n.token_hash = $1 AND n.deleted_at IS NULL",
@@ -1536,7 +1648,7 @@ pub async fn ingest_agent_telemetry(
     .bind(&thash)
     .fetch_optional(&state.db)
     .await?;
-    let Some(node_row) = node_row else {
+    let Some((node_id, workspace_id, suspended_at)) = auth_row else {
         crate::api::enforce_rate(
             &state,
             "monitor_ingest_auth_fail",
@@ -1548,7 +1660,6 @@ pub async fn ingest_agent_telemetry(
         return Err(ApiError::Unauthorized);
     };
 
-    let node_id: String = node_row.get("id");
     crate::api::enforce_rate(
         &state,
         "monitor_ingest_node",
@@ -1558,39 +1669,21 @@ pub async fn ingest_agent_telemetry(
     )
     .await?;
 
-    let suspended_at: Option<DateTime<Utc>> = node_row.get("suspended_at");
     if suspended_at.is_some() {
         return Err(ApiError::forbidden(
             "workspace_suspended",
             "Workspace is suspended",
         ));
     }
-    let workspace_id: Uuid = node_row.get("workspace_id");
     crate::billing::ensure_workspace_writable(&state.db, workspace_id).await?;
-
-    let node_name: String = node_row.get("name");
-    let region: String = node_row.get("region");
-    let node_alert_channel: Option<Uuid> = node_row.get("alert_channel_id");
-    let node_muted_until: Option<DateTime<Utc>> = node_row.get("muted_until");
-    let existing_interval: i32 = node_row
-        .try_get("report_interval_secs")
-        .unwrap_or(DEFAULT_REPORT_INTERVAL_SECS);
-    let prev_containers: Vec<MonitorContainerDto> =
-        serde_json::from_value(node_row.get("containers_json")).unwrap_or_default();
-    let mut container_events: Vec<DateTime<Utc>> =
-        serde_json::from_value(node_row.get("container_events_json")).unwrap_or_default();
-
-    let effective_interval = req
-        .report_interval_secs
-        .map(|v| clamp_report_interval(v.min(i32::MAX as u32) as i32))
-        .unwrap_or_else(|| clamp_report_interval(existing_interval));
 
     let cpu_pct = clamp_pct(req.cpu_pct);
     let ram_pct = clamp_pct(req.ram_pct);
     let ram_used_gb = clamp_nonneg(req.ram_used_gb);
     let swap_pct = clamp_pct(req.swap_pct);
-    let disk_pct = clamp_pct(req.disk_pct);
-    let disk_used_gb = clamp_nonneg(req.disk_used_gb);
+    let raw_disk_pct = clamp_pct(req.disk_pct);
+    let raw_disk_used_gb = clamp_nonneg(req.disk_used_gb);
+    let raw_disk_total_gb = req.disk_total_gb.map(clamp_nonneg);
     let net_in_mbps = clamp_nonneg(req.net_in_mbps);
     let net_out_mbps = clamp_nonneg(req.net_out_mbps);
     let disk_read_mbps = clamp_nonneg(req.disk_read_mbps);
@@ -1607,16 +1700,6 @@ pub async fn ingest_agent_telemetry(
     let uptime_secs_i64 = req.uptime_secs.min(i64::MAX as u64) as i64;
     let vcpu_count_i32 = req.vcpu_count.map(|v| v.min(i32::MAX as u32) as i32);
 
-    let now = Utc::now();
-    let status = compute_live_status(
-        "online",
-        Some(now),
-        effective_interval,
-        cpu_pct,
-        ram_pct,
-        disk_pct,
-    );
-
     let partitions: Vec<MonitorDiskPartitionDto> = req
         .partitions
         .into_iter()
@@ -1629,6 +1712,11 @@ pub async fn ingest_agent_telemetry(
             pct: clamp_pct(p.pct),
         })
         .collect();
+    let has_disk_sample = !partitions.is_empty()
+        || raw_disk_total_gb.is_some_and(|t| t > 0.0)
+        || raw_disk_pct > 0.0
+        || raw_disk_used_gb > 0.0;
+
     let containers: Vec<MonitorContainerDto> = req
         .containers
         .into_iter()
@@ -1663,21 +1751,111 @@ pub async fn ingest_agent_telemetry(
         .collect();
     let container_count = containers.len() as i32;
 
-    // Detect container restarts / OOM / abnormal exits compared to previous snapshot (M3).
-    record_container_restart_events(&prev_containers, &containers, &mut container_events, now);
-
-    let parts_json = serde_json::to_value(&partitions).unwrap_or_else(|_| serde_json::json!([]));
     let ctrs_json = serde_json::to_value(&containers).unwrap_or_else(|_| serde_json::json!([]));
     let procs_json = serde_json::to_value(&processes).unwrap_or_else(|_| serde_json::json!([]));
-    let ctr_events_json =
-        serde_json::to_value(&container_events).unwrap_or_else(|_| serde_json::json!([]));
-
     let os_name = req.os_name.as_deref().map(|s| truncate_clean(s, 80));
     let ip_addr = req.ip_addr.as_deref().map(|s| truncate_clean(s, 64));
     let cpu_model = req.cpu_model.as_deref().map(|s| truncate_clean(s, 96));
     let agent_ver = truncate_clean(&req.agent_version, 32);
 
-    sqlx::query(
+    // Serialize concurrent ingests & concurrent node soft-deletion/token-rotation inside a
+    // transaction obeying global lock order (`workspaces -> monitor_nodes`).
+    let mut tx = state.db.begin().await?;
+    let ws_suspended: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR SHARE")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(ws_susp) = ws_suspended else {
+        return Err(ApiError::Unauthorized);
+    };
+    if ws_susp.is_some() {
+        return Err(ApiError::forbidden(
+            "workspace_suspended",
+            "Workspace is suspended",
+        ));
+    }
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+
+    let locked_node = sqlx::query(
+        "SELECT name, region, alert_channel_id, muted_until, report_interval_secs,
+                disk_pct, disk_used_gb, disk_total_gb, partitions_json,
+                containers_json, container_events_json
+         FROM monitor_nodes
+         WHERE id = $1 AND workspace_id = $2 AND token_hash = $3 AND deleted_at IS NULL
+         FOR NO KEY UPDATE",
+    )
+    .bind(&node_id)
+    .bind(workspace_id)
+    .bind(&thash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(node_row) = locked_node else {
+        return Err(ApiError::Unauthorized);
+    };
+
+    let node_name: String = node_row.get("name");
+    let region: String = node_row.get("region");
+    let node_alert_channel: Option<Uuid> = node_row.get("alert_channel_id");
+    let node_muted_until: Option<DateTime<Utc>> = node_row.get("muted_until");
+    let existing_interval: i32 = node_row
+        .try_get("report_interval_secs")
+        .unwrap_or(DEFAULT_REPORT_INTERVAL_SECS);
+    let prev_disk_pct: f64 = node_row.get("disk_pct");
+    let prev_disk_used_gb: f64 = node_row.get("disk_used_gb");
+    let prev_disk_total_gb: f64 = node_row.get("disk_total_gb");
+    let prev_parts_json: serde_json::Value = node_row.get("partitions_json");
+    let prev_containers: Vec<MonitorContainerDto> =
+        serde_json::from_value(node_row.get("containers_json")).unwrap_or_default();
+    let mut container_events: Vec<DateTime<Utc>> =
+        serde_json::from_value(node_row.get("container_events_json")).unwrap_or_default();
+
+    let effective_interval = req
+        .report_interval_secs
+        .map(|v| clamp_report_interval(v.min(i32::MAX as u32) as i32))
+        .unwrap_or_else(|| clamp_report_interval(existing_interval));
+
+    // Preserve previous disk telemetry if `df` timed out on the agent (`!has_disk_sample`)
+    // so transient NFS/IO stalls never wipe node disk capacity to 0 GB or falsely resolve alerts.
+    let (disk_pct, disk_used_gb, disk_total_gb_opt, parts_json) = if has_disk_sample {
+        (
+            raw_disk_pct,
+            raw_disk_used_gb,
+            raw_disk_total_gb.filter(|&t| t > 0.0),
+            serde_json::to_value(&partitions).unwrap_or_else(|_| serde_json::json!([])),
+        )
+    } else {
+        (
+            prev_disk_pct,
+            prev_disk_used_gb,
+            Some(prev_disk_total_gb),
+            prev_parts_json,
+        )
+    };
+
+    let now = Utc::now();
+    let has_down_probe: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM monitor_probes WHERE node_id = $1 AND status = 'down')",
+    )
+    .bind(&node_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let status = compute_live_status_with_probes(
+        "online",
+        Some(now),
+        effective_interval,
+        cpu_pct,
+        ram_pct,
+        disk_pct,
+        has_down_probe,
+    );
+
+    // Detect container restarts / OOM / abnormal exits compared to previous snapshot (M3).
+    record_container_restart_events(&prev_containers, &containers, &mut container_events, now);
+    let ctr_events_json =
+        serde_json::to_value(&container_events).unwrap_or_else(|_| serde_json::json!([]));
+
+    let updated_rows = sqlx::query(
         "UPDATE monitor_nodes
          SET status = $2,
              cpu_pct = $3, ram_pct = $4, ram_used_gb = $5, swap_pct = $6,
@@ -1701,7 +1879,7 @@ pub async fn ingest_agent_telemetry(
              updated_at = $30,
              report_interval_secs = $31,
              container_events_json = $32
-         WHERE id = $1",
+         WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&node_id)
     .bind(&status)
@@ -1728,15 +1906,19 @@ pub async fn ingest_agent_telemetry(
     .bind(cpu_model)
     .bind(vcpu_count_i32)
     .bind(req.ram_total_gb.map(clamp_nonneg))
-    .bind(req.disk_total_gb.map(clamp_nonneg))
+    .bind(disk_total_gb_opt)
     .bind(&parts_json)
     .bind(&ctrs_json)
     .bind(&procs_json)
     .bind(now)
     .bind(effective_interval)
     .bind(&ctr_events_json)
-    .execute(&state.db)
-    .await?;
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated_rows == 0 {
+        return Err(ApiError::Unauthorized);
+    }
 
     // Append raw sample point
     sqlx::query(
@@ -1757,7 +1939,7 @@ pub async fn ingest_agent_telemetry(
     .bind(net_out_mbps)
     .bind(disk_read_mbps)
     .bind(disk_write_mbps)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     // Auto-resolve any open offline incidents (legacy, per-rule, or orphaned after rule deletion) on heartbeat recovery.
@@ -1778,8 +1960,10 @@ pub async fn ingest_agent_telemetry(
     .bind(&node_id)
     .bind(now)
     .bind(workspace_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     // Evaluate enabled threshold & container restart rules.
     let is_node_muted = node_muted_until.is_some_and(|m| m > now);
@@ -1794,6 +1978,7 @@ pub async fn ingest_agent_telemetry(
             cpu_pct,
             ram_pct,
             disk_pct,
+            has_disk_sample,
             net_in_mbps,
             effective_interval,
             &containers,
@@ -2069,6 +2254,7 @@ async fn evaluate_threshold_rules(
     cpu_pct: f64,
     ram_pct: f64,
     disk_pct: f64,
+    has_disk_sample: bool,
     net_in_mbps: f64,
     report_interval_secs: i32,
     containers: &[MonitorContainerDto],
@@ -2154,7 +2340,9 @@ async fn evaluate_threshold_rules(
                     let inserted_id: Option<String> = sqlx::query_scalar(
                         "INSERT INTO monitor_incidents
                          (id, workspace_id, node_id, rule_id, dedup_key, severity, status, title, detail, channel_id, last_notified_at, triggered_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $10)
+                         SELECT $1, $2, n.id, $4, $5, $6, 'open', $7, $8, $9, $10, $10
+                         FROM monitor_nodes n
+                         WHERE n.id = $3 AND n.deleted_at IS NULL
                          ON CONFLICT (node_id, dedup_key) WHERE status <> 'resolved' DO NOTHING
                          RETURNING id",
                     )
@@ -2215,8 +2403,19 @@ async fn evaluate_threshold_rules(
         let (current, label) = match kind.as_str() {
             "cpu" => (cpu_pct, "CPU"),
             "ram" => (ram_pct, "Memory"),
-            "disk" => (disk_pct, "Disk"),
+            "disk" => {
+                if !has_disk_sample {
+                    continue;
+                }
+                (disk_pct, "Disk")
+            }
             _ => continue,
+        };
+
+        let resolve_below = if threshold > 5.0 {
+            threshold - 5.0
+        } else {
+            (threshold * 0.8).max(0.05)
         };
 
         if current >= threshold {
@@ -2257,7 +2456,9 @@ async fn evaluate_threshold_rules(
                 let inserted_id: Option<String> = sqlx::query_scalar(
                     "INSERT INTO monitor_incidents
                      (id, workspace_id, node_id, rule_id, dedup_key, severity, status, title, detail, channel_id, last_notified_at, triggered_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $10)
+                     SELECT $1, $2, n.id, $4, $5, $6, 'open', $7, $8, $9, $10, $10
+                     FROM monitor_nodes n
+                     WHERE n.id = $3 AND n.deleted_at IS NULL
                      ON CONFLICT (node_id, dedup_key) WHERE status <> 'resolved' DO NOTHING
                      RETURNING id",
                 )
@@ -2285,11 +2486,7 @@ async fn evaluate_threshold_rules(
                         card_kind: "alert".to_string(),
                         severity: severity.clone(),
                         title,
-                        badge: Some(if severity == "crit" {
-                            "CRITICAL".to_string()
-                        } else {
-                            "WARNING".to_string()
-                        }),
+                        badge: Some(severity_badge_label(&severity).to_string()),
                         summary: detail,
                         cpu_pct: Some(cpu_pct),
                         ram_pct: Some(ram_pct),
@@ -2303,8 +2500,8 @@ async fn evaluate_threshold_rules(
                         .await;
                 }
             }
-        } else if current + 5.0 < threshold {
-            // Auto-resolve ONLY this rule's incident once metric falls 5 points below its threshold.
+        } else if current < resolve_below {
+            // Auto-resolve ONLY this rule's incident once metric falls below its hysteresis floor.
             let _ = sqlx::query(
                 "UPDATE monitor_incidents
                  SET status = 'resolved', resolved_at = $3
@@ -2323,29 +2520,36 @@ async fn evaluate_threshold_rules(
 // 6. Lightweight POSIX Install Script Endpoint
 // ---------------------------------------------------------------------------
 
-pub async fn get_agent_install_script(State(state): St) -> Response {
-    let base = ingest_base_url(&state).replace('\'', "");
-    let download_base = std::env::var("OARCHAT_AGENT_DOWNLOAD_BASE_URL")
-        .ok()
+pub(crate) fn render_agent_install_script(
+    raw_base: &str,
+    raw_download_base: Option<&str>,
+) -> String {
+    let base = raw_base.trim_end_matches('/').replace('\'', "");
+    let download_base = raw_download_base
         .map(|s| s.trim().trim_end_matches('/').replace('\'', ""))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             "https://github.com/OarChat/OarChat/releases/latest/download".to_string()
         });
-    let script = format!(
+    format!(
         r#"#!/usr/bin/env sh
 # OarChat Beacon Agent Installer (Zero Inbound Ports · Pure Rust Outbound Telemetry)
 set -eu
 
-SERVER='{base}'
+DEFAULT_SERVER='{base}'
+SERVER="${{OARCHAT_SERVER:-$DEFAULT_SERVER}}"
 TOKEN="${{OARCHAT_AGENT_TOKEN:-}}"
-INTERVAL="10"
+INTERVAL="${{OARCHAT_INTERVAL:-10}}"
 BIN_URL="${{OARCHAT_AGENT_BIN_URL:-}}"
+EXPECTED_SHA256="${{OARCHAT_AGENT_SHA256:-}}"
+SKIP_DOWNLOAD="${{OARCHAT_AGENT_SKIP_DOWNLOAD:-0}}"
 DEFAULT_DOWNLOAD_BASE='{download_base}'
-INSTALL_BIN="/usr/local/bin/oarchat-agent"
-CONFIG_DIR="/etc/oarchat-agent"
+INSTALL_BIN="${{OARCHAT_AGENT_INSTALL_BIN:-/usr/local/bin/oarchat-agent}}"
+CONFIG_DIR="${{OARCHAT_AGENT_CONFIG_DIR:-/etc/oarchat-agent}}"
 ENV_FILE="$CONFIG_DIR/agent.env"
+PID_FILE="$CONFIG_DIR/oarchat-agent.pid"
 SERVICE_FILE="/etc/systemd/system/oarchat-agent.service"
+LAUNCHD_PLIST="/Library/LaunchDaemons/com.oarchat.agent.plist"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -2361,12 +2565,22 @@ while [ "$#" -gt 0 ]; do
     --bin-url)
       [ "$#" -ge 2 ] || {{ echo "Error: --bin-url requires a value" >&2; exit 1; }}
       BIN_URL="$2"; shift 2 ;;
+    --sha256)
+      [ "$#" -ge 2 ] || {{ echo "Error: --sha256 requires a value" >&2; exit 1; }}
+      EXPECTED_SHA256="$2"; shift 2 ;;
+    --skip-download)
+      SKIP_DOWNLOAD="1"; shift 1 ;;
     *) shift 1 ;;
   esac
 done
 
 if [ -z "$SERVER" ] || [ -z "$TOKEN" ]; then
-  echo "Usage: install.sh --server <URL> --token <ocm_live_...> [--interval 10] [--bin-url <URL>]" >&2
+  echo "Usage: OARCHAT_AGENT_TOKEN=ocm_live_... install.sh [--server <URL>] [--interval 10] [--bin-url <URL>] [--sha256 <HEX>]" >&2
+  exit 1
+fi
+
+if [ "$CONFIG_DIR" = "/etc/oarchat-agent" ] && [ "$(id -u)" -ne 0 ]; then
+  echo "Error: root privileges are required to write $CONFIG_DIR and install system services (re-run with sudo -E)." >&2
   exit 1
 fi
 
@@ -2408,35 +2622,70 @@ SERVER="${{SERVER%/}}"
 
 echo "Installing oarchat-agent ($OS/$ARCH) for $SERVER (interval=${{INTERVAL}}s)..."
 
-# 1. Locate existing oarchat-agent binary or download it securely
-if [ -x "$INSTALL_BIN" ]; then
-  echo "Using existing binary at $INSTALL_BIN"
-elif command -v oarchat-agent >/dev/null 2>&1; then
-  FOUND_BIN="$(command -v oarchat-agent)"
-  install -m 0755 "$FOUND_BIN" "$INSTALL_BIN"
-else
-  if [ -z "$BIN_URL" ]; then
-    BIN_URL="$DEFAULT_DOWNLOAD_BASE/oarchat-agent-$OS-$ARCH"
-  fi
-  TMP_BIN="$(mktemp)"
-  trap 'rm -f "$TMP_BIN"' EXIT INT TERM
-  echo "Downloading oarchat-agent from $BIN_URL..."
+fetch_url() {{
   if command -v curl >/dev/null 2>&1; then
-    if ! curl -fsSL "$BIN_URL" -o "$TMP_BIN"; then
-      echo "Error: failed to download oarchat-agent from $BIN_URL. Pass --bin-url <URL> or pre-install oarchat-agent in PATH." >&2
-      exit 1
-    fi
+    curl -fsSL "$1" -o "$2"
   elif command -v wget >/dev/null 2>&1; then
-    if ! wget -qO "$TMP_BIN" "$BIN_URL"; then
-      echo "Error: failed to download oarchat-agent from $BIN_URL. Pass --bin-url <URL> or pre-install oarchat-agent in PATH." >&2
-      exit 1
-    fi
+    wget -qO "$2" "$1"
   else
     echo "Error: curl or wget is required to download oarchat-agent" >&2
+    return 1
+  fi
+}}
+
+compute_sha256() {{
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{{print $1}}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{{print $1}}'
+  else
+    echo ""
+  fi
+}}
+
+# 1. Download latest oarchat-agent binary (so re-running upgrades & verifies integrity),
+#    falling back to an existing pre-installed binary only if --skip-download is set or offline.
+ASSET_NAME="oarchat-agent-$OS-$ARCH"
+if [ "$SKIP_DOWNLOAD" = "1" ] && [ -x "$INSTALL_BIN" ]; then
+  echo "Skipping download (--skip-download); using existing binary at $INSTALL_BIN"
+else
+  CUSTOM_BIN_URL="1"
+  if [ -z "$BIN_URL" ]; then
+    CUSTOM_BIN_URL="0"
+    BIN_URL="$DEFAULT_DOWNLOAD_BASE/$ASSET_NAME"
+  fi
+  TMP_BIN="$(mktemp)"
+  TMP_SUMS="$(mktemp)"
+  trap 'rm -f "$TMP_BIN" "$TMP_SUMS"' EXIT INT TERM
+  echo "Downloading oarchat-agent from $BIN_URL..."
+  if fetch_url "$BIN_URL" "$TMP_BIN"; then
+    if [ -z "$EXPECTED_SHA256" ] && [ "$CUSTOM_BIN_URL" = "0" ]; then
+      if fetch_url "$DEFAULT_DOWNLOAD_BASE/oarchat-agent-checksums.txt" "$TMP_SUMS" 2>/dev/null; then
+        EXPECTED_SHA256="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) {{print $1; exit}}' "$TMP_SUMS")"
+      fi
+    fi
+    if [ -n "$EXPECTED_SHA256" ]; then
+      ACTUAL_SHA256="$(compute_sha256 "$TMP_BIN")"
+      if [ -n "$ACTUAL_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+        echo "Error: SHA-256 mismatch for $ASSET_NAME (expected $EXPECTED_SHA256, got $ACTUAL_SHA256)" >&2
+        exit 1
+      fi
+    fi
+    mkdir -p "$(dirname "$INSTALL_BIN")"
+    install -m 0755 "$TMP_BIN" "$INSTALL_BIN"
+    rm -f "$TMP_BIN" "$TMP_SUMS"
+  elif [ -x "$INSTALL_BIN" ]; then
+    echo "Warning: download from $BIN_URL failed; keeping existing binary at $INSTALL_BIN" >&2
+    rm -f "$TMP_BIN" "$TMP_SUMS"
+  elif command -v oarchat-agent >/dev/null 2>&1; then
+    FOUND_BIN="$(command -v oarchat-agent)"
+    mkdir -p "$(dirname "$INSTALL_BIN")"
+    install -m 0755 "$FOUND_BIN" "$INSTALL_BIN"
+    rm -f "$TMP_BIN" "$TMP_SUMS"
+  else
+    echo "Error: failed to download oarchat-agent from $BIN_URL. Pass --bin-url <URL> or pre-install oarchat-agent in PATH." >&2
     exit 1
   fi
-  install -m 0755 "$TMP_BIN" "$INSTALL_BIN"
-  rm -f "$TMP_BIN"
 fi
 
 # 2. Write agent credentials strictly with 0600 permissions (never echo token to terminal)
@@ -2450,9 +2699,9 @@ chmod 0700 "$CONFIG_DIR"
 chmod 0600 "$ENV_FILE"
 echo "Wrote restricted credentials to $ENV_FILE (mode 0600)"
 
-# 3. Install and start systemd service when available, or start directly using $ENV_FILE
-if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  cat > "$SERVICE_FILE" <<'UNIT'
+# 3. Install and (re)start service so token rotation and binary upgrades apply immediately
+if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ "$(id -u)" -eq 0 ]; then
+  cat > "$SERVICE_FILE" <<UNIT
 [Unit]
 Description=OarChat Beacon Server Monitoring Agent
 After=network-online.target
@@ -2460,8 +2709,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/oarchat-agent/agent.env
-ExecStart=/usr/local/bin/oarchat-agent
+EnvironmentFile=$ENV_FILE
+ExecStart=$INSTALL_BIN
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -2471,19 +2720,121 @@ WantedBy=multi-user.target
 UNIT
   chmod 0644 "$SERVICE_FILE"
   systemctl daemon-reload
-  systemctl enable --now oarchat-agent
-  echo "oarchat-agent systemd service enabled and started."
+  systemctl enable oarchat-agent >/dev/null 2>&1 || true
+  systemctl restart oarchat-agent
+  echo "oarchat-agent systemd service enabled and restarted."
+elif [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+  cat > "$LAUNCHD_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.oarchat.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . '$ENV_FILE'; set +a; exec '$INSTALL_BIN'</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/oarchat-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/oarchat-agent.log</string>
+</dict>
+</plist>
+PLIST
+  chmod 0644 "$LAUNCHD_PLIST"
+  launchctl bootout system/com.oarchat.agent >/dev/null 2>&1 || launchctl unload "$LAUNCHD_PLIST" >/dev/null 2>&1 || true
+  launchctl bootstrap system "$LAUNCHD_PLIST" >/dev/null 2>&1 || launchctl load -w "$LAUNCHD_PLIST"
+  launchctl kickstart -k system/com.oarchat.agent >/dev/null 2>&1 || true
+  echo "oarchat-agent launchd daemon installed and restarted."
 else
-  echo "systemd not active; starting oarchat-agent in background using $ENV_FILE..."
-  sh -c 'set -a; . "$1"; set +a; nohup "$2" >/var/log/oarchat-agent.log 2>&1 </dev/null &' _ "$ENV_FILE" "$INSTALL_BIN"
-  echo "oarchat-agent started in background (logs: /var/log/oarchat-agent.log)."
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    case "$OLD_PID" in
+      ''|*[!0-9]*) ;;
+      *)
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          echo "Stopping previous oarchat-agent process (PID $OLD_PID)..."
+          kill "$OLD_PID" 2>/dev/null || true
+          sleep 1
+        fi
+        ;;
+    esac
+  fi
+  LOG_FILE="/var/log/oarchat-agent.log"
+  if [ ! -w "/var/log" ] && [ ! -w "$LOG_FILE" ]; then
+    LOG_FILE="$CONFIG_DIR/oarchat-agent.log"
+  fi
+  echo "Starting oarchat-agent in background using $ENV_FILE..."
+  sh -c 'set -a; . "$1"; set +a; nohup "$2" >"$3" 2>&1 </dev/null & echo "$!" >"$4"' _ "$ENV_FILE" "$INSTALL_BIN" "$LOG_FILE" "$PID_FILE"
+  echo "oarchat-agent started in background (PID $(cat "$PID_FILE"), logs: $LOG_FILE)."
 fi
 "#
-    );
+    )
+}
+
+pub async fn get_agent_install_script(State(state): St) -> Response {
+    let base = ingest_base_url(&state);
+    let download_base = std::env::var("OARCHAT_AGENT_DOWNLOAD_BASE_URL").ok();
+    let script = render_agent_install_script(&base, download_base.as_deref());
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
         script,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_script_passes_posix_sh_syntax_and_restarts_services_without_token_echo() {
+        let script = render_agent_install_script("https://chat.example.com/", None);
+        assert!(script.contains("DEFAULT_SERVER='https://chat.example.com'"));
+        assert!(script.contains("systemctl restart oarchat-agent"));
+        assert!(script.contains("com.oarchat.agent"));
+        assert!(script.contains("oarchat-agent-checksums.txt"));
+        assert!(script.contains("PID_FILE="));
+        assert!(!script.contains("OARCHAT_AGENT_TOKEN=\"$TOKEN\""));
+
+        let sh_check = std::process::Command::new("sh")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(script.as_bytes())?;
+                }
+                child.wait()
+            })
+            .expect("run sh -n on install.sh");
+        assert!(
+            sh_check.success(),
+            "install.sh must pass `sh -n` POSIX syntax validation"
+        );
+    }
+
+    #[test]
+    fn validates_rule_thresholds_across_metrics() {
+        assert!(validate_rule_threshold("cpu", 85.0).is_ok());
+        assert!(validate_rule_threshold("cpu", 4.0).is_ok());
+        assert!(validate_rule_threshold("cpu", 100.0).is_ok());
+        assert!(validate_rule_threshold("cpu", 105.0).is_err());
+        assert!(validate_rule_threshold("ram", 0.0).is_err());
+        assert!(validate_rule_threshold("disk", f64::NAN).is_err());
+        assert!(validate_rule_threshold("probe_down", 1.0).is_ok());
+        assert!(validate_rule_threshold("probe_down", 0.0).is_err());
+        assert!(validate_rule_threshold("ssl_expiry", 0.0).is_ok());
+        assert!(validate_rule_threshold("ssl_expiry", 14.0).is_ok());
+        assert!(validate_rule_threshold("ssl_expiry", 9999.0).is_err());
+    }
 }

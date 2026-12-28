@@ -38,7 +38,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn tmono(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
@@ -243,7 +246,7 @@ fn status_pill(label: String, tone: StatusTone) -> View {
                 .bg(dc),
         );
     }
-    p.child(tsb(label, 11.5, fg).line_height(px(16.0)).truncate())
+    p.child(tsb(label, 11.0, fg).line_height(px(16.0)).truncate())
 }
 
 fn step_card(num: &'static str, title: String, children: Vec<View>) -> View {
@@ -637,9 +640,9 @@ fn sso_toggle_row(
     let mut text_col = ui_col(2.0)
         .flex_1()
         .min_w(px(0.0))
-        .child(tm(ctx.store.t(lbl_key), 13.5, P::ink()).line_height(px(20.0)));
+        .child(tm(ctx.store.t(lbl_key), 13.0, P::ink()).line_height(px(20.0)));
     if let Some(sk) = sub_key {
-        text_col = text_col.child(tc(ctx.store.t(sk), 11.5, P::ink3()).line_height(px(16.0)));
+        text_col = text_col.child(tc(ctx.store.t(sk), 11.0, P::ink3()).line_height(px(16.0)));
     }
     ui_pressable(id, move || {
         if ctx.can_edit() && !ctx.store.sso_busy.get_untracked() {
@@ -778,7 +781,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
     // Step 2: Domains & DNS TXT Verification
     let domains_field = ui_col(4.0)
         .w_full()
-        .child(tm(store.t("settingsSsoDomainsLabel"), 12.5, P::ink2()).line_height(px(18.0)))
+        .child(tm(store.t("settingsSsoDomainsLabel"), 12.0, P::ink2()).line_height(px(18.0)))
         .child(sso_styled_input(
             sso_ctx,
             "sso-domains-input",
@@ -1025,7 +1028,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         .w_full()
                         .child(tm(
                             store.t("settingsSsoSamlIdpEntityLabel"),
-                            12.5,
+                            12.0,
                             P::ink2(),
                         ))
                         .child(sso_styled_input(
@@ -1037,7 +1040,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoSamlSsoUrlLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoSamlSsoUrlLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-saml-sso-url",
@@ -1047,7 +1050,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoSamlCertLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoSamlCertLabel"), 12.0, P::ink2()))
                         .child(cert_input),
                 ],
             )
@@ -1076,7 +1079,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                 vec![
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcIssuerLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcIssuerLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-oidc-issuer",
@@ -1086,7 +1089,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcClientIdLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcClientIdLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-oidc-client-id",
@@ -1096,11 +1099,11 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcSecretLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcSecretLabel"), 12.0, P::ink2()))
                         .child(secret_inp),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcAuthUrlLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcAuthUrlLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-oidc-auth-url",
@@ -1110,7 +1113,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcTokenUrlLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcTokenUrlLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-oidc-token-url",
@@ -1120,7 +1123,7 @@ fn workspace_sso_form_body(store: ClientStore, vp: ViewportProfile, touch: bool)
                         )),
                     ui_col(4.0)
                         .w_full()
-                        .child(tm(store.t("settingsSsoOidcJwksUriLabel"), 12.5, P::ink2()))
+                        .child(tm(store.t("settingsSsoOidcJwksUriLabel"), 12.0, P::ink2()))
                         .child(sso_styled_input(
                             sso_ctx,
                             "sso-oidc-jwks-uri",
@@ -1292,7 +1295,7 @@ fn workspace_scim_form_body(store: ClientStore, vp: ViewportProfile, touch: bool
             .border_color(P::selection_border())
             .overflow_hidden()
             .child(
-                tsb(store.t("settingsScimOneTimeBannerHint"), 11.5, P::accent())
+                tsb(store.t("settingsScimOneTimeBannerHint"), 11.0, P::accent())
                     .w_full()
                     .min_w(px(0.0))
                     .line_height(px(16.0)),
@@ -1434,7 +1437,7 @@ fn workspace_scim_form_body(store: ClientStore, vp: ViewportProfile, touch: bool
                                     .line_height(px(18.0))
                                     .truncate(),
                             )
-                            .child(tmono(meta_line, 11.5, P::ink3()).truncate()),
+                            .child(tmono(meta_line, 11.0, P::ink3()).truncate()),
                     )
                     .child(revoke_btn),
             );
@@ -1523,7 +1526,7 @@ fn workspace_white_label_form_body(
                 .w_full()
                 .child(tm(
                     store.t("settingsSsoWhiteLabelNameLabel"),
-                    12.5,
+                    12.0,
                     P::ink2(),
                 ))
                 .child(sso_styled_input(
@@ -1539,7 +1542,7 @@ fn workspace_white_label_form_body(
                 .w_full()
                 .child(tm(
                     store.t("settingsSsoWhiteLabelSubLabel"),
-                    12.5,
+                    12.0,
                     P::ink2(),
                 ))
                 .child(sso_styled_input(
@@ -1555,7 +1558,7 @@ fn workspace_white_label_form_body(
                 .w_full()
                 .child(tm(
                     store.t("settingsSsoWhiteLabelLogoLabel"),
-                    12.5,
+                    12.0,
                     P::ink2(),
                 ))
                 .child(sso_styled_input(
@@ -1613,7 +1616,7 @@ fn workspace_white_label_form_body(
                     .line_height(px(20.0))
                     .truncate(),
             )
-            .child(tc(display_sub, 11.5, P::ink3()).line_height(px(16.0)));
+            .child(tc(display_sub, 11.0, P::ink3()).line_height(px(16.0)));
         if let Some(host) = custom_logo_host {
             card = card.child(
                 view()
@@ -1649,7 +1652,7 @@ fn workspace_white_label_form_body(
                     .child(
                         tsb(
                             store.t("settingsSsoWhiteLabelPreviewCta"),
-                            11.5,
+                            11.0,
                             P::on_brand(),
                         )
                         .truncate(),
@@ -1659,7 +1662,7 @@ fn workspace_white_label_form_body(
             card = card.child(
                 tc(
                     store.t("settingsSsoWhiteLabelPreviewPoweredBy"),
-                    10.5,
+                    11.0,
                     P::ink4(),
                 )
                 .pt(px(2.0)),
@@ -1738,7 +1741,7 @@ pub(crate) fn overlay_workspace_sso(store: ClientStore, vp: ViewportProfile) -> 
     });
     let sub = tc(
         store.tr("settingsWorkspaceEnterpriseSsoSubUnconfigured"),
-        12.5,
+        12.0,
         P::ink3(),
     )
     .line_height(px(18.0));
@@ -1783,7 +1786,7 @@ pub(crate) fn overlay_workspace_scim(store: ClientStore, vp: ViewportProfile) ->
             close,
         )
     });
-    let sub = tc(store.tr("settingsScimSectionSub"), 12.5, P::ink3()).line_height(px(18.0));
+    let sub = tc(store.tr("settingsScimSectionSub"), 12.0, P::ink3()).line_height(px(18.0));
     oarchat_rich_dialog_reactive(
         "dlg-workspace-scim",
         Some((I::RefreshCw, ITone::Neutral)),
@@ -1845,7 +1848,7 @@ pub(crate) fn overlay_workspace_white_label(store: ClientStore, vp: ViewportProf
     };
     let sub = tc(
         store.tr("settingsWorkspaceEnterpriseWhiteLabelSubDefault"),
-        12.5,
+        12.0,
         P::ink3(),
     )
     .line_height(px(18.0));

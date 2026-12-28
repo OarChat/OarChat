@@ -5885,7 +5885,7 @@ pub async fn import_workspace_archive_with_options(
         for u in users.iter().filter(|u| u.is_member) {
             let mapped_uid = remap_uid(u.id);
             let archive_role = match u.role.as_str() {
-                "owner" | "admin" | "member" => u.role.as_str(),
+                "owner" | "admin" | "member" | "guest" => u.role.as_str(),
                 _ => "member",
             };
             let existing_ws_role: Option<String> = sqlx::query_scalar(
@@ -6062,7 +6062,12 @@ pub async fn import_workspace_archive_with_options(
                         .await?;
                 }
             } else if c.kind == "public" {
-                for u in users.iter().filter(|u| u.is_member && !u.deactivated) {
+                for u in users.iter().filter(|u| {
+                    u.is_member
+                        && !u.deactivated
+                        && u.deactivated_at.is_none()
+                        && u.role != "guest"
+                }) {
                     sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                         .bind(target_cid)
                         .bind(remap_uid(u.id))

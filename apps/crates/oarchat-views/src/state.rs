@@ -9332,6 +9332,7 @@ compact_items! {
             {
                 let mkey = msg.stable_key();
                 let mid = msg.id;
+                let is_live_alert = !card.redacted && card.card_kind == "alert";
                 self.monitor_cards.update(|m| {
                     m.insert(mkey, card.clone());
                     m.insert(mid, card.clone());
@@ -9339,6 +9340,19 @@ compact_items! {
                         m.insert(client_id, card);
                     }
                 });
+                if is_live_alert {
+                    self.monitor.last_synced_ms.set(0);
+                    if self.live_mode.get_untracked()
+                        && !self.is_workspace_guest_untracked()
+                        && ((self.rail_view.get_untracked() == RailView::Apps
+                            && self.active_workspace_app.get_untracked()
+                                == Some(WorkspaceAppId::Beacon))
+                            || self.monitor.mobile_node_open.get_untracked())
+                        && !self.monitor.loading.get_untracked()
+                    {
+                        crate::monitor_api::hydrate_monitor(self, true);
+                    }
+                }
             }
             if let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
@@ -13096,7 +13110,7 @@ compact_items! {
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
                 self.analytics.dismiss_active_modal();
-                self.analytics.more_menu_open.set(false);
+                self.analytics.dismiss_popovers();
                 self.apps_search_query.set(String::new());
                 self.apps_category_filter.set(WorkspaceAppCategory::All);
                 self.active_workspace_app.set(None);
@@ -13627,6 +13641,28 @@ compact_items! {
                 && self.analytics.modal.get_untracked()
                     != crate::analytics_state::AnalyticsModal::None
         }
+        /// Whether a Pulse Analytics popover or mobile bottom sheet (`site_menu_open`,
+        /// `more_menu_open`, `realtime_popover_open`) is currently mounted on the active surface.
+        pub fn has_mounted_pulse_popover(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && (self.rail_view.get() == RailView::Analytics
+                    || (self.rail_view.get() == RailView::Apps
+                        && self.active_workspace_app.get() == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest()
+                && self.analytics.has_open_popover()
+        }
+        /// Untracked equivalent of [`Self::has_mounted_pulse_popover`] for event/back handlers.
+        pub fn has_mounted_pulse_popover_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && (self.rail_view.get_untracked() == RailView::Analytics
+                    || (self.rail_view.get_untracked() == RailView::Apps
+                        && self.active_workspace_app.get_untracked()
+                            == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest_untracked()
+                && self.analytics.has_open_popover_untracked()
+        }
         /// Dismisses transient Beacon/Pulse modals and popovers across non-Rail navigation
         /// and route dismissal, optionally resetting Beacon's Level-4 `mobile_node_open`.
         pub fn dismiss_workspace_app_transient_overlays(self, reset_mobile_node: bool) {
@@ -13637,7 +13673,7 @@ compact_items! {
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
                 let _ = self.analytics.dismiss_active_modal();
-                self.analytics.more_menu_open.set(false);
+                self.analytics.dismiss_popovers();
             });
         }
         pub fn open_apps_hub(self) {
@@ -13684,8 +13720,49 @@ compact_items! {
             });
             match app {
                 WorkspaceAppId::Pulse => crate::analytics_api::hydrate_analytics(self, false),
-                WorkspaceAppId::Beacon => crate::monitor_api::hydrate_monitor(self, false),
+                WorkspaceAppId::Beacon => {
+                    crate::monitor_api::hydrate_monitor(self, false);
+                    crate::monitor_api::ensure_monitor_poller(self);
+                }
             }
+        }
+
+        /// Scrubs in-memory and locally cached `monitor_card` / `analytics_card` telemetry for
+        /// `workspace_id` and clears active Beacon / Pulse memory state when downgraded to Guest.
+        /// In-memory `monitor_cards` / `analytics_cards` belong strictly to the active workspace,
+        /// so scrubbing a background guest workspace only scrubs its persisted `local_cache` rows.
+        pub fn scrub_restricted_cards_for_guest_downgrade(self, workspace_id: Uuid) {
+            if workspace_id.is_nil() {
+                return;
+            }
+            let is_active_ws = self.active_workspace_id.get_untracked() == workspace_id;
+            if is_active_ws {
+                batch(|| {
+                    self.monitor.clear_for_guest_downgrade();
+                    self.analytics.clear_for_guest_downgrade();
+                    if self.has_any_monitor_cards_memo.get_untracked() {
+                        self.monitor_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if !card.redacted {
+                                    *card =
+                                        oarchat_protocol::MonitorCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
+                    if self.has_any_analytics_cards_memo.get_untracked() {
+                        self.analytics_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if !card.redacted {
+                                    *card =
+                                        oarchat_protocol::AnalyticsCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            crate::local_cache::scrub_restricted_cards_for_guest_workspace(workspace_id);
         }
         pub fn step_back_workspace_app(self) -> bool {
             if self.rail_view.get_untracked() == RailView::Apps
@@ -14243,12 +14320,9 @@ compact_items! {
                 "mod+shift+d",
                 "mod+shift+n",
             ];
-            if FIXED_APP_BINDINGS.iter().any(|fixed| {
+            !FIXED_APP_BINDINGS.iter().any(|fixed| {
                 nsh_core::keymap::Keystroke::parse_with(fixed, apple).ok() == Some(ks)
-            }) {
-                return false;
-            }
-            true
+            })
         }
         /// Returns the validated binding for `slot` (falling back to the slot's default if invalid/reserved),
         /// suitable for native desktop menu item `.shortcut(...)` display & interception.

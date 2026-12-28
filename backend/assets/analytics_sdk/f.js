@@ -5,8 +5,8 @@
  * Security & privacy invariants:
  * - Zero third-party cookies: _pv_v state token is sent in POST /v JSON body `state`.
  * - data-consent-free="true": disables Canvas fingerprint, persistent cookies/localStorage,
- *   first-touch attribution (ft), identify(), and persistent _pv_v storage.
- * - Uses text/plain POST with fetch keepalive & credentials:'omit' (zero CORS preflight, zero cookies).
+ *   first-touch attribution (ft), identify(), honeypot anchor, and persistent _pv_v storage.
+ * - Uses text/plain POST with fetch credentials:'omit' (zero CORS preflight, zero cookies).
  * - AdGuard /v check is strictly fail-open within data-adguard-timeout (default 350ms).
  */
 (function () {
@@ -30,6 +30,8 @@
   const spa = script.getAttribute('data-spa') === 'true';
   const consentFree = script.getAttribute('data-consent-free') === 'true';
   const sensorsOff = consentFree || script.getAttribute('data-sensors') === 'off';
+  const honeypotAttr = (script.getAttribute('data-honeypot') || '').toLowerCase();
+  const honeypotOff = consentFree || honeypotAttr === 'off' || honeypotAttr === 'false';
   const adguard = consentFree ? 'off' : (script.getAttribute('data-adguard') || 'off');
   const adclient = script.getAttribute('data-adclient') || '';
   const adguardTimeout = Math.max(
@@ -144,6 +146,7 @@
 
   const ua = nav.userAgent || '';
   const mobileUA = /Mobi|Android|iPhone|iPad|iPod/i.test(ua);
+  const androidUA = mobileUA && /Android/i.test(ua);
   const chromeUA = /Chrome\//.test(ua);
 
   function computeCanvasFpAndTells() {
@@ -175,10 +178,15 @@
       const wc = doc.createElement('canvas');
       const gl = wc.getContext('webgl') || wc.getContext('experimental-webgl');
       if (gl) {
-        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-        if (dbg) {
-          const ren = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
-          if (/SwiftShader|llvmpipe|Software/i.test(ren)) swWebgl = 1;
+        try {
+          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+          if (dbg) {
+            const ren = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+            if (/SwiftShader|llvmpipe|Software/i.test(ren)) swWebgl = 1;
+          }
+        } finally {
+          const lose = gl.getExtension('WEBGL_lose_context');
+          if (lose && typeof lose.loseContext === 'function') lose.loseContext();
         }
       }
     } catch (_) {}
@@ -219,23 +227,29 @@
     return out;
   })();
 
-  if (!sensorsOff && mobileUA && /Android/i.test(ua)) {
+  if (!sensorsOff && androidUA) {
     try {
       const samples = [];
       let gotMotion = false;
-      const onMotion = function (e) {
-        gotMotion = true;
-        const g = e.accelerationIncludingGravity;
-        if (g && samples.length < 8) samples.push([g.x || 0, g.y || 0, g.z || 0]);
-      };
-      win.addEventListener('devicemotion', onMotion, { passive: true });
-      setTimeout(function () {
-        win.removeEventListener('devicemotion', onMotion);
+      const evaluateMotion = function () {
         signals.x9 = gotMotion ? 1 : 0;
         if (samples.length >= 3) {
           const f = samples[0];
           signals.x10 = samples.every(function (s) { return s[0] === f[0] && s[1] === f[1] && s[2] === f[2]; }) ? 1 : 0;
         }
+      };
+      const onMotion = function (e) {
+        gotMotion = true;
+        const g = e.accelerationIncludingGravity;
+        if (g && samples.length < 8) {
+          samples.push([g.x || 0, g.y || 0, g.z || 0]);
+          evaluateMotion();
+        }
+      };
+      win.addEventListener('devicemotion', onMotion, { passive: true });
+      setTimeout(function () {
+        win.removeEventListener('devicemotion', onMotion);
+        evaluateMotion();
       }, 1200);
     } catch (_) {}
   }
@@ -271,6 +285,10 @@
     updateScroll();
   }, { passive: true });
 
+  const INTERACTIVE_TAG_RE = /^(A|BUTTON|INPUT|SELECT|TEXTAREA|LABEL|SUMMARY)$/i;
+  const INTERACTIVE_CLOSEST =
+    'a,button,input,select,textarea,label,summary,[role="button"],[role="tab"],[role="menuitem"],[role="switch"],[role="checkbox"],[role="option"],[contenteditable="true"]';
+
   win.addEventListener('click', function (ev) {
     hasHumanInteraction = true;
     const now = Date.now();
@@ -279,8 +297,8 @@
     recentClicks.push({ t: now, x: ev.clientX, y: ev.clientY });
     if (near.length >= 2) rageClicks++;
     const tgt = ev.target;
-    if (tgt && tgt.tagName && !/^(A|BUTTON|INPUT|SELECT|TEXTAREA|LABEL)$/i.test(tgt.tagName)) {
-      if (!tgt.closest || !tgt.closest('a,button,input,select,textarea,label,[role="button"]')) {
+    if (tgt && tgt.tagName && !INTERACTIVE_TAG_RE.test(tgt.tagName)) {
+      if (!tgt.closest || !tgt.closest(INTERACTIVE_CLOSEST)) {
         deadClicks++;
       }
     }
@@ -339,32 +357,65 @@
   const queue = [];
   let flushTimer = null;
 
-  function flush(isUnload) {
-    if (!queue.length) return;
-    const batch = queue.splice(0, 10);
-    const body = JSON.stringify({ site_id: siteId, events: batch });
-    const url = api + '/in';
-    try {
-      if (typeof fetch === 'function') {
+  function postBatch(url, body, isUnload) {
+    if (typeof fetch === 'function') {
+      try {
         fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
           body: body,
-          keepalive: true,
+          keepalive: Boolean(isUnload) && body.length <= 60000,
           credentials: 'omit'
         }).catch(function () {});
         return;
+      } catch (_) {
+        if (isUnload) {
+          try {
+            fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain' },
+              body: body,
+              keepalive: false,
+              credentials: 'omit'
+            }).catch(function () {});
+            return;
+          } catch (_2) {}
+        }
       }
-      if (isUnload && nav.sendBeacon) {
+    }
+    if (isUnload && !consentFree && nav.sendBeacon) {
+      try {
         nav.sendBeacon(url, new Blob([body], { type: 'text/plain' }));
+      } catch (_) {}
+    }
+  }
+
+  function flush(isUnload) {
+    if (!queue.length) return;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    const url = api + '/in';
+    let guard = 0;
+    while (queue.length && guard < 16) {
+      const batch = queue.splice(0, 10);
+      const body = JSON.stringify({ site_id: siteId, events: batch });
+      postBatch(url, body, isUnload);
+      guard++;
+      if (!isUnload && queue.length < 10) {
+        if (queue.length) {
+          flushTimer = setTimeout(function () { flushTimer = null; flush(false); }, 3000);
+        }
+        break;
       }
-    } catch (_) {}
+    }
   }
 
   function enqueue(ev) {
+    if (queue.length >= 160) queue.shift();
     queue.push(ev);
     if (queue.length >= 10) {
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       flush(false);
     } else if (!flushTimer) {
       flushTimer = setTimeout(function () { flushTimer = null; flush(false); }, 3000);
@@ -372,22 +423,24 @@
   }
 
   let currentPath = initialPath;
+  let currentSearch = loc.search || '';
   let currentRef = doc.referrer || '';
 
   function basePayload(kind) {
-    const q = new URLSearchParams(loc.search);
+    const q = new URLSearchParams(currentSearch);
     return {
       kind: kind,
       vid: vid,
       sid: getSessionId(),
-      path: loc.pathname || '/',
+      path: currentPath || '/',
       ref: currentRef,
       sw: screen.width || 0,
       sh: screen.height || 0,
+      utm_s: q.get('utm_source') || '',
       utm_c: q.get('utm_campaign') || '',
       utm_m: q.get('utm_medium') || '',
       ft: consentFree ? null : firstTouch,
-      cid: q.get('gclid') || q.get('fbclid') || q.get('ref') || '',
+      cid: q.get('gclid') || q.get('fbclid') || q.get('msclkid') || q.get('ref') || '',
       fp: consentFree ? null : fpInfo.fp,
       x: signals,
       hi: hasHumanInteraction ? 1 : 0,
@@ -401,6 +454,7 @@
       currentRef = (loc.origin || '') + normalizedPrev;
     }
     currentPath = loc.pathname || '/';
+    currentSearch = loc.search || '';
     if (isExcluded(currentPath)) return;
     engagedMs = 0;
     maxScrollPct = 0;
@@ -455,51 +509,53 @@
   win.addEventListener('pagehide', sendLeave);
 
   if (spa) {
+    const handleSpaRouteTransition = function (prevPath) {
+      const nextPath = loc.pathname || '/';
+      if (nextPath !== prevPath) {
+        // `currentPath` and `currentSearch` still hold the departing route's snapshot here!
+        sendLeave();
+        sendPageview(prevPath);
+      } else {
+        currentSearch = loc.search || '';
+      }
+    };
     const origPush = history.pushState;
     history.pushState = function () {
       const prevPath = currentPath;
       const res = origPush.apply(this, arguments);
-      const nextPath = loc.pathname || '/';
-      if (nextPath !== prevPath) {
-        sendLeave();
-        sendPageview(prevPath);
-      }
+      handleSpaRouteTransition(prevPath);
       return res;
     };
     const origReplace = history.replaceState;
     history.replaceState = function () {
       const prevPath = currentPath;
       const res = origReplace.apply(this, arguments);
-      const nextPath = loc.pathname || '/';
-      if (nextPath !== prevPath) {
-        sendLeave();
-        sendPageview(prevPath);
-      }
+      handleSpaRouteTransition(prevPath);
       return res;
     };
     win.addEventListener('popstate', function () {
-      const prevPath = currentPath;
-      const nextPath = loc.pathname || '/';
-      if (nextPath !== prevPath) {
-        sendLeave();
-        sendPageview(prevPath);
-      }
+      handleSpaRouteTransition(currentPath);
     });
   }
 
   // Harmless honeypot anchor: robots Disallow + rel=nofollow + aria-hidden + tabindex=-1
-  try {
-    if (doc.body && !consentFree) {
-      const hp = doc.createElement('a');
-      hp.href = '/__trap/pulse?__pvhp=1';
-      hp.rel = 'nofollow noopener';
-      hp.setAttribute('aria-hidden', 'true');
-      hp.tabIndex = -1;
-      hp.style.cssText = 'position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;';
-      hp.textContent = 'pulse-trap';
-      doc.body.appendChild(hp);
-    }
-  } catch (_) {}
+  if (!honeypotOff) {
+    const mountHoneypot = function () {
+      try {
+        if (!doc.body) return;
+        const hp = doc.createElement('a');
+        hp.href = '/__trap/pulse?__pvhp=1';
+        hp.rel = 'nofollow noopener';
+        hp.setAttribute('aria-hidden', 'true');
+        hp.tabIndex = -1;
+        hp.style.cssText = 'position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;';
+        hp.textContent = 'pulse-trap';
+        doc.body.appendChild(hp);
+      } catch (_) {}
+    };
+    if (doc.body) mountHoneypot();
+    else doc.addEventListener('DOMContentLoaded', mountHoneypot, { once: true });
+  }
 
   // Progressive AdGuard loader (/v with body `state` anti-replay token, fail-open within timeout)
   if (adguard !== 'off' && adclient && !consentFree) {
@@ -515,34 +571,44 @@
       if (target) target.appendChild(s);
     };
     const timer = setTimeout(loadAds, adguardTimeout);
-    const savedState = readStore('_pv_v') || '';
-    fetch(api + '/v', {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({
-        site_id: siteId,
-        vid: vid,
-        fp: fpInfo.fp,
-        state: savedState,
-        x: signals,
-        hi: hasHumanInteraction ? 1 : 0
-      }),
-      credentials: 'omit'
-    }).then(function (res) {
-      return res.ok ? res.json() : { ok: true };
-    }).then(function (data) {
-      clearTimeout(timer);
-      if (data && data.state) writeStore('_pv_v', String(data.state), 1800);
-      if (!data || data.ok !== false) loadAds();
-    }).catch(function () {
-      clearTimeout(timer);
-      loadAds(); // fail-open
-    });
+    const runVerify = function () {
+      if (loadedAd) return;
+      const savedState = readStore('_pv_v') || '';
+      fetch(api + '/v', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({
+          site_id: siteId,
+          vid: vid,
+          fp: fpInfo.fp,
+          state: savedState,
+          x: signals,
+          hi: hasHumanInteraction ? 1 : 0
+        }),
+        credentials: 'omit'
+      }).then(function (res) {
+        return res.ok ? res.json() : { ok: true };
+      }).then(function (data) {
+        clearTimeout(timer);
+        if (data && data.state) writeStore('_pv_v', String(data.state), 1800);
+        if (!data || data.ok !== false) loadAds();
+      }).catch(function () {
+        clearTimeout(timer);
+        loadAds(); // fail-open
+      });
+    };
+    // Give Android sensors a brief window (<= 80ms) to collect initial accelerometer samples
+    // before posting `/v`, while keeping the strict `adguardTimeout` fail-open ceiling anchored at t=0.
+    if (!sensorsOff && androidUA && adguardTimeout >= 240 && !(readStore('_pv_v') || '')) {
+      setTimeout(runVerify, Math.min(80, Math.floor(adguardTimeout / 4)));
+    } else {
+      runVerify();
+    }
   }
 
   const publicApi = {
     track: function (name, opts) {
-      if (!name) return;
+      if (!name || isExcluded(currentPath)) return;
       const p = basePayload('event');
       p.ev = String(name).slice(0, 64);
       if (opts && typeof opts.revenue === 'number' && isFinite(opts.revenue)) {
@@ -551,7 +617,7 @@
       enqueue(p);
     },
     identify: function (uid) {
-      if (consentFree || !uid) return;
+      if (consentFree || !uid || isExcluded(currentPath)) return;
       const p = basePayload('event');
       p.ev = 'identify';
       p.uid = fnv1a(String(uid));

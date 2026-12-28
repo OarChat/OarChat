@@ -608,6 +608,7 @@ async fn pulse_full_postgres_lifecycle_security_rbac_ingest_adguard_and_public_s
             visitor_id: None,
             note: Some("Today traffic check".into()),
             period: Some("today".into()),
+            lang: None,
         })
         .send()
         .await
@@ -1416,6 +1417,7 @@ async fn pulse_security_audit_regressions_host_isolation_unlink_renewal_ai_key_a
             visitor_id: Some("fabricated-vid-does-not-exist".into()),
             note: None,
             period: Some("7d".into()),
+            lang: None,
         })
         .send()
         .await
@@ -1431,6 +1433,7 @@ async fn pulse_security_audit_regressions_host_isolation_unlink_renewal_ai_key_a
             visitor_id: Some("ignored-for-snapshot".into()),
             note: None,
             period: Some("FAKE_INJECTED_PERIOD".into()),
+            lang: None,
         })
         .send()
         .await
@@ -2061,6 +2064,7 @@ async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_f
         os: "macOS".to_string(),
         device: "Desktop".to_string(),
         screen_size: "1440x900".to_string(),
+        utm_source: None,
         utm_campaign: None,
         utm_medium: None,
         ft_source: None,
@@ -2077,6 +2081,7 @@ async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_f
         cls_score: None,
         fcp_ms: None,
         ttfb_ms: None,
+        subnet_kind: Some("v4_24".to_string()),
         ip_subnet_hash: Some(sub.to_string()),
         fp_hash: Some(fp.to_string()),
         user_agent: "Mozilla/5.0 Chrome/131.0".to_string(),
@@ -2461,6 +2466,1068 @@ async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_f
     assert!(
         ts3.is_some_and(|t| t > old_ts),
         "API token call after >=60s must refresh last_used_at"
+    );
+
+    let _ = h.shutdown_tx.send(true);
+    let _ = h.writer_handle.await;
+    h.server_handle.abort();
+    let _ = h.state;
+}
+
+#[tokio::test]
+async fn pulse_audit_remediation_end_to_end() {
+    let tdb = TestDb::new().await;
+    let h = spawn_pulse_server(tdb.pool.clone(), Some("share.oarchat.test")).await;
+    let http = reqwest::Client::new();
+    let base = &h.base_url;
+
+    let owner = register_user(&http, &tdb.pool, base, "owner-rem@acme.dev", "Owner Rem").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let ws_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    let general_ch_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM channels WHERE workspace_id = $1 AND name = 'general' LIMIT 1",
+    )
+    .bind(ws_id)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+
+    // Register an Admin and a regular Member in the same workspace.
+    let admin = register_user(&http, &tdb.pool, base, "admin-rem@acme.dev", "Admin Rem").await;
+    let admin_tok = admin["token"].as_str().unwrap().to_string();
+    let admin_uid = Uuid::parse_str(admin["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'admin')")
+        .bind(ws_id)
+        .bind(admin_uid)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    let member = register_user(&http, &tdb.pool, base, "member-rem@acme.dev", "Member Rem").await;
+    let member_tok = member["token"].as_str().unwrap().to_string();
+    let member_uid = Uuid::parse_str(member["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'member')")
+        .bind(ws_id)
+        .bind(member_uid)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(general_ch_id)
+    .bind(member_uid)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    // 1. Domain port stripping & timezone validation + consent-free MPA site creation.
+    let r_bad_tz = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateAnalyticsSiteRequest {
+            name: "Bad TZ".into(),
+            allowed_domains: vec!["docs.acme.test".into()],
+            timezone: "Mars/Olympus_Mons".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_tz.status(), StatusCode::BAD_REQUEST);
+
+    let r_bad_wild = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateAnalyticsSiteRequest {
+            name: "Bad Wildcard".into(),
+            allowed_domains: vec!["*.com".into()],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_wild.status(), StatusCode::BAD_REQUEST);
+
+    let cf_created: CreateAnalyticsSiteResponse = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateAnalyticsSiteRequest {
+            name: "Acme Docs".into(),
+            allowed_domains: vec![
+                "https://docs.acme.test:8443/".into(),
+                "sub.acme.test".into(),
+            ],
+            timezone: "Asia/Shanghai".into(),
+            consent_free: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let site_id = cf_created.site.id.clone();
+    assert_eq!(
+        cf_created.site.allowed_domains,
+        vec!["docs.acme.test".to_string(), "sub.acme.test".to_string()]
+    );
+    assert_eq!(cf_created.site.timezone, "Asia/Shanghai");
+
+    // 2. Secret redaction: enable public share -> Owner sees URL, Member & API Token get None!
+    let pub_resp: oarchat_protocol::AnalyticsPublicShareResponse = http
+        .put(format!("{base}/v1/analytics/sites/{site_id}/public-share"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "enabled": true, "rotate": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_url = pub_resp.share_url.expect("owner must receive share_url");
+    let share_path = reqwest::Url::parse(&share_url).unwrap().path().to_string();
+
+    let admin_api_tok: CreatedAnalyticsApiTokenResponse = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/analytics/tokens"))
+        .bearer_auth(&admin_tok)
+        .json(&CreateAnalyticsApiTokenRequest {
+            name: "Admin MCP Token".into(),
+            site_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let owner_sites: AnalyticsSiteListResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(owner_sites.sites[0].public_share_url.is_some());
+    assert!(owner_sites.sites[0].proxy_token_preview.is_some());
+
+    let member_sites: AnalyticsSiteListResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&member_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        member_sites.sites[0].public_share_url.is_none(),
+        "regular member must NEVER receive public_share_url secret token"
+    );
+    assert!(
+        member_sites.sites[0].proxy_token_preview.is_none(),
+        "regular member must NEVER receive proxy_token_preview"
+    );
+
+    let tok_sites: AnalyticsSiteListResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&admin_api_tok.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tok_sites.sites[0].public_share_url.is_none());
+
+    // 3. Demoting `admin` to `member` MUST immediately invalidate `admin_api_tok`!
+    let r_demote = http
+        .patch(format!(
+            "{base}/v1/workspaces/{ws_id}/members/{admin_uid}/role"
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_demote.status().is_success());
+
+    let r_tok_after_demote = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today"
+        ))
+        .bearer_auth(&admin_api_tok.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_tok_after_demote.status(),
+        StatusCode::UNAUTHORIZED,
+        "oca_live_* token created by demoted admin MUST be revoked immediately"
+    );
+
+    // 4. Consent-free MPA session continuity (<100% bounce), `utm_source` attribution,
+    //    multi-domain internal self-referral filtering, `identify` non-conversion, and funnel accuracy.
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+    let r_in = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://docs.acme.test:8443")
+        .header("User-Agent", ua)
+        .header("X-Oar-Proxy-Token", &cf_created.proxy_secret)
+        .header("X-Oar-Client-IP", "10.0.0.1, 198.51.100.44")
+        .json(&json!({
+            "events": [
+                {
+                    "kind": "pageview",
+                    "sid": "ephemeral_page_1",
+                    "path": "/",
+                    "ref": "",
+                    "utm_s": "newsletter",
+                    "utm_m": "email",
+                    "utm_c": "spring_launch",
+                    "sw": 1440,
+                    "sh": 900
+                },
+                {
+                    "kind": "leave",
+                    "sid": "ephemeral_page_1",
+                    "path": "/",
+                    "eng": 18000,
+                    "scr": 65
+                },
+                {
+                    "kind": "pageview",
+                    "sid": "ephemeral_page_2",
+                    "path": "/docs",
+                    "ref": "https://sub.acme.test/blog",
+                    "sw": 1440,
+                    "sh": 900
+                },
+                {
+                    "kind": "event",
+                    "sid": "ephemeral_page_2",
+                    "path": "/docs",
+                    "ev": "identify"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_in.status(), StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+
+    let ov: oarchat_protocol::AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov.clean_pv, 2);
+    assert_eq!(
+        ov.sessions, 1,
+        "consent-free MPA navigation within 30m window must stay in 1 session"
+    );
+    assert_eq!(ov.bounce_single_page_ratio, 0.0);
+    assert_eq!(
+        ov.conversions, 0,
+        "oarchatPulse.identify() event must NOT inflate conversion count"
+    );
+
+    // Session-scoped source filter: filtering by `source=newsletter` must keep BOTH pageviews of the session!
+    let ov_src: oarchat_protocol::AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today&source=newsletter"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_src.clean_pv, 2,
+        "session-scoped source filter must retain page 2+ of acquired sessions"
+    );
+
+    // City filter must actually filter (`city=NonExistentCity` -> 0 PV).
+    let ov_city: oarchat_protocol::AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today&city=Atlantis"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_city.clean_pv, 0, "city query param must filter results");
+
+    // Funnel repeated step `["/", "/"]` must NOT self-join the single `/` pageview or `/` leave event!
+    let f_eval: oarchat_protocol::AnalyticsFunnelEvaluateResponse = http
+        .post(format!(
+            "{base}/v1/analytics/sites/{site_id}/funnels/evaluate"
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "period": "today",
+            "steps": [
+                { "step_type": "page", "value": "/" },
+                { "step_type": "page", "value": "/" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(f_eval.steps[0].visitors, 1);
+    assert_eq!(
+        f_eval.steps[1].visitors, 0,
+        "repeated page step must require a distinct subsequent pageview (never self-join or match `leave`)"
+    );
+
+    // 5. English self-check & share-card localization (zero CJK in English mode).
+    let sc_en: oarchat_protocol::AnalyticsSelfCheckResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/self-check?lang=en"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for st in &sc_en.steps {
+        assert!(
+            !st.title
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                && !st
+                    .detail
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "English self-check leaked CJK: {} / {}",
+            st.title,
+            st.detail
+        );
+    }
+
+    let en_msg: MessageDto = http
+        .post(format!("{base}/v1/analytics/sites/{site_id}/share-card"))
+        .bearer_auth(&member_tok)
+        .json(&ShareAnalyticsCardRequest {
+            channel_id: general_ch_id,
+            card_kind: "snapshot".into(),
+            visitor_id: None,
+            note: None,
+            period: Some("today".into()),
+            lang: Some("en".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let en_card = &en_msg.body["analytics_card"];
+    assert!(
+        !en_card["title"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+        "English share-card leaked CJK: {}",
+        en_card["title"]
+    );
+
+    // 6. Workspace suspension blocks public ingest `/in` and public share `/p/{site_id}/{token}`.
+    sqlx::query("UPDATE workspaces SET suspended_at = now() WHERE id = $1")
+        .bind(ws_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    h.state.analytics.invalidate_workspace_sites(ws_id);
+
+    let r_susp_share = http
+        .get(format!("{base}{share_path}"))
+        .header("Host", "share.oarchat.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_susp_share.status(), StatusCode::NOT_FOUND);
+
+    let r_susp_in = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://docs.acme.test")
+        .header("User-Agent", ua)
+        .json(&json!({ "events": [{ "kind": "pageview", "p": "/" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_susp_in.status(), StatusCode::NOT_FOUND);
+
+    // Unsuspend workspace -> delete_site must purge `analytics_events` & `analytics_events_quarantine`.
+    sqlx::query("UPDATE workspaces SET suspended_at = NULL WHERE id = $1")
+        .bind(ws_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    h.state.analytics.invalidate_site_cache(&site_id);
+
+    let r_del = http
+        .delete(format!("{base}/v1/analytics/sites/{site_id}"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_del.status(), StatusCode::OK);
+
+    let remaining_raw: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM analytics_events WHERE site_id = $1")
+            .bind(&site_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_raw, 0,
+        "delete_site must completely erase analytics_events rows for the deleted site"
+    );
+
+    let _ = h.shutdown_tx.send(true);
+    let _ = h.writer_handle.await;
+    h.server_handle.abort();
+    let _ = h.state;
+}
+
+#[tokio::test]
+async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tails() {
+    let tdb = TestDb::new().await;
+    let h = spawn_pulse_server(tdb.pool.clone(), None).await;
+    let http = reqwest::Client::new();
+    let base = &h.base_url;
+
+    let owner = register_user(&http, &tdb.pool, base, "owner-r2@acme.dev", "Owner R2").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let ws_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+
+    let member = register_user(&http, &tdb.pool, base, "member-r2@acme.dev", "Member R2").await;
+    let member_tok = member["token"].as_str().unwrap().to_string();
+    let member_uid = Uuid::parse_str(member["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'member')")
+        .bind(ws_id)
+        .bind(member_uid)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    // 1. Create English consent-free site (`?lang=en` -> initializes `ai_lang = 'en'`)
+    let created: CreateAnalyticsSiteResponse = http
+        .post(format!(
+            "{base}/v1/workspaces/{ws_id}/analytics/sites?lang=en"
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&CreateAnalyticsSiteRequest {
+            name: "Round2 Site".into(),
+            allowed_domains: vec!["r2.acme.test".into()],
+            timezone: "Asia/Shanghai".into(),
+            consent_free: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let site_id = created.site.id.clone();
+    let proxy_secret = created.proxy_secret.clone();
+    let proxy_prefix: String = proxy_secret.chars().take(10).collect();
+
+    // 2. Consent-free bot & crawler requests MUST NOT inflate `online_now`!
+    let human_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+    let r_bot = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://r2.acme.test")
+        .header("User-Agent", human_ua)
+        .header("X-Oar-Proxy-Token", &proxy_secret)
+        .header("X-Oar-Client-IP", "54.80.10.22")
+        .json(&json!({
+            "events": [{
+                "kind": "pageview",
+                "path": "/bot-scan",
+                "x": { "x1": 1, "x2": 1, "x3": 1, "x7": 1 }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bot.status(), StatusCode::ACCEPTED);
+
+    let r_crawler = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://r2.acme.test")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        )
+        .header("X-Oar-Proxy-Token", &proxy_secret)
+        .header("X-Oar-Client-IP", "66.249.66.1")
+        .json(&json!({ "events": [{ "kind": "pageview", "path": "/robots" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_crawler.status(), StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+    let ov_after_bots: AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_after_bots.online_now, 0,
+        "consent_free bots & crawlers must NEVER increment online_now"
+    );
+
+    // 3. Entry-pageview-only `acq_sessions`:
+    //    - Session 1 (IP 198.51.100.10) enters `/` via `google.com` (`utm_c=spring_promo`), sends
+    //      `leave` (`Direct`), then views `/pricing` (self-ref `r2.acme.test` -> `Direct`, no UTM).
+    //    - Session 2 (IP 198.51.100.11) enters `/about` directly (`Direct`, no UTM).
+    let r_google = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://r2.acme.test")
+        .header("User-Agent", human_ua)
+        .header("X-Oar-Proxy-Token", &proxy_secret)
+        .header("X-Oar-Client-IP", "198.51.100.10")
+        .json(&json!({
+            "events": [
+                {
+                    "kind": "pageview",
+                    "path": "/",
+                    "ref": "https://www.google.com/",
+                    "utm_c": "spring_promo"
+                },
+                {
+                    "kind": "leave",
+                    "path": "/",
+                    "eng": 20000,
+                    "scr": 80
+                },
+                {
+                    "kind": "pageview",
+                    "path": "/pricing",
+                    "ref": "https://r2.acme.test/"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_google.status(), StatusCode::ACCEPTED);
+
+    let r_direct = http
+        .post(format!("{base}/_pulse/{site_id}/in"))
+        .header("Origin", "https://r2.acme.test")
+        .header("User-Agent", human_ua)
+        .header("X-Oar-Proxy-Token", &proxy_secret)
+        .header("X-Oar-Client-IP", "198.51.100.11")
+        .json(&json!({
+            "events": [{
+                "kind": "pageview",
+                "path": "/about",
+                "ref": ""
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_direct.status(), StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+
+    let ov_google: AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today&source=google.com"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_google.clean_pv, 2);
+    assert_eq!(ov_google.sessions, 1);
+
+    let ov_direct: AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today&source=Direct"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_direct.clean_pv, 1,
+        "`source=Direct` must ONLY include sessions whose entry pageview was Direct (never contaminated by google.com session's `leave` or page 2)"
+    );
+    assert_eq!(ov_direct.sessions, 1);
+
+    let ov_no_utm: AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=today&utm_campaign=(none)"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_no_utm.clean_pv, 1,
+        "`utm_campaign=(none)` must NOT pull in `spring_promo` session via its page 2 / leave rows"
+    );
+
+    let bd_direct_pages: oarchat_protocol::AnalyticsBreakdownResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/breakdown?dimension=page&period=today&source=Direct"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let clean_direct_pages: Vec<&str> = bd_direct_pages
+        .rows
+        .iter()
+        .filter(|r| r.clean_pv > 0)
+        .map(|r| r.key.as_str())
+        .collect();
+    assert_eq!(clean_direct_pages, vec!["/about"]);
+    assert!(
+        !bd_direct_pages
+            .rows
+            .iter()
+            .any(|r| r.key == "/" || r.key == "/pricing"),
+        "google.com-acquired session pages must NEVER appear under source=Direct"
+    );
+
+    // 4. Consistent timezone-aware `pv_today` across `GET /sites` and `PATCH /sites/{id}`
+    //    + AI API key save & explicit clear + English AI report without CJK!
+    let list_before: AnalyticsSiteListResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/analytics/sites"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pv_today_before = list_before.sites[0].pv_today;
+    assert_eq!(pv_today_before, 5); // 2 clean (google) + 1 clean (direct) + 1 bot + 1 crawler
+
+    let patched_site: oarchat_protocol::AnalyticsSiteDto = http
+        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
+        .bearer_auth(&owner_tok)
+        .json(&UpdateAnalyticsSiteRequest {
+            raw_retain_days: Some(7),
+            ai_api_key: Some("sk-round2-temp-key".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_site.pv_today, pv_today_before,
+        "pv_today must be identical between list_workspace_sites and PATCH response"
+    );
+
+    let st_with_key: oarchat_protocol::AnalyticsSiteSettingsDto = http
+        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(st_with_key.ai_has_api_key);
+    assert_eq!(st_with_key.ai_lang, "en");
+
+    // Clear saved AI key via `ai_api_key: Some("")` -> falls back to English offline diagnostics
+    let _ = http
+        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
+        .bearer_auth(&owner_tok)
+        .json(&UpdateAnalyticsSiteRequest {
+            ai_api_key: Some(String::new()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let st_cleared: oarchat_protocol::AnalyticsSiteSettingsDto = http
+        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !st_cleared.ai_has_api_key,
+        "sending empty string `ai_api_key` must clear saved encrypted key"
+    );
+
+    let ai_rep: oarchat_protocol::AnalyticsAiReportDto = http
+        .post(format!("{base}/v1/analytics/sites/{site_id}/ai-reports"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "period": "today" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ai_rep.bullets.is_empty());
+    for b in &ai_rep.bullets {
+        assert!(
+            !b.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "English site AI report leaked CJK: {b}"
+        );
+    }
+
+    // 5. Self-check secret redaction: Owner sees `proxy_prefix`, Member does NOT!
+    let sc_owner: oarchat_protocol::AnalyticsSelfCheckResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/self-check?lang=en"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sc_owner.steps[1].detail.contains(&proxy_prefix));
+
+    let sc_member: oarchat_protocol::AnalyticsSelfCheckResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/self-check?lang=en"
+        ))
+        .bearer_auth(&member_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !sc_member.steps[1].detail.contains(&proxy_prefix),
+        "regular member must NOT see proxy_secret_prefix in self-check"
+    );
+
+    // 6. `30d` Rollup Fast Path (`use_rollup_fast_path` + `analytics_rollup_dim_daily` + `prev` fallback):
+    //    `raw_retain_days` is 7, so `period=30d` exercises `use_rollup_fast_path`, `use_dim_rollup`,
+    //    and `prev_outside_raw_retention`!
+    //    - Seed 2 rolled-up hours 3 days ago on the SAME local day for `vis_multi_hour` (2 sessions
+    //      or 1 cross-hour session) -> daily `series` UV must be 1 (NOT `SUM(h.uv) = 2`) and
+    //      `sessions` must be 1 (NOT `SUM(h.sessions) = 2`)!
+    //    - Seed `vis_upgraded_bot` with an older `'clean'` session 2 days ago AND a `'bot'` pageview
+    //      in the current live `tail_evs` hour -> `uv_collapsed` must classify `vis_upgraded_bot`
+    //      ONLY under `bot_uv` (not `uv`)!
+    //    - Seed `analytics_rollup_daily` + `analytics_sessions` 45 days ago (with ZERO raw rows) ->
+    //      `ov_30d.prev` must be populated!
+    jobs::run_incremental_rollup(&tdb.pool).await.unwrap();
+    let now = chrono::Utc::now();
+    let three_days_ago_noon = (now - chrono::Duration::days(3))
+        .date_naive()
+        .and_hms_opt(4, 0, 0)
+        .map(|n| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(n, chrono::Utc))
+        .unwrap();
+    let h1 = three_days_ago_noon;
+    let h2 = three_days_ago_noon + chrono::Duration::hours(1);
+    for bh in [h1, h2] {
+        sqlx::query(
+            "INSERT INTO analytics_rollup_hourly (
+                site_id, bucket_hour, pv, clean_pv, uv, sessions, single_page_sessions,
+                unengaged_sessions, engaged_sessions, engaged_ms_sum
+             ) VALUES ($1, $2, 2, 2, 1, 1, 0, 0, 1, 25000)
+             ON CONFLICT (site_id, bucket_hour) DO UPDATE SET pv = 2, clean_pv = 2, uv = 1, sessions = 1",
+        )
+        .bind(&site_id)
+        .bind(bh)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO analytics_rollup_daily (site_id, bucket_date, pv, clean_pv, uv, sessions)
+         VALUES ($1, $2, 4, 4, 1, 1)
+         ON CONFLICT (site_id, bucket_date) DO UPDATE SET pv = 4, clean_pv = 4, uv = 1, sessions = 1",
+    )
+    .bind(&site_id)
+    .bind(h1.date_naive())
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics_sessions (
+            site_id, session_id, visitor_id, started_at, ended_at,
+            entry_path, exit_path, pageviews, engaged_ms, has_leave, verdict, bot_score
+         ) VALUES
+            ($1, 'sess_cross_hour', 'vis_multi_hour', $2, $3, '/rollup-only', '/pricing', 4, 25000, true, 'clean', 0),
+            ($1, 'sess_old_clean', 'vis_upgraded_bot', $4, $4, '/', '/', 1, 5000, false, 'clean', 10)",
+    )
+    .bind(&site_id)
+    .bind(h1 + chrono::Duration::minutes(50))
+    .bind(h2 + chrono::Duration::minutes(10))
+    .bind(now - chrono::Duration::days(2))
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics_rollup_dim_daily (site_id, bucket_date, dimension, dim_key, pv, clean_pv, uv, sessions, bounces)
+         VALUES ($1, $2, 'page', '/rollup-only', 4, 4, 1, 1, 0)
+         ON CONFLICT (site_id, bucket_date, dimension, dim_key) DO UPDATE SET pv = 4, clean_pv = 4",
+    )
+    .bind(&site_id)
+    .bind(h1.date_naive())
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    // `vis_upgraded_bot` triggers honeypot (`bot`) in the current live `tail_evs` hour,
+    // AND `sess_prev_hour_leave` had its `pageview` rolled up 70m ago (`analytics_sessions` +
+    // `analytics_events`) and ONLY sends a `leave` event in the current live `tail_evs` hour:
+    let prev_hour_pv_ts = now - chrono::Duration::minutes(70);
+    sqlx::query(
+        "INSERT INTO analytics_sessions (
+            site_id, session_id, visitor_id, started_at, ended_at,
+            entry_path, exit_path, pageviews, engaged_ms, has_leave, verdict, bot_score
+         ) VALUES ($1, 'sess_prev_hour_leave', 'vis_prev_hour_leave', $2, $2, '/docs', '/docs', 1, 0, false, 'clean', 0)",
+    )
+    .bind(&site_id)
+    .bind(prev_hour_pv_ts)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics_events (
+            site_id, received_at, kind, visitor_id, session_id, path, engaged_ms, verdict, bot_score
+         ) VALUES
+            ($1, $2, 'pageview', 'vis_prev_hour_leave', 'sess_prev_hour_leave', '/docs', 0, 'clean', 0),
+            ($1, now(), 'leave', 'vis_prev_hour_leave', 'sess_prev_hour_leave', '/docs', 22000, 'clean', 0),
+            ($1, now(), 'pageview', 'vis_upgraded_bot', 'sess_now_bot', '/trap', 0, 'bot', 95)",
+    )
+    .bind(&site_id)
+    .bind(prev_hour_pv_ts)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    // Seed `prev` window (45 days ago) in `analytics_rollup_daily` + `analytics_sessions` ONLY:
+    let prev_ts = now - chrono::Duration::days(45);
+    sqlx::query(
+        "INSERT INTO analytics_rollup_daily (
+            site_id, bucket_date, pv, clean_pv, uv, sessions, unengaged_sessions, engaged_sessions, engaged_ms_sum
+         ) VALUES ($1, $2, 12, 10, 4, 5, 1, 4, 80000)",
+    )
+    .bind(&site_id)
+    .bind(prev_ts.date_naive())
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics_sessions (
+            site_id, session_id, visitor_id, started_at, ended_at,
+            entry_path, exit_path, pageviews, engaged_ms, has_leave, verdict, bot_score
+         ) VALUES ($1, 'sess_prev_45d', 'vis_prev_45d', $2, $2, '/', '/', 2, 20000, true, 'clean', 0)",
+    )
+    .bind(&site_id)
+    .bind(prev_ts)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let ov_30d: AnalyticsOverviewResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/overview?period=30d"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prev_dto = ov_30d
+        .prev
+        .as_ref()
+        .expect("per-site raw_retain_days=7 must trigger rollup prev fallback on 30d");
+    assert_eq!(prev_dto.pv, 12);
+    assert_eq!(prev_dto.uv, 1);
+
+    // `vis_upgraded_bot` must be collapsed to `bot_uv` ONLY!
+    // Clean visitors in 30d: 2 live humans today + 1 `vis_multi_hour` 3d ago + 1 `vis_prev_hour_leave` = 4
+    // (`vis_upgraded_bot` excluded from `uv`), while clean sessions = 5 (including 2d-ago `sess_old_clean`
+    // and cross-hour `leave`-only `sess_prev_hour_leave`), matching `series` total sessions (5)!
+    assert_eq!(
+        ov_30d.uv, 4,
+        "upgraded bot visitor must NOT stay in clean uv, while cross-hour leave-only visitor is retained"
+    );
+    assert_eq!(ov_30d.sessions, 5);
+    let series_sessions_sum: i64 = ov_30d.series.iter().map(|p| p.sessions).sum();
+    assert_eq!(
+        series_sessions_sum, ov_30d.sessions,
+        "daily rollup series must retain cross-hour sessions that only emit `leave` in the current hour"
+    );
+    assert!(ov_30d.bot_uv >= 2);
+
+    // Daily trend series:
+    // - 3 days ago point must have `uv == 1` and `sessions == 1` (not double-counted `2` across h1+h2!)
+    // - Today's `partial` point must include live current-hour `tail_evs` (`pv >= 6`)!
+    let three_days_point = ov_30d
+        .series
+        .iter()
+        .find(|p| p.clean_pv == 4)
+        .expect("3d-ago rollup series bucket");
+    assert_eq!(
+        three_days_point.uv, 1,
+        "daily rollup series must NOT sum hourly UV for multi-hour visitors"
+    );
+    assert_eq!(
+        three_days_point.sessions, 1,
+        "daily rollup series must NOT sum hourly sessions for cross-hour sessions"
+    );
+    let today_point = ov_30d.series.last().expect("today partial series point");
+    assert!(
+        today_point.clean_pv >= 3 && today_point.pv >= 6,
+        "today series point must include live current-hour tail_evs (got pv={}, clean_pv={})",
+        today_point.pv,
+        today_point.clean_pv
+    );
+
+    // `compute_breakdown` on 30d reads `/rollup-only` from `analytics_rollup_dim_daily` + today's live pages!
+    let bd_30d: oarchat_protocol::AnalyticsBreakdownResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/breakdown?dimension=page&period=30d"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bd_30d
+            .rows
+            .iter()
+            .any(|r| r.key == "/rollup-only" && r.clean_pv == 4),
+        "30d breakdown must read analytics_rollup_dim_daily"
+    );
+    assert!(
+        bd_30d
+            .rows
+            .iter()
+            .any(|r| r.key == "/about" && r.clean_pv == 1),
+        "30d breakdown must merge live today events with analytics_rollup_dim_daily"
+    );
+
+    // 7. Visitor detail uncapped `events` count (>100) + `?period` support, and orphan partition sweep!
+    for i in 0..105 {
+        sqlx::query(
+            "INSERT INTO analytics_events (
+                site_id, received_at, kind, visitor_id, session_id, path, verdict, bot_score
+             ) VALUES ($1, now(), 'pageview', 'vis_heavy_105', $2, '/item', 'clean', 5)",
+        )
+        .bind(&site_id)
+        .bind(format!("sess_h_{}", i % 6))
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    }
+    let vis_detail: oarchat_protocol::AnalyticsVisitorDetailResponse = http
+        .get(format!(
+            "{base}/v1/analytics/sites/{site_id}/visitors/vis_heavy_105?period=today"
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        vis_detail.visitor.events, 105,
+        "visitor summary events count must not truncate at timeline LIMIT 100"
+    );
+    assert_eq!(vis_detail.visitor.sessions, 6);
+    assert_eq!(vis_detail.timeline.len(), 100);
+
+    // Simulate hard-deleted workspace (`ON DELETE CASCADE` removed `analytics_sites` row, leaving orphan partition rows)
+    sqlx::query(
+        "INSERT INTO analytics_events (
+            site_id, received_at, kind, visitor_id, session_id, path, verdict, bot_score
+         ) VALUES ('orphan-cascaded-site', now(), 'pageview', 'v_orph', 's_orph', '/', 'clean', 0)",
+    )
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics_events_quarantine (site_id, received_at, payload)
+         VALUES ('orphan-cascaded-site', now(), '{}'::jsonb)",
+    )
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    jobs::run_retention_sweep(&tdb.pool, 90).await.unwrap();
+    let orphan_ev_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM analytics_events WHERE site_id = 'orphan-cascaded-site'",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let orphan_q_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM analytics_events_quarantine WHERE site_id = 'orphan-cascaded-site'",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        orphan_ev_cnt + orphan_q_cnt,
+        0,
+        "run_retention_sweep NOT EXISTS must purge orphan partition & quarantine rows of hard-deleted workspaces"
     );
 
     let _ = h.shutdown_tx.send(true);

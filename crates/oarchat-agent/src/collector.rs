@@ -6,6 +6,7 @@ use oarchat_protocol::{
     MonitorAgentIngestRequest, MonitorContainerDto, MonitorDiskPartitionDto, MonitorProcessDto,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -16,36 +17,85 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(4);
 const WARMUP_WINDOW: Duration = Duration::from_millis(250);
 const MAX_DOCKER_CONTAINERS: usize = 64;
 
+fn detect_default_host_root() -> Option<PathBuf> {
+    if let Ok(env_root) = std::env::var("OARCHAT_HOST_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() && trimmed != "/" {
+            return Some(PathBuf::from(trimmed));
+        }
+        if trimmed == "/" {
+            return None;
+        }
+    }
+    let default_host_proc = Path::new("/host/proc/stat");
+    default_host_proc.exists().then(|| PathBuf::from("/host"))
+}
+
 #[derive(Default)]
 pub struct HostCollector {
+    host_root: Option<PathBuf>,
     prev_cpu: Option<(u64, u64)>,
+    prev_proc_cpu: Option<(u64, HashMap<u32, u64>)>,
     prev_net: Option<(Instant, u64, u64)>,
     prev_disk: Option<(Instant, u64, u64)>,
     prev_container_restarts: HashMap<String, u32>,
+    prev_container_net: HashMap<String, (Instant, u64, u64)>,
+    #[cfg(unix)]
+    prev_container_cpu: HashMap<String, (u64, u64)>,
 }
 
 impl HostCollector {
+    #[allow(dead_code)]
     pub fn new() -> Self {
-        let mut collector = Self::default();
+        Self::with_host_root(None)
+    }
+
+    pub fn with_host_root(explicit_root: Option<PathBuf>) -> Self {
+        let host_root = explicit_root
+            .filter(|p| p != Path::new("/") && !p.as_os_str().is_empty())
+            .or_else(detect_default_host_root);
+        let mut collector = Self {
+            host_root,
+            ..Self::default()
+        };
         collector.seed_baselines();
         collector
     }
 
+    fn host_path(&self, abs_path: &str) -> PathBuf {
+        match self.host_root.as_deref() {
+            Some(root) => root.join(abs_path.trim_start_matches('/')),
+            None => PathBuf::from(abs_path),
+        }
+    }
+
+    fn host_root_str(&self) -> Option<&str> {
+        self.host_root.as_deref().and_then(Path::to_str)
+    }
+
     fn seed_baselines(&mut self) -> bool {
         let mut seeded = false;
-        if let Ok(raw) = std::fs::read_to_string("/proc/stat")
-            && let Some(cpu) = parse_proc_stat_cpu(&raw)
+        let proc_stat_path = self.host_path("/proc/stat");
+        if let Ok(raw) = std::fs::read_to_string(&proc_stat_path)
+            && let Some((total, idle)) = parse_proc_stat_cpu(&raw)
         {
-            self.prev_cpu = Some(cpu);
+            self.prev_cpu = Some((total, idle));
+            let proc_ticks = read_all_proc_pid_ticks(&self.host_path("/proc"));
+            if !proc_ticks.is_empty() {
+                self.prev_proc_cpu = Some((total, proc_ticks));
+            }
             seeded = true;
         }
-        if let Ok(raw) = std::fs::read_to_string("/proc/net/dev") {
-            let (rx, tx) = parse_proc_net_dev(&raw);
+        let proc_net_path = self.host_path("/proc/net/dev");
+        if let Ok(raw) = std::fs::read_to_string(&proc_net_path) {
+            let sys_excluded = read_virtual_sys_net_ifaces(&self.host_path("/sys/class/net"));
+            let (rx, tx) = parse_proc_net_dev_filtered(&raw, sys_excluded.as_ref());
             self.prev_net = Some((Instant::now(), rx, tx));
             seeded = true;
         }
-        if let Ok(raw) = std::fs::read_to_string("/proc/diskstats") {
-            let allowed = read_sys_block_devices();
+        let proc_disk_path = self.host_path("/proc/diskstats");
+        if let Ok(raw) = std::fs::read_to_string(&proc_disk_path) {
+            let allowed = read_sys_block_devices_at(&self.host_path("/sys/block"));
             let (rd, wr) = parse_proc_diskstats_for_devices(&raw, allowed.as_ref());
             self.prev_disk = Some((Instant::now(), rd, wr));
             seeded = true;
@@ -71,20 +121,29 @@ impl HostCollector {
         include_docker: bool,
         report_interval_secs: u32,
     ) -> MonitorAgentIngestRequest {
-        let hostname = read_hostname().await;
-        let os_name = read_os_name().await;
-        let (cpu_model, vcpu_count) = read_cpu_info().await;
-        let mut processes = sample_top_processes(12).await;
-        let cpu_pct = self.sample_cpu_pct(&processes);
+        let hostname = read_hostname(&self.host_path("/etc/hostname")).await;
+        let os_name = read_os_name(&self.host_path("/etc/os-release")).await;
+        let (cpu_model, vcpu_count) = read_cpu_info(&self.host_path("/proc/cpuinfo")).await;
+        let (cpu_pct, mut processes) = self.sample_cpu_and_top_processes(12, vcpu_count).await;
         processes.truncate(10);
-        let (ram_total_gb, ram_used_gb, ram_pct, swap_pct) = sample_memory().await;
-        let (load_1, load_5, load_15) = sample_load_avg().await;
-        let uptime_secs = sample_uptime_secs();
-        let temp_c = sample_temperature_c();
+        let (ram_total_gb, ram_used_gb, ram_pct, swap_pct) =
+            sample_memory(&self.host_path("/proc/meminfo")).await;
+        let (load_1, load_5, load_15) = sample_load_avg(&self.host_path("/proc/loadavg")).await;
+        let uptime_secs = sample_uptime_secs(&self.host_path("/proc/uptime"));
+        let temp_c = sample_temperature_c(
+            &self.host_path("/sys/class/hwmon"),
+            &self.host_path("/sys/class/thermal"),
+        );
         let (net_in_mbps, net_out_mbps) = self.sample_net_mbps();
         let (disk_read_mbps, disk_write_mbps) = self.sample_disk_io_mbps();
-        let partitions = sample_disk_partitions().await;
-        let (disk_total_gb, disk_used_gb, disk_pct) = summarize_partitions(&partitions);
+        let (disk_total_gb_opt, disk_used_gb, disk_pct, partitions) =
+            match sample_disk_partitions(self.host_root_str()).await {
+                Some(parts) => {
+                    let (tot, used, pct) = summarize_partitions(&parts);
+                    (Some(round1(tot)), round1(used), round1(pct), parts)
+                }
+                None => (None, 0.0, 0.0, Vec::new()),
+            };
         let containers = if include_docker {
             self.sample_docker_containers().await
         } else {
@@ -100,13 +159,13 @@ impl HostCollector {
             cpu_model: Some(cpu_model),
             vcpu_count: Some(vcpu_count),
             ram_total_gb: Some(round1(ram_total_gb)),
-            disk_total_gb: Some(round1(disk_total_gb)),
+            disk_total_gb: disk_total_gb_opt,
             cpu_pct: round1(cpu_pct),
             ram_pct: round1(ram_pct),
             ram_used_gb: round1(ram_used_gb),
             swap_pct: round1(swap_pct),
-            disk_pct: round1(disk_pct),
-            disk_used_gb: round1(disk_used_gb),
+            disk_pct,
+            disk_used_gb,
             net_in_mbps: round2(net_in_mbps),
             net_out_mbps: round2(net_out_mbps),
             disk_read_mbps: round2(disk_read_mbps),
@@ -123,11 +182,16 @@ impl HostCollector {
         }
     }
 
-    fn sample_cpu_pct(&mut self, processes: &[MonitorProcessDto]) -> f64 {
-        if let Ok(raw) = std::fs::read_to_string("/proc/stat")
+    async fn sample_cpu_and_top_processes(
+        &mut self,
+        limit: usize,
+        vcpu_count: u32,
+    ) -> (f64, Vec<MonitorProcessDto>) {
+        let proc_stat_path = self.host_path("/proc/stat");
+        if let Ok(raw) = std::fs::read_to_string(&proc_stat_path)
             && let Some((total, idle)) = parse_proc_stat_cpu(&raw)
         {
-            let pct = if let Some((pt, pi)) = self.prev_cpu {
+            let cpu_pct = if let Some((pt, pi)) = self.prev_cpu {
                 let dt = total.saturating_sub(pt);
                 let di = idle.saturating_sub(pi);
                 if dt > 0 {
@@ -139,21 +203,64 @@ impl HostCollector {
                 0.0
             };
             self.prev_cpu = Some((total, idle));
-            return pct.clamp(0.0, 100.0);
+
+            let ps_raw = run_cmd("ps", &["-Ao", "pid,user,pcpu,pmem,rss,state,comm"]).await;
+            let mut rows = ps_raw
+                .as_deref()
+                .map(parse_ps_output_unsorted)
+                .unwrap_or_default();
+
+            let proc_dir = self.host_path("/proc");
+            let dt_proc = self
+                .prev_proc_cpu
+                .as_ref()
+                .map(|(pt, _)| total.saturating_sub(*pt))
+                .unwrap_or(0);
+            let mut next_ticks = HashMap::with_capacity(rows.len());
+            let cores_f = f64::from(vcpu_count.max(1));
+
+            for row in &mut rows {
+                let stat_path = proc_dir.join(row.pid.to_string()).join("stat");
+                if let Ok(stat_raw) = std::fs::read_to_string(&stat_path)
+                    && let Some(ticks) = parse_proc_pid_stat_ticks(&stat_raw)
+                {
+                    next_ticks.insert(row.pid, ticks);
+                    if dt_proc > 0
+                        && let Some((_, prev_map)) = self.prev_proc_cpu.as_ref()
+                        && let Some(&prev_t) = prev_map.get(&row.pid)
+                    {
+                        let d_ticks = ticks.saturating_sub(prev_t);
+                        let realtime_pct = (d_ticks as f64 / dt_proc as f64) * cores_f * 100.0;
+                        row.cpu_pct = round1(realtime_pct.clamp(0.0, cores_f * 100.0));
+                    }
+                }
+            }
+            if !next_ticks.is_empty() {
+                self.prev_proc_cpu = Some((total, next_ticks));
+            }
+            rows.sort_by(|a, b| {
+                b.cpu_pct
+                    .partial_cmp(&a.cpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rows.truncate(limit);
+            return (cpu_pct.clamp(0.0, 100.0), rows);
         }
+
+        let processes = sample_top_processes_fallback(limit).await;
         // macOS / fallback: estimate from top process CPU divided by logical cores.
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(1.0);
+        let cores = f64::from(vcpu_count.max(1));
         let sum: f64 = processes.iter().map(|p| p.cpu_pct).sum();
-        (sum / cores).clamp(0.0, 100.0)
+        ((sum / cores).clamp(0.0, 100.0), processes)
     }
 
     fn sample_net_mbps(&mut self) -> (f64, f64) {
-        let Ok(raw) = std::fs::read_to_string("/proc/net/dev") else {
+        let proc_net_path = self.host_path("/proc/net/dev");
+        let Ok(raw) = std::fs::read_to_string(&proc_net_path) else {
             return (0.0, 0.0);
         };
-        let (rx, tx) = parse_proc_net_dev(&raw);
+        let sys_excluded = read_virtual_sys_net_ifaces(&self.host_path("/sys/class/net"));
+        let (rx, tx) = parse_proc_net_dev_filtered(&raw, sys_excluded.as_ref());
         let now = Instant::now();
         let res = if let Some((prev_t, prx, ptx)) = self.prev_net {
             let dt = now.duration_since(prev_t).as_secs_f64();
@@ -172,10 +279,11 @@ impl HostCollector {
     }
 
     fn sample_disk_io_mbps(&mut self) -> (f64, f64) {
-        let Ok(raw) = std::fs::read_to_string("/proc/diskstats") else {
+        let proc_disk_path = self.host_path("/proc/diskstats");
+        let Ok(raw) = std::fs::read_to_string(&proc_disk_path) else {
             return (0.0, 0.0);
         };
-        let allowed = read_sys_block_devices();
+        let allowed = read_sys_block_devices_at(&self.host_path("/sys/block"));
         let (rd_sec, wr_sec) = parse_proc_diskstats_for_devices(&raw, allowed.as_ref());
         let now = Instant::now();
         let res = if let Some((prev_t, prd, pwr)) = self.prev_disk {
@@ -195,6 +303,13 @@ impl HostCollector {
     }
 
     async fn sample_docker_containers(&mut self) -> Vec<MonitorContainerDto> {
+        #[cfg(unix)]
+        if let Some(sock_path) = self.find_docker_unix_socket()
+            && let Some(list) = self.sample_docker_via_unix_socket(&sock_path).await
+        {
+            return list;
+        }
+
         let ps_raw = run_cmd(
             "docker",
             &[
@@ -210,37 +325,255 @@ impl HostCollector {
             .map(|raw| parse_docker_ps_rows(raw, MAX_DOCKER_CONTAINERS))
             .unwrap_or_default();
         let ids: Vec<&str> = ps_rows.iter().map(|row| row.id.as_str()).collect();
-        let inspect_raw = if !ids.is_empty() {
-            let mut args = vec![
-                "inspect",
-                "--format",
-                "{{.Id}}\t{{.RestartCount}}\t{{.State.OOMKilled}}",
-            ];
-            args.extend(ids.iter().copied());
-            run_cmd_allow_partial("docker", &args).await
-        } else {
-            None
-        };
-        let stats_raw = if ps_raw.is_some() && ps_rows.is_empty() {
-            None
-        } else {
-            run_cmd(
-                "docker",
-                &[
-                    "stats",
-                    "--no-stream",
+        let inspect_fut = async {
+            if !ids.is_empty() {
+                let mut args = vec![
+                    "inspect",
                     "--format",
-                    "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}",
-                ],
-            )
-            .await
+                    "{{.Id}}\t{{.RestartCount}}\t{{.State.OOMKilled}}",
+                ];
+                args.extend(ids.iter().copied());
+                run_cmd_allow_partial("docker", &args).await
+            } else {
+                None
+            }
         };
-        merge_docker_ps_and_stats(
+        let stats_fut = async {
+            if ps_raw.is_some() && ps_rows.is_empty() {
+                None
+            } else {
+                run_cmd(
+                    "docker",
+                    &[
+                        "stats",
+                        "--no-stream",
+                        "--format",
+                        "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}",
+                    ],
+                )
+                .await
+            }
+        };
+        let (inspect_raw, stats_raw) = tokio::join!(inspect_fut, stats_fut);
+        merge_docker_ps_and_stats_with_net(
             ps_raw.as_deref(),
             stats_raw.as_deref(),
             inspect_raw.as_deref(),
             &mut self.prev_container_restarts,
+            &mut self.prev_container_net,
+            Instant::now(),
         )
+    }
+
+    #[cfg(unix)]
+    fn find_docker_unix_socket(&self) -> Option<PathBuf> {
+        if let Ok(dh) = std::env::var("DOCKER_HOST")
+            && let Some(rest) = dh.trim().strip_prefix("unix://")
+        {
+            let p = PathBuf::from(rest);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let direct = PathBuf::from("/var/run/docker.sock");
+        if direct.exists() {
+            return Some(direct);
+        }
+        let hosted = self.host_path("/var/run/docker.sock");
+        if hosted.exists() {
+            return Some(hosted);
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    async fn sample_docker_via_unix_socket(
+        &mut self,
+        sock_path: &Path,
+    ) -> Option<Vec<MonitorContainerDto>> {
+        let list_val = docker_unix_get_json(sock_path, "/containers/json?all=1").await?;
+        let arr = list_val.as_array()?;
+        if arr.is_empty() {
+            self.prev_container_restarts.clear();
+            self.prev_container_net.clear();
+            self.prev_container_cpu.clear();
+            return Some(Vec::new());
+        }
+
+        let now = Instant::now();
+        let mut out = Vec::with_capacity(arr.len().min(MAX_DOCKER_CONTAINERS));
+        let mut next_restarts = HashMap::new();
+        let mut next_net = HashMap::new();
+        let mut next_cpu = HashMap::new();
+
+        for item in arr.iter().take(MAX_DOCKER_CONTAINERS) {
+            let full_id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if full_id.is_empty() {
+                continue;
+            }
+            let short_id: String = full_id.chars().take(12).collect();
+            let name = item
+                .get("Names")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim_start_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| short_id.clone());
+            let image = item
+                .get("Image")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let state_raw = item.get("State").and_then(|v| v.as_str()).unwrap_or("");
+            let status_txt = item
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .unwrap_or(state_raw)
+                .to_string();
+            let is_running = state_raw.eq_ignore_ascii_case("running")
+                || status_txt.to_ascii_lowercase().starts_with("up ");
+
+            let inspect_path = format!("/containers/{full_id}/json");
+            let stats_path = format!("/containers/{full_id}/stats?stream=false&one-shot=true");
+            let (inspect_opt, stats_opt) = if is_running {
+                let (ins, st) = tokio::join!(
+                    docker_unix_get_json(sock_path, &inspect_path),
+                    docker_unix_get_json(sock_path, &stats_path)
+                );
+                (ins, st)
+            } else {
+                (docker_unix_get_json(sock_path, &inspect_path).await, None)
+            };
+
+            let (restart_count, oom_killed) = if let Some(ins) = inspect_opt {
+                let rc = ins
+                    .get("RestartCount")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or_else(|| {
+                        self.prev_container_restarts
+                            .get(&short_id)
+                            .copied()
+                            .unwrap_or(0)
+                    });
+                let oom = ins
+                    .get("State")
+                    .and_then(|s| s.get("OOMKilled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                (rc, oom)
+            } else {
+                (
+                    self.prev_container_restarts
+                        .get(&short_id)
+                        .copied()
+                        .unwrap_or(0),
+                    false,
+                )
+            };
+            next_restarts.insert(short_id.clone(), restart_count);
+
+            let mut cpu_pct = 0.0;
+            let mut mem_used_mb = 0.0;
+            let mut mem_limit_mb = 0.0;
+            let mut net_in_mbps = 0.0;
+            let mut net_out_mbps = 0.0;
+
+            if let Some(st) = stats_opt {
+                if let Some(mem) = st.get("memory_stats") {
+                    let usage = mem.get("usage").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let inactive_file = mem
+                        .get("stats")
+                        .and_then(|s| {
+                            s.get("inactive_file")
+                                .or_else(|| s.get("total_inactive_file"))
+                        })
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let working_set = usage.saturating_sub(inactive_file);
+                    let limit = mem.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
+                    mem_used_mb = round1(working_set as f64 / 1_048_576.0);
+                    mem_limit_mb = round1(limit as f64 / 1_048_576.0);
+                }
+
+                if let Some(cpu_st) = st.get("cpu_stats") {
+                    let total_u = cpu_st
+                        .get("cpu_usage")
+                        .and_then(|u| u.get("total_usage"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let sys_u = cpu_st
+                        .get("system_cpu_usage")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let online_cpus = cpu_st
+                        .get("online_cpus")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&c| c > 0)
+                        .unwrap_or_else(|| {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get() as u64)
+                                .unwrap_or(1)
+                        });
+                    if total_u > 0 && sys_u > 0 {
+                        if let Some(&(prev_tot, prev_sys)) = self.prev_container_cpu.get(&short_id)
+                        {
+                            let d_cpu = total_u.saturating_sub(prev_tot);
+                            let d_sys = sys_u.saturating_sub(prev_sys);
+                            if d_sys > 0 {
+                                cpu_pct = round1(
+                                    (d_cpu as f64 / d_sys as f64) * (online_cpus as f64) * 100.0,
+                                );
+                            }
+                        }
+                        next_cpu.insert(short_id.clone(), (total_u, sys_u));
+                    }
+                }
+
+                if let Some(nets) = st.get("networks").and_then(|v| v.as_object()) {
+                    let mut rx_bytes = 0u64;
+                    let mut tx_bytes = 0u64;
+                    for (_iface, obj) in nets {
+                        rx_bytes = rx_bytes.saturating_add(
+                            obj.get("rx_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                        tx_bytes = tx_bytes.saturating_add(
+                            obj.get("tx_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                    }
+                    let (in_m, out_m) = compute_container_net_rate(
+                        self.prev_container_net.get(&short_id).copied(),
+                        now,
+                        rx_bytes,
+                        tx_bytes,
+                    );
+                    net_in_mbps = in_m;
+                    net_out_mbps = out_m;
+                    next_net.insert(short_id.clone(), (now, rx_bytes, tx_bytes));
+                }
+            }
+
+            let status = normalize_docker_state(state_raw, &status_txt, oom_killed).to_string();
+            out.push(MonitorContainerDto {
+                container_id: short_id,
+                name,
+                image,
+                status,
+                cpu_pct,
+                mem_used_mb,
+                mem_limit_mb,
+                net_in_mbps,
+                net_out_mbps,
+                uptime_text: status_txt,
+                restart_count,
+            });
+        }
+
+        self.prev_container_restarts = next_restarts;
+        self.prev_container_net = next_net;
+        self.prev_container_cpu = next_cpu;
+        Some(out)
     }
 }
 
@@ -293,8 +626,8 @@ async fn run_cmd_allow_partial(bin: &str, args: &[&str]) -> Option<String> {
     run_cmd_with_timeout(bin, args, CMD_TIMEOUT, true).await
 }
 
-async fn read_hostname() -> String {
-    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+async fn read_hostname(hostname_path: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(hostname_path) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -306,8 +639,8 @@ async fn read_hostname() -> String {
         .unwrap_or_else(|| "unknown-host".to_string())
 }
 
-async fn read_os_name() -> String {
-    if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
+async fn read_os_name(os_release_path: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(os_release_path) {
         for line in raw.lines() {
             if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
                 return rest.trim_matches('"').to_string();
@@ -322,11 +655,18 @@ async fn read_os_name() -> String {
     std::env::consts::OS.to_string()
 }
 
-async fn read_cpu_info() -> (String, u32) {
-    let cores = std::thread::available_parallelism()
+async fn read_cpu_info(cpuinfo_path: &Path) -> (String, u32) {
+    let mut cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
-    if let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") {
+    if let Ok(raw) = std::fs::read_to_string(cpuinfo_path) {
+        let proc_count = raw
+            .lines()
+            .filter(|l| l.starts_with("processor\t") || l.starts_with("processor "))
+            .count() as u32;
+        if proc_count > 0 {
+            cores = proc_count;
+        }
         for line in raw.lines() {
             if let Some(rest) = line.strip_prefix("model name")
                 && let Some((_, val)) = rest.split_once(':')
@@ -415,8 +755,8 @@ pub fn parse_proc_meminfo(raw: &str) -> (f64, f64, f64, f64) {
     (total_gb, used_gb, ram_pct, swap_pct)
 }
 
-async fn sample_memory() -> (f64, f64, f64, f64) {
-    if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+async fn sample_memory(meminfo_path: &Path) -> (f64, f64, f64, f64) {
+    if let Ok(raw) = std::fs::read_to_string(meminfo_path) {
         return parse_proc_meminfo(&raw);
     }
     if cfg!(target_os = "macos")
@@ -464,8 +804,8 @@ async fn sample_memory() -> (f64, f64, f64, f64) {
     (0.0, 0.0, 0.0, 0.0)
 }
 
-async fn sample_load_avg() -> (f64, f64, f64) {
-    if let Ok(raw) = std::fs::read_to_string("/proc/loadavg") {
+async fn sample_load_avg(loadavg_path: &Path) -> (f64, f64, f64) {
+    if let Ok(raw) = std::fs::read_to_string(loadavg_path) {
         let mut p = raw.split_whitespace();
         let l1 = p.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
         let l5 = p.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -485,8 +825,8 @@ async fn sample_load_avg() -> (f64, f64, f64) {
     (0.0, 0.0, 0.0)
 }
 
-fn sample_uptime_secs() -> u64 {
-    if let Ok(raw) = std::fs::read_to_string("/proc/uptime")
+fn sample_uptime_secs(uptime_path: &Path) -> u64 {
+    if let Ok(raw) = std::fs::read_to_string(uptime_path)
         && let Some(first) = raw.split_whitespace().next()
         && let Ok(secs) = first.parse::<f64>()
     {
@@ -495,22 +835,145 @@ fn sample_uptime_secs() -> u64 {
     0
 }
 
-fn sample_temperature_c() -> Option<f64> {
-    for idx in 0..8 {
-        let p = format!("/sys/class/thermal/thermal_zone{idx}/temp");
-        if let Ok(raw) = std::fs::read_to_string(&p)
-            && let Ok(milli) = raw.trim().parse::<f64>()
-        {
-            let c = if milli > 200.0 { milli / 1000.0 } else { milli };
-            if c > 0.0 && c < 130.0 {
-                return Some(c);
+fn parse_sysfs_temp_c(raw: &str) -> Option<f64> {
+    let milli = raw.trim().parse::<f64>().ok()?;
+    let c = if milli > 200.0 { milli / 1000.0 } else { milli };
+    (c.is_finite() && c > 0.0 && c < 130.0).then_some(c)
+}
+
+pub fn pick_best_temperature_c(candidates: &[(&str, Option<&str>, f64)]) -> Option<f64> {
+    let score = |driver: &str, label: Option<&str>| -> u8 {
+        let d = driver.trim().to_ascii_lowercase();
+        let l = label.unwrap_or("").trim().to_ascii_lowercase();
+        let is_cpu_hwmon = matches!(
+            d.as_str(),
+            "coretemp"
+                | "k10temp"
+                | "zenpower"
+                | "cpu_thermal"
+                | "soc_thermal"
+                | "asahi_soc_temp"
+                | "arm_scmi"
+        ) || d.contains("cpu")
+            || d.contains("pkg_temp");
+        if is_cpu_hwmon {
+            if l.contains("package")
+                || l.contains("tctl")
+                || l.contains("tdie")
+                || l.contains("cpu")
+            {
+                return 4;
+            }
+            return 3;
+        }
+        if d == "acpitz" || d.starts_with("pch_") {
+            return 1;
+        }
+        2
+    };
+
+    candidates
+        .iter()
+        .filter(|(_, _, c)| c.is_finite() && *c > 0.0 && *c < 130.0)
+        .max_by(|(d1, l1, c1), (d2, l2, c2)| {
+            score(d1, *l1)
+                .cmp(&score(d2, *l2))
+                .then_with(|| c1.partial_cmp(c2).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|(_, _, c)| *c)
+}
+
+fn sample_temperature_c(hwmon_dir: &Path, thermal_dir: &Path) -> Option<f64> {
+    let mut owned: Vec<(String, Option<String>, f64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(hwmon_dir) {
+        for entry in entries.flatten().take(16) {
+            let dir = entry.path();
+            let driver = std::fs::read_to_string(dir.join("name"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            for idx in 1..=8 {
+                let input_path = dir.join(format!("temp{idx}_input"));
+                let Ok(raw) = std::fs::read_to_string(&input_path) else {
+                    continue;
+                };
+                if let Some(c) = parse_sysfs_temp_c(&raw) {
+                    let label = std::fs::read_to_string(dir.join(format!("temp{idx}_label")))
+                        .ok()
+                        .map(|s| s.trim().to_string());
+                    owned.push((driver.clone(), label, c));
+                }
             }
         }
     }
-    None
+    for idx in 0..12 {
+        let zone_dir = thermal_dir.join(format!("thermal_zone{idx}"));
+        if let Ok(raw) = std::fs::read_to_string(zone_dir.join("temp"))
+            && let Some(c) = parse_sysfs_temp_c(&raw)
+        {
+            let zone_type = std::fs::read_to_string(zone_dir.join("type"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            owned.push((zone_type, None, c));
+        }
+    }
+    let refs: Vec<(&str, Option<&str>, f64)> = owned
+        .iter()
+        .map(|(d, l, c)| (d.as_str(), l.as_deref(), *c))
+        .collect();
+    pick_best_temperature_c(&refs)
 }
 
-pub fn parse_proc_net_dev(raw: &str) -> (u64, u64) {
+pub fn is_virtual_net_iface(iface: &str) -> bool {
+    let name = iface.trim();
+    name == "lo"
+        || name.starts_with("veth")
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("cni")
+        || name.starts_with("cali")
+        || name.starts_with("flannel")
+        || name.starts_with("cilium")
+        || name.starts_with("kube-ipvs")
+        || name.starts_with("virbr")
+        || name.starts_with("lxcbr")
+        || name.starts_with("podman")
+        || name.starts_with("vnet")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("utun")
+        || name.starts_with("bond")
+        || name.starts_with("dummy")
+        || name.starts_with("ifb")
+        || name.starts_with("sit")
+        || name.starts_with("ip6tnl")
+        || name.starts_with("gre")
+}
+
+fn read_virtual_sys_net_ifaces(sys_net_dir: &Path) -> Option<HashSet<String>> {
+    let entries = std::fs::read_dir(sys_net_dir).ok()?;
+    let mut excluded = HashSet::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let p = entry.path();
+        // Exclude Linux software bridges (`br0`, `br-<id>`) and bonding/team masters (`bond0`)
+        // so traffic on underlying physical NICs is never double-counted 2x.
+        if p.join("bridge").exists() || p.join("bonding").exists() {
+            excluded.insert(name);
+        }
+    }
+    (!excluded.is_empty()).then_some(excluded)
+}
+
+pub fn parse_proc_net_dev_filtered(
+    raw: &str,
+    extra_excluded: Option<&HashSet<String>>,
+) -> (u64, u64) {
     let mut rx_sum = 0u64;
     let mut tx_sum = 0u64;
     for line in raw.lines().skip(2) {
@@ -518,7 +981,7 @@ pub fn parse_proc_net_dev(raw: &str) -> (u64, u64) {
             continue;
         };
         let iface = iface.trim();
-        if iface == "lo" || iface.starts_with("veth") || iface.starts_with("docker") {
+        if is_virtual_net_iface(iface) || extra_excluded.is_some_and(|set| set.contains(iface)) {
             continue;
         }
         let nums: Vec<u64> = rest
@@ -531,6 +994,11 @@ pub fn parse_proc_net_dev(raw: &str) -> (u64, u64) {
         }
     }
     (rx_sum, tx_sum)
+}
+
+#[allow(dead_code)]
+pub fn parse_proc_net_dev(raw: &str) -> (u64, u64) {
+    parse_proc_net_dev_filtered(raw, None)
 }
 
 fn is_excluded_block_device(dev: &str) -> bool {
@@ -565,8 +1033,8 @@ fn is_likely_partition(dev: &str) -> bool {
     false
 }
 
-fn read_sys_block_devices() -> Option<HashSet<String>> {
-    let entries = std::fs::read_dir("/sys/block").ok()?;
+fn read_sys_block_devices_at(sys_block_dir: &Path) -> Option<HashSet<String>> {
+    let entries = std::fs::read_dir(sys_block_dir).ok()?;
     let mut set = HashSet::new();
     for entry in entries.flatten() {
         if let Some(name) = entry.file_name().to_str() {
@@ -708,7 +1176,31 @@ fn apfs_container_prefix(fs: &str) -> Option<&str> {
 }
 
 pub fn parse_df_posix(raw: &str) -> Vec<MonitorDiskPartitionDto> {
+    parse_df_posix_with_host_root(raw, None)
+}
+
+pub fn parse_df_posix_with_host_root(
+    raw: &str,
+    host_root: Option<&str>,
+) -> Vec<MonitorDiskPartitionDto> {
+    let normalized_prefix = host_root
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let has_host_prefixed_mounts = normalized_prefix.is_some_and(|prefix| {
+        raw.lines().skip(1).any(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 6 {
+                return false;
+            }
+            let m = parts[5..].join(" ");
+            m == prefix
+                || m.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    });
+
     let mut out = Vec::new();
+    let mut seen_mounts = HashSet::new();
     for line in raw.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 6 {
@@ -728,8 +1220,22 @@ pub fn parse_df_posix(raw: &str) -> Vec<MonitorDiskPartitionDto> {
         if total_kb == 0 {
             continue;
         }
-        let mount = parts[5..].join(" ");
-        if mount.is_empty() || is_excluded_mount(&mount) {
+        let raw_mount = parts[5..].join(" ");
+        let mount = if has_host_prefixed_mounts && let Some(prefix) = normalized_prefix {
+            if raw_mount == prefix {
+                "/".to_string()
+            } else if let Some(rest) = raw_mount
+                .strip_prefix(prefix)
+                .filter(|r| r.starts_with('/'))
+            {
+                rest.to_string()
+            } else {
+                continue;
+            }
+        } else {
+            raw_mount
+        };
+        if mount.is_empty() || is_excluded_mount(&mount) || !seen_mounts.insert(mount.clone()) {
             continue;
         }
         let total_gb = round1(total_kb as f64 / 1_048_576.0);
@@ -769,27 +1275,79 @@ pub fn parse_df_posix(raw: &str) -> Vec<MonitorDiskPartitionDto> {
     out
 }
 
-async fn sample_disk_partitions() -> Vec<MonitorDiskPartitionDto> {
-    run_cmd("df", &["-kP"])
-        .await
-        .map(|s| parse_df_posix(&s))
-        .unwrap_or_default()
+async fn sample_disk_partitions(host_root: Option<&str>) -> Option<Vec<MonitorDiskPartitionDto>> {
+    // Prefer local filesystems (`-l`) first so a stale/hung NFS or FUSE mount cannot
+    // stall `df` past `CMD_TIMEOUT` and blank out local disk monitoring.
+    let raw = match run_cmd("df", &["-kPl"]).await {
+        Some(s) => s,
+        None => run_cmd("df", &["-kP"]).await?,
+    };
+    let parts = parse_df_posix_with_host_root(&raw, host_root);
+    (!parts.is_empty()).then_some(parts)
 }
 
 pub fn summarize_partitions(parts: &[MonitorDiskPartitionDto]) -> (f64, f64, f64) {
-    let primary = parts
-        .iter()
-        .find(|p| p.mount == "/System/Volumes/Data")
-        .or_else(|| parts.iter().find(|p| p.mount == "/"))
-        .or_else(|| parts.first());
-    if let Some(p) = primary {
-        let max_pct = parts.iter().map(|part| part.pct).fold(p.pct, f64::max);
-        return (p.total_gb, p.used_gb, max_pct);
+    let mount_rank = |m: &str| -> u8 {
+        match m {
+            "/System/Volumes/Data" => 2,
+            "/" => 1,
+            _ => 0,
+        }
+    };
+    let chosen = parts.iter().max_by(|a, b| {
+        let diff = (a.pct - b.pct).abs();
+        if diff >= 0.05 {
+            a.pct
+                .partial_cmp(&b.pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            mount_rank(&a.mount)
+                .cmp(&mount_rank(&b.mount))
+                .then_with(|| {
+                    a.total_gb
+                        .partial_cmp(&b.total_gb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        }
+    });
+    if let Some(p) = chosen {
+        return (p.total_gb, p.used_gb, p.pct);
     }
     (0.0, 0.0, 0.0)
 }
 
-pub fn parse_ps_output(raw: &str, limit: usize) -> Vec<MonitorProcessDto> {
+pub fn parse_proc_pid_stat_ticks(raw: &str) -> Option<u64> {
+    let (_, after_comm) = raw.rsplit_once(')')?;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // Fields after `(comm)`: [0]=state, [11]=utime (field 14), [12]=stime (field 15).
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+fn read_all_proc_pid_ticks(proc_dir: &Path) -> HashMap<u32, u64> {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Ok(raw) = std::fs::read_to_string(entry.path().join("stat"))
+            && let Some(ticks) = parse_proc_pid_stat_ticks(&raw)
+        {
+            map.insert(pid, ticks);
+        }
+    }
+    map
+}
+
+fn parse_ps_output_unsorted(raw: &str) -> Vec<MonitorProcessDto> {
     let mut rows = Vec::new();
     for line in raw.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -815,6 +1373,11 @@ pub fn parse_ps_output(raw: &str, limit: usize) -> Vec<MonitorProcessDto> {
             state,
         });
     }
+    rows
+}
+
+pub fn parse_ps_output(raw: &str, limit: usize) -> Vec<MonitorProcessDto> {
+    let mut rows = parse_ps_output_unsorted(raw);
     rows.sort_by(|a, b| {
         b.cpu_pct
             .partial_cmp(&a.cpu_pct)
@@ -824,7 +1387,7 @@ pub fn parse_ps_output(raw: &str, limit: usize) -> Vec<MonitorProcessDto> {
     rows
 }
 
-async fn sample_top_processes(limit: usize) -> Vec<MonitorProcessDto> {
+async fn sample_top_processes_fallback(limit: usize) -> Vec<MonitorProcessDto> {
     run_cmd("ps", &["-Ao", "pid,user,pcpu,pmem,rss,state,comm"])
         .await
         .map(|s| parse_ps_output(&s, limit))
@@ -886,11 +1449,49 @@ fn parse_docker_ps_rows(raw: &str, limit: usize) -> Vec<DockerPsRow> {
     rows
 }
 
+fn compute_container_net_rate(
+    prev: Option<(Instant, u64, u64)>,
+    now: Instant,
+    rx_bytes: u64,
+    tx_bytes: u64,
+) -> (f64, f64) {
+    let Some((prev_t, prev_rx, prev_tx)) = prev else {
+        return (0.0, 0.0);
+    };
+    let dt = now.duration_since(prev_t).as_secs_f64();
+    if dt <= 0.1 {
+        return (0.0, 0.0);
+    }
+    let rx_mbps = (rx_bytes.saturating_sub(prev_rx) as f64 * 8.0) / (dt * 1_000_000.0);
+    let tx_mbps = (tx_bytes.saturating_sub(prev_tx) as f64 * 8.0) / (dt * 1_000_000.0);
+    (round2(rx_mbps), round2(tx_mbps))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn merge_docker_ps_and_stats(
     ps_raw: Option<&str>,
     stats_raw: Option<&str>,
     inspect_raw: Option<&str>,
     prev_restarts: &mut HashMap<String, u32>,
+) -> Vec<MonitorContainerDto> {
+    let mut dummy_net = HashMap::new();
+    merge_docker_ps_and_stats_with_net(
+        ps_raw,
+        stats_raw,
+        inspect_raw,
+        prev_restarts,
+        &mut dummy_net,
+        Instant::now(),
+    )
+}
+
+pub fn merge_docker_ps_and_stats_with_net(
+    ps_raw: Option<&str>,
+    stats_raw: Option<&str>,
+    inspect_raw: Option<&str>,
+    prev_restarts: &mut HashMap<String, u32>,
+    prev_net: &mut HashMap<String, (Instant, u64, u64)>,
+    now: Instant,
 ) -> Vec<MonitorContainerDto> {
     let mut inspect_by_id: HashMap<String, (u32, bool)> = HashMap::new();
     if let Some(raw) = inspect_raw {
@@ -911,8 +1512,9 @@ pub fn merge_docker_ps_and_stats(
         }
     }
 
-    let mut stats_by_name: HashMap<String, (String, f64, f64, f64)> = HashMap::new();
-    let mut stats_by_id: HashMap<String, (f64, f64, f64)> = HashMap::new();
+    type StatsEntry = (String, f64, f64, f64, u64, u64);
+    let mut stats_by_name: HashMap<String, StatsEntry> = HashMap::new();
+    let mut stats_by_id: HashMap<String, (f64, f64, f64, u64, u64)> = HashMap::new();
     if let Some(raw) = stats_raw {
         for line in raw.lines() {
             let cols: Vec<&str> = line.split('\t').collect();
@@ -923,12 +1525,16 @@ pub fn merge_docker_ps_and_stats(
             let short_id: String = cid.chars().take(12).collect();
             let cpu_pct = round1(cols[2].trim_end_matches('%').parse::<f64>().unwrap_or(0.0));
             let (mem_used_mb, mem_limit_mb) = parse_slash_sizes_mb(cols[3]);
+            let (rx_bytes, tx_bytes) = parse_slash_sizes_bytes(cols[4]);
             if !short_id.is_empty() {
-                stats_by_id.insert(short_id, (cpu_pct, mem_used_mb, mem_limit_mb));
+                stats_by_id.insert(
+                    short_id,
+                    (cpu_pct, mem_used_mb, mem_limit_mb, rx_bytes, tx_bytes),
+                );
             }
             stats_by_name.insert(
                 cols[1].to_string(),
-                (cid, cpu_pct, mem_used_mb, mem_limit_mb),
+                (cid, cpu_pct, mem_used_mb, mem_limit_mb, rx_bytes, tx_bytes),
             );
         }
     }
@@ -936,6 +1542,7 @@ pub fn merge_docker_ps_and_stats(
     let mut out = Vec::new();
     let mut seen_names = HashSet::new();
     let mut next_restarts = HashMap::new();
+    let mut next_net = HashMap::new();
 
     if let Some(raw) = ps_raw {
         for row in parse_docker_ps_rows(raw, MAX_DOCKER_CONTAINERS) {
@@ -948,15 +1555,25 @@ pub fn merge_docker_ps_and_stats(
             };
             let status =
                 normalize_docker_state(&row.state, &row.status_text, oom_killed).to_string();
-            let (cpu_pct, mem_used_mb, mem_limit_mb) = stats_by_id
-                .get(&row.short_id)
-                .copied()
-                .or_else(|| {
-                    stats_by_name
-                        .get(&row.name)
-                        .map(|(_, c, u, l)| (*c, *u, *l))
-                })
-                .unwrap_or((0.0, 0.0, 0.0));
+            let stats_hit = stats_by_id.get(&row.short_id).copied().or_else(|| {
+                stats_by_name
+                    .get(&row.name)
+                    .map(|(_, c, u, l, rx, tx)| (*c, *u, *l, *rx, *tx))
+            });
+            let (cpu_pct, mem_used_mb, mem_limit_mb, net_in_mbps, net_out_mbps) =
+                if let Some((c, u, l, rx, tx)) = stats_hit {
+                    let net_key = if !row.short_id.is_empty() {
+                        row.short_id.clone()
+                    } else {
+                        row.name.clone()
+                    };
+                    let (in_m, out_m) =
+                        compute_container_net_rate(prev_net.get(&net_key).copied(), now, rx, tx);
+                    next_net.insert(net_key, (now, rx, tx));
+                    (c, u, l, in_m, out_m)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
             seen_names.insert(row.name.clone());
             next_restarts.insert(row.short_id, restart_count);
             out.push(MonitorContainerDto {
@@ -967,15 +1584,15 @@ pub fn merge_docker_ps_and_stats(
                 cpu_pct,
                 mem_used_mb,
                 mem_limit_mb,
-                net_in_mbps: 0.0,
-                net_out_mbps: 0.0,
+                net_in_mbps,
+                net_out_mbps,
                 uptime_text: row.status_text,
                 restart_count,
             });
         }
     }
 
-    for (name, (cid, cpu_pct, mem_used_mb, mem_limit_mb)) in stats_by_name {
+    for (name, (cid, cpu_pct, mem_used_mb, mem_limit_mb, rx, tx)) in stats_by_name {
         if out.len() >= MAX_DOCKER_CONTAINERS {
             break;
         }
@@ -987,6 +1604,14 @@ pub fn merge_docker_ps_and_stats(
             Some((restarts, _)) => restarts,
             None => prev_restarts.get(&short_id).copied().unwrap_or(0),
         };
+        let net_key = if !short_id.is_empty() {
+            short_id.clone()
+        } else {
+            name.clone()
+        };
+        let (net_in_mbps, net_out_mbps) =
+            compute_container_net_rate(prev_net.get(&net_key).copied(), now, rx, tx);
+        next_net.insert(net_key, (now, rx, tx));
         if !short_id.is_empty() {
             next_restarts.insert(short_id, restart_count);
         }
@@ -998,32 +1623,84 @@ pub fn merge_docker_ps_and_stats(
             cpu_pct,
             mem_used_mb,
             mem_limit_mb,
-            net_in_mbps: 0.0,
-            net_out_mbps: 0.0,
+            net_in_mbps,
+            net_out_mbps,
             uptime_text: "running".to_string(),
             restart_count,
         });
     }
 
-    // Only update/prune cached restart counts when Docker actually responded;
+    // Only update/prune cached restart & net counters when Docker actually responded;
     // a transient daemon timeout shouldn't wipe prior counts.
     if ps_raw.is_some() || stats_raw.is_some() {
         *prev_restarts = next_restarts;
+        if stats_raw.is_some() {
+            *prev_net = next_net;
+        }
     }
 
     out
 }
 
+fn parse_size_bytes(raw: &str) -> u64 {
+    let s = raw.trim();
+    let (num_str, mult): (&str, f64) = if let Some(n) = s.strip_suffix("TiB") {
+        (n, 1_099_511_627_776.0)
+    } else if let Some(n) = s.strip_suffix("TB") {
+        (n, 1_000_000_000_000.0)
+    } else if let Some(n) = s.strip_suffix("GiB") {
+        (n, 1_073_741_824.0)
+    } else if let Some(n) = s.strip_suffix("GB") {
+        (n, 1_000_000_000.0)
+    } else if let Some(n) = s.strip_suffix("MiB") {
+        (n, 1_048_576.0)
+    } else if let Some(n) = s.strip_suffix("MB") {
+        (n, 1_000_000.0)
+    } else if let Some(n) = s.strip_suffix("KiB") {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix("KB").or_else(|| s.strip_suffix("kB")) {
+        (n, 1000.0)
+    } else if let Some(n) = s.strip_suffix('B') {
+        (n, 1.0)
+    } else {
+        return 0;
+    };
+    let val = num_str.trim().parse::<f64>().unwrap_or(0.0);
+    if val.is_finite() && val > 0.0 {
+        (val * mult).round() as u64
+    } else {
+        0
+    }
+}
+
+fn parse_slash_sizes_bytes(raw: &str) -> (u64, u64) {
+    if let Some((a, b)) = raw.split_once('/') {
+        (parse_size_bytes(a), parse_size_bytes(b))
+    } else {
+        (0, 0)
+    }
+}
+
 fn parse_size_mb(raw: &str) -> f64 {
     let s = raw.trim();
+    if let Some(n) = s.strip_suffix("TiB").or_else(|| s.strip_suffix("TB")) {
+        return n.trim().parse::<f64>().unwrap_or(0.0) * 1_048_576.0;
+    }
     if let Some(n) = s.strip_suffix("GiB").or_else(|| s.strip_suffix("GB")) {
         return n.trim().parse::<f64>().unwrap_or(0.0) * 1024.0;
     }
     if let Some(n) = s.strip_suffix("MiB").or_else(|| s.strip_suffix("MB")) {
         return n.trim().parse::<f64>().unwrap_or(0.0);
     }
-    if let Some(n) = s.strip_suffix("KiB").or_else(|| s.strip_suffix("KB")) {
+    if let Some(n) = s
+        .strip_suffix("KiB")
+        .or_else(|| s.strip_suffix("KB"))
+        .or_else(|| s.strip_suffix("kB"))
+    {
         return n.trim().parse::<f64>().unwrap_or(0.0) / 1024.0;
+    }
+    if let Some(n) = s.strip_suffix('B') {
+        return n.trim().parse::<f64>().unwrap_or(0.0) / 1_048_576.0;
     }
     0.0
 }
@@ -1034,6 +1711,85 @@ fn parse_slash_sizes_mb(raw: &str) -> (f64, f64) {
     } else {
         (0.0, 0.0)
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn decode_http_response_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head_str = std::str::from_utf8(&raw[..sep]).ok()?;
+    let mut lines = head_str.lines();
+    let status_line = lines.next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    let is_chunked = lines.any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = &raw[sep + 4..];
+    if !is_chunked {
+        return Some(body.to_vec());
+    }
+    let mut decoded = Vec::with_capacity(body.len());
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rel_end = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&body[pos..pos + rel_end])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16).ok()?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos.checked_add(chunk_len)?;
+        if end > body.len() {
+            return None;
+        }
+        decoded.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Some(decoded)
+}
+
+#[cfg(unix)]
+async fn docker_unix_get_json(sock_path: &Path, req_path: &str) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAX_DOCKER_HTTP_BYTES: usize = 2 * 1024 * 1024;
+
+    tokio::time::timeout(CMD_TIMEOUT, async {
+        let mut stream = tokio::net::UnixStream::connect(sock_path).await.ok()?;
+        let req = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: docker\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(MAX_DOCKER_HTTP_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&tmp[..take]);
+            if buf.len() >= MAX_DOCKER_HTTP_BYTES {
+                return None;
+            }
+        }
+        let body = decode_http_response_body(&buf)?;
+        serde_json::from_slice(&body).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -1287,5 +2043,124 @@ ccc3334445550000\t0\tfalse
     fn detect_primary_ip_via_rejects_unreachable_or_invalid_probe() {
         // Invalid probe address must return None, never Some("0.0.0.0").
         assert_eq!(detect_primary_ip_via("0.0.0.0:0", "invalid:addr"), None);
+    }
+
+    #[test]
+    fn filters_docker_compose_bridges_bonds_and_overlays_in_proc_net_dev() {
+        let raw = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:   99999     100    0    0    0     0          0         0    99999     100    0    0    0     0       0          0
+  eth0:    1000      10    0    0    0     0          0         0     2000      20    0    0    0     0       0          0
+  ens5:    3000      30    0    0    0     0          0         0     4000      40    0    0    0     0       0          0
+docker0:  50000      50    0    0    0     0          0         0    60000      60    0    0    0     0       0          0
+br-9f8a7b6c5d4e: 70000 70  0    0    0     0          0         0    80000      80    0    0    0     0       0          0
+veth42ab: 70000      70    0    0    0     0          0         0    80000      80    0    0    0     0       0          0
+  cni0:   10000      10    0    0    0     0          0         0    10000      10    0    0    0     0       0          0
+cali99:   10000      10    0    0    0     0          0         0    10000      10    0    0    0     0       0          0
+virbr0:   10000      10    0    0    0     0          0         0    10000      10    0    0    0     0       0          0
+ bond0:    4000      40    0    0    0     0          0         0     6000      60    0    0    0     0       0          0
+   wg0:    5000      50    0    0    0     0          0         0     5000      50    0    0    0     0       0          0
+tailscale0: 5000     50    0    0    0     0          0         0     5000      50    0    0    0     0       0          0
+   br0:    4000      40    0    0    0     0          0         0     6000      60    0    0    0     0       0          0
+";
+        let extra: HashSet<String> = ["br0".to_string()].into_iter().collect();
+        assert_eq!(parse_proc_net_dev_filtered(raw, Some(&extra)), (4000, 6000));
+    }
+
+    #[test]
+    fn summarize_partitions_keeps_capacity_and_pct_consistent_and_supports_host_root() {
+        let multi = vec![
+            MonitorDiskPartitionDto {
+                mount: "/".into(),
+                fs: "/dev/sda1".into(),
+                used_gb: 20.0,
+                total_gb: 100.0,
+                pct: 20.0,
+            },
+            MonitorDiskPartitionDto {
+                mount: "/var/lib/postgresql".into(),
+                fs: "/dev/nvme1n1".into(),
+                used_gb: 950.0,
+                total_gb: 1000.0,
+                pct: 95.0,
+            },
+        ];
+        let (tot, used, pct) = summarize_partitions(&multi);
+        assert!((tot - 1000.0).abs() < 0.1);
+        assert!((used - 950.0).abs() < 0.1);
+        assert!((pct - 95.0).abs() < 0.1);
+
+        let container_df = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+overlay 104857600 10485760 94371840 10% /
+/dev/sda1 104857600 20971520 83886080 20% /host
+/dev/nvme1n1 1048576000 943718400 104857600 90% /host/var/lib/postgresql
+tmpfs 102400 0 102400 0% /host/run
+";
+        let host_parts = parse_df_posix_with_host_root(container_df, Some("/host"));
+        assert_eq!(host_parts.len(), 2);
+        assert_eq!(host_parts[0].mount, "/");
+        assert_eq!(host_parts[1].mount, "/var/lib/postgresql");
+    }
+
+    #[test]
+    fn computes_container_network_mbps_and_parses_proc_pid_stat_and_hwmon_temps() {
+        let mut prev_restarts = HashMap::new();
+        let mut prev_net = HashMap::new();
+        let t0 = Instant::now();
+        let ps = "aaa111222333\tapi\tapp:v1\trunning\tUp 2 hours\n";
+        let stats_t0 = "aaa111222333\tapi\t12.5%\t256MiB / 1GiB\t10MB / 5MB\n";
+        let list0 = merge_docker_ps_and_stats_with_net(
+            Some(ps),
+            Some(stats_t0),
+            None,
+            &mut prev_restarts,
+            &mut prev_net,
+            t0,
+        );
+        assert_eq!(list0[0].net_in_mbps, 0.0);
+        assert_eq!(list0[0].net_out_mbps, 0.0);
+
+        // 10s later: +125 MB rx (100 Mbps), +25 MB tx (20 Mbps)
+        let stats_t1 = "aaa111222333\tapi\t15.0%\t300MiB / 1GiB\t135MB / 30MB\n";
+        let list1 = merge_docker_ps_and_stats_with_net(
+            Some(ps),
+            Some(stats_t1),
+            None,
+            &mut prev_restarts,
+            &mut prev_net,
+            t0 + Duration::from_secs(10),
+        );
+        assert!((list1[0].net_in_mbps - 100.0).abs() < 0.1);
+        assert!((list1[0].net_out_mbps - 20.0).abs() < 0.1);
+
+        // Process comm with spaces & nested parens
+        let proc_stat = "1842 (Web Content (1)) R 1 1842 1842 0 -1 4194304 100 0 0 0 1200 300 0 0 20 0 8 0 1000 123456 5000";
+        assert_eq!(parse_proc_pid_stat_ticks(proc_stat), Some(1500));
+
+        // Prefer coretemp Package id 0 over acpitz 27.8C
+        let temps = [
+            ("acpitz", None, 27.8),
+            ("coretemp", Some("Core 0"), 58.0),
+            ("coretemp", Some("Package id 0"), 64.5),
+        ];
+        assert_eq!(pick_best_temperature_c(&temps), Some(64.5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decodes_docker_http_identity_and_chunked_responses() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"Id\":\"abc\"}]";
+        assert_eq!(
+            decode_http_response_body(plain).as_deref(),
+            Some(b"[{\"Id\":\"abc\"}]" as &[u8])
+        );
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n[{\"Id\":\r\n7\r\n\"abc\"}]\r\n0\r\n\r\n";
+        assert_eq!(
+            decode_http_response_body(chunked).as_deref(),
+            Some(b"[{\"Id\":\"abc\"}]" as &[u8])
+        );
     }
 }

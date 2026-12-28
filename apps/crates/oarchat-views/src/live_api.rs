@@ -2670,6 +2670,17 @@ compact_items! {
         replay_pending_live_media_resolutions(store);
         store.bump_media_retry_epoch();
         crate::notebook_api::flush_pending_offline_saves(store);
+        if apply_ws {
+            let guest_ws_ids: Vec<Uuid> = store.workspaces.with_untracked(|ws| {
+                ws.iter()
+                    .filter(|w| w.role == "guest")
+                    .map(|w| w.id)
+                    .collect()
+            });
+            for guest_ws_id in guest_ws_ids {
+                store.scrub_restricted_cards_for_guest_downgrade(guest_ws_id);
+            }
+        }
         store.persist_boot_snapshot();
         Some((next_sgen, apply_ws, switched))
     }
@@ -3224,6 +3235,11 @@ compact_items! {
                 .or_else(|| list.first().map(|w| w.id))
         };
         store.workspaces.set(list.clone());
+        for w in &list {
+            if w.role == "guest" {
+                store.scrub_restricted_cards_for_guest_downgrade(w.id);
+            }
+        }
         // Preload compact channel notification overrides for ALL workspaces asynchronously
         // (off-engine JSON decode on native; cooperative yielded slices on single-threaded web)
         // so muted channels in non-active workspaces never trigger OS notifications without
@@ -3791,6 +3807,9 @@ compact_items! {
                         store.apply_user_profile_update(uid, name, av_fid, title);
                     }
                 });
+                if my_role.as_deref() == Some("guest") {
+                    store.scrub_restricted_cards_for_guest_downgrade(ws_id);
+                }
             }
         });
     }
@@ -3811,6 +3830,14 @@ compact_items! {
             let ws_id = store.active_workspace_id.get_untracked();
             if ws_id.is_nil() {
                 return;
+            }
+            if !store.is_workspace_guest_untracked()
+                && ((store.rail_view.get_untracked() == crate::state::RailView::Apps
+                    && store.active_workspace_app.get_untracked()
+                        == Some(crate::state::WorkspaceAppId::Beacon))
+                    || store.monitor.mobile_node_open.get_untracked())
+            {
+                crate::monitor_api::hydrate_monitor(store, true);
             }
             let now_ms = Utc::now().timestamp_millis();
             let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {

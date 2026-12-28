@@ -877,7 +877,7 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
                 .select_none()
                 .child(oarchat_brand_mark(13.5, P::ink3()))
                 .child(
-                    ui_txt("OarChat", 11.5, FontWeight::MEDIUM, P::ink3()).line_height(px(14.0)),
+                    ui_txt("OarChat", 12.0, FontWeight::MEDIUM, P::ink3()).line_height(px(16.0)),
                 );
             let cap_slot = view().w(px(138.0)).h_full().flex_shrink_0();
             st!(

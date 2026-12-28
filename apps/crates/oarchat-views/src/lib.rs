@@ -12219,21 +12219,36 @@ mod tests {
         const MIB: i64 = 1024 * 1024;
         const GIB: i64 = 1024 * MIB;
         const TIB: i64 = 1024 * GIB;
-        assert_eq!(billing_view::format_storage_bytes(0), "0 B");
-        assert_eq!(billing_view::format_storage_bytes(512), "512 B");
-        assert_eq!(billing_view::format_storage_bytes(1536), "2 KB");
-        assert_eq!(billing_view::format_storage_bytes(142 * MIB), "142 MB");
-        assert_eq!(billing_view::format_storage_bytes(15 * MIB / 10), "1.5 MB");
-        assert_eq!(billing_view::format_storage_bytes(5 * GIB), "5 GB");
-        assert_eq!(billing_view::format_storage_bytes(15 * GIB / 10), "1.5 GB");
-        assert_eq!(billing_view::format_storage_bytes(100 * GIB), "100 GB");
-        assert_eq!(billing_view::format_storage_bytes(2 * TIB), "2 TB");
+        assert_eq!(billing_view::format_storage_bytes(0), "0\u{00A0}B");
+        assert_eq!(billing_view::format_storage_bytes(512), "512\u{00A0}B");
+        assert_eq!(billing_view::format_storage_bytes(1536), "2\u{00A0}KB");
+        assert_eq!(billing_view::format_storage_bytes(142 * MIB), "142\u{00A0}MB");
+        assert_eq!(
+            billing_view::format_storage_bytes(15 * MIB / 10),
+            "1.5\u{00A0}MB"
+        );
+        assert_eq!(billing_view::format_storage_bytes(5 * GIB), "5\u{00A0}GB");
+        assert_eq!(
+            billing_view::format_storage_bytes(15 * GIB / 10),
+            "1.5\u{00A0}GB"
+        );
+        assert_eq!(billing_view::format_storage_bytes(100 * GIB), "100\u{00A0}GB");
+        assert_eq!(billing_view::format_storage_bytes(2 * TIB), "2\u{00A0}TB");
 
-        assert_eq!(billing_view::format_upload_limit_label(20 * MIB), "20 MB");
-        assert_eq!(billing_view::format_upload_limit_label(250 * MIB), "250 MB");
-        assert_eq!(billing_view::format_upload_limit_label(GIB), "1 GB");
-        assert_eq!(billing_view::format_upload_limit_label(2 * GIB), "2 GB");
-        assert_eq!(billing_view::format_upload_limit_label(0), "1 MB");
+        assert_eq!(
+            billing_view::format_upload_limit_label(20 * MIB),
+            "20\u{00A0}MB"
+        );
+        assert_eq!(
+            billing_view::format_upload_limit_label(250 * MIB),
+            "250\u{00A0}MB"
+        );
+        assert_eq!(billing_view::format_upload_limit_label(GIB), "1\u{00A0}GB");
+        assert_eq!(
+            billing_view::format_upload_limit_label(2 * GIB),
+            "2\u{00A0}GB"
+        );
+        assert_eq!(billing_view::format_upload_limit_label(0), "1\u{00A0}MB");
 
         // Quiet Precision v5.0: at most ONE primary CTA across every plan/cycle/founding combination
         let ws = uuid::Uuid::new_v4();
@@ -12280,9 +12295,10 @@ mod tests {
         app.wait_for("订阅生效中").expect("Active status pill");
         app.wait_for("id:billing-portal-btn")
             .expect("manage billing portal button rendered");
-        app.wait_for("142 MB / 100 GB")
+        app.wait_for("142\u{00A0}MB / 100\u{00A0}GB")
             .expect("storage usage summary formatted");
-        app.wait_for("250 MB").expect("max upload quota metric");
+        app.wait_for("250\u{00A0}MB")
+            .expect("max upload quota metric");
         app.wait_for("3 人 · 不限")
             .expect("unlimited members quota metric");
         app.wait_for("2 / 50").expect("webhooks quota metric");
@@ -15171,7 +15187,7 @@ mod tests {
         );
         app.wait_for("发送了一个附件")
             .expect("attachment-only fallback preview rendered");
-        app.wait_for("spec.pdf · 4.0 KB")
+        app.wait_for("spec.pdf · 4.0\u{00A0}KB")
             .expect("attachment chip rendered in desktop mention preview");
 
         // Unread indicator dots ONLY on unread items (m1 & m3, NOT read m2)
@@ -44722,11 +44738,11 @@ mod tests {
                 (16.8 * 1024.0 * 1024.0) as u64,
                 (34.5 * 1024.0 * 1024.0) as u64
             ),
-            "16.8 / 34.5 MB"
+            "16.8 / 34.5\u{00A0}MB"
         );
         assert_eq!(
             crate::attachments::format_upload_bytes_progress(210 * 1024, 420 * 1024),
-            "210 / 420 KB"
+            "210 / 420\u{00A0}KB"
         );
 
         // 2. Native streaming upload reports real bytes_sent and immediately aborts when cancelled
@@ -45141,7 +45157,7 @@ mod tests {
             chip_b.size.width.0 >= 180.0,
             "uploading video must render rich horizontal media card (>=180pt wide), got {chip_b:?}"
         );
-        dapp.wait_for("text:16.8 / 34.5 MB · 49%")
+        dapp.wait_for("text:16.8 / 34.5\u{00A0}MB · 49%")
             .expect("real byte progress telemetry displayed on video upload card");
         dapp.wait_for("text:正在上传 1 个附件 · 49%")
             .expect("toolbar upload status displays real average percent");
@@ -45166,7 +45182,7 @@ mod tests {
         // Fine-grained live progress tick updates bytes + toolbar status in-place
         dapp.press("id:test-up-tick-82")
             .expect("advance live progress to 82%");
-        dapp.wait_for("text:28.3 / 34.5 MB · 82%")
+        dapp.wait_for("text:28.3 / 34.5\u{00A0}MB · 82%")
             .expect("video upload card updates bytes & percent reactively in place");
         dapp.wait_for("text:正在上传 1 个附件 · 82%")
             .expect("toolbar status updates percent reactively in place");
@@ -45247,7 +45263,7 @@ mod tests {
             m_cancel_b.size.width.0 >= 44.0 && m_cancel_b.size.height.0 >= 44.0,
             "mobile upload cancel target must be >= 44x44pt, got {m_cancel_b:?}"
         );
-        mapp.wait_for("text:6.0 / 12.0 MB · 50%")
+        mapp.wait_for("text:6.0 / 12.0\u{00A0}MB · 50%")
             .expect("mobile upload card displays real bytes & percent at 320px");
         mapp.wait_for("text:Uploading 1 attachment · 50%")
             .expect("mobile upload header shows real percent in English");
@@ -46173,7 +46189,7 @@ mod tests {
             .expect("rejected files card mounted");
         dapp.wait_for("id:upload-quota-limit-metrics")
             .expect("single-file plan metric card mounted");
-        dapp.wait_for("20 MB")
+        dapp.wait_for("20\u{00A0}MB")
             .expect("dialog displays real 20 MB plan limit, not 500 MB");
         dapp.wait_for("id:upload-quota-primary-action")
             .expect("desktop workspace admin sees Upgrade CTA");
@@ -46269,7 +46285,7 @@ mod tests {
             .expect("mobile plus sheet limit label mounted");
         let plus_texts = mapp.screen().texts().join(" ");
         assert!(
-            plus_texts.contains("20 MB") && !plus_texts.contains("500 MB"),
+            plus_texts.contains("20\u{00A0}MB") && !plus_texts.contains("500\u{00A0}MB"),
             "mobile '+' sheet must reflect active 20 MB plan limit, got: {plus_texts}"
         );
 

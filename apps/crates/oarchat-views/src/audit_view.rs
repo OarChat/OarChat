@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 use oarchat_i18n::formatters::{
     format_chat_time, format_local_date, format_local_datetime, format_local_short_datetime,
 };
-use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R};
+use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant as BVar, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
     ViewportProfile, enter_modal_sheet, enter_popover, fade_backdrop, oarchat_action_button,
@@ -37,7 +37,10 @@ fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn tmono(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
@@ -1257,7 +1260,7 @@ fn build_expanded_detail_card(
             .bg(P::surface())
             .border_1()
             .border_color(P::line())
-            .child(tmono(raw_json_text.clone(), 11.5, P::ink2()).line_height(px(16.5)))
+            .child(tmono(raw_json_text.clone(), 11.0, P::ink2()).line_height(px(16.5)))
     });
 
     let mut card = ui_col(0.0)
@@ -2366,7 +2369,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                             );
                             ui_txt(
                                 actor_lbl,
-                                12.5,
+                                12.0,
                                 if act {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2475,7 +2478,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                             );
                             ui_txt(
                                 range_lbl,
-                                12.5,
+                                12.0,
                                 if act {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2655,7 +2658,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                             .items_center()
                             .child(tide_icon(I::AlertCircle, 24.0, P::red_text()))
                             .child(
-                                tc(display_err, 13.5, P::ink2())
+                                tc(display_err, 13.0, P::ink2())
                                     .text_center()
                                     .line_height(px(20.0)),
                             )
@@ -2693,7 +2696,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                                     P::red_text(),
                                 )))
                                 .child(
-                                    tc(display_err, 12.5, P::red_text())
+                                    tc(display_err, 12.0, P::red_text())
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .line_height(px(18.0)),
@@ -2728,7 +2731,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                                 } else {
                                     "auditEmpty"
                                 }),
-                                13.5,
+                                13.0,
                                 P::ink3(),
                             )
                             .line_height(px(20.0)),
@@ -2893,9 +2896,9 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                                         .bg(P::subtle())
                                         .border_1()
                                         .border_color(P::line())
-                                        .child(tm(tag_lbl, 10.5, P::ink3())),
+                                        .child(tm(tag_lbl, 11.0, P::ink3())),
                                 )
-                                .child(tc(cell.text.clone(), 12.5, P::ink()).truncate())
+                                .child(tc(cell.text.clone(), 12.0, P::ink()).truncate())
                         });
 
                     let mut col_time = nsh_base::DataTableColumn::default();
@@ -2950,14 +2953,20 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                         ps(sr().bg(P::paper2()).border_b_1().border_color(P::line()));
                     dt_styles.header_cell = ps(sr()
                         .px(px(10.0))
-                        .text_size(px(12.0))
+                        .text_size(px(T::MICRO))
+                        .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                        .letter_spacing(px(T::TRACKING_EYEBROW_PX))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(P::ink3()));
                     dt_styles.row = ps(sr().bg(P::surface()).border_b_1().border_color(P::line()));
                     dt_styles.row_odd = ps(sr().bg(P::subtle()));
                     dt_styles.row_hover = ps(sr().bg(P::accent_soft()));
                     dt_styles.row_selected = ps(sr().bg(P::accent_soft()));
-                    dt_styles.cell = ps(sr().px(px(10.0)).text_size(px(12.5)).text_color(P::ink()));
+                    dt_styles.cell = ps(sr()
+                        .px(px(10.0))
+                        .text_size(px(T::SUBHEAD))
+                        .line_height(px(T::SUBHEAD_LINE_HEIGHT_PX))
+                        .text_color(P::ink()));
 
                     let rows_rc = std::rc::Rc::new(rows);
                     let rows_press = rows_rc.clone();

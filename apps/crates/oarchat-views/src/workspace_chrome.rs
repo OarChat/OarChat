@@ -27,7 +27,8 @@ use oarchat_ui::{
     bottom_scrollbar_inset, enter_modal_sheet, enter_popover, fade_backdrop,
     mobile_avatar_stack_views, oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button,
     oarchat_confirm_dialog, oarchat_tooltip, tide_avatar, tide_avatar_status_recoverable,
-    tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt, vertical_feed_fade,
+    tide_icon, ui_col, ui_divider, ui_eyebrow, ui_heading, ui_pressable, ui_row, ui_txt,
+    vertical_feed_fade,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -70,7 +71,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
     ui_txt(s, sz, FontWeight::BOLD, c)
 }
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 fn trunc_f(t: Text) -> Text {
     t.flex_1().min_w(px(0.0)).truncate()
@@ -953,7 +957,7 @@ fn navigate_rail_view(store: ClientStore, dst: RV) {
         store.monitor.dismiss_popovers();
         store.monitor.mobile_node_open.set(false);
         store.analytics.dismiss_active_modal();
-        store.analytics.more_menu_open.set(false);
+        store.analytics.dismiss_popovers();
     }
     if dst == RV::Files {
         store.support.dismiss_all_popovers();
@@ -1040,7 +1044,7 @@ fn rail_nav_button(
             let p = view().absolute().top(px(bt)).right(px(br));
             let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
             let p = center_v(p.rounded(px(R::FULL)).bg(P::brand_surface()));
-            p.child(tb(lbl, 10.0, P::on_brand()).tabular_nums())
+            p.child(tb(lbl, 11.0, P::on_brand()).tabular_nums())
         },
     );
     b.child(pill).child(icon).child(bdg)
@@ -1376,12 +1380,12 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
         .py(px(1.5))
         .rounded(px(4.5))
         .bg(P::accent_soft())
-        .child(tsb(hero_role, 10.5, P::accent()));
+        .child(tsb(hero_role, 11.0, P::accent()));
     let mut hero_meta_row = ui_row(6.0).w_full().min_w(px(0.0)).overflow_hidden();
     hero_meta_row = hero_meta_row.child(role_chip);
     if !hero_meta.is_empty() {
         hero_meta_row = hero_meta_row.child(
-            tc(hero_meta, 11.5, P::ink3())
+            tc(hero_meta, 11.0, P::ink3())
                 .tabular_nums()
                 .flex_1()
                 .min_w(px(0.0))
@@ -1390,7 +1394,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
     }
     let hero_text = flex_min0(ui_col(4.0))
         .child(
-            tb(hero_name, 13.5, P::ink())
+            tb(hero_name, 13.0, P::ink())
                 .line_height(px(18.0))
                 .number_of_lines(2),
         )
@@ -1462,7 +1466,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
                         .rounded(px(6.5))
                         .bg(P::ink()),
                 )
-                .child(tb(init, 11.5, P::on_ink()))
+                .child(tb(init, 11.0, P::on_ink()))
             } else {
                 center_v(
                     view()
@@ -1474,7 +1478,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
                         .border_1()
                         .border_color(P::line()),
                 )
-                .child(tsb(init, 11.5, P::ink2()))
+                .child(tsb(init, 11.0, P::ink2()))
             };
             let fw = [FontWeight::MEDIUM, FontWeight::SEMIBOLD][sel as usize];
             let info = flex_min0(ui_col(1.0))
@@ -1551,7 +1555,7 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
                     .bg(P::keycap_bg())
                     .border_1()
                     .border_color(P::line())
-                    .child(tm(k, 10.5, P::ink3())),
+                    .child(tm(k, 11.0, P::ink3())),
             )
         });
         ui_pressable(tid, move || {
@@ -1680,7 +1684,7 @@ fn sidebar_cat_toggle(
     let b = b.flex_row().items_center().gap(px(3.0));
     let ic = [I::ChevronRight, I::ChevronDown][open_flag as usize];
     let chev = shrink_el(tide_icon(ic, 13.0, P::ink3())).opacity([1.0, 0.55][open_flag as usize]);
-    b.child(chev).child(trunc_f(tsb(title, 12.0, P::ink3())))
+    b.child(chev).child(trunc_f(ui_eyebrow(title, P::ink3())))
 }
 
 fn sidebar_row_shell(
@@ -1789,11 +1793,11 @@ fn render_channel_attachment_badge(
                     .child(shrink_el(tide_icon(I::Upload, 10.5, P::accent())))
                     .child(
                         text(move || format!("{}%", badge_memo.get().avg_progress_pct))
-                            .text_size(px(10.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(P::accent())
                             .tabular_nums()
-                            .line_height(px(13.0)),
+                            .line_height(px(14.0)),
                     )
                     .into_element(),
                 2 => ui_row(3.0)
@@ -1815,11 +1819,11 @@ fn render_channel_attachment_badge(
                     .child(shrink_el(tide_icon(I::AlertCircle, 10.5, P::red())))
                     .child(
                         text(move || badge_memo.get().failed_count.to_string())
-                            .text_size(px(10.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(P::red())
                             .tabular_nums()
-                            .line_height(px(13.0)),
+                            .line_height(px(14.0)),
                     )
                     .into_element(),
                 3 => ui_row(3.0)
@@ -1841,11 +1845,11 @@ fn render_channel_attachment_badge(
                     .child(shrink_el(tide_icon(I::Paperclip, 10.5, P::amber_text())))
                     .child(
                         text(move || badge_memo.get().ready_count.to_string())
-                            .text_size(px(10.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(P::amber_text())
                             .tabular_nums()
-                            .line_height(px(13.0)),
+                            .line_height(px(14.0)),
                     )
                     .into_element(),
                 _ => view().into_element(),
@@ -2063,7 +2067,7 @@ fn render_sidebar_dm_row(
             em.as_ref().map_or_else(view, |e| {
                 view()
                     .flex_shrink_0()
-                    .child(tc(e.clone(), 11.5, P::ink2()).line_height(px(14.0)))
+                    .child(tc(e.clone(), 11.0, P::ink2()).line_height(px(14.0)))
             })
         })
     });
@@ -2088,7 +2092,7 @@ fn render_sidebar_dm_row(
                     .rounded(px(4.0))
                     .bg(P::amber_soft())
                     .child(
-                        tsb(move || store.tr("draftBadge"), 10.0, P::amber_text())
+                        tsb(move || store.tr("draftBadge"), 11.0, P::amber_text())
                             .line_height(px(13.0)),
                     )
             },
@@ -2283,7 +2287,7 @@ fn render_sidebar_home_view_row(
                     .child(
                         tsb(
                             move || SharedString::from(fmt_cap99(count.get() as usize)),
-                            10.5,
+                            11.0,
                             P::amber_text(),
                         )
                         .line_height(px(12.0))
@@ -2431,12 +2435,8 @@ fn render_sidebar_home_views(store: ClientStore) -> View {
             .child(fold_left)
             .child(fold_right);
 
-            let sep = view()
-                .w_full()
-                .px(px(6.0))
-                .pt(px(7.0))
-                .pb(px(3.0))
-                .child(ui_divider());
+            // Spacing-first proximity between sidebar groups instead of decorative hairlines.
+            let sep = view().w_full().h(px(10.0));
 
             col.child(fold_btn).child(sep)
         }))
@@ -2704,16 +2704,20 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
             SharedString::from(active_ws_name(store))
         }))
         .child(
-            ui_txt(
+            ui_heading(
                 move || active_ws_name(store),
-                if touch { 15.5 } else { 14.5 },
-                FontWeight::SEMIBOLD,
+                if touch { T::TITLE } else { T::BODY_MOBILE },
                 P::ink(),
             )
             .test_id("sidebar-ws-title-text")
             .flex_1()
             .min_w(px(0.0))
-            .line_height(px(20.0))
+            .line_height(px(if touch {
+                T::TITLE_LINE_HEIGHT_PX
+            } else {
+                T::BODY_MOBILE_LINE_HEIGHT_PX
+            }))
+            .letter_spacing(px(T::TRACKING_TITLE_PX))
             .truncate(),
         );
 
@@ -3397,7 +3401,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
                     return view();
                 }
                 let fg = [P::ink3(), P::accent()][p_act() as usize];
-                view().child(tsb(cnt.to_string(), 11.5, fg).tabular_nums())
+                view().child(tsb(cnt.to_string(), 11.0, fg).tabular_nums())
             });
             let pin_cb = move || {
                 more_open.set(false);
@@ -3861,7 +3865,7 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
                         .child(
                             tb(
                                 move || SharedString::from(fmt_cap99(count.get() as usize)),
-                                10.5,
+                                11.0,
                                 P::on_brand(),
                             )
                             .line_height(px(12.0))
@@ -3886,7 +3890,7 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
                         .child(
                             tsb(
                                 move || SharedString::from(fmt_cap99(count.get() as usize)),
-                                10.5,
+                                11.0,
                                 P::amber_text(),
                             )
                             .line_height(px(12.0))
@@ -4367,7 +4371,7 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
             r = r.child(
                 tc(
                     store.tr_args("wsMenuCountBadge", &[("count", &cnt_s)]),
-                    11.5,
+                    11.0,
                     P::ink4(),
                 )
                 .tabular_nums(),
@@ -4405,7 +4409,7 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
                     .bg(P::ink())
                     .shadow_xs(),
             )
-            .child(tb(init, 15.5, P::on_ink()))
+            .child(tb(init, 15.0, P::on_ink()))
         } else {
             center_v(
                 view()
@@ -4417,7 +4421,7 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
                     .border_1()
                     .border_color(P::line()),
             )
-            .child(tsb(init, 15.5, P::ink2()))
+            .child(tsb(init, 15.0, P::ink2()))
         };
 
         let role_chip = view()
@@ -4592,7 +4596,7 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
         .justify_center()
         .gap(px(6.0))
         .child(shrink_el(tide_icon(ic, 15.5, P::ink2())))
-        .child(tm(lbl, 13.5, P::ink()).truncate())
+        .child(tm(lbl, 13.0, P::ink()).truncate())
     };
     let b_join = dual_btn(
         "mobile-ws-sheet-join",
@@ -5329,7 +5333,7 @@ fn render_mobile_dm_row(
     let name_fw = [FontWeight::MEDIUM, FontWeight::SEMIBOLD][show_u as usize];
     let name_col = if muted { P::ink3() } else { P::ink() };
     let mut name_row = flex_min0(ui_row(5.0))
-        .child(trunc_f(ui_txt(dm_name.clone(), 15.5, name_fw, name_col)).line_height(px(21.0)));
+        .child(trunc_f(ui_txt(dm_name.clone(), 15.0, name_fw, name_col)).line_height(px(21.0)));
     if let Some(em) = active_emoji {
         name_row = name_row.child(
             view()
@@ -5350,7 +5354,7 @@ fn render_mobile_dm_row(
                 .rounded(px(4.0))
                 .bg(P::subtle())
                 .child(
-                    tm(g_lbl, 10.5, P::ink3())
+                    tm(g_lbl, 11.0, P::ink3())
                         .line_height(px(14.0))
                         .tabular_nums(),
                 ),
@@ -5365,7 +5369,7 @@ fn render_mobile_dm_row(
                 .rounded(px(4.0))
                 .bg(P::subtle())
                 .child(
-                    tm(title_s, 10.5, P::ink3())
+                    tm(title_s, 11.0, P::ink3())
                         .line_height(px(14.0))
                         .truncate(),
                 ),
@@ -5402,14 +5406,14 @@ fn render_mobile_dm_row(
     let preview_el = if let Some(d_tag) = draft_tag {
         flex_min0(ui_row(4.0))
             .child(
-                tsb(d_tag, 13.5, P::amber_text())
+                tsb(d_tag, 13.0, P::amber_text())
                     .flex_shrink_0()
                     .line_height(px(19.0)),
             )
-            .child(trunc_f(tc(preview_text, 13.5, P::ink2())).line_height(px(19.0)))
+            .child(trunc_f(tc(preview_text, 13.0, P::ink2())).line_height(px(19.0)))
     } else {
         flex_min0(ui_row(0.0))
-            .child(trunc_f(tc(preview_text, 13.5, preview_col)).line_height(px(19.0)))
+            .child(trunc_f(tc(preview_text, 13.0, preview_col)).line_height(px(19.0)))
     };
 
     let trailing_badge = if show_u {
@@ -5500,7 +5504,7 @@ fn mobile_messages_segment_thumb(
                         P::accent_soft()
                     }),
             )
-            .child(tb(lbl, 10.5, if active { P::on_brand() } else { P::accent() }).tabular_nums()),
+            .child(tb(lbl, 11.0, if active { P::on_brand() } else { P::accent() }).tabular_nums()),
         );
     }
 
@@ -6026,7 +6030,7 @@ fn render_notify_menu_overlay(store: ClientStore) -> View {
         let i3 = item("ch-notify-mentions", I::At, k_men, "mentions");
         let i4 = item("ch-notify-mute", I::BellOff, "nshNotifyMute", "none");
         let div = view().w_full().px(px(5.0)).py(px(4.0)).child(ui_divider());
-        let ft_t = tc(store.t("nshNotifyMuteFooter"), [11.5, 12.0][m], P::ink3());
+        let ft_t = tc(store.t("nshNotifyMuteFooter"), [11.0, 12.0][m], P::ink3());
         let foot = view()
             .w_full()
             .px(px([9.0, 12.0][m]))
@@ -6127,7 +6131,7 @@ fn mobile_profile_action_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .child(mobile_profile_icon_badge(icon, ibg, ifg))
-                .child(tm(label, 14.5, fg).truncate()),
+                .child(tm(label, 14.0, fg).truncate()),
         )
         .child(right)
 }
@@ -6260,8 +6264,8 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
             );
         }
         let sub_el = match &status_label {
-            Some(s) => tc(s.clone(), 12.5, P::ink2()).truncate(),
-            None => tc(email, 12.5, P::ink3()).truncate(),
+            Some(s) => tc(s.clone(), 12.0, P::ink2()).truncate(),
+            None => tc(email, 12.0, P::ink3()).truncate(),
         };
         let info_col = ui_col(2.0)
             .flex_1()
@@ -6389,7 +6393,7 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
             ui_col(2.0)
                 .flex_1()
                 .min_w(px(0.0))
-                .child(tsb(store.tr("settingsNotificationsFocusTitle"), 14.5, P::ink()).truncate())
+                .child(tsb(store.tr("settingsNotificationsFocusTitle"), 14.0, P::ink()).truncate())
                 .child(
                     text(focus_sub)
                         .text_size(px(12.0))

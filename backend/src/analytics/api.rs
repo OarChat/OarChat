@@ -90,8 +90,32 @@ fn generate_site_id(name: &str) -> String {
 /// Caller identity for Pulse endpoints: either a logged-in OarChat workspace member
 /// (non-Guest!) or a read-only `oca_live_*` API token (for MCP / external automation).
 enum PulsePrincipal {
-    User { user_id: Uuid },
+    User { user_id: Uuid, is_admin: bool },
     ApiToken { scoped_site_id: Option<String> },
+}
+
+impl PulsePrincipal {
+    fn can_view_secrets(&self) -> bool {
+        matches!(self, Self::User { is_admin: true, .. })
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LangQueryParams {
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+fn prefers_english(headers: &HeaderMap, explicit_lang: Option<&str>) -> bool {
+    if let Some(l) = explicit_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        return l.to_ascii_lowercase().starts_with("en");
+    }
+    headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .is_some_and(|primary| primary.to_ascii_lowercase().starts_with("en"))
 }
 
 async fn authenticate_user_session(state: &AppState, headers: &HeaderMap) -> ApiResult<Uuid> {
@@ -179,10 +203,16 @@ async fn require_workspace_member_or_token_read(
             "SELECT t.id, t.workspace_id, t.site_id, t.last_used_at
              FROM analytics_api_tokens t
              JOIN workspaces w ON w.id = t.workspace_id
+             JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.created_by
+             JOIN users u ON u.id = t.created_by
              LEFT JOIN analytics_sites s ON s.id = t.site_id
              WHERE t.token_hash = $1
                AND t.revoked_at IS NULL
                AND w.suspended_at IS NULL
+               AND m.deactivated_at IS NULL
+               AND u.deactivated_at IS NULL
+               AND u.platform_deactivated_at IS NULL
+               AND m.role IN ('owner', 'admin')
                AND (t.site_id IS NULL OR s.deleted_at IS NULL)",
         )
         .bind(&thash)
@@ -214,7 +244,8 @@ async fn require_workspace_member_or_token_read(
             "外部访客无权访问 Pulse 流量分析模块",
         ));
     }
-    Ok(PulsePrincipal::User { user_id })
+    let is_admin = matches!(role.as_str(), "owner" | "admin");
+    Ok(PulsePrincipal::User { user_id, is_admin })
 }
 
 /// Authenticates caller FIRST before querying `analytics_sites` so unauthenticated callers NEVER
@@ -243,7 +274,13 @@ async fn resolve_site_and_authorize(
                 "仅工作区管理员可修改 Pulse 站点配置或安全策略",
             ));
         }
-        return Ok((workspace_id, PulsePrincipal::User { user_id }));
+        return Ok((
+            workspace_id,
+            PulsePrincipal::User {
+                user_id,
+                is_admin: true,
+            },
+        ));
     }
 
     // Authenticate bearer (session OR `oca_live_*` token) BEFORE looking up the site row.
@@ -264,10 +301,16 @@ async fn resolve_site_and_authorize(
             "SELECT t.id, t.workspace_id, t.site_id, t.last_used_at
              FROM analytics_api_tokens t
              JOIN workspaces w ON w.id = t.workspace_id
+             JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.created_by
+             JOIN users u ON u.id = t.created_by
              LEFT JOIN analytics_sites s ON s.id = t.site_id
              WHERE t.token_hash = $1
                AND t.revoked_at IS NULL
                AND w.suspended_at IS NULL
+               AND m.deactivated_at IS NULL
+               AND u.deactivated_at IS NULL
+               AND u.platform_deactivated_at IS NULL
+               AND m.role IN ('owner', 'admin')
                AND (t.site_id IS NULL OR s.deleted_at IS NULL)",
         )
         .bind(&thash)
@@ -315,7 +358,16 @@ async fn resolve_site_and_authorize(
             "外部访客无权访问 Pulse 流量分析模块",
         ));
     }
-    Ok((workspace_id, PulsePrincipal::User { user_id }))
+    let is_admin = matches!(role.as_str(), "owner" | "admin");
+    Ok((workspace_id, PulsePrincipal::User { user_id, is_admin }))
+}
+
+fn license_tier_site_quota(tier: &str) -> i64 {
+    match tier {
+        "self_hosted_business" | "business" | "enterprise" => 50,
+        "self_hosted_pro" | "pro" | "team" => 20,
+        _ => 0,
+    }
 }
 
 async fn workspace_site_quota_limit(state: &AppState, workspace_id: Uuid) -> i64 {
@@ -323,19 +375,41 @@ async fn workspace_site_quota_limit(state: &AppState, workspace_id: Uuid) -> i64
     if snap.plans.is_self_hosted_unrestricted(snap.billing.enabled) {
         return 100;
     }
-    let tier: Option<String> =
-        sqlx::query_scalar("SELECT plan_tier FROM workspace_quotas WHERE workspace_id = $1")
-            .bind(workspace_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    match tier.as_deref() {
-        Some("business" | "enterprise") => 50,
-        Some("team") => 20,
-        Some("pro") => 10,
-        _ => 3,
+    let mut lic_limit = 0i64;
+    if !snap.billing.enabled {
+        let inst_id = (!snap.push.relay_instance_id.trim().is_empty())
+            .then_some(snap.push.relay_instance_id.trim());
+        if let Ok(lic) =
+            crate::ee::load_effective_license_at(&state.db, inst_id, None, Utc::now()).await
+        {
+            lic_limit = license_tier_site_quota(lic.effective_tier.as_str());
+        }
     }
+    let quota_row: Option<(String, String)> = sqlx::query_as(
+        "SELECT plan_tier, COALESCE(lifecycle_status, 'active') FROM workspace_quotas WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let eff_tier = match quota_row.as_ref() {
+        Some((_, lc)) if lc == "trialing" => "team",
+        Some((tier, lc))
+            if lc == "sponsored" && matches!(tier.as_str(), "" | "free" | "community") =>
+        {
+            "team"
+        }
+        Some((tier, _)) => tier.as_str(),
+        None => "free",
+    };
+    let plan_limit = match eff_tier {
+        "business" | "enterprise" | "official" => 50,
+        "team" => 20,
+        "pro" => 10,
+        _ => 3,
+    };
+    plan_limit.max(lic_limit)
 }
 
 /// Locks the channel row inside `tx`, restricts auto-alert targets to `public`/`private`
@@ -401,20 +475,68 @@ async fn check_channel_has_no_guests_in_tx(
     Ok(())
 }
 
+const PUBLIC_TWO_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "com.au",
+    "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "com.br", "com.hk", "com.tw", "co.kr", "co.in",
+    "co.nz",
+];
+
 fn validate_domains(raw: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for item in raw.iter().take(20) {
-        let norm = crate::net_guard::normalize_host(
-            item.trim()
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split('/')
-                .next()
-                .unwrap_or(""),
-        );
-        if norm.is_empty() || norm.len() > 128 || norm.chars().any(char::is_whitespace) {
+        let authority = item
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if authority.is_empty() {
             continue;
         }
+        if authority == "*" {
+            return Err(ApiError::bad_request(
+                "invalid_domain",
+                "禁止使用通配符 `*` 放行全部域名，请填写具体站点域名（如 example.com 或 *.example.com）",
+            ));
+        }
+        let (is_wildcard, raw_host_port) = if let Some(rest) = authority.strip_prefix("*.") {
+            (true, rest)
+        } else {
+            (false, authority)
+        };
+        let host =
+            crate::analytics::config::normalize_authority_host(raw_host_port).unwrap_or_default();
+        if host.is_empty()
+            || host.len() > 126
+            || host.contains('*')
+            || host
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
+        {
+            return Err(ApiError::bad_request(
+                "invalid_domain",
+                format!("域名格式不合法：{authority}"),
+            ));
+        }
+        if is_wildcard {
+            let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+            if labels.len() < 2
+                || PUBLIC_TWO_LABEL_SUFFIXES.contains(&host.as_str())
+                || host == "localhost"
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_domain",
+                    format!("禁止对顶级域名或公共后缀配置泛域名：*.{host}"),
+                ));
+            }
+        }
+        let norm = if is_wildcard {
+            format!("*.{host}")
+        } else {
+            host
+        };
         if !out.contains(&norm) {
             out.push(norm);
         }
@@ -428,10 +550,177 @@ fn validate_domains(raw: &[String]) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
+async fn validate_site_timezone(pool: &sqlx::PgPool, raw: &str) -> ApiResult<String> {
+    let trimmed = truncate_clean_text(raw, 64);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("UTC") {
+        return Ok("UTC".to_string());
+    }
+    let canonical: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM pg_timezone_names
+         WHERE lower(name) = lower($1)
+           AND name NOT LIKE 'posix/%'
+           AND name NOT LIKE 'Etc/GMT+%'
+           AND name NOT LIKE 'Etc/GMT-%'
+         ORDER BY (name = $1) DESC
+         LIMIT 1",
+    )
+    .bind(&trimmed)
+    .fetch_optional(pool)
+    .await?;
+    canonical.ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_timezone",
+            format!(
+                "不支持的 IANA 时区名称：{trimmed}（示例：UTC、Asia/Shanghai、America/New_York）"
+            ),
+        )
+    })
+}
+
+fn validate_funnel_steps(
+    steps: &[AnalyticsFunnelStepInput],
+    min_len: usize,
+) -> ApiResult<Vec<AnalyticsFunnelStepInput>> {
+    if steps.len() < min_len || steps.len() > 10 {
+        return Err(ApiError::bad_request(
+            if min_len >= 2 {
+                "invalid_funnel"
+            } else {
+                "invalid_funnel_steps"
+            },
+            format!("漏斗步骤数量需在 {min_len} 到 10 之间"),
+        ));
+    }
+    let mut cleaned = Vec::with_capacity(steps.len());
+    for step in steps {
+        let step_type = match step.step_type.trim() {
+            "page" => "page",
+            "event" => "event",
+            _ => {
+                return Err(ApiError::bad_request(
+                    "invalid_funnel_steps",
+                    "漏斗步骤类型仅支持 page 或 event",
+                ));
+            }
+        };
+        let val = truncate_clean_text(&step.value, 200);
+        if val.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_funnel_steps",
+                "漏斗步骤路径或事件名不能为空",
+            ));
+        }
+        cleaned.push(AnalyticsFunnelStepInput {
+            step_type: step_type.to_string(),
+            value: val,
+        });
+    }
+    Ok(cleaned)
+}
+
+/// Computes each site's timezone-aligned `"today"` `(pv, clean_pv)` since local midnight
+/// (`date_trunc('day', now(), site_tz)`), merging clean rolled-up hours from
+/// `analytics_rollup_hourly` with live/dirty hours from `analytics_events`.
+/// Shared by `list_workspace_sites` and `build_site_dto` so `pv_today` is live, timezone-accurate,
+/// and never jumps before/after `PATCH` updates!
+async fn fetch_today_pv_by_site(
+    query_pool: &sqlx::PgPool,
+    sites: &[(String, String)],
+) -> std::collections::HashMap<String, (i64, i64)> {
+    if sites.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let mut sids = Vec::with_capacity(sites.len());
+    let mut tzs = Vec::with_capacity(sites.len());
+    for (sid, tz) in sites {
+        sids.push(sid.clone());
+        tzs.push(tz.trim().to_string());
+    }
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "WITH targets AS (
+            SELECT
+                t.sid,
+                date_trunc(
+                    'day',
+                    now(),
+                    COALESCE(
+                        (SELECT name FROM pg_timezone_names
+                         WHERE name = t.tz
+                           AND name NOT LIKE 'posix/%'
+                           AND name NOT LIKE 'Etc/GMT+%'
+                           AND name NOT LIKE 'Etc/GMT-%'
+                         LIMIT 1),
+                        'UTC'
+                    )
+                ) AS day_start
+            FROM UNNEST($1::text[], $2::text[]) AS t(sid, tz)
+         ),
+         dirty_h AS (
+            SELECT d.site_id, d.bucket_hour
+            FROM analytics_rollup_dirty d
+            JOIN targets t ON t.sid = d.site_id
+            WHERE d.bucket_hour >= date_trunc('hour', t.day_start, 'UTC')
+            UNION
+            SELECT t.sid, date_trunc('hour', now(), 'UTC')
+            FROM targets t
+         ),
+         rolled AS (
+            SELECT
+                h.site_id,
+                SUM(h.pv)::bigint AS pv,
+                SUM(h.clean_pv)::bigint AS clean_pv
+            FROM analytics_rollup_hourly h
+            JOIN targets t ON t.sid = h.site_id
+            WHERE h.bucket_hour >= t.day_start
+              AND NOT EXISTS (
+                  SELECT 1 FROM dirty_h d
+                  WHERE d.site_id = h.site_id AND d.bucket_hour = h.bucket_hour
+              )
+            GROUP BY h.site_id
+         ),
+         live AS (
+            SELECT
+                t.sid AS site_id,
+                COUNT(*) FILTER (WHERE e.kind = 'pageview')::bigint AS pv,
+                COUNT(*) FILTER (
+                    WHERE e.kind = 'pageview' AND COALESCE(o.verdict, e.verdict) = 'clean'
+                )::bigint AS clean_pv
+            FROM targets t
+            JOIN dirty_h d ON d.site_id = t.sid
+            JOIN analytics_events e
+              ON e.site_id = t.sid
+             AND e.received_at >= GREATEST(t.day_start, d.bucket_hour)
+             AND e.received_at < (d.bucket_hour + interval '1 hour')
+            LEFT JOIN analytics_verdict_overrides o
+              ON o.site_id = e.site_id
+             AND o.visitor_id = e.visitor_id
+             AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
+            GROUP BY t.sid
+         )
+         SELECT
+            t.sid,
+            (COALESCE(r.pv, 0) + COALESCE(l.pv, 0))::bigint AS pv,
+            (COALESCE(r.clean_pv, 0) + COALESCE(l.clean_pv, 0))::bigint AS clean_pv
+         FROM targets t
+         LEFT JOIN rolled r ON r.site_id = t.sid
+         LEFT JOIN live l ON l.site_id = t.sid",
+    )
+    .bind(&sids)
+    .bind(&tzs)
+    .fetch_all(query_pool)
+    .await
+    .unwrap_or_default();
+
+    rows.into_iter()
+        .map(|(sid, pv, clean)| (sid, (pv, clean)))
+        .collect()
+}
+
 async fn build_site_dto(
     state: &AppState,
     row: &sqlx::postgres::PgRow,
     preloaded_today: Option<(i64, i64)>,
+    can_view_secrets: bool,
 ) -> AnalyticsSiteDto {
     let id: String = row.get("id");
     let shadow_until: Option<DateTime<Utc>> = row.get("shadow_until");
@@ -441,30 +730,29 @@ async fn build_site_dto(
     let pub_hash: Option<String> = row.get("public_token_hash");
     let pub_enc: Option<String> = row.get("public_token_enc");
     let public_host = state.analytics.config.public_share_host.as_deref();
-    let public_share_url = match (public_host, pub_enc.as_deref()) {
-        (Some(host), Some(enc)) => {
-            decrypt_secret_b64(&state.config_crypto, "analytics.public_token", enc)
-                .ok()
-                .map(|tok| format!("https://{host}/p/{id}/{tok}"))
+    let public_share_url = if can_view_secrets {
+        match (public_host, pub_enc.as_deref()) {
+            (Some(host), Some(enc)) => {
+                decrypt_secret_b64(&state.config_crypto, "analytics.public_token", enc)
+                    .ok()
+                    .map(|tok| format!("https://{host}/p/{id}/{tok}"))
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
     let (online_now, _, _) =
         realtime_online_for_site(&state.analytics, state.redis.clone(), &id).await;
     let (pv_today, clean_today) = match preloaded_today {
         Some(v) => v,
         None => {
-            let today = Utc::now().date_naive();
-            sqlx::query_as(
-                "SELECT pv, clean_pv FROM analytics_rollup_daily WHERE site_id = $1 AND bucket_date = $2",
-            )
-            .bind(&id)
-            .bind(today)
-            .fetch_optional(&state.analytics.query_pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or((0, 0))
+            let tz: String = row.get("timezone");
+            fetch_today_pv_by_site(&state.analytics.query_pool, &[(id.clone(), tz)])
+                .await
+                .get(&id)
+                .copied()
+                .unwrap_or((0, 0))
         }
     };
     let clean_ratio_today = if pv_today > 0 {
@@ -473,6 +761,7 @@ async fn build_site_dto(
         1.0
     };
     let prefix: String = row.get("proxy_secret_prefix");
+    let alert_count: i32 = row.try_get("active_alert_count").unwrap_or(0);
 
     AnalyticsSiteDto {
         id,
@@ -492,12 +781,13 @@ async fn build_site_dto(
         public_share_url,
         public_host_configured: public_host.is_some(),
         has_proxy_secret: !prefix.is_empty(),
-        proxy_token_preview: (!prefix.is_empty()).then(|| format!("{prefix}••••••••")),
+        proxy_token_preview: (can_view_secrets && !prefix.is_empty())
+            .then(|| format!("{prefix}••••••••")),
         has_data: row.get("has_data"),
         online_now,
         pv_today,
         clean_ratio_today,
-        alert_count: 0,
+        alert_count,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -514,6 +804,7 @@ pub async fn list_workspace_sites(
 ) -> ApiResult<Json<AnalyticsSiteListResponse>> {
     let principal =
         require_workspace_member_or_token_read(&state, &headers, workspace_id, None).await?;
+    let can_view_secrets = principal.can_view_secrets();
     let scoped_site = match &principal {
         PulsePrincipal::ApiToken { scoped_site_id, .. } => scoped_site_id.as_deref(),
         _ => None,
@@ -523,7 +814,7 @@ pub async fn list_workspace_sites(
         "SELECT id, workspace_id, name, allowed_domains, timezone, engaged_threshold_sec,
                 adguard_mode, adclient, shadow_until, consent_free, linked_channel_id,
                 push_alerts_enabled, public_token_hash, public_token_enc,
-                proxy_secret_prefix, has_data, created_at, updated_at
+                proxy_secret_prefix, has_data, active_alert_count, created_at, updated_at
          FROM analytics_sites
          WHERE workspace_id = $1 AND deleted_at IS NULL
            AND ($2::text IS NULL OR id = $2)
@@ -534,41 +825,26 @@ pub async fn list_workspace_sites(
     .fetch_all(&state.db)
     .await?;
 
-    // Batch-fetch today's daily rollups in ONE query (eliminates N+1, Item #51-api).
-    let site_ids: Vec<String> = rows.iter().map(|r| r.get("id")).collect();
-    let today = Utc::now().date_naive();
-    let today_rows: Vec<(String, i64, i64)> = if site_ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as(
-            "SELECT site_id, pv, clean_pv
-             FROM analytics_rollup_daily
-             WHERE site_id = ANY($1) AND bucket_date = $2",
-        )
-        .bind(&site_ids)
-        .bind(today)
-        .fetch_all(&state.analytics.query_pool)
-        .await
-        .unwrap_or_default()
-    };
-    let today_map: std::collections::HashMap<String, (i64, i64)> = today_rows
-        .into_iter()
-        .map(|(sid, pv, clean)| (sid, (pv, clean)))
+    // Batch-fetch timezone-aligned today's PV/clean_pv in ONE query (eliminates N+1 and matches
+    // `build_site_dto` after `PATCH` updates!).
+    let site_tz_pairs: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (r.get("id"), r.get("timezone")))
         .collect();
+    let today_map = fetch_today_pv_by_site(&state.analytics.query_pool, &site_tz_pairs).await;
 
     let mut sites = Vec::with_capacity(rows.len());
     for row in &rows {
         let sid: String = row.get("id");
         let stats = today_map.get(&sid).copied().unwrap_or((0, 0));
-        sites.push(build_site_dto(&state, row, Some(stats)).await);
+        sites.push(build_site_dto(&state, row, Some(stats), can_view_secrets).await);
     }
 
     let quota_limit = workspace_site_quota_limit(&state, workspace_id).await;
-    let ingest_endpoint_base = if state.analytics.config.ingest_bind.is_some() {
-        state.public_api_base_url.trim_end_matches('/').to_string()
-    } else {
-        format!("{}/_pulse", state.public_api_base_url.trim_end_matches('/'))
-    };
+    let ingest_endpoint_base = state
+        .analytics
+        .config
+        .resolve_ingest_endpoint_base(&state.public_api_base_url);
 
     Ok(Json(AnalyticsSiteListResponse {
         quota_used: sites.len() as i64,
@@ -589,6 +865,7 @@ pub async fn list_workspace_sites(
 pub async fn create_workspace_site(
     State(state): St,
     Path(workspace_id): Path<Uuid>,
+    Query(q): Query<LangQueryParams>,
     headers: HeaderMap,
     Json(req): Json<CreateAnalyticsSiteRequest>,
 ) -> ApiResult<Json<CreateAnalyticsSiteResponse>> {
@@ -613,11 +890,7 @@ pub async fn create_workspace_site(
     let domains = validate_domains(&req.allowed_domains)?;
 
     let site_id = generate_site_id(&name);
-    let timezone = if req.timezone.trim().is_empty() {
-        "UTC".to_string()
-    } else {
-        truncate_clean_text(&req.timezone, 64)
-    };
+    let timezone = validate_site_timezone(&state.db, &req.timezone).await?;
     let adguard_mode = if req.consent_free {
         "off".to_string()
     } else {
@@ -678,22 +951,28 @@ pub async fn create_workspace_site(
         check_channel_has_no_guests_in_tx(&mut tx, workspace_id, ch_id, user_id).await?;
     }
 
+    let initial_ai_lang = if prefers_english(&headers, q.lang.as_deref()) {
+        "en"
+    } else {
+        "zh"
+    };
+
     let row = sqlx::query(
         "INSERT INTO analytics_sites (
             id, workspace_id, name, allowed_domains, timezone,
             adguard_mode, adclient, shadow_until, consent_free,
             linked_channel_id, push_alerts_enabled,
-            proxy_secret_enc, proxy_secret_prefix, crypto_salt_enc
+            proxy_secret_enc, proxy_secret_prefix, crypto_salt_enc, ai_lang
          ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9,
             $10, $11,
-            $12, $13, $14
+            $12, $13, $14, $15
          )
          RETURNING id, workspace_id, name, allowed_domains, timezone, engaged_threshold_sec,
                    adguard_mode, adclient, shadow_until, consent_free, linked_channel_id,
                    push_alerts_enabled, public_token_hash, public_token_enc,
-                   proxy_secret_prefix, has_data, created_at, updated_at",
+                   proxy_secret_prefix, has_data, active_alert_count, created_at, updated_at",
     )
     .bind(&site_id)
     .bind(workspace_id)
@@ -714,6 +993,7 @@ pub async fn create_workspace_site(
     .bind(&proxy_secret_enc)
     .bind(&proxy_prefix)
     .bind(&crypto_salt_enc)
+    .bind(initial_ai_lang)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -731,7 +1011,7 @@ pub async fn create_workspace_site(
     )
     .await;
 
-    let site = build_site_dto(&state, &row, Some((0, 0))).await;
+    let site = build_site_dto(&state, &row, Some((0, 0)), true).await;
     Ok(Json(CreateAnalyticsSiteResponse { site, proxy_secret }))
 }
 
@@ -863,6 +1143,11 @@ pub async fn update_site(
         .as_ref()
         .map(|d| validate_domains(d))
         .transpose()?;
+    let validated_timezone = match req.timezone.as_deref().map(str::trim) {
+        Some(tz) if !tz.is_empty() => Some(validate_site_timezone(&state.db, tz).await?),
+        _ => None,
+    };
+    let next_raw_retain_days = req.raw_retain_days.map(|v| v.clamp(7, 365));
     let adguard_mode = req
         .adguard_mode
         .as_deref()
@@ -935,12 +1220,13 @@ pub async fn update_site(
             ai_base_url = COALESCE($24, ai_base_url),
             ai_api_key_enc = CASE WHEN $27 THEN NULL ELSE COALESCE($25, ai_api_key_enc) END,
             ai_lang = COALESCE($26, ai_lang),
+            raw_retain_days = COALESCE($28, raw_retain_days),
             updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL
          RETURNING id, workspace_id, name, allowed_domains, timezone, engaged_threshold_sec,
                    adguard_mode, adclient, shadow_until, consent_free, linked_channel_id,
                    push_alerts_enabled, public_token_hash, public_token_enc,
-                   proxy_secret_prefix, has_data, created_at, updated_at",
+                   proxy_secret_prefix, has_data, active_alert_count, created_at, updated_at",
     )
     .bind(&site_id)
     .bind(
@@ -950,12 +1236,7 @@ pub async fn update_site(
             .filter(|s| !s.is_empty()),
     )
     .bind(allowed_domains)
-    .bind(
-        req.timezone
-            .as_deref()
-            .map(|s| truncate_clean_text(s, 64))
-            .filter(|s| !s.is_empty()),
-    )
+    .bind(validated_timezone)
     .bind(req.engaged_threshold_sec.map(|v| v.clamp(1, 300)))
     .bind(adguard_mode)
     .bind(req.adclient.as_deref().map(|s| truncate_clean_text(s, 64)))
@@ -984,6 +1265,7 @@ pub async fn update_site(
     .bind(new_ai_api_key_enc)
     .bind(ai_lang)
     .bind(clear_ai_key)
+    .bind(next_raw_retain_days)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
@@ -1002,7 +1284,7 @@ pub async fn update_site(
     )
     .await;
 
-    Ok(Json(build_site_dto(&state, &row, None).await))
+    Ok(Json(build_site_dto(&state, &row, None, true).await))
 }
 
 /// Deletes a site using GDPR Crypto-Shredding (wipes per-site `crypto_salt_enc` & `proxy_secret_enc`)
@@ -1060,6 +1342,7 @@ pub async fn delete_site(
         "analytics_sessions",
         "analytics_verdict_overrides",
         "analytics_edge_hourly",
+        "analytics_events_quarantine",
     ] {
         let sql = format!("DELETE FROM {table} WHERE site_id = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1070,9 +1353,20 @@ pub async fn delete_site(
     tx.commit().await?;
 
     state.analytics.clear_site_runtime_state(&site_id);
+    // Purge raw partitioned event rows across all attached daily partitions immediately
+    // (backed up by `run_retention_sweep` in case a queued batch raced right before tombstoning).
+    let _ = sqlx::query("DELETE FROM analytics_events WHERE site_id = $1")
+        .bind(&site_id)
+        .execute(&state.analytics.ingest_pool)
+        .await;
     if let Some(mut redis) = state.redis.clone() {
-        let key = format!("pulse:rt:{site_id}");
-        let _: Result<(), _> = redis::cmd("DEL").arg(&key).query_async(&mut redis).await;
+        let key_online = format!("pulse:rt:{site_id}");
+        let key_pv = format!("pulse:rt_pv:{site_id}");
+        let _: Result<(), _> = redis::cmd("DEL")
+            .arg(&key_online)
+            .arg(&key_pv)
+            .query_async(&mut redis)
+            .await;
     }
 
     audit::log(
@@ -1239,13 +1533,21 @@ pub struct AnalyticsQueryParams {
     #[serde(default)]
     pub country: Option<String>,
     #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
     pub device: Option<String>,
     #[serde(default)]
     pub browser: Option<String>,
     #[serde(default)]
     pub os: Option<String>,
     #[serde(default)]
+    pub screen: Option<String>,
+    #[serde(default)]
     pub channel: Option<String>,
+    #[serde(default)]
+    pub utm_source: Option<String>,
     #[serde(default)]
     pub utm_campaign: Option<String>,
     #[serde(default)]
@@ -1273,10 +1575,14 @@ impl AnalyticsQueryParams {
             source: clean(&self.source),
             page: clean(&self.page),
             country: clean(&self.country),
+            region: clean(&self.region),
+            city: clean(&self.city),
             device: clean(&self.device),
             browser: clean(&self.browser),
             os: clean(&self.os),
+            screen: clean(&self.screen),
             channel: clean(&self.channel),
+            utm_source: clean(&self.utm_source),
             utm_campaign: clean(&self.utm_campaign),
             utm_medium: clean(&self.utm_medium),
             ft_source: clean(&self.ft_source),
@@ -1310,12 +1616,13 @@ pub async fn get_site_breakdown(
     headers: HeaderMap,
 ) -> ApiResult<Json<AnalyticsBreakdownResponse>> {
     let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
-    let consent_free: bool =
-        sqlx::query_scalar("SELECT consent_free FROM analytics_sites WHERE id = $1")
-            .bind(&site_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(false);
+    let consent_free: bool = sqlx::query_scalar(
+        "SELECT consent_free FROM analytics_sites WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&site_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let dim = q.dimension.as_deref().unwrap_or("source");
     let filter = q.to_filter();
     let out = compute_breakdown(
@@ -1339,11 +1646,12 @@ pub async fn get_site_quality(
     let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
     let (inv_pct, dc_pct, fake_pct): (f64, f64, f64) = sqlx::query_as(
         "SELECT invalid_alert_pct, dc_alert_pct, fake_search_alert_pct
-         FROM analytics_sites WHERE id = $1",
+         FROM analytics_sites WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&site_id)
-    .fetch_one(&state.db)
-    .await?;
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let out = compute_quality(
         &state.analytics.query_pool,
         &site_id,
@@ -1359,19 +1667,22 @@ pub async fn get_site_quality(
 pub async fn get_site_adguard(
     State(state): St,
     Path(site_id): Path<String>,
+    Query(q): Query<AnalyticsQueryParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<AnalyticsAdguardResponse>> {
     let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
     let (mode, cf, shadow, timeout): (String, bool, Option<DateTime<Utc>>, i32) = sqlx::query_as(
         "SELECT adguard_mode, consent_free, shadow_until, adguard_timeout_ms
-         FROM analytics_sites WHERE id = $1",
+         FROM analytics_sites WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&site_id)
-    .fetch_one(&state.db)
-    .await?;
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let out = compute_adguard(
         &state.analytics.query_pool,
         &site_id,
+        q.period.as_deref().unwrap_or("7d"),
         &mode,
         cf,
         shadow,
@@ -1408,6 +1719,7 @@ pub async fn get_site_visitors(
         &state.analytics.query_pool,
         &state.analytics,
         &site_id,
+        q.period.as_deref().unwrap_or("7d"),
         q.verdict.as_deref(),
         q.limit.unwrap_or(40),
     )
@@ -1418,6 +1730,7 @@ pub async fn get_site_visitors(
 pub async fn get_site_visitor_detail(
     State(state): St,
     Path((site_id, visitor_id)): Path<(String, String)>,
+    Query(q): Query<AnalyticsQueryParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<AnalyticsVisitorDetailResponse>> {
     let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
@@ -1426,6 +1739,7 @@ pub async fn get_site_visitor_detail(
         &state.analytics,
         &site_id,
         &visitor_id,
+        q.period.as_deref(),
     )
     .await?;
     Ok(Json(out))
@@ -1504,13 +1818,26 @@ pub async fn create_site_funnel(
     let (ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, true).await?;
     crate::billing::ensure_workspace_writable(&state.db, ws_id).await?;
     let name = truncate_clean_text(&req.name, 80);
-    if name.is_empty() || req.steps.len() < 2 || req.steps.len() > 10 {
+    if name.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_funnel",
             "漏斗需要填写名称并包含 2 到 10 个步骤",
         ));
     }
-    let steps_json = serde_json::to_value(&req.steps).map_err(|e| ApiError::Internal(e.into()))?;
+    let cleaned_steps = validate_funnel_steps(&req.steps, 2)?;
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM analytics_funnels WHERE site_id = $1")
+            .bind(&site_id)
+            .fetch_one(&state.db)
+            .await?;
+    if existing_count >= 25 {
+        return Err(ApiError::conflict(
+            "analytics_funnel_limit",
+            "单个站点最多保存 25 个转化漏斗",
+        ));
+    }
+    let steps_json =
+        serde_json::to_value(&cleaned_steps).map_err(|e| ApiError::Internal(e.into()))?;
     let row = sqlx::query(
         "INSERT INTO analytics_funnels (site_id, name, steps)
          VALUES ($1, $2, $3)
@@ -1525,7 +1852,7 @@ pub async fn create_site_funnel(
         id: row.get("id"),
         site_id: row.get("site_id"),
         name: row.get("name"),
-        steps: req.steps,
+        steps: cleaned_steps,
         created_at: row.get("created_at"),
     }))
 }
@@ -1559,17 +1886,12 @@ pub async fn evaluate_site_funnel(
     Json(req): Json<EvaluateFunnelRequest>,
 ) -> ApiResult<Json<AnalyticsFunnelEvaluateResponse>> {
     let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
-    if req.steps.is_empty() || req.steps.len() > 10 {
-        return Err(ApiError::bad_request(
-            "invalid_funnel_steps",
-            "漏斗步骤数量需在 1 到 10 之间",
-        ));
-    }
+    let cleaned_steps = validate_funnel_steps(&req.steps, 1)?;
     let out = evaluate_funnel(
         &state.analytics.query_pool,
         &site_id,
         req.period.as_deref().unwrap_or("7d"),
-        &req.steps,
+        &cleaned_steps,
     )
     .await?;
     Ok(Json(out))
@@ -1810,6 +2132,19 @@ pub async fn create_workspace_api_token(
             return Err(ApiError::bad_request("invalid_site_id", "指定站点不存在"));
         }
     }
+    let active_tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM analytics_api_tokens
+         WHERE workspace_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+    if active_tokens >= 50 {
+        return Err(ApiError::conflict(
+            "analytics_token_limit",
+            "当前工作区最多保留 50 个有效 Pulse API Token，请先撤销旧令牌",
+        ));
+    }
 
     let token = random_token("oca_live_", 32);
     let prefix: String = token.chars().take(15).collect();
@@ -1912,6 +2247,8 @@ pub async fn list_site_ai_reports(
 pub struct GenerateAiReportRequest {
     #[serde(default)]
     pub period: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 pub async fn generate_site_ai_report(
@@ -1944,7 +2281,20 @@ pub async fn generate_site_ai_report(
     let ai_model: String = cfg_row.get("ai_model");
     let ai_base_url: String = cfg_row.get("ai_base_url");
     let ai_key_enc: Option<String> = cfg_row.get("ai_api_key_enc");
-    let ai_lang: String = cfg_row.get("ai_lang");
+    let stored_ai_lang: String = cfg_row.get("ai_lang");
+    let ai_lang = match req.lang.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if prefers_english(&headers, Some(raw)) {
+                "en".to_string()
+            } else {
+                "zh".to_string()
+            }
+        }
+        _ if stored_ai_lang.eq_ignore_ascii_case("en") || prefers_english(&headers, None) => {
+            "en".to_string()
+        }
+        _ => "zh".to_string(),
+    };
 
     let overview = compute_overview(
         &state.analytics.query_pool,
@@ -2037,11 +2387,28 @@ pub async fn generate_site_ai_report(
             lang_instruction,
         );
 
-        let llm_resp = if ai_provider == "anthropic" {
-            let endpoint = format!("{}/messages", ai_base_url.trim_end_matches('/'));
+        let build_endpoint = |suffix: &str| -> reqwest::Url {
+            let mut u = parsed_base.clone();
+            u.set_query(None);
+            u.set_fragment(None);
+            let base_path = u.path().trim_end_matches('/');
+            let next_path = if base_path.is_empty() || base_path == "/" {
+                format!("/{suffix}")
+            } else if base_path.ends_with(&format!("/{suffix}")) {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/{suffix}")
+            };
+            u.set_path(&next_path);
+            u
+        };
+
+        let send_res = if ai_provider == "anthropic" {
+            let endpoint = build_endpoint("messages");
             state
                 .http
-                .post(&endpoint)
+                .post(endpoint)
+                .timeout(std::time::Duration::from_secs(25))
                 .header("x-api-key", api_key.trim())
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
@@ -2051,13 +2418,12 @@ pub async fn generate_site_ai_report(
                 }))
                 .send()
                 .await
-                .ok()
-                .filter(|r| r.status().is_success())
         } else {
-            let endpoint = format!("{}/chat/completions", ai_base_url.trim_end_matches('/'));
+            let endpoint = build_endpoint("chat/completions");
             state
                 .http
-                .post(&endpoint)
+                .post(endpoint)
+                .timeout(std::time::Duration::from_secs(25))
                 .bearer_auth(api_key.trim())
                 .json(&json!({
                     "model": ai_model,
@@ -2069,45 +2435,74 @@ pub async fn generate_site_ai_report(
                 }))
                 .send()
                 .await
-                .ok()
-                .filter(|r| r.status().is_success())
         };
+
+        let mut resp = send_res.map_err(|err| {
+            let reason = if err.is_timeout() {
+                "upstream timeout"
+            } else {
+                "network error"
+            };
+            ApiError::bad_request(
+                "analytics_ai_upstream_failed",
+                format!("AI 模型服务连接失败（{reason}），请检查 Base URL 与网络连通性"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            return Err(ApiError::bad_request(
+                "analytics_ai_upstream_failed",
+                format!("AI 模型服务返回异常状态（HTTP {code}），请检查 API Key、模型名称与额度"),
+            ));
+        }
 
         // Bound upstream LLM response body to 256 KiB to prevent OOM DoS (Item #46).
         const MAX_LLM_RESPONSE_BYTES: usize = 256 * 1024;
-        if let Some(mut resp) = llm_resp {
-            let mut body_bytes = Vec::new();
-            let mut ok_size = true;
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                if body_bytes.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BYTES {
-                    ok_size = false;
-                    break;
-                }
-                body_bytes.extend_from_slice(&chunk);
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| {
+            ApiError::bad_request(
+                "analytics_ai_upstream_failed",
+                "读取 AI 模型响应流失败，请稍后重试",
+            )
+        })? {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BYTES {
+                return Err(ApiError::bad_request(
+                    "analytics_ai_upstream_failed",
+                    "AI 模型响应体超过 256 KiB 安全上限",
+                ));
             }
-            if ok_size && let Ok(val) = serde_json::from_slice::<Value>(&body_bytes) {
-                let content = val
-                    .pointer("/choices/0/message/content")
-                    .or_else(|| val.pointer("/content/0/text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let stripped = strip_external_links_from_ai_text(content);
-                bullets = stripped
-                    .lines()
-                    .map(|l| {
-                        l.trim()
-                            .trim_start_matches(['-', '*', '•', ' '])
-                            .trim()
-                            .to_string()
-                    })
-                    .filter(|l| !l.is_empty())
-                    .take(8)
-                    .collect();
-                if !bullets.is_empty() {
-                    used_model = ai_model;
-                }
-            }
+            body_bytes.extend_from_slice(&chunk);
         }
+        let val = serde_json::from_slice::<Value>(&body_bytes).map_err(|_| {
+            ApiError::bad_request(
+                "analytics_ai_upstream_failed",
+                "AI 模型响应不是合法 JSON，请检查兼容接口格式",
+            )
+        })?;
+        let content = val
+            .pointer("/choices/0/message/content")
+            .or_else(|| val.pointer("/content/0/text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let stripped = strip_external_links_from_ai_text(content);
+        bullets = stripped
+            .lines()
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches(['-', '*', '•', ' '])
+                    .trim()
+                    .to_string()
+            })
+            .filter(|l| !l.is_empty())
+            .take(8)
+            .collect();
+        if bullets.is_empty() {
+            return Err(ApiError::bad_request(
+                "analytics_ai_upstream_failed",
+                "AI 模型返回内容为空，请检查模型配置",
+            ));
+        }
+        used_model = ai_model;
     }
 
     // Deterministic offline fallback when no external LLM key is configured or reachable.
@@ -2210,9 +2605,11 @@ pub async fn generate_site_ai_report(
 pub async fn get_site_self_check(
     State(state): St,
     Path(site_id): Path<String>,
+    Query(q): Query<LangQueryParams>,
     headers: HeaderMap,
 ) -> ApiResult<Json<AnalyticsSelfCheckResponse>> {
-    let (_ws_id, _) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
+    let (_ws_id, principal) = resolve_site_and_authorize(&state, &headers, &site_id, false).await?;
+    let can_view_secrets = principal.can_view_secrets();
     let (has_data, proxy_prefix, consent_free): (bool, String, bool) = sqlx::query_as(
         "SELECT has_data, proxy_secret_prefix, consent_free
          FROM analytics_sites WHERE id = $1 AND deleted_at IS NULL",
@@ -2229,60 +2626,128 @@ pub async fn get_site_self_check(
         .config
         .effective_ingest_topology()
         .to_string();
+    let is_en = prefers_english(&headers, q.lang.as_deref());
 
-    let steps = vec![
-        AnalyticsSelfCheckStepDto {
-            step: 1,
-            title: "采集入口拓扑与动态 CORS".to_string(),
-            ok: true,
-            detail: format!(
-                "模式：{topology} · 写入池 max={} / 查询池 max={}",
-                state.analytics.config.ingest_pool_max, state.analytics.config.query_pool_max
-            ),
-        },
-        AnalyticsSelfCheckStepDto {
-            step: 2,
-            title: "站点级第一方反代密钥 (P0-2)".to_string(),
-            ok: !proxy_prefix.is_empty(),
-            detail: if !proxy_prefix.is_empty() {
-                format!(
-                    "已签发 32 字节站点专属密钥（{proxy_prefix}••••），反代自动跳过 HTTP/1.x 误判"
-                )
-            } else {
-                "缺少反代密钥，请执行轮换".to_string()
+    let steps = if is_en {
+        vec![
+            AnalyticsSelfCheckStepDto {
+                step: 1,
+                title: "Ingest topology & dynamic CORS".to_string(),
+                ok: true,
+                detail: format!(
+                    "Mode: {topology} · ingest pool max={} / query pool max={}",
+                    state.analytics.config.ingest_pool_max, state.analytics.config.query_pool_max
+                ),
             },
-        },
-        AnalyticsSelfCheckStepDto {
-            step: 3,
-            title: "GeoIP 与离线爬虫基线".to_string(),
-            ok: crawler_cidrs > 0,
-            detail: format!(
-                "GeoIP: {} ({}) · 离线爬虫 CIDR {} 条 · GDPR 免同意: {}",
-                geo.mode,
-                if geo.loaded {
-                    "已挂载 MMDB"
+            AnalyticsSelfCheckStepDto {
+                step: 2,
+                title: "Per-site first-party proxy secret".to_string(),
+                ok: !proxy_prefix.is_empty(),
+                detail: if !proxy_prefix.is_empty() {
+                    if can_view_secrets {
+                        format!(
+                            "Issued 32-byte site proxy secret ({proxy_prefix}••••); first-party proxy bypasses HTTP/1.x false positives"
+                        )
+                    } else {
+                        "Issued 32-byte site proxy secret (configured); first-party proxy bypasses HTTP/1.x false positives"
+                            .to_string()
+                    }
                 } else {
-                    "零配置内置机房库"
+                    "Proxy secret missing; rotate secret in site settings".to_string()
                 },
-                crawler_cidrs,
-                if consent_free {
-                    "已启用"
-                } else {
-                    "标准假名模式"
-                }
-            ),
-        },
-        AnalyticsSelfCheckStepDto {
-            step: 4,
-            title: "真实事件入库验证".to_string(),
-            ok: has_data,
-            detail: if has_data {
-                "已收到并写入 PG16 日分区事件".to_string()
-            } else {
-                "尚未收到事件，请在目标站点嵌入 f.js 脚本并访问一次页面".to_string()
             },
-        },
-    ];
+            AnalyticsSelfCheckStepDto {
+                step: 3,
+                title: "GeoIP & crawler IP baseline".to_string(),
+                ok: crawler_cidrs > 0,
+                detail: format!(
+                    "GeoIP: {} ({}) · crawler CIDRs: {} · GDPR consent-free: {}",
+                    geo.mode,
+                    if geo.loaded {
+                        "MMDB mounted"
+                    } else {
+                        "built-in ASN baseline"
+                    },
+                    crawler_cidrs,
+                    if consent_free {
+                        "enabled"
+                    } else {
+                        "pseudonymous mode"
+                    }
+                ),
+            },
+            AnalyticsSelfCheckStepDto {
+                step: 4,
+                title: "Live event ingestion check".to_string(),
+                ok: has_data,
+                detail: if has_data {
+                    "Receiving and storing events in daily PG16 partitions".to_string()
+                } else {
+                    "No events received yet; embed f.js on your site and load a page once"
+                        .to_string()
+                },
+            },
+        ]
+    } else {
+        vec![
+            AnalyticsSelfCheckStepDto {
+                step: 1,
+                title: "采集入口拓扑与动态 CORS".to_string(),
+                ok: true,
+                detail: format!(
+                    "模式：{topology} · 写入池 max={} / 查询池 max={}",
+                    state.analytics.config.ingest_pool_max, state.analytics.config.query_pool_max
+                ),
+            },
+            AnalyticsSelfCheckStepDto {
+                step: 2,
+                title: "站点级第一方反代密钥 (P0-2)".to_string(),
+                ok: !proxy_prefix.is_empty(),
+                detail: if !proxy_prefix.is_empty() {
+                    if can_view_secrets {
+                        format!(
+                            "已签发 32 字节站点专属密钥（{proxy_prefix}••••），反代自动跳过 HTTP/1.x 误判"
+                        )
+                    } else {
+                        "已签发 32 字节站点专属密钥（已配置），反代自动跳过 HTTP/1.x 误判"
+                            .to_string()
+                    }
+                } else {
+                    "缺少反代密钥，请执行轮换".to_string()
+                },
+            },
+            AnalyticsSelfCheckStepDto {
+                step: 3,
+                title: "GeoIP 与离线爬虫基线".to_string(),
+                ok: crawler_cidrs > 0,
+                detail: format!(
+                    "GeoIP: {} ({}) · 离线爬虫 CIDR {} 条 · GDPR 免同意: {}",
+                    geo.mode,
+                    if geo.loaded {
+                        "已挂载 MMDB"
+                    } else {
+                        "零配置内置机房库"
+                    },
+                    crawler_cidrs,
+                    if consent_free {
+                        "已启用"
+                    } else {
+                        "标准假名模式"
+                    }
+                ),
+            },
+            AnalyticsSelfCheckStepDto {
+                step: 4,
+                title: "真实事件入库验证".to_string(),
+                ok: has_data,
+                detail: if has_data {
+                    "已收到并写入 PG16 日分区事件".to_string()
+                } else {
+                    "尚未收到事件，请在目标站点嵌入 f.js 脚本并访问一次页面".to_string()
+                },
+            },
+        ]
+    };
     let all_ok = steps.iter().all(|s| s.ok);
 
     Ok(Json(AnalyticsSelfCheckResponse {
@@ -2326,9 +2791,9 @@ pub async fn share_analytics_card_to_channel(
     crate::billing::ensure_workspace_writable(&state.db, workspace_id).await?;
     crate::api::enforce_message_rate(&state, user_id, req.channel_id).await?;
 
-    // Verify target channel belongs to the same workspace and sender is a member
-    let ch_ws: Option<Uuid> = sqlx::query_scalar(
-        "SELECT c.workspace_id
+    // Verify target channel belongs to the same workspace, sender is a member, and it is a workspace channel (not a DM).
+    let ch_meta: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT c.workspace_id, c.kind
          FROM channels c
          JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
          WHERE c.id = $1",
@@ -2337,8 +2802,17 @@ pub async fn share_analytics_card_to_channel(
     .bind(user_id)
     .fetch_optional(&state.db)
     .await?;
-    if ch_ws != Some(workspace_id) {
+    let Some((ch_ws, ch_kind)) = ch_meta else {
         return Err(ApiError::NotChannelMember);
+    };
+    if ch_ws != workspace_id {
+        return Err(ApiError::NotChannelMember);
+    }
+    if !matches!(ch_kind.as_str(), "public" | "private") {
+        return Err(ApiError::bad_request(
+            "invalid_channel_kind",
+            "仅支持向公开或私密工作区频道分享 Pulse 统计卡片（不支持私信）",
+        ));
     }
 
     let filter = AnalyticsFilter {
@@ -2391,54 +2865,107 @@ pub async fn share_analytics_card_to_channel(
         None
     };
 
-    let (title, badge, summary, target_section) = match card_kind.as_str() {
-        "visitor_evidence" => {
-            let vid = verified_visitor_id.as_deref().unwrap_or("unknown");
-            (
-                format!("{site_name} · 访客风控证据"),
-                Some("风控证据".to_string()),
+    let is_en = prefers_english(&headers, req.lang.as_deref());
+    let (title, badge, summary, target_section) = if is_en {
+        match card_kind.as_str() {
+            "visitor_evidence" => {
+                let vid = verified_visitor_id.as_deref().unwrap_or("unknown");
+                (
+                    format!("{site_name} · Visitor Risk Evidence"),
+                    Some("Risk Evidence".to_string()),
+                    format!(
+                        "Visitor {} · Human {:.1}% · Risk {:.1}%",
+                        truncate_clean_text(vid, 32),
+                        overview.clean_ratio * 100.0,
+                        overview.risk_ratio * 100.0
+                    ),
+                    Some("visitors".to_string()),
+                )
+            }
+            "ai_report" => (
+                format!("{site_name} · Pulse AI Diagnostics ({norm_period})"),
+                Some("AI Diagnostics".to_string()),
                 format!(
-                    "访客 {} · 站点真人率 {:.1}% · 风险占比 {:.1}%",
-                    truncate_clean_text(vid, 32),
+                    "{} Clean UV / {} PV · Human {:.1}% · Depth {:.2} pages",
+                    overview.uv,
+                    overview.clean_pv,
                     overview.clean_ratio * 100.0,
-                    overview.risk_ratio * 100.0
+                    overview.clean_pages_per_visitor
                 ),
-                Some("visitors".to_string()),
-            )
+                Some("ai".to_string()),
+            ),
+            "alert" => (
+                format!("{site_name} · Traffic Anomaly Alert"),
+                Some(format!("Risk {:.1}%", overview.risk_ratio * 100.0)),
+                format!(
+                    "Total {} PV · Datacenter ASN {} · Spoofed Crawlers {}",
+                    overview.pv, overview.dc_count, overview.fake_search_count
+                ),
+                Some("quality".to_string()),
+            ),
+            _ => (
+                format!("{site_name} · Traffic Overview ({norm_period})"),
+                Some(format!("Human {:.1}%", overview.clean_ratio * 100.0)),
+                format!(
+                    "{} Clean UV · {} Clean PV · Bounce {:.1}% · {} Online",
+                    overview.uv,
+                    overview.clean_pv,
+                    overview.bounce_engaged_ratio * 100.0,
+                    overview.online_now
+                ),
+                Some("overview".to_string()),
+            ),
         }
-        "ai_report" => (
-            format!("{site_name} · Pulse AI 诊断快照 ({norm_period})"),
-            Some("AI 诊断".to_string()),
-            format!(
-                "真人 {} UV / {} PV · 真人率 {:.1}% · 净深度 {:.2} 页",
-                overview.uv,
-                overview.clean_pv,
-                overview.clean_ratio * 100.0,
-                overview.clean_pages_per_visitor
+    } else {
+        match card_kind.as_str() {
+            "visitor_evidence" => {
+                let vid = verified_visitor_id.as_deref().unwrap_or("unknown");
+                (
+                    format!("{site_name} · 访客风控证据"),
+                    Some("风控证据".to_string()),
+                    format!(
+                        "访客 {} · 站点真人率 {:.1}% · 风险占比 {:.1}%",
+                        truncate_clean_text(vid, 32),
+                        overview.clean_ratio * 100.0,
+                        overview.risk_ratio * 100.0
+                    ),
+                    Some("visitors".to_string()),
+                )
+            }
+            "ai_report" => (
+                format!("{site_name} · Pulse AI 诊断快照 ({norm_period})"),
+                Some("AI 诊断".to_string()),
+                format!(
+                    "真人 {} UV / {} PV · 真人率 {:.1}% · 净深度 {:.2} 页",
+                    overview.uv,
+                    overview.clean_pv,
+                    overview.clean_ratio * 100.0,
+                    overview.clean_pages_per_visitor
+                ),
+                Some("ai".to_string()),
             ),
-            Some("ai".to_string()),
-        ),
-        "alert" => (
-            format!("{site_name} · 异常流量预警"),
-            Some(format!("风险 {:.1}%", overview.risk_ratio * 100.0)),
-            format!(
-                "总浏览 {} PV · 机房 ASN {} 次 · 伪造爬虫 {} 次",
-                overview.pv, overview.dc_count, overview.fake_search_count
+            "alert" => (
+                format!("{site_name} · 异常流量预警"),
+                Some(format!("风险 {:.1}%", overview.risk_ratio * 100.0)),
+                format!(
+                    "总浏览 {} PV · 机房 ASN {} 次 · 伪造爬虫 {} 次",
+                    overview.pv, overview.dc_count, overview.fake_search_count
+                ),
+                Some("quality".to_string()),
             ),
-            Some("quality".to_string()),
-        ),
-        _ => (
-            format!("{site_name} · 流量概览 ({norm_period})"),
-            Some(format!("真人 {:.1}%", overview.clean_ratio * 100.0)),
-            format!(
-                "真人 {} UV · {} 净 PV · 有效跳出 {:.1}% · 在线 {}",
-                overview.uv,
-                overview.clean_pv,
-                overview.bounce_engaged_ratio * 100.0,
-                overview.online_now
+            _ => (
+                format!("{site_name} · 流量概览 ({norm_period})"),
+                Some(format!("真人 {:.1}%", overview.clean_ratio * 100.0)),
+                format!(
+                    "真人 {} UV · {} 净 PV · 有效跳出 {:.1}% · 在线 {}",
+                    overview.uv,
+                    overview.clean_pv,
+                    overview.bounce_engaged_ratio * 100.0,
+                    overview.online_now
+                ),
+                Some("overview".to_string()),
             ),
-            Some("overview".to_string()),
-        ),
+        }
     };
 
     let card = AnalyticsCardDto {
@@ -2501,5 +3028,58 @@ mod tests {
             Some(now - Duration::seconds(120)),
             now
         ));
+    }
+
+    #[test]
+    fn validate_domains_strips_ports_and_rejects_public_suffix_wildcards() {
+        let ok = validate_domains(&[
+            "https://Example.com:8443/path".to_string(),
+            "*.sub.example.com:3000".to_string(),
+            "localhost:5173".to_string(),
+        ])
+        .expect("valid domains with ports should normalize cleanly");
+        assert_eq!(ok, vec!["example.com", "*.sub.example.com", "localhost"]);
+
+        assert!(validate_domains(&["*".to_string()]).is_err());
+        assert!(validate_domains(&["*.com".to_string()]).is_err());
+        assert!(validate_domains(&["*.co.uk".to_string()]).is_err());
+        assert!(validate_domains(&["*.com.cn".to_string()]).is_err());
+    }
+
+    #[test]
+    fn prefers_english_checks_explicit_param_then_accept_language() {
+        let mut h = HeaderMap::new();
+        assert!(!prefers_english(&h, None));
+        assert!(prefers_english(&h, Some("en")));
+        assert!(prefers_english(&h, Some("en-US")));
+        assert!(!prefers_english(&h, Some("zh-CN")));
+
+        h.insert(
+            axum::http::header::ACCEPT_LANGUAGE,
+            "en-US,en;q=0.9,zh;q=0.8".parse().unwrap(),
+        );
+        assert!(prefers_english(&h, None));
+        assert!(!prefers_english(&h, Some("zh")));
+    }
+
+    #[test]
+    fn license_tier_site_quota_matches_self_hosted_oar_license_tiers() {
+        use oarchat_license::LicenseTier;
+
+        assert_eq!(
+            license_tier_site_quota(LicenseTier::SelfHostedPro.as_str()),
+            20,
+            "SelfHostedPro (`self_hosted_pro`) must unlock 20 Pulse sites"
+        );
+        assert_eq!(
+            license_tier_site_quota(LicenseTier::SelfHostedBusiness.as_str()),
+            50,
+            "SelfHostedBusiness (`self_hosted_business`) must unlock 50 Pulse sites"
+        );
+        assert_eq!(license_tier_site_quota(LicenseTier::Community.as_str()), 0);
+        assert_eq!(
+            license_tier_site_quota(LicenseTier::PushRelayAddon.as_str()),
+            0
+        );
     }
 }

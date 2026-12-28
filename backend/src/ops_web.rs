@@ -2430,6 +2430,7 @@ async fn execute_workspace_suspend_in_tx(
 }
 
 async fn publish_workspace_revoked_to_members(st: &AppState, workspace_id: Uuid, member_ids: &[Uuid]) {
+    st.analytics.invalidate_workspace_sites(workspace_id);
     for uid in member_ids {
         publish_realtime_event(st, json!({ "type": "workspace.revoked", "workspace_id": workspace_id, "target_user_id": uid })).await;
     }
@@ -3018,6 +3019,7 @@ ops_ep! { set_user_deactivation(st, auth, POST, Some("user"); Path(user_id): Pat
         // `users` (any error rolls back cleanly).
         sql_q!("UPDATE workspace_invites SET revoked_at = now() WHERE created_by = $1 AND revoked_at IS NULL", user_id).execute(&mut *tx).await?;
         sql_q!("UPDATE siem_audit_tokens SET revoked_at = now() WHERE created_by = $1 AND revoked_at IS NULL", user_id).execute(&mut *tx).await?;
+        sql_q!("UPDATE analytics_api_tokens SET revoked_at = now() WHERE created_by = $1 AND revoked_at IS NULL", user_id).execute(&mut *tx).await?;
         sql_q!(
             "UPDATE guest_magic_links SET revoked_at = now() WHERE consumed_at IS NULL AND revoked_at IS NULL AND (created_by = $1 OR user_id = $1 OR lower(email) = $2)",
             user_id, &pre_email,

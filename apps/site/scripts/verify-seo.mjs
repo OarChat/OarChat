@@ -1354,6 +1354,63 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
     if (badMethodRes.status !== 405) {
       errors.push(`Pulse proxy function must reject POST /_pulse/f.js with 405 (got ${badMethodRes.status})`);
     }
+
+    // GET /_pulse/f.js MUST NOT leak X-Oar-Proxy-Token or X-Oar-Client-IP, and MUST force no-store on 5xx
+    captured = null;
+    const scriptErrRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/f.js', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': '198.51.100.42' },
+      }),
+      env: {
+        OARCHAT_PULSE_PROXY_TOKEN: 'prx_unit_test_secret_token',
+        __PULSE_FETCH: async (url, init) => {
+          captured = { url, init };
+          return new Response('err', {
+            status: 503,
+            headers: { 'Cache-Control': 'public, max-age=3600' },
+          });
+        },
+      },
+    });
+    if (
+      !captured ||
+      captured.init.headers.has('X-Oar-Proxy-Token') ||
+      captured.init.headers.has('X-Oar-Client-IP') ||
+      scriptErrRes.headers.get('Cache-Control') !== 'no-store'
+    ) {
+      errors.push('Pulse proxy function leaked proxy token on /_pulse/f.js or cached upstream 5xx');
+    }
+
+    // Oversized >64KiB POST payload MUST return 413 without calling upstream
+    captured = null;
+    const hugeRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/in', {
+        method: 'POST',
+        body: 'x'.repeat(70_000),
+      }),
+      env: { __PULSE_FETCH: mockFetch },
+    });
+    if (hugeRes.status !== 413 || captured !== null) {
+      errors.push(`Pulse proxy function must reject >64KiB POST body with 413 (got ${hugeRes.status})`);
+    }
+
+    // Upstream exception on /_pulse/v MUST fail-open (200 OK, ok: true)
+    const verifyFailOpenRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/v', {
+        method: 'POST',
+        body: JSON.stringify({ site_id: 's1' }),
+      }),
+      env: {
+        __PULSE_FETCH: async () => {
+          throw new Error('upstream timeout');
+        },
+      },
+    });
+    const verifyFailOpenJson = await verifyFailOpenRes.json();
+    if (verifyFailOpenRes.status !== 200 || verifyFailOpenJson.ok !== true) {
+      errors.push('Pulse proxy function must fail-open with 200 {ok:true} when /_pulse/v upstream fails');
+    }
   }
 
   const pulseSiteEnv = (process.env.PUBLIC_PULSE_SITE_ID || '').trim();
@@ -1362,9 +1419,10 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
     if (
       !homeEnHtml.includes(`data-site="${pulseSiteEnv}"`) ||
       !homeEnHtml.includes(`data-api="${expectedApi}"`) ||
+      !homeEnHtml.includes('data-consent-free="true"') ||
       !homeEnHtml.includes(`src="${expectedApi}/f.js"`)
     ) {
-      errors.push(`Home HTML missing configured OarChat Pulse script (site=${pulseSiteEnv}, api=${expectedApi})`);
+      errors.push(`Home HTML missing configured consent-free OarChat Pulse script (site=${pulseSiteEnv}, api=${expectedApi})`);
     }
     const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
     if (verifyHtml.includes(pulseSiteEnv) || verifyHtml.includes('/_pulse/f.js')) {

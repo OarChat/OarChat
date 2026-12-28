@@ -28,9 +28,8 @@ use oarchat_protocol::{MonitorCardDto, MonitorNodeDetailResponse, MonitorNodeSum
 use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, oarchat_badge, oarchat_button, oarchat_filter_chip, oarchat_input,
-    oarchat_switch, oarchat_tooltip, tide_icon, ui_card, ui_col, ui_divider, ui_pressable, ui_row,
-    ui_txt,
+    ViewportProfile, oarchat_button, oarchat_filter_chip, oarchat_input, oarchat_switch,
+    oarchat_tooltip, tide_icon, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -49,6 +48,20 @@ fn status_dot(status: &str) -> View {
         .bg(col)
 }
 
+fn semantic_pill(
+    label: impl IntoReactive<SharedString>,
+    fg: AdaptiveColor,
+    bg: AdaptiveColor,
+) -> View {
+    view()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(R::FULL))
+        .bg(bg)
+        .child(ui_txt(label, T::MICRO, FontWeight::SEMIBOLD, fg))
+}
+
 fn status_pill(store: ClientStore, status: &str) -> View {
     let (key, fg, bg) = match status {
         "offline" => ("beaconStatusOffline", P::red_text(), P::red_soft()),
@@ -56,13 +69,79 @@ fn status_pill(store: ClientStore, status: &str) -> View {
         "online" => ("beaconStatusOnline", P::green_text(), P::green_soft()),
         _ => ("beaconStatusPending", P::ink2(), P::well()),
     };
-    view()
-        .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded(px(R::FULL))
-        .bg(bg)
-        .child(ui_txt(store.tr(key), T::MICRO, FontWeight::SEMIBOLD, fg))
+    semantic_pill(store.tr(key), fg, bg)
+}
+
+fn container_status_pill(store: ClientStore, status: &str) -> View {
+    let (key, fg, bg) = match status.trim().to_ascii_lowercase().as_str() {
+        "running" => ("beaconContainerRunning", P::green_text(), P::green_soft()),
+        "stopped" => ("beaconContainerStopped", P::ink2(), P::well()),
+        "restarting" => (
+            "beaconContainerRestarting",
+            P::amber_text(),
+            P::amber_soft(),
+        ),
+        "oomkilled" => ("beaconContainerOom", P::red_text(), P::red_soft()),
+        "exited" | "dead" => ("beaconContainerExited", P::red_text(), P::red_soft()),
+        _ => ("beaconStatusOffline", P::red_text(), P::red_soft()),
+    };
+    semantic_pill(store.tr(key), fg, bg)
+}
+
+fn format_rule_threshold(store: ClientStore, metric_kind: &str, threshold: f64) -> String {
+    let num = if (threshold.fract()).abs() < 0.01 {
+        format!("{threshold:.0}")
+    } else {
+        format!("{threshold:.1}")
+    };
+    match metric_kind {
+        "cpu" | "ram" | "disk" => format!("{num}%"),
+        "offline" => format!("{num}s"),
+        "ssl_expiry" => store.tr_args("beaconUnitDays", &[("n", &num)]),
+        "container_restart" | "probe_down" => store.tr_args("beaconUnitCount", &[("n", &num)]),
+        _ => num,
+    }
+}
+
+fn render_period_switcher(store: ClientStore, id_prefix: &'static str) -> View {
+    let mon = store.monitor;
+    let cur_period = mon.period.get();
+    let mut p_row = ui_row(2.0)
+        .p(px(2.0))
+        .rounded(px(R::SM))
+        .bg(P::well())
+        .border_1()
+        .border_color(P::line());
+    for p in ["1h", "6h", "24h", "7d", "30d"] {
+        let active = cur_period == p;
+        p_row = p_row.child(
+            ui_pressable(&format!("{id_prefix}-{p}"), move || {
+                mon.period.set(p.to_string());
+                if let Some(nid) = mon.active_node_id.get_untracked() {
+                    monitor_api::fetch_node_detail(store, nid);
+                }
+            })
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if active {
+                P::surface()
+            } else {
+                P::transparent()
+            })
+            .child(ui_txt(
+                p,
+                T::CAPTION,
+                if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                },
+                if active { P::ink() } else { P::ink2() },
+            )),
+        );
+    }
+    p_row
 }
 
 fn format_uptime(store: ClientStore, secs: u64, offline: bool) -> String {
@@ -124,6 +203,7 @@ fn open_share_modal(store: ClientStore, node_id: Option<String>) {
 /// Main shared Beacon workspace view rendered inside Desktop Apps Island & Mobile Level-3 (`AppsDetail`).
 pub fn monitor_pane_view(store: ClientStore) -> View {
     monitor_api::hydrate_monitor(store, false);
+    monitor_api::ensure_monitor_poller(store);
 
     let mon = store.monitor;
     let fleet_stage = computed(move || {
@@ -276,6 +356,7 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
 
 /// Dedicated Level-4 Native Mobile Single-Node Detail Screen (`MobileRoute::BeaconNode`).
 pub fn monitor_mobile_node_screen(store: ClientStore) -> View {
+    monitor_api::ensure_monitor_poller(store);
     let root = dynamic(move || {
         if store.is_workspace_guest() {
             store.monitor.clear_for_guest_downgrade();
@@ -395,6 +476,21 @@ pub fn monitor_mobile_node_screen(store: ClientStore) -> View {
             );
 
         // One-handed thumb-zone bottom bar (>= 44pt buttons)
+        let is_muted = mon
+            .node_detail
+            .with(|det| {
+                det.as_ref()
+                    .filter(|d| d.node.id == node_id)
+                    .map(|d| d.node.muted_until.is_some())
+            })
+            .or_else(|| {
+                mon.overview.with(|ov| {
+                    ov.as_ref()
+                        .and_then(|o| o.nodes.iter().find(|n| n.id == node_id))
+                        .map(|n| n.muted_until.is_some())
+                })
+            })
+            .unwrap_or(false);
         let nid_mute = node_id.clone();
         let nname_mute = node_name.clone();
         let nid_share = node_id.clone();
@@ -411,16 +507,28 @@ pub fn monitor_mobile_node_screen(store: ClientStore) -> View {
             thumb_bar = thumb_bar.child(
                 oarchat_button(
                     "beacon-mobile-thumb-mute",
-                    store.tr("beaconMute1h"),
+                    store.tr(if is_muted {
+                        "beaconUnmute"
+                    } else {
+                        "beaconMute1h"
+                    }),
                     V::Secondary,
                     vp,
                     move || {
                         if !nid_mute.is_empty() {
-                            monitor_api::mute_node_one_hour(
-                                store,
-                                nid_mute.clone(),
-                                nname_mute.clone(),
-                            );
+                            if is_muted {
+                                monitor_api::unmute_node(
+                                    store,
+                                    nid_mute.clone(),
+                                    nname_mute.clone(),
+                                );
+                            } else {
+                                monitor_api::mute_node_one_hour(
+                                    store,
+                                    nid_mute.clone(),
+                                    nname_mute.clone(),
+                                );
+                            }
                         }
                     },
                 )
@@ -610,43 +718,7 @@ fn render_header(
 
     let mut right_row = ui_row(6.0).items_center().flex_shrink_0();
     if !is_compact {
-        let cur_period = mon.period.get();
-        let mut p_row = ui_row(2.0)
-            .p(px(2.0))
-            .rounded(px(R::SM))
-            .bg(P::well())
-            .border_1()
-            .border_color(P::line());
-        for p in ["1h", "6h", "24h", "7d"] {
-            let active = cur_period == p;
-            p_row = p_row.child(
-                ui_pressable(&format!("beacon-period-{p}"), move || {
-                    mon.period.set(p.to_string());
-                    if let Some(nid) = mon.active_node_id.get_untracked() {
-                        monitor_api::fetch_node_detail(store, nid);
-                    }
-                })
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(if active {
-                    P::surface()
-                } else {
-                    P::transparent()
-                })
-                .child(ui_txt(
-                    p,
-                    T::CAPTION,
-                    if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    },
-                    if active { P::ink() } else { P::ink2() },
-                )),
-            );
-        }
-        right_row = right_row.child(p_row);
+        right_row = right_row.child(render_period_switcher(store, "beacon-period"));
     }
 
     right_row = right_row.child(
@@ -814,6 +886,12 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                     );
                 }
             }
+            let host_scroll = scroll()
+                .w_full()
+                .max_h(px(300.0))
+                .bounces(false)
+                .oarchat_vertical_scroll(true)
+                .child(col);
             let host_card = view()
                 .test_id("beacon-host-popover")
                 .absolute()
@@ -827,7 +905,7 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                 .border_color(P::line_strong())
                 .shadow_lg()
                 .on_press(|_: &()| {})
-                .child(col);
+                .child(host_scroll);
             return view().absolute().inset_0().child(backdrop).child(host_card);
         }
 
@@ -890,12 +968,33 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
             && mon.section.get() == MonitorSection::NodeDetail
             && let Some(node) = cur_node
         {
+            let node_edit = node.clone();
             let nid_rot = node.id.clone();
             let nname_rot = node.name.clone();
             let nid_del = node.id.clone();
             let nname_del = node.name.clone();
             menu = menu
                 .child(ui_divider())
+                .child(
+                    ui_pressable("beacon-menu-edit", move || {
+                        mon.open_edit_node_modal(&node_edit);
+                    })
+                    .w_full()
+                    .min_h(px(min_h))
+                    .px(px(9.0))
+                    .rounded(px(R::SM))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(P::subtle()))
+                    .child(ui_txt(
+                        store.tr("beaconEditNode"),
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        P::ink(),
+                    ))
+                    .child(tide_icon(I::Edit, 13.0, P::ink3())),
+                )
                 .child(
                     ui_pressable("beacon-menu-rotate", move || {
                         mon.dismiss_popovers();
@@ -1004,6 +1103,36 @@ fn render_section_tabs(store: ClientStore, vp: ViewportProfile, is_compact: bool
                 move || {
                     mon.section.set(MonitorSection::Fleet);
                     mon.group_filter.set(MonitorGroupFilter::Prod);
+                },
+            ))
+            .child(oarchat_filter_chip(
+                "beacon-mob-pill-db",
+                store.tr("beaconFilterDb"),
+                signal(!on_alerts && gf == MonitorGroupFilter::Db),
+                vp,
+                move || {
+                    mon.section.set(MonitorSection::Fleet);
+                    mon.group_filter.set(MonitorGroupFilter::Db);
+                },
+            ))
+            .child(oarchat_filter_chip(
+                "beacon-mob-pill-edge",
+                store.tr("beaconFilterEdge"),
+                signal(!on_alerts && gf == MonitorGroupFilter::Edge),
+                vp,
+                move || {
+                    mon.section.set(MonitorSection::Fleet);
+                    mon.group_filter.set(MonitorGroupFilter::Edge);
+                },
+            ))
+            .child(oarchat_filter_chip(
+                "beacon-mob-pill-gen",
+                store.tr("beaconFilterGeneral"),
+                signal(!on_alerts && gf == MonitorGroupFilter::General),
+                vp,
+                move || {
+                    mon.section.set(MonitorSection::Fleet);
+                    mon.group_filter.set(MonitorGroupFilter::General);
                 },
             ))
             .child(oarchat_filter_chip(
@@ -1241,7 +1370,7 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                        sub: String,
                        tint_bg: AdaptiveColor,
                        val_col: AdaptiveColor| {
-            ui_col(3.0)
+            ui_col(4.0)
                 .flex_1()
                 .min_w(px(if is_compact { 132.0 } else { 156.0 }))
                 .p(px(12.0))
@@ -1249,13 +1378,22 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                 .bg(tint_bg)
                 .border_1()
                 .border_color(P::line())
-                .child(ui_txt(label, T::CAPTION, FontWeight::MEDIUM, P::ink2()).truncate())
+                .child(
+                    ui_txt(label, T::MICRO, FontWeight::SEMIBOLD, P::ink3())
+                        .letter_spacing(px(T::TRACKING_EYEBROW_PX))
+                        .truncate(),
+                )
                 .child(
                     ui_txt(value, T::TITLE_LG, FontWeight::BOLD, val_col)
+                        .letter_spacing(px(T::TRACKING_TITLE_LG_PX))
                         .tabular_nums()
                         .truncate(),
                 )
-                .child(ui_txt(sub, T::MICRO, FontWeight::NORMAL, P::ink3()).truncate())
+                .child(
+                    ui_txt(sub, T::CAPTION, FontWeight::NORMAL, P::ink3())
+                        .tabular_nums()
+                        .truncate(),
+                )
         };
 
         let online_sub = if ov.offline_count > 0 {
@@ -1414,7 +1552,7 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                         "{} {}",
                         store.tr("beaconStripLatency"),
                         ov.avg_latency_ms
-                            .map(|v| format!("{v:.1} ms"))
+                            .map(|v| format!("{v:.1}\u{00A0}ms"))
                             .unwrap_or_else(|| "—".to_string())
                     ),
                     T::CAPTION,
@@ -1462,6 +1600,11 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                 "beacon-f-edge",
                 "beaconFilterEdge",
                 MonitorGroupFilter::Edge,
+            ),
+            (
+                "beacon-f-gen",
+                "beaconFilterGeneral",
+                MonitorGroupFilter::General,
             ),
         ] {
             let sel = signal(mon.group_filter.get_untracked() == group);
@@ -1596,6 +1739,7 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                     MonitorGroupFilter::Prod => n.group_key == "prod",
                     MonitorGroupFilter::Db => n.group_key == "db",
                     MonitorGroupFilter::Edge => n.group_key == "edge",
+                    MonitorGroupFilter::General => n.group_key == "other",
                 };
                 if !group_ok {
                     return false;
@@ -1706,16 +1850,23 @@ fn render_host_card(
                     .truncate(),
                 ),
         )
-        .child(
-            ui_row(4.0)
-                .items_center()
+        .child({
+            let mut pill_row = ui_row(4.0).items_center();
+            if n.muted_until.is_some() {
+                pill_row = pill_row.child(semantic_pill(
+                    store.tr("beaconMutedBadge"),
+                    P::ink2(),
+                    P::well(),
+                ));
+            }
+            pill_row
                 .child(status_pill(store, &n.status))
                 .child(if mobile_push {
                     tide_icon(I::ChevronRight, 14.0, P::ink4())
                 } else {
                     view()
-                }),
-        );
+                })
+        });
 
     let bar_line = |lbl: String, pct: f64, hide_off: bool| {
         let val_str = if hide_off && off {
@@ -2127,6 +2278,8 @@ fn render_node_detail_body(
     let node = &detail.node;
     let sub = mon.node_sub_tab.get();
 
+    let is_node_muted = node.muted_until.is_some();
+
     // Hardware & spec summary strip
     let spec_card = {
         let mut strip = ui_row(12.0)
@@ -2138,7 +2291,15 @@ fn render_node_detail_body(
             .border_1()
             .border_color(P::line())
             .items_center()
-            .child(status_pill(store, &node.status))
+            .child(status_pill(store, &node.status));
+        if is_node_muted {
+            strip = strip.child(semantic_pill(
+                store.tr("beaconMutedBadge"),
+                P::ink2(),
+                P::well(),
+            ));
+        }
+        strip = strip
             .child(ui_txt(
                 node.os_name.clone(),
                 T::CAPTION,
@@ -2175,6 +2336,7 @@ fn render_node_detail_body(
             let nid_s = node.id.clone();
             let nid_m = node.id.clone();
             let nname_m = node.name.clone();
+            let node_edit = node.clone();
             strip = strip.child(view().flex_1()).child(oarchat_button(
                 "beacon-detail-share",
                 store.tr("beaconShareToChannel"),
@@ -2183,13 +2345,35 @@ fn render_node_detail_body(
                 move || open_share_modal(store, Some(nid_s.clone())),
             ));
             if is_admin {
-                strip = strip.child(oarchat_button(
-                    "beacon-detail-mute",
-                    store.tr("beaconMute1h"),
-                    V::Secondary,
-                    vp,
-                    move || monitor_api::mute_node_one_hour(store, nid_m.clone(), nname_m.clone()),
-                ));
+                strip = strip
+                    .child(oarchat_button(
+                        "beacon-detail-edit",
+                        store.tr("beaconEditNode"),
+                        V::Secondary,
+                        vp,
+                        move || mon.open_edit_node_modal(&node_edit),
+                    ))
+                    .child(oarchat_button(
+                        "beacon-detail-mute",
+                        store.tr(if is_node_muted {
+                            "beaconUnmute"
+                        } else {
+                            "beaconMute1h"
+                        }),
+                        V::Secondary,
+                        vp,
+                        move || {
+                            if is_node_muted {
+                                monitor_api::unmute_node(store, nid_m.clone(), nname_m.clone());
+                            } else {
+                                monitor_api::mute_node_one_hour(
+                                    store,
+                                    nid_m.clone(),
+                                    nname_m.clone(),
+                                );
+                            }
+                        },
+                    ));
             }
         }
         strip
@@ -2353,7 +2537,10 @@ fn render_node_metrics_subtab(
                         )
                         .child(
                             ui_txt(
-                                format!("{:.0}/{:.0} GB · {:.0}%", p.used_gb, p.total_gb, p.pct),
+                                format!(
+                                    "{:.0}/{:.0}\u{00A0}GB · {:.0}%",
+                                    p.used_gb, p.total_gb, p.pct
+                                ),
                                 T::CAPTION,
                                 FontWeight::SEMIBOLD,
                                 metric_value_color(p.pct, false),
@@ -2377,7 +2564,16 @@ fn render_node_metrics_subtab(
         ))
         .child(parts_col);
 
-    ui_col(12.0).w_full().child(charts_layout).child(parts_card)
+    let mut out_col = ui_col(12.0).w_full();
+    if is_compact {
+        out_col = out_col.child(
+            ui_row(6.0)
+                .w_full()
+                .justify_end()
+                .child(render_period_switcher(store, "beacon-compact-period")),
+        );
+    }
+    out_col.child(charts_layout).child(parts_card)
 }
 
 fn render_node_docker_subtab(store: ClientStore, detail: &MonitorNodeDetailResponse) -> View {
@@ -2389,32 +2585,49 @@ fn render_node_docker_subtab(store: ClientStore, detail: &MonitorNodeDetailRespo
             P::ink3(),
         ));
     }
-    let mut col = ui_col(0.0)
+    let mut col = ui_col(2.0)
         .w_full()
+        .py(px(4.0))
         .rounded(px(R::MD))
         .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .overflow_hidden();
 
-    for (idx, c) in detail.containers.iter().enumerate() {
-        if idx > 0 {
-            col = col.child(ui_divider());
-        }
-        let st = if c.status == "running" {
-            "online"
+    for c in &detail.containers {
+        let mem_txt = if c.mem_limit_mb > 0.0 {
+            format!("MEM {:.0}/{:.0}\u{00A0}MB", c.mem_used_mb, c.mem_limit_mb)
         } else {
-            "offline"
+            format!("MEM {:.0}\u{00A0}MB", c.mem_used_mb)
         };
+        let mut meta_parts = vec![c.image.clone(), format!("CPU {:.1}%", c.cpu_pct), mem_txt];
+        if c.net_in_mbps > 0.0 || c.net_out_mbps > 0.0 {
+            meta_parts.push(format!(
+                "↓{:.1}/↑{:.1}\u{00A0}Mbps",
+                c.net_in_mbps, c.net_out_mbps
+            ));
+        }
+        if !c.uptime_text.is_empty() {
+            meta_parts.push(c.uptime_text.clone());
+        }
+        if c.restart_count > 0 {
+            meta_parts.push(store.tr_args(
+                "beaconContainerRestarts",
+                &[("count", &c.restart_count.to_string())],
+            ));
+        }
+        meta_parts.retain(|s| !s.is_empty());
+
         col = col.child(
             ui_row(10.0)
                 .w_full()
                 .px(px(14.0))
                 .py(px(10.0))
+                .hover(|s| s.bg(P::subtle()))
                 .items_center()
                 .justify_between()
                 .child(
-                    ui_col(2.0)
+                    ui_col(4.0)
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
@@ -2423,10 +2636,7 @@ fn render_node_docker_subtab(store: ClientStore, detail: &MonitorNodeDetailRespo
                         )
                         .child(
                             ui_txt(
-                                format!(
-                                    "{} · CPU {:.1}% · MEM {:.0} MB",
-                                    c.image, c.cpu_pct, c.mem_used_mb
-                                ),
+                                meta_parts.join(" · "),
                                 T::MICRO,
                                 FontWeight::NORMAL,
                                 P::ink3(),
@@ -2435,7 +2645,7 @@ fn render_node_docker_subtab(store: ClientStore, detail: &MonitorNodeDetailRespo
                             .truncate(),
                         ),
                 )
-                .child(status_pill(store, st)),
+                .child(container_status_pill(store, &c.status)),
         );
     }
     col
@@ -2450,27 +2660,26 @@ fn render_node_procs_subtab(store: ClientStore, detail: &MonitorNodeDetailRespon
             P::ink3(),
         ));
     }
-    let mut col = ui_col(0.0)
+    let mut col = ui_col(2.0)
         .w_full()
+        .py(px(4.0))
         .rounded(px(R::MD))
         .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .overflow_hidden();
 
-    for (idx, p) in detail.processes.iter().enumerate() {
-        if idx > 0 {
-            col = col.child(ui_divider());
-        }
+    for p in &detail.processes {
         col = col.child(
             ui_row(10.0)
                 .w_full()
                 .px(px(14.0))
                 .py(px(10.0))
+                .hover(|s| s.bg(P::subtle()))
                 .items_center()
                 .justify_between()
                 .child(
-                    ui_col(2.0)
+                    ui_col(4.0)
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
@@ -2484,7 +2693,10 @@ fn render_node_procs_subtab(store: ClientStore, detail: &MonitorNodeDetailRespon
                         )
                         .child(
                             ui_txt(
-                                format!("PID {} · {} · RSS {:.0} MB", p.pid, p.user, p.rss_mb),
+                                format!(
+                                    "PID {} · {} · RSS {:.0}\u{00A0}MB",
+                                    p.pid, p.user, p.rss_mb
+                                ),
                                 T::MICRO,
                                 FontWeight::NORMAL,
                                 P::ink3(),
@@ -2565,7 +2777,7 @@ fn render_node_probes_subtab(
                 "{} · {} · {:.2}% {}",
                 pr.target,
                 pr.latency_ms
-                    .map(|l| format!("{l:.1} ms"))
+                    .map(|l| format!("{l:.1}\u{00A0}ms"))
                     .unwrap_or_else(|| "—".to_string()),
                 pr.uptime_pct,
                 ssl_txt
@@ -2573,9 +2785,51 @@ fn render_node_probes_subtab(
         };
         let badge = if is_pending {
             status_pill(store, "pending")
+        } else if pr.status == "down" {
+            semantic_pill(
+                store.tr_args(
+                    "beaconProbeDownBadge",
+                    &[("pct", &format!("{:.1}", pr.uptime_pct))],
+                ),
+                P::red_text(),
+                P::red_soft(),
+            )
+        } else if pr.status == "warn" {
+            semantic_pill(
+                format!("{:.2}%", pr.uptime_pct),
+                P::amber_text(),
+                P::amber_soft(),
+            )
         } else {
-            oarchat_badge(format!("{:.2}%", pr.uptime_pct), pr.status == "down")
+            semantic_pill(
+                format!("{:.2}%", pr.uptime_pct),
+                P::green_text(),
+                P::green_soft(),
+            )
         };
+        let mut right_actions = ui_row(6.0).items_center().child(badge);
+        if is_admin {
+            let nid_del = detail.node.id.clone();
+            let pid_del = pr.id.clone();
+            let pname_del = pr.name.clone();
+            let del_sz = if vp.is_touch { 44.0 } else { 26.0 };
+            right_actions = right_actions.child(
+                ui_pressable(&format!("beacon-del-probe-{}", pr.id), move || {
+                    mon.modal.set(MonitorModal::ConfirmDeleteProbe {
+                        node_id: nid_del.clone(),
+                        probe_id: pid_del.clone(),
+                        probe_name: pname_del.clone(),
+                    });
+                })
+                .min_w(px(del_sz))
+                .min_h(px(del_sz))
+                .rounded(px(R::SM))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(P::red_soft()))
+                .child(tide_icon(I::Trash, 13.5, P::ink3())),
+            );
+        }
         list = list.child(
             ui_card(13.0, R::MD)
                 .w_full()
@@ -2589,7 +2843,7 @@ fn render_node_probes_subtab(
                             ui_txt(pr.name.clone(), T::SUBHEAD, FontWeight::SEMIBOLD, P::ink())
                                 .truncate(),
                         )
-                        .child(badge),
+                        .child(right_actions),
                 )
                 .child(ui_txt(meta, T::MICRO, FontWeight::NORMAL, P::ink3()).truncate())
                 .child(render_uptime_bars(&pr.bars)),
@@ -2667,29 +2921,42 @@ fn render_alerts_section(
                 )),
         );
     } else {
+        let loc = store.locale.get_untracked();
         for inc in incidents {
             let iid_ack = inc.id.clone();
             let iid_mute = inc.id.clone();
+            let iid_res = inc.id.clone();
             let nid = inc.node_id.clone();
             let is_acked = inc.status == "acked";
             let is_muted = inc.status == "muted";
             let card_bg = if is_acked || is_muted {
                 P::sheet_bg()
-            } else if inc.severity == "crit" {
-                P::red_soft()
             } else {
-                P::amber_soft()
+                match inc.severity.as_str() {
+                    "crit" => P::red_soft(),
+                    "info" => P::accent_soft(),
+                    _ => P::amber_soft(),
+                }
             };
-            let sev_key = if inc.severity == "crit" {
-                "beaconSevCrit"
-            } else {
-                "beaconSevWarn"
+            let (sev_key, sev_col) = match inc.severity.as_str() {
+                "crit" => ("beaconSevCrit", P::red_text()),
+                "info" => ("beaconSevInfo", P::accent()),
+                _ => ("beaconSevWarn", P::amber_text()),
             };
-            let sev_col = if inc.severity == "crit" {
-                P::red_text()
-            } else {
-                P::amber_text()
-            };
+            let mut meta_items = vec![oarchat_i18n::formatters::format_local_short_datetime(
+                loc,
+                inc.triggered_at,
+            )];
+            if let Some(ref who) = inc.acked_by_name
+                && !who.is_empty()
+            {
+                meta_items.push(store.tr_args("beaconIncidentAckedBy", &[("name", who)]));
+            }
+            if let Some(until) = inc.muted_until {
+                let until_str = oarchat_i18n::formatters::format_local_short_datetime(loc, until);
+                meta_items.push(store.tr_args("beaconIncidentMutedUntil", &[("time", &until_str)]));
+            }
+
             let actions = ui_row(6.0)
                 .flex_wrap()
                 .child(oarchat_button(
@@ -2732,7 +2999,49 @@ fn render_alerts_section(
                             if is_muted { "unmute" } else { "mute" },
                         );
                     },
+                ))
+                .child(oarchat_button(
+                    &format!("beacon-inc-resolve-{}", inc.id),
+                    store.tr("beaconResolveBtn"),
+                    V::Secondary,
+                    vp,
+                    move || {
+                        monitor_api::act_on_incident(store, iid_res.clone(), "resolve");
+                    },
                 ));
+
+            let mut head_row = ui_row(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(ui_txt(
+                    store.tr(sev_key),
+                    T::MICRO,
+                    FontWeight::BOLD,
+                    sev_col,
+                ))
+                .child(ui_txt(
+                    inc.node_name.clone(),
+                    T::CAPTION,
+                    FontWeight::SEMIBOLD,
+                    P::ink(),
+                ));
+            if !inc.region.is_empty() {
+                head_row = head_row.child(ui_txt(
+                    inc.region.clone(),
+                    T::MICRO,
+                    FontWeight::NORMAL,
+                    P::ink3(),
+                ));
+            }
+            head_row = head_row.child(
+                ui_txt(
+                    meta_items.join(" · "),
+                    T::MICRO,
+                    FontWeight::NORMAL,
+                    P::ink3(),
+                )
+                .tabular_nums(),
+            );
 
             inc_col = inc_col.child(
                 ui_col(8.0)
@@ -2742,29 +3051,7 @@ fn render_alerts_section(
                     .bg(card_bg)
                     .border_1()
                     .border_color(P::line())
-                    .child(
-                        ui_row(8.0)
-                            .items_center()
-                            .flex_wrap()
-                            .child(ui_txt(
-                                store.tr(sev_key),
-                                T::MICRO,
-                                FontWeight::BOLD,
-                                sev_col,
-                            ))
-                            .child(ui_txt(
-                                inc.node_name.clone(),
-                                T::CAPTION,
-                                FontWeight::SEMIBOLD,
-                                P::ink(),
-                            ))
-                            .child(ui_txt(
-                                inc.region.clone(),
-                                T::MICRO,
-                                FontWeight::NORMAL,
-                                P::ink3(),
-                            )),
-                    )
+                    .child(head_row)
                     .child(ui_txt(
                         inc.title,
                         T::SUBHEAD,
@@ -2782,29 +3069,31 @@ fn render_alerts_section(
         }
     }
 
-    let mut rules_card = ui_col(0.0)
+    let mut rules_card = ui_col(4.0)
         .w_full()
+        .py(px(4.0))
         .rounded(px(R::MD))
         .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .overflow_hidden();
 
-    for (idx, r) in rules.iter().enumerate() {
-        if idx > 0 {
-            rules_card = rules_card.child(ui_divider());
-        }
+    for r in rules {
         let rid = r.id.clone();
+        let rule_for_edit = r.clone();
+        let rid_del = r.id.clone();
+        let rname_del = r.name.clone();
         let checked = signal(r.enabled);
         let ch_lbl = r
             .channel_name
             .as_deref()
             .map(|c| format!("#{c}"))
             .unwrap_or_else(|| store.tr("beaconRuleChannelUnbound"));
+        let th_lbl = format_rule_threshold(store, &r.metric_kind, r.threshold);
         let sub = format!(
-            "{} {:.0} · {} {}s · {}",
+            "{} {} · {} {}s · {}",
             store.tr("beaconRuleThreshold"),
-            r.threshold,
+            th_lbl,
             store.tr("beaconRuleDuration"),
             r.duration_secs,
             ch_lbl
@@ -2823,34 +3112,91 @@ fn render_alerts_section(
                         ui_txt(r.name.clone(), T::SUBHEAD, FontWeight::SEMIBOLD, P::ink())
                             .truncate(),
                     )
-                    .child(ui_txt(sub, T::MICRO, FontWeight::NORMAL, P::ink3()).truncate()),
+                    .child(
+                        ui_txt(sub, T::MICRO, FontWeight::NORMAL, P::ink3())
+                            .tabular_nums()
+                            .truncate(),
+                    ),
             );
         if is_admin {
-            row = row.child(oarchat_switch(
-                &format!("beacon-rule-sw-{}", r.id),
-                checked,
-                move |next| monitor_api::toggle_alert_rule(store, rid.clone(), next),
-            ));
+            let btn_sz = if vp.is_touch { 44.0 } else { 26.0 };
+            let controls = ui_row(6.0)
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    ui_pressable(&format!("beacon-rule-edit-{}", r.id), move || {
+                        mon.open_edit_rule_modal(&rule_for_edit);
+                    })
+                    .min_w(px(btn_sz))
+                    .min_h(px(btn_sz))
+                    .px(px(6.0))
+                    .rounded(px(R::SM))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(P::subtle()))
+                    .child(tide_icon(I::Edit, 13.5, P::ink2())),
+                )
+                .child(
+                    ui_pressable(&format!("beacon-rule-del-{}", r.id), move || {
+                        mon.modal.set(MonitorModal::ConfirmDeleteRule {
+                            rule_id: rid_del.clone(),
+                            rule_name: rname_del.clone(),
+                        });
+                    })
+                    .min_w(px(btn_sz))
+                    .min_h(px(btn_sz))
+                    .px(px(6.0))
+                    .rounded(px(R::SM))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(P::red_soft()))
+                    .child(tide_icon(I::Trash, 13.5, P::ink3())),
+                )
+                .child(oarchat_switch(
+                    &format!("beacon-rule-sw-{}", r.id),
+                    checked,
+                    move |next| monitor_api::toggle_alert_rule(store, rid.clone(), next),
+                ));
+            row = row.child(controls);
         } else {
-            row = row.child(oarchat_badge(
-                if r.enabled { "ON" } else { "OFF" },
-                r.enabled,
-            ));
+            let (lbl, fg, bg) = if r.enabled {
+                (
+                    store.tr("beaconRuleEnabled"),
+                    P::green_text(),
+                    P::green_soft(),
+                )
+            } else {
+                (store.tr("beaconRuleDisabled"), P::ink3(), P::well())
+            };
+            row = row.child(semantic_pill(lbl, fg, bg));
         }
         rules_card = rules_card.child(row);
     }
 
-    ui_col(14.0).w_full().child(inc_col).child(
-        ui_col(8.0)
-            .w_full()
-            .child(ui_txt(
-                store.tr("beaconAlertsRulesTitle"),
-                T::SUBHEAD,
-                FontWeight::SEMIBOLD,
-                P::ink(),
-            ))
-            .child(rules_card),
-    )
+    let mut rules_header = ui_row(8.0)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(ui_txt(
+            store.tr("beaconAlertsRulesTitle"),
+            T::SUBHEAD,
+            FontWeight::SEMIBOLD,
+            P::ink(),
+        ));
+    if is_admin {
+        rules_header = rules_header.child(oarchat_button(
+            "beacon-add-rule-btn",
+            store.tr("beaconAddRule"),
+            V::Secondary,
+            vp,
+            move || mon.open_add_rule_modal(),
+        ));
+    }
+
+    ui_col(14.0)
+        .w_full()
+        .child(inc_col)
+        .child(ui_col(8.0).w_full().child(rules_header).child(rules_card))
 }
 
 // ---------------------------------------------------------------------------
@@ -2935,7 +3281,13 @@ pub(crate) fn render_monitor_card_view(
             ),
     );
     if let Some(ref b) = card.badge {
-        header = header.child(oarchat_badge(b.clone(), card.severity == "crit"));
+        let (fg, bg) = match card.severity.as_str() {
+            "crit" => (P::red_text(), P::red_soft()),
+            "warn" => (P::amber_text(), P::amber_soft()),
+            "info" => (P::accent(), P::accent_soft()),
+            _ => (P::green_text(), P::green_soft()),
+        };
+        header = header.child(semantic_pill(b.clone(), fg, bg));
     }
 
     let open_btn = ui_pressable("monitor-card-open-beacon", move || {
@@ -3303,7 +3655,12 @@ mod tests {
                 let is_guest = store.is_workspace_guest();
                 let modal_closed = store.monitor.modal.get() == MonitorModal::None;
                 let token_cleared = store.monitor.created_token_once.get().is_none();
-                if is_guest && modal_closed && token_cleared {
+                let telemetry_cleared = store.monitor.overview.get().is_none()
+                    && store.monitor.node_detail.get().is_none()
+                    && store.monitor.incidents.with(Vec::is_empty)
+                    && store.monitor.rules.with(Vec::is_empty)
+                    && store.monitor.hydrated_workspace_id.get().is_none();
+                if is_guest && modal_closed && token_cleared && telemetry_cleared {
                     "guest-scrubbed-ok"
                 } else {
                     "guest-not-yet"
@@ -3970,5 +4327,296 @@ mod tests {
         mob_app
             .wait_for("prod-teammate-99")
             .expect("mobile Level-4 header must display newly added node name from matched node_detail instead of stale overview fallback");
+    }
+
+    #[test]
+    fn beacon_audit_ui_resolve_rule_crud_probe_delete_container_pills_and_untruncated_channels() {
+        #[component]
+        fn BeaconAuditUiFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            let ws = store.active_workspace_id.get_untracked();
+            store.monitor.seed_demo_data(ws);
+
+            // Seed 16 non-direct channels to verify neither .take(5) nor .take(12) truncates them
+            let mut chs = Vec::new();
+            for idx in 1..=16 {
+                chs.push(crate::state::ChannelItem::new_basic(
+                    Uuid::from_u128(0x9000 + idx as u128),
+                    &format!("ops-chan-{idx:02}"),
+                    "",
+                    "public",
+                ));
+            }
+            store.channels.set(chs);
+
+            // Inject an info-severity incident + stopped & oomkilled containers + active probe
+            store.monitor.incidents.update(|list| {
+                list.push(oarchat_protocol::MonitorIncidentDto {
+                    id: "inc-info-ssl".into(),
+                    workspace_id: ws,
+                    node_id: "node-prod-db-tokyo-01".into(),
+                    node_name: "prod-db-tokyo-01".into(),
+                    region: "Tokyo".into(),
+                    rule_id: Some("mrule-ssl".into()),
+                    severity: "info".into(),
+                    status: "open".into(),
+                    title: "SSL certificate expiring in 12d".into(),
+                    detail: "api.acme.dev: 12d left".into(),
+                    channel_id: None,
+                    channel_name: None,
+                    acked_by: None,
+                    acked_by_name: Some("Alice".into()),
+                    acked_at: None,
+                    muted_until: None,
+                    triggered_at: chrono::Utc::now(),
+                    resolved_at: None,
+                });
+            });
+            store.monitor.node_detail.update(|det| {
+                if let Some(d) = det {
+                    d.containers = vec![
+                        oarchat_protocol::MonitorContainerDto {
+                            container_id: "c1".into(),
+                            name: "db-migrate-oneshot".into(),
+                            image: "migrate:v1".into(),
+                            status: "stopped".into(),
+                            cpu_pct: 0.0,
+                            mem_used_mb: 0.0,
+                            mem_limit_mb: 512.0,
+                            net_in_mbps: 0.0,
+                            net_out_mbps: 0.0,
+                            uptime_text: "Exited (0) 2h ago".into(),
+                            restart_count: 0,
+                        },
+                        oarchat_protocol::MonitorContainerDto {
+                            container_id: "c2".into(),
+                            name: "worker-crash".into(),
+                            image: "worker:v1".into(),
+                            status: "oomkilled".into(),
+                            cpu_pct: 0.0,
+                            mem_used_mb: 1024.0,
+                            mem_limit_mb: 1024.0,
+                            net_in_mbps: 4.2,
+                            net_out_mbps: 1.8,
+                            uptime_text: "Exited (137)".into(),
+                            restart_count: 3,
+                        },
+                    ];
+                    d.probes = vec![oarchat_protocol::MonitorProbeDto {
+                        id: "probe-del-1".into(),
+                        name: "Primary HTTPS".into(),
+                        target: "https://api.acme.dev/healthz".into(),
+                        probe_kind: "https".into(),
+                        latency_ms: Some(18.5),
+                        uptime_pct: 100.0,
+                        ssl_days_left: Some(45),
+                        status: "ok".into(),
+                        bars: vec![1, 1, 1],
+                    }];
+                }
+            });
+
+            monitor_pane_view(store)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BeaconAuditUiFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut app = Headless::start(cfg).expect("start BeaconAuditUiFixture");
+
+        // 1. 30d period button & General group filter exist on desktop
+        app.wait_for("id:beacon-period-30d")
+            .expect("30d period button rendered");
+        app.wait_for("id:beacon-f-gen")
+            .expect("General group filter chip rendered");
+
+        // 2. AddNode modal renders 16th channel (no .take(5) truncation) and General group chip
+        app.press("id:beacon-add-node-btn")
+            .expect("open AddNode modal");
+        let ch16_id = Uuid::from_u128(0x9010);
+        app.wait_for(&format!("id:beacon-add-ch-{ch16_id}"))
+            .expect("16th channel rendered in AddNode picker without .take(5) truncation");
+        app.wait_for("id:beacon-grp-other")
+            .expect("General (other) group chip rendered in AddNode modal");
+        app.press("id:beacon-add-close")
+            .expect("close AddNode modal");
+
+        // 3. Alerts tab: Info severity label, Resolve button, and Add/Edit/Delete rule controls
+        app.press("id:beacon-tab-alerts").expect("open Alerts tab");
+        app.wait_for("Info")
+            .expect("info severity rendered as Info");
+        let alerts_texts = app.screen().texts().join(" ");
+        assert!(
+            alerts_texts.contains("Acked by Alice"),
+            "incident acked_by_name must be rendered: {alerts_texts}"
+        );
+        assert!(
+            alerts_texts.contains("Threshold 85%"),
+            "rule threshold unit (%) must be rendered: {alerts_texts}"
+        );
+        app.press("id:beacon-inc-resolve-inc-info-ssl")
+            .expect("resolve incident manually");
+        let texts_after_resolve = app.screen().texts().join(" ");
+        assert!(
+            !texts_after_resolve.contains("SSL certificate expiring in 12d"),
+            "resolved incident must be removed from active list: {texts_after_resolve}"
+        );
+
+        app.press("id:beacon-add-rule-btn")
+            .expect("open AddRule modal");
+        app.wait_for("id:beacon-edit-rule-dialog")
+            .expect("rule modal rendered");
+        app.wait_for("id:beacon-rule-kind-probe_down")
+            .expect("probe_down metric chip available");
+        app.wait_for(&format!("id:beacon-rule-ch-{ch16_id}"))
+            .expect("16th channel available in rule channel picker");
+        app.press("id:beacon-rule-cancel")
+            .expect("close AddRule modal");
+
+        // 4. Node detail: Docker container semantic pills ("Stopped" & "OOM Killed") + Probe delete + Edit node
+        app.press("id:beacon-tab-node").expect("open NodeDetail");
+        app.wait_for("id:beacon-detail-edit")
+            .expect("Edit Server button rendered");
+        app.press("id:beacon-sub-docker").expect("open Docker tab");
+        app.wait_for("Stopped")
+            .expect("cleanly exited container shows neutral Stopped pill");
+        app.wait_for("OOM Killed")
+            .expect("OOM container shows OOM Killed pill");
+        let docker_texts = app.screen().texts().join(" ");
+        assert!(
+            docker_texts.contains("3 restarts") && docker_texts.contains("1024/1024\u{00A0}MB"),
+            "container restart count and mem limit must be rendered: {docker_texts}"
+        );
+
+        app.press("id:beacon-sub-probes").expect("open Probes tab");
+        app.press("id:beacon-del-probe-probe-del-1")
+            .expect("click delete probe");
+        app.wait_for("id:beacon-delete-probe-confirm")
+            .expect("delete probe confirmation dialog rendered");
+        app.press("id:beacon-delete-probe-confirm-confirm")
+            .expect("confirm delete probe");
+        app.wait_for("No uptime probes configured for this host yet")
+            .expect("probe deleted cleanly");
+
+        // 5. AddProbe reactive placeholder switches between HTTPS URL and TCP host:port
+        app.press("id:beacon-add-probe-btn")
+            .expect("open AddProbe modal");
+        app.wait_for("text:https://api.example.com/healthz")
+            .expect("HTTPS placeholder rendered initially");
+        app.press("id:beacon-probe-tcp")
+            .expect("switch probe kind to TCP");
+        app.wait_for("text:db.example.com:5432")
+            .expect("TCP placeholder updated reactively without unmounting input");
+        assert!(
+            app.screen()
+                .layout("text:https://api.example.com/healthz")
+                .expect("query old HTTPS placeholder")
+                .is_none(),
+            "old HTTPS placeholder must be replaced when TCP is selected"
+        );
+    }
+
+    #[test]
+    fn beacon_poller_seq_generation_and_inactive_guest_card_scrub_isolation() {
+        #[component]
+        fn BeaconPollerAndScrubIsolationFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            let active_ws = store.active_workspace_id.get_untracked();
+            let inactive_guest_ws = Uuid::new_v4();
+
+            // 1. Verify poller_seq deduplicates within same generation and invalidates across
+            //    reset() (workspace switch) and clear_for_guest_downgrade() (idempotent convergence).
+            store.live_mode.set(true);
+            store.rail_view.set(RailView::Apps);
+            store.active_workspace_app.set(Some(WorkspaceAppId::Beacon));
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), None);
+
+            monitor_api::ensure_monitor_poller(store);
+            let seq1 = store.monitor.poller_seq.get_untracked();
+            assert_eq!(seq1, 1);
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), Some(1));
+
+            // Second call in same workspace must deduplicate without bumping poller_seq
+            monitor_api::ensure_monitor_poller(store);
+            assert_eq!(store.monitor.poller_seq.get_untracked(), 1);
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), Some(1));
+
+            // Workspace switch (reset) bumps poller_seq and clears poller_active_seq so old timer exits
+            store.monitor.reset();
+            assert_eq!(store.monitor.poller_seq.get_untracked(), 2);
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), None);
+
+            monitor_api::ensure_monitor_poller(store);
+            assert_eq!(store.monitor.poller_seq.get_untracked(), 3);
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), Some(3));
+
+            // Guest downgrade bumps poller_seq once and converges idempotently on repeat calls
+            store.monitor.clear_for_guest_downgrade();
+            let seq_after_guest = store.monitor.poller_seq.get_untracked();
+            assert_eq!(seq_after_guest, 4);
+            assert_eq!(store.monitor.poller_active_seq.get_untracked(), None);
+            store.monitor.clear_for_guest_downgrade();
+            assert_eq!(
+                store.monitor.poller_seq.get_untracked(),
+                seq_after_guest,
+                "clear_for_guest_downgrade must converge idempotently without bumping poller_seq again"
+            );
+            store.live_mode.set(false);
+
+            // 2. Verify scrubbing an INACTIVE guest workspace never redacts active workspace's
+            //    in-memory monitor_cards / analytics_cards, while scrubbing ACTIVE workspace does.
+            let msg_key = Uuid::new_v4();
+            store.monitor_cards.update(|m| {
+                m.insert(
+                    msg_key,
+                    MonitorCardDto {
+                        redacted: false,
+                        node_id: Some("node-active-1".into()),
+                        node_name: Some("prod-active-01".into()),
+                        region: Some("Tokyo".into()),
+                        card_kind: "snapshot".into(),
+                        severity: "ok".into(),
+                        title: "Active Workspace Card".into(),
+                        badge: Some("ONLINE".into()),
+                        summary: "CPU 24%".into(),
+                        cpu_pct: Some(24.0),
+                        ram_pct: Some(40.0),
+                        disk_pct: Some(50.0),
+                        net_in_mbps: Some(10.0),
+                        incident_id: None,
+                        target_tab: Some("node".into()),
+                        generated_at: None,
+                    },
+                );
+            });
+
+            store.scrub_restricted_cards_for_guest_downgrade(inactive_guest_ws);
+            let card_after_inactive = store
+                .monitor_cards
+                .with_untracked(|m| m.get(&msg_key).cloned())
+                .expect("card still present");
+            assert!(
+                !card_after_inactive.redacted
+                    && card_after_inactive.node_name.as_deref() == Some("prod-active-01"),
+                "scrubbing an inactive guest workspace must NOT clobber active workspace monitor_cards"
+            );
+
+            store.scrub_restricted_cards_for_guest_downgrade(active_ws);
+            let card_after_active = store
+                .monitor_cards
+                .with_untracked(|m| m.get(&msg_key).cloned())
+                .expect("redacted card entry");
+            assert!(
+                card_after_active.redacted && card_after_active.node_name.is_none(),
+                "scrubbing the active workspace on guest downgrade must redact in-memory monitor_cards"
+            );
+
+            view().child(text("poller-and-scrub-isolation-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BeaconPollerAndScrubIsolationFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start BeaconPollerAndScrubIsolationFixture");
+        app.wait_for("poller-and-scrub-isolation-ok")
+            .expect("poller generation and inactive guest scrub isolation verified");
     }
 }

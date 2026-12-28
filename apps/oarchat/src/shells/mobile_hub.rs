@@ -178,6 +178,7 @@ pub(crate) fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
         || store.has_mounted_pulse_modal()
+        || (is_compact && store.has_mounted_pulse_popover())
         || (store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::LiveSupport
             && (!is_compact || store.mobile_settings_detail_open.get())
@@ -236,7 +237,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
             store.analytics.dismiss_active_modal();
-            store.analytics.more_menu_open.set(false);
+            store.analytics.dismiss_popovers();
             store.notebook.reset_mobile_nav();
             store.support.mobile_chat_open.set(false);
             store.support.dismiss_all_popovers();
@@ -254,8 +255,8 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
                 let n = badge_memo.get();
                 SharedString::from(if n > 99 { "99+".into() } else { n.to_string() })
             };
-            let t = ui_txt(lbl, 10.0, FontWeight::BOLD, P::on_brand())
-                .line_height(px(10.0))
+            let t = ui_txt(lbl, 10.5, FontWeight::BOLD, P::on_brand())
+                .line_height(px(12.0))
                 .tabular_nums();
             st!(view(); test_id(&badge_id), absolute, top(px(-4.0)), right(px(-9.0)), min_w(px(16.0)), h(px(16.0)),
                 px(px(4.0)), rounded(px(R::FULL)), bg(P::brand_surface()), items_center, justify_center, child(t))
@@ -266,11 +267,11 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     let lbl = dynamic(move || {
         ui_txt(
             move || store.tr(key),
-            10.5,
+            11.0,
             [FontWeight::MEDIUM, FontWeight::SEMIBOLD][act()],
             [P::ink3(), P::ink()][act()],
         )
-        .line_height(px(12.0))
+        .line_height(px(13.0))
         .max_w(relative(1.0))
         .truncate()
     });
@@ -561,7 +562,7 @@ fn render_duo_outer_vertical_bar(
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
             store.analytics.dismiss_active_modal();
-            store.analytics.more_menu_open.set(false);
+            store.analytics.dismiss_popovers();
             store.active_workspace_app.set(None);
             store.rail_view.set(RailView::Home);
         } else if store.right_panel.get_untracked() != RightPanel::None {
@@ -690,7 +691,7 @@ fn render_duo_outer_vertical_bar(
                         };
                         st!(view(); absolute, top(px(3.0)), right(px(3.0)), min_w(px(14.0)), h(px(14.0)),
                             px(px(3.0)), rounded(px(R::FULL)), bg(P::brand_surface()), items_center, justify_center,
-                            child(ui_txt(lbl, 9.0, FontWeight::BOLD, P::on_brand()).line_height(px(9.0)).tabular_nums()))
+                            child(ui_txt(lbl, 10.0, FontWeight::BOLD, P::on_brand()).line_height(px(11.0)).tabular_nums()))
                     },
                 );
                 let item = ui_pressable(id, move || {
@@ -721,7 +722,7 @@ fn render_duo_outer_vertical_bar(
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
                         store.analytics.dismiss_active_modal();
-                        store.analytics.more_menu_open.set(false);
+                        store.analytics.dismiss_popovers();
                         store.notebook.reset_mobile_nav();
                         store.support.mobile_chat_open.set(false);
                         store.support.dismiss_all_popovers();
@@ -937,7 +938,7 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
                         store.analytics.dismiss_active_modal();
-                        store.analytics.more_menu_open.set(false);
+                        store.analytics.dismiss_popovers();
                         store.active_workspace_app.set(None);
                         store.rail_view.set(RailView::Home);
                     })
@@ -1186,8 +1187,8 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         .select_none()
                         .child(oarchat_brand_mark(13.5, P::ink3()))
                         .child(
-                            ui_txt("OarChat", 11.5, FontWeight::MEDIUM, P::ink3())
-                                .line_height(px(14.0)),
+                            ui_txt("OarChat", 12.0, FontWeight::MEDIUM, P::ink3())
+                                .line_height(px(16.0)),
                         )
                 },
             );

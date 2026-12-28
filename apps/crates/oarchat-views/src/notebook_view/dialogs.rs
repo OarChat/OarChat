@@ -1236,7 +1236,7 @@ pub(super) fn render_share_dialog(
     };
     let header_sub = ui_txt(
         format!("{note_title} · {cur_status_text}"),
-        12.5,
+        12.0,
         FontWeight::NORMAL,
         P::ink3(),
     )
@@ -1422,7 +1422,7 @@ pub(super) fn render_share_dialog(
                         .child(
                             tm(
                                 cname_lbl,
-                                if vp.is_touch { 13.5 } else { 12.5 },
+                                if vp.is_touch { 13.0 } else { 12.0 },
                                 move || {
                                     if is_sel.get() { P::accent() } else { P::ink2() }
                                 },
@@ -1545,7 +1545,7 @@ pub(super) fn render_share_dialog(
                         if !has_key {
                             pill = pill.child(tc(
                                 store.t("notebookShareMemberPending"),
-                                10.5,
+                                11.0,
                                 P::ink3(),
                             ));
                         }
@@ -1556,7 +1556,7 @@ pub(super) fn render_share_dialog(
                 let mut inner = ui_col(8.0).w_full().child(header_row).child(chips);
                 if ready < total {
                     inner = inner.child(
-                        tc(store.t("notebookSharePendingHint"), 11.5, P::ink3())
+                        tc(store.t("notebookSharePendingHint"), 11.0, P::ink3())
                             .line_height(px(16.0)),
                     );
                 }
@@ -1591,7 +1591,7 @@ pub(super) fn render_share_dialog(
                         .line_height(px(18.0))
                     }))
                     .child(
-                        tc(store.t("notebookShareSendToggleSub"), 11.5, P::ink3())
+                        tc(store.t("notebookShareSendToggleSub"), 11.0, P::ink3())
                             .line_height(px(16.0)),
                     ),
             )
@@ -1886,7 +1886,7 @@ pub(super) fn render_folder_editor_dialog(
                     .items_center()
                     .child(tide_icon(I::BookOpen, 14.0, P::ink3()))
                     .child(
-                        tm(store.t("notebookFolderRootOption"), 13.5, P::ink2())
+                        tm(store.t("notebookFolderRootOption"), 13.0, P::ink2())
                             .flex_1()
                             .min_w(px(0.0))
                             .line_height(px(18.0))
@@ -1947,7 +1947,7 @@ pub(super) fn render_folder_editor_dialog(
                             let s = root_sel.get();
                             ui_txt(
                                 store.t("notebookFolderRootOption"),
-                                13.5,
+                                13.0,
                                 if s {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2023,7 +2023,7 @@ pub(super) fn render_folder_editor_dialog(
                                     let s = sel.get();
                                     ui_txt(
                                         cname.clone(),
-                                        13.5,
+                                        13.0,
                                         if s {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -3111,70 +3111,65 @@ pub(super) fn render_notebook_image_lightbox(
         }
         let stage_inner = stage_wrap
             .child(
-                center_v(view())
-                    .bind_translate_x(&mob_drag_x_anim)
-                    .child(
-                        center_v(view())
-                            .translate_x(move || px(zoom_state.get().offset_x))
-                            .translate_y(move || px(zoom_state.get().offset_y + mob_drag_y.get()))
-                            .child(
-                                center_v(view())
-                                    .bind_scale(&live_pinch_scale)
-                                    .child(dynamic(move || {
-                                        let Some(it) = items_c.get(idx_sig.get()) else {
-                                            return view();
-                                        };
-                                        let full_id = it.blob_id;
-                                        let thumb_id = it.thumb_blob_id.unwrap_or(it.blob_id);
-                                        let inline = it.local_preview_b64.clone();
-                                        let uri_opt = nb
-                                            .full_image_uris
-                                            .watch(full_id)
-                                            .or_else(|| nb.decrypted_image_uris.watch(thumb_id))
-                                            .or_else(|| {
-                                                notebook_api::safe_notebook_local_preview_uri(
-                                                    store.live_mode.get_untracked(),
-                                                    inline.as_deref(),
-                                                )
-                                                .map(|s| SharedString::from(s.to_string()))
-                                            });
-                                        let vp_now = store.viewport.get();
-                                        let vp_h = store.viewport_height.get();
-                                        let base_w = (vp_now.width
-                                            - if is_touch { 24.0 } else { 88.0 })
-                                        .clamp(220.0, 760.0);
-                                        let base_h = (vp_h - 196.0).clamp(180.0, 520.0);
-                                        let rot = rot_deg.get();
-                                        let quarter_turn = rot.rem_euclid(180) == 90;
-                                        let (frame_w, frame_h) = if quarter_turn {
-                                            (base_h, base_w)
-                                        } else {
-                                            (base_w, base_h)
-                                        };
-                                        match uri_opt {
-                                            Some(uri) => view()
-                                                .key(format!("nb-lb-img-{full_id}"))
-                                                .test_id("nb-lb-img-frame")
-                                                .relative()
-                                                .w(px(frame_w))
-                                                .h(px(frame_h))
-                                                .rotate(deg(rot as f32))
-                                                .child(
-                                                    image(ImageSrc::from(uri))
-                                                        .size_full()
-                                                        .rounded(px(R::MD))
-                                                        .object_fit(ResizeMode::Contain),
-                                                ),
-                                            None => center_v(view().w(px(200.0)).h(px(160.0)))
-                                                .child(tide_icon(
-                                                    I::Image,
-                                                    32.0,
-                                                    P::lightbox_ink_muted(),
-                                                )),
-                                        }
-                                    })),
-                            ),
-                    ),
+                center_v(view()).bind_translate_x(&mob_drag_x_anim).child(
+                    center_v(view())
+                        .translate_x(move || px(zoom_state.get().offset_x))
+                        .translate_y(move || px(zoom_state.get().offset_y + mob_drag_y.get()))
+                        .child(
+                            center_v(view())
+                                .bind_scale(&live_pinch_scale)
+                                .child(dynamic(move || {
+                                    let Some(it) = items_c.get(idx_sig.get()) else {
+                                        return view();
+                                    };
+                                    let full_id = it.blob_id;
+                                    let thumb_id = it.thumb_blob_id.unwrap_or(it.blob_id);
+                                    let inline = it.local_preview_b64.clone();
+                                    let uri_opt = nb
+                                        .full_image_uris
+                                        .watch(full_id)
+                                        .or_else(|| nb.decrypted_image_uris.watch(thumb_id))
+                                        .or_else(|| {
+                                            notebook_api::safe_notebook_local_preview_uri(
+                                                store.live_mode.get_untracked(),
+                                                inline.as_deref(),
+                                            )
+                                            .map(|s| SharedString::from(s.to_string()))
+                                        });
+                                    let vp_now = store.viewport.get();
+                                    let vp_h = store.viewport_height.get();
+                                    let base_w = (vp_now.width
+                                        - if is_touch { 24.0 } else { 88.0 })
+                                    .clamp(220.0, 760.0);
+                                    let base_h = (vp_h - 196.0).clamp(180.0, 520.0);
+                                    let rot = rot_deg.get();
+                                    let quarter_turn = rot.rem_euclid(180) == 90;
+                                    let (frame_w, frame_h) = if quarter_turn {
+                                        (base_h, base_w)
+                                    } else {
+                                        (base_w, base_h)
+                                    };
+                                    match uri_opt {
+                                        Some(uri) => view()
+                                            .key(format!("nb-lb-img-{full_id}"))
+                                            .test_id("nb-lb-img-frame")
+                                            .relative()
+                                            .w(px(frame_w))
+                                            .h(px(frame_h))
+                                            .rotate(deg(rot as f32))
+                                            .child(
+                                                image(ImageSrc::from(uri))
+                                                    .size_full()
+                                                    .rounded(px(R::MD))
+                                                    .object_fit(ResizeMode::Contain),
+                                            ),
+                                        None => center_v(view().w(px(200.0)).h(px(160.0))).child(
+                                            tide_icon(I::Image, 32.0, P::lightbox_ink_muted()),
+                                        ),
+                                    }
+                                })),
+                        ),
+                ),
             )
             .child(when(
                 move || len > 1 && idx_sig.get() > 0,
@@ -3217,7 +3212,11 @@ pub(super) fn render_notebook_image_lightbox(
                     .hover(|s| s.bg(P::lightbox_circle_hover()))
                     .items_center()
                     .justify_center()
-                    .child(tide_icon(I::ChevronRight, 18.0, P::lightbox_ink()))
+                    .child(tide_icon(
+                        I::ChevronRight,
+                        18.0,
+                        P::lightbox_ink(),
+                    ))
                 },
             ));
 

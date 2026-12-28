@@ -1444,7 +1444,7 @@ pub fn render_mail_outbox(state: OpsConsoleState) -> View {
                         T::CAPTION,
                         P::ink(),
                     ))
-                    .child(mono(item.kind.clone(), 10.5, P::ink3()));
+                    .child(mono(item.kind.clone(), T::MICRO, P::ink3()));
                 let id_r = item.id.clone();
                 let act = if item.status == "sent" {
                     view().child(txt("已完成", T::MICRO, P::ink3()))
@@ -1566,7 +1566,7 @@ fn render_tenant_row(state: OpsConsoleState, ws: &OpsWorkspaceItem) -> View {
             mono(ws.plan_tier.to_ascii_uppercase(), T::MICRO, P::ink())
                 .font_weight(FontWeight::SEMIBOLD),
         )
-        .child(mono(seat_str, 10.5, P::ink3()));
+        .child(mono(seat_str, T::MICRO, P::ink3()));
     let storage_col = view().w(px(165.0)).child(progress_meter(
         fmt_bytes(ws.storage_bytes),
         format!("/ {}", fmt_bytes(ws.storage_quota_bytes)),
@@ -2783,7 +2783,7 @@ fn cap_tile(label: &str, category: &str, active: bool) -> View {
                     T::CAPTION,
                     if active { P::ink() } else { P::ink3() },
                 ))
-                .child(txt(category.to_string(), 10.5, P::ink3())),
+                .child(txt(category.to_string(), T::MICRO, P::ink3())),
         )
 }
 
@@ -4090,8 +4090,8 @@ pub fn render_cmd_palette(state: OpsConsoleState) -> View {
         .pt(px(8.0))
         .border_t_1()
         .border_color(P::line())
-        .child(mono("ESC 关闭 · 点击即执行", 10.5, P::ink3()))
-        .child(txt("Zero-Content-Peek · 审计留痕", 10.5, P::ink3()));
+        .child(mono("ESC 关闭 · 点击即执行", T::MICRO, P::ink3()))
+        .child(txt("Zero-Content-Peek · 审计留痕", T::MICRO, P::ink3()));
 
     let card = ui_col(10.0)
         .relative()
@@ -4634,7 +4634,7 @@ fn render_audit_drawer(state: OpsConsoleState, e: OpsAuditLogItem) -> View {
             )
             .font_weight(FontWeight::SEMIBOLD),
         )
-        .child(mono(short_ts(&e.created_at), 10.5, P::ink3()));
+        .child(mono(short_ts(&e.created_at), T::MICRO, P::ink3()));
 
     let meta = ui_row(10.0)
         .w_full()
@@ -4712,7 +4712,7 @@ fn render_audit_drawer(state: OpsConsoleState, e: OpsAuditLogItem) -> View {
         .bg(P::code_surface())
         .border_1()
         .border_color(P::line())
-        .child(mono(raw, 11.5, P::ink()));
+        .child(mono(raw, T::CAPTION, P::ink()));
 
     ui_col(12.0)
         .child(meta)
