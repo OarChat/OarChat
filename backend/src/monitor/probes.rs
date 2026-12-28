@@ -285,13 +285,10 @@ async fn send_http_probe_measuring_single_rtt(
     }
 
     // Reset timer before fallback GET so 405/501 endpoints do not double-count RTT,
-    // and request `Range: bytes=0-0` + drop immediately after status headers arrive.
+    // and drop immediately after status headers arrive without reading the body (avoiding
+    // `Range: bytes=0-0`, which causes 0-byte `/healthz` responses to return HTTP 416).
     let get_started = Instant::now();
-    let get_resp = client
-        .get(url.clone())
-        .header(reqwest::header::RANGE, "bytes=0-0")
-        .send()
-        .await?;
+    let get_resp = client.get(url.clone()).send().await?;
     let get_code = get_resp.status().as_u16();
     drop(get_resp);
     let ms = (get_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -708,6 +705,48 @@ mod tests {
         assert!(
             outcome.latency_ms.unwrap_or(9999.0) < 150.0,
             "winning address latency must not include prior failed address elapsed time: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_fallback_get_does_not_send_range_header_to_empty_healthz() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("HEAD ") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if req.to_ascii_lowercase().contains("\r\nrange:") {
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/healthz")).unwrap();
+        let (code, _ms) = send_http_probe_measuring_single_rtt(&client, &url)
+            .await
+            .expect("fallback GET must succeed");
+        let _ = server.await;
+        assert_eq!(
+            code, 200,
+            "0-byte /healthz returning 405 on HEAD must receive 200 (not 416) on fallback GET"
         );
     }
 }

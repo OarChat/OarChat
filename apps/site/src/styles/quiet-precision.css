@@ -34,6 +34,10 @@
   ascent-override: 90%;
   descent-override: 22%;
   line-gap-override: 0%;
+  unicode-range:
+    U+0020-00FF, U+0100-024F, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0370-03FF, U+0400-04FF, U+1E00-1EFF, U+2000-206F, U+2074, U+20A0-20CF,
+    U+2122, U+2190-2193, U+21E7, U+2212, U+2215, U+2318, U+2325;
 }
 
 @font-face {

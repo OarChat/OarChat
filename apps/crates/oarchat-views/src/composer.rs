@@ -894,7 +894,7 @@ comp_fns! {
             _ => Cand::Empty { name: f.name },
         }).collect()
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pasted_files_to_candidates(files: &[PastedAttachmentInput<'_>]) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         pasted_files_to_candidates_with_limit(files, crate::state::MAX_UPLOAD_BYTES)
     };
@@ -924,7 +924,7 @@ comp_fns! {
             }
         }).collect()
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn handle_pasted_attachments_for_scope(
         store: ClientStore,
         scope: ComposerScope,
@@ -1011,9 +1011,8 @@ comp_fns! {
                         size: sz.unwrap_or(0),
                     });
                 }
-                let append_sid = store
-                    .media_staging
-                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(store, target);
                 crate::media_staging::ingest_native_picked_into_staging(
                     store,
                     target,
@@ -3013,9 +3012,8 @@ comp_fns! {
                         }
                     })
                     .collect();
-                let append_sid = s
-                    .media_staging
-                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(s, target);
                 crate::media_staging::ingest_native_picked_into_staging(
                     s,
                     target,
@@ -3056,9 +3054,8 @@ comp_fns! {
                 crate::media_staging::is_stageable_media_item(&f.name, &norm)
             });
             if all_stageable_media {
-                let append_sid = s
-                    .media_staging
-                    .with_untracked(|opt| opt.as_ref().map(|st| st.session_id));
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(s, target);
                 crate::media_staging::ingest_picked_files_into_staging(
                     s,
                     target,

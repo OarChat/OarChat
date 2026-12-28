@@ -2712,6 +2712,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn u3_shift_enter_hard_break_allows_mention_trigger_highlighting_and_replacement() {
         let mk = |name: &str| crate::state::MemberItem {
@@ -2839,6 +2840,7 @@ mod tests {
             .expect("U3 Shift+Enter hardBreak mention assertions passed");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn u8_reversed_selection_mention_insertion_replaces_range_and_computes_spacing_from_start() {
         #[component]
@@ -2895,6 +2897,7 @@ mod tests {
             .expect("U8 reversed selection mention assertions passed");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn nsh_0_11_markdown_format_roundtrips_underscore_email_and_inequality_prose() {
         #[component]

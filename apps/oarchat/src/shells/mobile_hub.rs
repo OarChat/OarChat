@@ -236,7 +236,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.monitor.mobile_node_open.set(false);
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
-            store.analytics.dismiss_active_modal();
+            store.analytics.close_modal();
             store.analytics.dismiss_popovers();
             store.notebook.reset_mobile_nav();
             store.support.mobile_chat_open.set(false);
@@ -561,7 +561,7 @@ fn render_duo_outer_vertical_bar(
             store.monitor.mobile_node_open.set(false);
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
-            store.analytics.dismiss_active_modal();
+            store.analytics.close_modal();
             store.analytics.dismiss_popovers();
             store.active_workspace_app.set(None);
             store.rail_view.set(RailView::Home);
@@ -721,7 +721,7 @@ fn render_duo_outer_vertical_bar(
                         store.monitor.mobile_node_open.set(false);
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
-                        store.analytics.dismiss_active_modal();
+                        store.analytics.close_modal();
                         store.analytics.dismiss_popovers();
                         store.notebook.reset_mobile_nav();
                         store.support.mobile_chat_open.set(false);
@@ -937,7 +937,7 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         store.monitor.mobile_node_open.set(false);
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
-                        store.analytics.dismiss_active_modal();
+                        store.analytics.close_modal();
                         store.analytics.dismiss_popovers();
                         store.active_workspace_app.set(None);
                         store.rail_view.set(RailView::Home);

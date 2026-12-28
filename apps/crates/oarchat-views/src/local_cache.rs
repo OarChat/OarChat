@@ -1009,23 +1009,113 @@ cfg_items! {
             db: &S,
             workspace_id: Uuid,
         ) -> usize {
-            let Ok(channels) = db.list_channels(workspace_id) else {
-                return 0;
-            };
             let mut scrubbed_total = 0usize;
-            for ch in channels {
-                let Ok(mut msgs) = db.list_channel_messages(ch.id, 10_000) else {
-                    continue;
-                };
-                let mut modified = Vec::new();
-                for msg in &mut msgs {
-                    if redact_restricted_cards_in_message_dto(msg) {
-                        modified.push(msg.clone());
+            if let Ok(channels) = db.list_channels(workspace_id) {
+                for ch in channels {
+                    // Scrub EVERY cached message row for this channel (including thread replies
+                    // where `parent_id IS NOT NULL`, with no `10_000` cap).
+                    if let Ok(mut msgs) = db.list_all_channel_messages(ch.id) {
+                        let mut modified = Vec::new();
+                        for msg in &mut msgs {
+                            if redact_restricted_cards_in_message_dto(msg) {
+                                modified.push(msg.clone());
+                            }
+                        }
+                        if !modified.is_empty() {
+                            scrubbed_total += modified.len();
+                            let _ = db.upsert_messages(&modified);
+                        }
+                    }
+                    let pinned_key = format!("oarchat.pinned.{}", ch.id);
+                    if let Ok(Some(raw)) = db.get_preference(&pinned_key)
+                        && !raw.trim().is_empty()
+                        && let Ok(mut list) = serde_json::from_str::<Vec<PinnedMessageDto>>(&raw)
+                    {
+                        let mut chg = 0usize;
+                        for p in &mut list {
+                            if redact_restricted_cards_in_message_dto(&mut p.message) {
+                                chg += 1;
+                            }
+                        }
+                        if chg > 0
+                            && let Ok(json) = serde_json::to_string(&list)
+                        {
+                            scrubbed_total += chg;
+                            let _ = db.set_preference(&pinned_key, &json);
+                        }
                     }
                 }
-                if !modified.is_empty() {
-                    scrubbed_total += modified.len();
-                    let _ = db.upsert_messages(&modified);
+            }
+            let threads_key = format!("oarchat.threads.{workspace_id}");
+            if let Ok(Some(raw)) = db.get_preference(&threads_key)
+                && !raw.trim().is_empty()
+                && let Ok(mut list) = serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw)
+            {
+                let mut chg = 0usize;
+                for d in &mut list {
+                    if redact_restricted_cards_in_message_dto(&mut d.parent) {
+                        chg += 1;
+                    }
+                }
+                if chg > 0
+                    && let Ok(json) = serde_json::to_string(&list)
+                {
+                    scrubbed_total += chg;
+                    let _ = db.set_preference(&threads_key, &json);
+                }
+            }
+            let mentions_key = format!("oarchat.mentions.{workspace_id}");
+            if let Ok(Some(raw)) = db.get_preference(&mentions_key)
+                && !raw.trim().is_empty()
+                && let Ok(mut list) = serde_json::from_str::<Vec<MentionDto>>(&raw)
+            {
+                let mut chg = 0usize;
+                for d in &mut list {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        chg += 1;
+                    }
+                }
+                if chg > 0
+                    && let Ok(json) = serde_json::to_string(&list)
+                {
+                    scrubbed_total += chg;
+                    let _ = db.set_preference(&mentions_key, &json);
+                }
+            }
+            let saved_key = format!("oarchat.saved.{workspace_id}");
+            if let Ok(Some(raw)) = db.get_preference(&saved_key)
+                && !raw.trim().is_empty()
+                && let Ok(mut list) = serde_json::from_str::<Vec<SavedItemDto>>(&raw)
+            {
+                let mut chg = 0usize;
+                for d in &mut list {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        chg += 1;
+                    }
+                }
+                if chg > 0
+                    && let Ok(json) = serde_json::to_string(&list)
+                {
+                    scrubbed_total += chg;
+                    let _ = db.set_preference(&saved_key, &json);
+                }
+            }
+            let later_key = format!("oarchat.later.{workspace_id}");
+            if let Ok(Some(raw)) = db.get_preference(&later_key)
+                && !raw.trim().is_empty()
+                && let Ok(mut list) = serde_json::from_str::<Vec<LaterItemDto>>(&raw)
+            {
+                let mut chg = 0usize;
+                for d in &mut list {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        chg += 1;
+                    }
+                }
+                if chg > 0
+                    && let Ok(json) = serde_json::to_string(&list)
+                {
+                    scrubbed_total += chg;
+                    let _ = db.set_preference(&later_key, &json);
                 }
             }
             scrubbed_total
@@ -1856,6 +1946,7 @@ cfg_items! {
             static WEB_IDB_NOTEBOOK_CLEAR_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             static WEB_IDB_DELETED_KEY_GENS: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
             static WEB_IDB_FLUSHED_KEY_GENS: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
+            static WEB_IDB_INFLIGHT_FLUSH_GENS: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
         }
 
         fn next_web_idb_mutation_gen() -> u64 {
@@ -2656,7 +2747,24 @@ cfg_items! {
                             }
                         });
                         if !batch.is_empty() {
+                            struct ClearInflightFlushGuard;
+                            impl Drop for ClearInflightFlushGuard {
+                                fn drop(&mut self) {
+                                    WEB_IDB_INFLIGHT_FLUSH_GENS
+                                        .with(|cell| cell.borrow_mut().clear());
+                                }
+                            }
                             let cur_sgen = current_session_generation();
+                            WEB_IDB_INFLIGHT_FLUSH_GENS.with(|cell| {
+                                let mut map = cell.borrow_mut();
+                                map.clear();
+                                for (k, p) in &batch {
+                                    if p.sgen == cur_sgen {
+                                        map.insert(k.clone(), p.enqueued_gen);
+                                    }
+                                }
+                            });
+                            let _inflight_guard = ClearInflightFlushGuard;
                             let mut ready: Vec<(String, u64, String)> = Vec::with_capacity(batch.len());
                             let mut owner_ok: Option<(Uuid, String)> = None;
                             let perf = web_sys::window().and_then(|w| w.performance());
@@ -3066,6 +3174,402 @@ cfg_items! {
                         continue;
                     }
                     let _ = idb_delete_for_owner(uid, &origin, &dk).await;
+                }
+            });
+        }
+
+        fn redact_raw_idb_json_for_guest(
+            k: &str,
+            raw: &str,
+            known_ch_ids: &HashSet<Uuid>,
+            ws_keys: [&str; 4],
+        ) -> (bool, Option<String>) {
+            let [ws_threads_key, ws_mentions_key, ws_saved_key, ws_later_key] = ws_keys;
+            if k.starts_with("ch_msgs:") {
+                if let Ok(mut list) = serde_json::from_str::<Vec<MessageDto>>(raw) {
+                    let mut changed = false;
+                    for m in &mut list {
+                        if redact_restricted_cards_in_message_dto(m) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            if k.starts_with("thread_replies:") {
+                if let Ok(mut list) = serde_json::from_str::<Vec<MessageDto>>(raw) {
+                    let mut belongs_to_ws = false;
+                    let mut changed = false;
+                    for m in &mut list {
+                        if known_ch_ids.contains(&m.channel_id) {
+                            belongs_to_ws = true;
+                            if redact_restricted_cards_in_message_dto(m) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (belongs_to_ws, out);
+                }
+                return (false, None);
+            }
+            if k.starts_with("ch_pinned:") {
+                if let Ok(mut list) = serde_json::from_str::<Vec<PinnedMessageDto>>(raw) {
+                    let mut changed = false;
+                    for p in &mut list {
+                        if redact_restricted_cards_in_message_dto(&mut p.message) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            if k == ws_threads_key {
+                if let Ok(mut list) = serde_json::from_str::<Vec<ThreadSummaryDto>>(raw) {
+                    let mut changed = false;
+                    for d in &mut list {
+                        if redact_restricted_cards_in_message_dto(&mut d.parent) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            if k == ws_mentions_key {
+                if let Ok(mut list) = serde_json::from_str::<Vec<MentionDto>>(raw) {
+                    let mut changed = false;
+                    for d in &mut list {
+                        if redact_restricted_cards_in_message_dto(&mut d.message) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            if k == ws_saved_key {
+                if let Ok(mut list) = serde_json::from_str::<Vec<SavedItemDto>>(raw) {
+                    let mut changed = false;
+                    for d in &mut list {
+                        if redact_restricted_cards_in_message_dto(&mut d.message) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            if k == ws_later_key {
+                if let Ok(mut list) = serde_json::from_str::<Vec<LaterItemDto>>(raw) {
+                    let mut changed = false;
+                    for d in &mut list {
+                        if redact_restricted_cards_in_message_dto(&mut d.message) {
+                            changed = true;
+                        }
+                    }
+                    let out = if changed {
+                        serde_json::to_string(&list).ok()
+                    } else {
+                        None
+                    };
+                    return (true, out);
+                }
+                return (true, None);
+            }
+            (false, None)
+        }
+
+        fn web_idb_scrub_guest_restricted_cards(
+            workspace_id: Uuid,
+            mut known_ch_ids: HashSet<Uuid>,
+            drop_gen: u64,
+            scrub_gen: u64,
+        ) {
+            let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
+            spawn_app(async move {
+                let Some((uid, origin)) = owner else { return };
+                let still_valid = || current_session_generation() == sgen;
+                let key_superseded = |k: &str| {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
+                    let dropped_by_clear_or_del = WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
+                        should_drop_staged_web_idb_write_with_nb(
+                            k,
+                            scrub_gen,
+                            clear_gen,
+                            nb_clear_gen,
+                            &del_cell.borrow(),
+                        )
+                    });
+                    let superseded_by_flushed = WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                        cell.borrow()
+                            .get(k)
+                            .copied()
+                            .is_some_and(|fg| fg > scrub_gen)
+                    });
+                    let superseded_by_pending = WEB_IDB_PENDING_PUTS.with(|cell| {
+                        cell.borrow()
+                            .get(k)
+                            .is_some_and(|p| p.enqueued_gen > scrub_gen)
+                    });
+                    dropped_by_clear_or_del || superseded_by_flushed || superseded_by_pending
+                };
+                let _gate = acquire_idb_owner_gate().await;
+                if !web_apply_pending_wipe_under_gate().await || !still_valid() {
+                    return;
+                }
+                // Merge channel IDs from any staged `ws_channels:<ws>` pending put and persisted
+                // IndexedDB `ws_channels:<ws>` so channels not loaded in RAM yet are also scrubbed.
+                let ws_channels_key = format!("ws_channels:{workspace_id}");
+                let pending_ws_ch = WEB_IDB_PENDING_PUTS.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    if map
+                        .get(&ws_channels_key)
+                        .is_some_and(|p| p.sgen == sgen)
+                    {
+                        map.remove(&ws_channels_key)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(pending) = pending_ws_ch
+                    && let Some(raw_chs) = (pending.serialize)()
+                {
+                    if let Ok(dtos) = serde_json::from_str::<Vec<ChannelDto>>(&raw_chs) {
+                        for d in dtos {
+                            known_ch_ids.insert(d.id);
+                        }
+                    }
+                    WEB_IDB_PENDING_PUTS.with(|cell| {
+                        cell.borrow_mut().insert(
+                            ws_channels_key.clone(),
+                            PendingIdbPut {
+                                sgen: pending.sgen,
+                                enqueued_gen: pending.enqueued_gen,
+                                uid: pending.uid,
+                                origin: pending.origin,
+                                serialize: Box::new(move || Some(raw_chs)),
+                            },
+                        );
+                    });
+                }
+                if let Some(raw_chs) =
+                    idb_get_str_for_owner(uid, &origin, &ws_channels_key).await
+                    && let Ok(dtos) = serde_json::from_str::<Vec<ChannelDto>>(&raw_chs)
+                {
+                    for d in dtos {
+                        known_ch_ids.insert(d.id);
+                    }
+                }
+                if !still_valid() {
+                    return;
+                }
+                let ws_threads_key = format!("ws_threads:{workspace_id}");
+                let ws_mentions_key = format!("ws_mentions:{workspace_id}");
+                let ws_saved_key = format!("ws_saved:{workspace_id}");
+                let ws_later_key = format!("ws_later:{workspace_id}");
+                let ws_keys = [
+                    ws_threads_key.as_str(),
+                    ws_mentions_key.as_str(),
+                    ws_saved_key.as_str(),
+                    ws_later_key.as_str(),
+                ];
+                let is_target_key = |k: &str| {
+                    let is_ws_summary = k == ws_threads_key
+                        || k == ws_mentions_key
+                        || k == ws_saved_key
+                        || k == ws_later_key;
+                    let is_ch_msgs = k
+                        .strip_prefix("ch_msgs:")
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .is_some_and(|cid| known_ch_ids.contains(&cid));
+                    let is_ch_pinned = k
+                        .strip_prefix("ch_pinned:")
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .is_some_and(|cid| known_ch_ids.contains(&cid));
+                    let is_thread_replies = k.starts_with("thread_replies:");
+                    is_ws_summary || is_ch_msgs || is_ch_pinned || is_thread_replies
+                };
+                // Record `drop_gen` for any already-drained pre-downgrade in-flight debounced
+                // flush targeting this workspace (or `thread_replies:*`) so it is dropped before
+                // committing unredacted payloads after we release `_gate`.
+                let inflight_targets: Vec<String> = WEB_IDB_INFLIGHT_FLUSH_GENS.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .filter(|(k, eg)| **eg <= drop_gen && is_target_key(k))
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                });
+                if !inflight_targets.is_empty() {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        for k in inflight_targets {
+                            record_web_idb_deleted_key_gen(&mut map, k, drop_gen, clear_gen);
+                        }
+                    });
+                }
+                // Drain pre-downgrade staged `WEB_IDB_PENDING_PUTS` matching target keys (including
+                // `thread_replies:*` not stored as `MessageDto` in RAM), redact any restricted
+                // cards for this workspace, and write them directly under `scrub_gen` so the 250ms
+                // debounce timer cannot flush unredacted payloads afterward.
+                let pending_candidates: Vec<(String, PendingIdbPut)> =
+                    WEB_IDB_PENDING_PUTS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        let keys: Vec<String> = map
+                            .iter()
+                            .filter(|(k, p)| {
+                                p.sgen == sgen && p.enqueued_gen <= drop_gen && is_target_key(k)
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let mut out = Vec::with_capacity(keys.len());
+                        for k in keys {
+                            if let Some(p) = map.remove(&k) {
+                                out.push((k, p));
+                            }
+                        }
+                        out
+                    });
+                let mut pending_redacted_puts: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for (k, pending) in pending_candidates {
+                    let Some(raw) = (pending.serialize)() else {
+                        continue;
+                    };
+                    let (belongs_to_ws, redacted_opt) =
+                        redact_raw_idb_json_for_guest(&k, &raw, &known_ch_ids, ws_keys);
+                    if !belongs_to_ws {
+                        WEB_IDB_PENDING_PUTS.with(|cell| {
+                            cell.borrow_mut().insert(
+                                k,
+                                PendingIdbPut {
+                                    sgen: pending.sgen,
+                                    enqueued_gen: pending.enqueued_gen,
+                                    uid: pending.uid,
+                                    origin: pending.origin,
+                                    serialize: Box::new(move || Some(raw)),
+                                },
+                            );
+                        });
+                        continue;
+                    }
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                        record_web_idb_deleted_key_gen(
+                            &mut cell.borrow_mut(),
+                            k.clone(),
+                            drop_gen,
+                            clear_gen,
+                        );
+                    });
+                    if !key_superseded(&k) {
+                        pending_redacted_puts.insert(k, redacted_opt.unwrap_or(raw));
+                    }
+                }
+                let Some(db) = idb_open().await else { return };
+                let Ok(read_tx) = db.transaction_with_str_and_mode(
+                    WEB_IDB_STORE,
+                    web_sys::IdbTransactionMode::Readonly,
+                ) else {
+                    return;
+                };
+                let Ok(store) = read_tx.object_store(WEB_IDB_STORE) else { return };
+                let Ok(keys_req) = store.get_all_keys() else { return };
+                let Some(keys_val) = idb_await_request(keys_req).await else { return };
+                if !still_valid() {
+                    return;
+                }
+                let arr = js_sys::Array::from(&keys_val);
+                let mut target_keys: Vec<String> = Vec::new();
+                for item in arr.iter() {
+                    if let Some(k) = item.as_string()
+                        && !pending_redacted_puts.contains_key(&k)
+                        && is_target_key(&k)
+                    {
+                        target_keys.push(k);
+                    }
+                }
+                let mut puts: Vec<(String, String)> = Vec::new();
+                for k in target_keys {
+                    if !still_valid() {
+                        return;
+                    }
+                    if key_superseded(&k) {
+                        continue;
+                    }
+                    let Some(raw) = idb_get_str_for_owner(uid, &origin, &k).await else {
+                        continue;
+                    };
+                    if !still_valid() || key_superseded(&k) {
+                        continue;
+                    }
+                    let (belongs_to_ws, redacted_opt) =
+                        redact_raw_idb_json_for_guest(&k, &raw, &known_ch_ids, ws_keys);
+                    if belongs_to_ws {
+                        let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                        WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                            record_web_idb_deleted_key_gen(
+                                &mut cell.borrow_mut(),
+                                k.clone(),
+                                drop_gen,
+                                clear_gen,
+                            );
+                        });
+                        if let Some(json) = redacted_opt {
+                            puts.push((k, json));
+                        }
+                    }
+                }
+                if !still_valid() {
+                    return;
+                }
+                puts.extend(pending_redacted_puts);
+                let puts: Vec<(String, String)> = puts
+                    .into_iter()
+                    .filter(|(k, _)| !key_superseded(k))
+                    .collect();
+                if !puts.is_empty() && idb_put_batch_for_owner(uid, &origin, &puts).await {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        for (k, _) in puts {
+                            record_web_idb_deleted_key_gen(&mut map, k, scrub_gen, clear_gen);
+                        }
+                    });
                 }
             });
         }
@@ -3574,19 +4078,55 @@ pub fn scrub_restricted_cards_for_guest_workspace(workspace_id: Uuid) {
             let _ = apply_native_guest_card_scrub(db, workspace_id);
         },
         web |c| {
-            let mut ch_ids: Vec<Uuid> = c
+            let mut ch_ids: HashSet<Uuid> = c
                 .workspace_channels
                 .get(&workspace_id)
                 .map(|v| v.iter().map(|ch| ch.id).collect())
                 .unwrap_or_default();
             if let Some(dtos) = c.workspace_channel_dtos.get(&workspace_id) {
                 for d in dtos {
-                    if !ch_ids.contains(&d.id) {
-                        ch_ids.push(d.id);
-                    }
+                    ch_ids.insert(d.id);
                 }
             }
-            for cid in ch_ids {
+            let drop_gen = next_web_idb_mutation_gen();
+            let scrub_gen = next_web_idb_mutation_gen();
+            let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|cg| cg.get());
+            let inflight_thread_keys: Vec<String> = WEB_IDB_INFLIGHT_FLUSH_GENS.with(|cell| {
+                cell.borrow()
+                    .iter()
+                    .filter(|(k, eg)| **eg <= drop_gen && k.starts_with("thread_replies:"))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            });
+            WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                let mut map = cell.borrow_mut();
+                for key in [
+                    format!("ws_threads:{workspace_id}"),
+                    format!("ws_mentions:{workspace_id}"),
+                    format!("ws_saved:{workspace_id}"),
+                    format!("ws_later:{workspace_id}"),
+                ] {
+                    record_web_idb_deleted_key_gen(&mut map, key, drop_gen, clear_gen);
+                }
+                for &cid in &ch_ids {
+                    record_web_idb_deleted_key_gen(
+                        &mut map,
+                        format!("ch_msgs:{cid}"),
+                        drop_gen,
+                        clear_gen,
+                    );
+                    record_web_idb_deleted_key_gen(
+                        &mut map,
+                        format!("ch_pinned:{cid}"),
+                        drop_gen,
+                        clear_gen,
+                    );
+                }
+                for tk in inflight_thread_keys {
+                    record_web_idb_deleted_key_gen(&mut map, tk, drop_gen, clear_gen);
+                }
+            });
+            for &cid in &ch_ids {
                 if let Some(msgs) = c.channel_dtos.get_mut(&cid) {
                     let mut changed = false;
                     for m in msgs.iter_mut() {
@@ -3595,10 +4135,81 @@ pub fn scrub_restricted_cards_for_guest_workspace(workspace_id: Uuid) {
                         }
                     }
                     if changed {
-                        web_idb_spawn_put_json(format!("ch_msgs:{cid}"), msgs.clone());
+                        web_idb_spawn_put_json_superseding(format!("ch_msgs:{cid}"), msgs.clone());
+                    }
+                }
+                if let Some(pinned) = c.channel_pinned.get_mut(&cid) {
+                    let mut changed = false;
+                    for p in pinned.iter_mut() {
+                        if redact_restricted_cards_in_message_dto(&mut p.message) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        web_idb_spawn_put_json_superseding(
+                            format!("ch_pinned:{cid}"),
+                            pinned.clone(),
+                        );
                     }
                 }
             }
+            if let Some(threads) = c.workspace_threads.get_mut(&workspace_id) {
+                let mut changed = false;
+                for d in threads.iter_mut() {
+                    if redact_restricted_cards_in_message_dto(&mut d.parent) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json_superseding(
+                        format!("ws_threads:{workspace_id}"),
+                        threads.clone(),
+                    );
+                }
+            }
+            if let Some(mentions) = c.workspace_mentions.get_mut(&workspace_id) {
+                let mut changed = false;
+                for d in mentions.iter_mut() {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json_superseding(
+                        format!("ws_mentions:{workspace_id}"),
+                        mentions.clone(),
+                    );
+                }
+            }
+            if let Some(saved) = c.workspace_saved.get_mut(&workspace_id) {
+                let mut changed = false;
+                for d in saved.iter_mut() {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json_superseding(
+                        format!("ws_saved:{workspace_id}"),
+                        saved.clone(),
+                    );
+                }
+            }
+            if let Some(later) = c.workspace_later.get_mut(&workspace_id) {
+                let mut changed = false;
+                for d in later.iter_mut() {
+                    if redact_restricted_cards_in_message_dto(&mut d.message) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json_superseding(
+                        format!("ws_later:{workspace_id}"),
+                        later.clone(),
+                    );
+                }
+            }
+            web_idb_scrub_guest_restricted_cards(workspace_id, ch_ids, drop_gen, scrub_gen);
         }
     }
 }

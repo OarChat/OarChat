@@ -135,7 +135,13 @@ impl CrawlerIpDirectory {
             || ua_l.contains("anthropic-ai")
         {
             Some(("ClaudeBot", "ai", self.has_dynamic_cidrs_for("ClaudeBot")))
-        } else if ua_l.contains("perplexitybot") || ua_l.contains("perplexity-user") {
+        } else if ua_l.contains("perplexity-user") {
+            Some((
+                "Perplexity-User",
+                "ai",
+                self.has_dynamic_cidrs_for("Perplexity-User"),
+            ))
+        } else if ua_l.contains("perplexitybot") {
             Some((
                 "PerplexityBot",
                 "ai",
@@ -239,7 +245,7 @@ impl CrawlerIpDirectory {
             ),
             (
                 "https://www.perplexity.ai/perplexity-user.json",
-                "PerplexityBot",
+                "Perplexity-User",
                 "ai",
             ),
         ];
@@ -703,6 +709,58 @@ mod tests {
         assert_eq!(spoofed.name, "ChatGPT-User");
         assert!(spoofed.has_cidr_baseline);
         assert!(!spoofed.verified_ip);
+    }
+
+    #[test]
+    fn perplexity_user_is_isolated_from_perplexitybot_partial_refresh() {
+        let dir = CrawlerIpDirectory::new();
+        let bot_ua = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)";
+        let user_ua = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)";
+
+        // Simulate partial refresh where `perplexitybot.json` succeeded and `perplexity-user.json` failed.
+        let bot_body = br#"{"prefixes":[{"ipv4Prefix":"18.97.1.224/27"}]}"#;
+        *dir.dynamic_cidrs.write().unwrap() =
+            parse_official_prefixes_json(bot_body, "PerplexityBot", "ai");
+
+        let bot_ok = dir
+            .match_crawler("18.97.1.230".parse().unwrap(), bot_ua)
+            .unwrap();
+        assert_eq!(bot_ok.name, "PerplexityBot");
+        assert!(bot_ok.has_cidr_baseline);
+        assert!(bot_ok.verified_ip);
+
+        // `Perplexity-User` must NOT inherit `PerplexityBot`'s baseline flag and suffer false spoof penalties.
+        let user_unloaded = dir
+            .match_crawler("203.0.113.10".parse().unwrap(), user_ua)
+            .unwrap();
+        assert_eq!(user_unloaded.name, "Perplexity-User");
+        assert!(!user_unloaded.has_cidr_baseline);
+        assert!(!user_unloaded.verified_ip);
+
+        // Once `Perplexity-User` prefixes are loaded, it verifies its own CIDRs independently.
+        let user_body = br#"{"prefixes":[{"ipv4Prefix":"203.0.113.0/28"}]}"#;
+        dir.dynamic_cidrs
+            .write()
+            .unwrap()
+            .extend(parse_official_prefixes_json(
+                user_body,
+                "Perplexity-User",
+                "ai",
+            ));
+
+        let user_ok = dir
+            .match_crawler("203.0.113.10".parse().unwrap(), user_ua)
+            .unwrap();
+        assert_eq!(user_ok.name, "Perplexity-User");
+        assert!(user_ok.has_cidr_baseline);
+        assert!(user_ok.verified_ip);
+
+        let user_spoofed = dir
+            .match_crawler("198.51.100.77".parse().unwrap(), user_ua)
+            .unwrap();
+        assert_eq!(user_spoofed.name, "Perplexity-User");
+        assert!(user_spoofed.has_cidr_baseline);
+        assert!(!user_spoofed.verified_ip);
     }
 
     #[test]

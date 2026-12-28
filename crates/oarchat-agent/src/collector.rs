@@ -16,6 +16,10 @@ pub const AGENT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const CMD_TIMEOUT: Duration = Duration::from_secs(4);
 const WARMUP_WINDOW: Duration = Duration::from_millis(250);
 const MAX_DOCKER_CONTAINERS: usize = 64;
+#[cfg(unix)]
+const MAX_DOCKER_CONCURRENCY: usize = 8;
+#[cfg(unix)]
+const DOCKER_SAMPLE_BUDGET: Duration = Duration::from_secs(5);
 
 fn detect_default_host_root() -> Option<PathBuf> {
     if let Ok(env_root) = std::env::var("OARCHAT_HOST_ROOT") {
@@ -103,15 +107,29 @@ impl HostCollector {
         seeded
     }
 
-    /// Seeds Linux `/proc` delta counters (if not already seeded) and waits a brief
-    /// delta window so the first `collect()` sample reports real non-zero rates
-    /// instead of `0.0`.
-    pub async fn warmup(&mut self) {
-        let has_baselines = self.prev_cpu.is_some()
+    /// Seeds Linux `/proc` delta counters and (when `include_docker` is enabled) Unix Docker
+    /// CPU/net baselines if not already seeded, then waits a brief delta window so the first
+    /// `collect()` sample reports real non-zero rates instead of `0.0`.
+    pub async fn warmup(&mut self, include_docker: bool) {
+        let proc_seeded = self.prev_cpu.is_some()
             || self.prev_net.is_some()
             || self.prev_disk.is_some()
             || self.seed_baselines();
-        if has_baselines {
+        #[cfg(unix)]
+        let docker_seeded = if include_docker {
+            if let Some(sock_path) = self.find_docker_unix_socket() {
+                let _ = self.sample_docker_via_unix_socket(&sock_path).await;
+            }
+            !self.prev_container_cpu.is_empty() || !self.prev_container_net.is_empty()
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let docker_seeded = {
+            let _ = include_docker;
+            false
+        };
+        if proc_seeded || docker_seeded {
             tokio::time::sleep(WARMUP_WINDOW).await;
         }
     }
@@ -391,7 +409,21 @@ impl HostCollector {
         &mut self,
         sock_path: &Path,
     ) -> Option<Vec<MonitorContainerDto>> {
-        let list_val = docker_unix_get_json(sock_path, "/containers/json?all=1").await?;
+        self.sample_docker_via_unix_socket_with_budget(sock_path, DOCKER_SAMPLE_BUDGET)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn sample_docker_via_unix_socket_with_budget(
+        &mut self,
+        sock_path: &Path,
+        budget: Duration,
+    ) -> Option<Vec<MonitorContainerDto>> {
+        let deadline = Instant::now() + budget;
+        let list_timeout = CMD_TIMEOUT.min(budget);
+        let list_val =
+            docker_unix_get_json_with_timeout(sock_path, "/containers/json?all=1", list_timeout)
+                .await?;
         let arr = list_val.as_array()?;
         if arr.is_empty() {
             self.prev_container_restarts.clear();
@@ -400,12 +432,17 @@ impl HostCollector {
             return Some(Vec::new());
         }
 
-        let now = Instant::now();
-        let mut out = Vec::with_capacity(arr.len().min(MAX_DOCKER_CONTAINERS));
-        let mut next_restarts = HashMap::new();
-        let mut next_net = HashMap::new();
-        let mut next_cpu = HashMap::new();
+        struct UnixContainerMeta {
+            full_id: String,
+            short_id: String,
+            name: String,
+            image: String,
+            state_raw: String,
+            status_txt: String,
+            is_running: bool,
+        }
 
+        let mut metas = Vec::with_capacity(arr.len().min(MAX_DOCKER_CONTAINERS));
         for item in arr.iter().take(MAX_DOCKER_CONTAINERS) {
             let full_id = item.get("Id").and_then(|v| v.as_str()).unwrap_or("").trim();
             if full_id.is_empty() {
@@ -425,26 +462,108 @@ impl HostCollector {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let state_raw = item.get("State").and_then(|v| v.as_str()).unwrap_or("");
+            let state_raw = item
+                .get("State")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let status_txt = item
                 .get("Status")
                 .and_then(|v| v.as_str())
-                .unwrap_or(state_raw)
+                .unwrap_or(state_raw.as_str())
                 .to_string();
             let is_running = state_raw.eq_ignore_ascii_case("running")
                 || status_txt.to_ascii_lowercase().starts_with("up ");
+            metas.push(UnixContainerMeta {
+                full_id: full_id.to_string(),
+                short_id,
+                name,
+                image,
+                state_raw,
+                status_txt,
+                is_running,
+            });
+        }
 
-            let inspect_path = format!("/containers/{full_id}/json");
-            let stats_path = format!("/containers/{full_id}/stats?stream=false&one-shot=true");
-            let (inspect_opt, stats_opt) = if is_running {
-                let (ins, st) = tokio::join!(
-                    docker_unix_get_json(sock_path, &inspect_path),
-                    docker_unix_get_json(sock_path, &stats_path)
-                );
-                (ins, st)
-            } else {
-                (docker_unix_get_json(sock_path, &inspect_path).await, None)
-            };
+        type ContainerSample = (
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Instant,
+        );
+        let mut fetched: Vec<Option<ContainerSample>> = vec![None; metas.len()];
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut next_idx = 0usize;
+
+        let spawn_batch = |join_set: &mut tokio::task::JoinSet<_>,
+                           next_idx: &mut usize,
+                           metas: &[UnixContainerMeta],
+                           sock_path: &Path,
+                           deadline: Instant| {
+            while *next_idx < metas.len() && join_set.len() < MAX_DOCKER_CONCURRENCY {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let idx = *next_idx;
+                *next_idx += 1;
+                let sock = sock_path.to_path_buf();
+                let full_id = metas[idx].full_id.clone();
+                let is_running = metas[idx].is_running;
+                let req_timeout = CMD_TIMEOUT.min(remaining);
+                join_set.spawn(async move {
+                    let inspect_path = format!("/containers/{full_id}/json");
+                    let stats_path =
+                        format!("/containers/{full_id}/stats?stream=false&one-shot=true");
+                    let (inspect_opt, stats_opt) = if is_running {
+                        tokio::join!(
+                            docker_unix_get_json_with_timeout(&sock, &inspect_path, req_timeout),
+                            docker_unix_get_json_with_timeout(&sock, &stats_path, req_timeout),
+                        )
+                    } else {
+                        (
+                            docker_unix_get_json_with_timeout(&sock, &inspect_path, req_timeout)
+                                .await,
+                            None,
+                        )
+                    };
+                    (idx, inspect_opt, stats_opt, Instant::now())
+                });
+            }
+        };
+
+        spawn_batch(&mut join_set, &mut next_idx, &metas, sock_path, deadline);
+        while !join_set.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                join_set.abort_all();
+                break;
+            }
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(Ok((idx, inspect_opt, stats_opt, sampled_at)))) => {
+                    fetched[idx] = Some((inspect_opt, stats_opt, sampled_at));
+                    spawn_batch(&mut join_set, &mut next_idx, &metas, sock_path, deadline);
+                }
+                Ok(Some(Err(_))) => {
+                    spawn_batch(&mut join_set, &mut next_idx, &metas, sock_path, deadline);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
+
+        let fallback_now = Instant::now();
+        let mut out = Vec::with_capacity(metas.len());
+        let mut next_restarts = HashMap::new();
+        let mut next_net = HashMap::new();
+        let mut next_cpu = HashMap::new();
+
+        for (meta, sample_opt) in metas.into_iter().zip(fetched) {
+            let (inspect_opt, stats_opt, sampled_at) =
+                sample_opt.unwrap_or((None, None, fallback_now));
 
             let (restart_count, oom_killed) = if let Some(ins) = inspect_opt {
                 let rc = ins
@@ -453,7 +572,7 @@ impl HostCollector {
                     .map(|n| n.min(u64::from(u32::MAX)) as u32)
                     .unwrap_or_else(|| {
                         self.prev_container_restarts
-                            .get(&short_id)
+                            .get(&meta.short_id)
                             .copied()
                             .unwrap_or(0)
                     });
@@ -466,13 +585,13 @@ impl HostCollector {
             } else {
                 (
                     self.prev_container_restarts
-                        .get(&short_id)
+                        .get(&meta.short_id)
                         .copied()
                         .unwrap_or(0),
                     false,
                 )
             };
-            next_restarts.insert(short_id.clone(), restart_count);
+            next_restarts.insert(meta.short_id.clone(), restart_count);
 
             let mut cpu_pct = 0.0;
             let mut mem_used_mb = 0.0;
@@ -497,38 +616,13 @@ impl HostCollector {
                     mem_limit_mb = round1(limit as f64 / 1_048_576.0);
                 }
 
-                if let Some(cpu_st) = st.get("cpu_stats") {
-                    let total_u = cpu_st
-                        .get("cpu_usage")
-                        .and_then(|u| u.get("total_usage"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let sys_u = cpu_st
-                        .get("system_cpu_usage")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let online_cpus = cpu_st
-                        .get("online_cpus")
-                        .and_then(|v| v.as_u64())
-                        .filter(|&c| c > 0)
-                        .unwrap_or_else(|| {
-                            std::thread::available_parallelism()
-                                .map(|n| n.get() as u64)
-                                .unwrap_or(1)
-                        });
-                    if total_u > 0 && sys_u > 0 {
-                        if let Some(&(prev_tot, prev_sys)) = self.prev_container_cpu.get(&short_id)
-                        {
-                            let d_cpu = total_u.saturating_sub(prev_tot);
-                            let d_sys = sys_u.saturating_sub(prev_sys);
-                            if d_sys > 0 {
-                                cpu_pct = round1(
-                                    (d_cpu as f64 / d_sys as f64) * (online_cpus as f64) * 100.0,
-                                );
-                            }
-                        }
-                        next_cpu.insert(short_id.clone(), (total_u, sys_u));
-                    }
+                let (computed_cpu, next_cpu_sample) = compute_docker_stats_cpu_pct(
+                    &st,
+                    self.prev_container_cpu.get(&meta.short_id).copied(),
+                );
+                cpu_pct = computed_cpu;
+                if let Some(sample) = next_cpu_sample {
+                    next_cpu.insert(meta.short_id.clone(), sample);
                 }
 
                 if let Some(nets) = st.get("networks").and_then(|v| v.as_object()) {
@@ -543,29 +637,37 @@ impl HostCollector {
                         );
                     }
                     let (in_m, out_m) = compute_container_net_rate(
-                        self.prev_container_net.get(&short_id).copied(),
-                        now,
+                        self.prev_container_net.get(&meta.short_id).copied(),
+                        sampled_at,
                         rx_bytes,
                         tx_bytes,
                     );
                     net_in_mbps = in_m;
                     net_out_mbps = out_m;
-                    next_net.insert(short_id.clone(), (now, rx_bytes, tx_bytes));
+                    next_net.insert(meta.short_id.clone(), (sampled_at, rx_bytes, tx_bytes));
+                }
+            } else if meta.is_running {
+                if let Some(&prev) = self.prev_container_cpu.get(&meta.short_id) {
+                    next_cpu.insert(meta.short_id.clone(), prev);
+                }
+                if let Some(&prev) = self.prev_container_net.get(&meta.short_id) {
+                    next_net.insert(meta.short_id.clone(), prev);
                 }
             }
 
-            let status = normalize_docker_state(state_raw, &status_txt, oom_killed).to_string();
+            let status =
+                normalize_docker_state(&meta.state_raw, &meta.status_txt, oom_killed).to_string();
             out.push(MonitorContainerDto {
-                container_id: short_id,
-                name,
-                image,
+                container_id: meta.short_id,
+                name: meta.name,
+                image: meta.image,
                 status,
                 cpu_pct,
                 mem_used_mb,
                 mem_limit_mb,
                 net_in_mbps,
                 net_out_mbps,
-                uptime_text: status_txt,
+                uptime_text: meta.status_txt,
                 restart_count,
             });
         }
@@ -1175,6 +1277,7 @@ fn apfs_container_prefix(fs: &str) -> Option<&str> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_df_posix(raw: &str) -> Vec<MonitorDiskPartitionDto> {
     parse_df_posix_with_host_root(raw, None)
 }
@@ -1761,11 +1864,82 @@ pub(crate) fn decode_http_response_body(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-async fn docker_unix_get_json(sock_path: &Path, req_path: &str) -> Option<serde_json::Value> {
+fn compute_docker_stats_cpu_pct(
+    st: &serde_json::Value,
+    prev_cpu: Option<(u64, u64)>,
+) -> (f64, Option<(u64, u64)>) {
+    let Some(cpu_st) = st.get("cpu_stats") else {
+        return (0.0, None);
+    };
+    let total_u = cpu_st
+        .get("cpu_usage")
+        .and_then(|u| u.get("total_usage"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let sys_u = cpu_st
+        .get("system_cpu_usage")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if total_u == 0 || sys_u == 0 {
+        return (0.0, None);
+    }
+    let online_cpus = cpu_st
+        .get("online_cpus")
+        .and_then(|v| v.as_u64())
+        .filter(|&c| c > 0)
+        .or_else(|| {
+            cpu_st
+                .get("cpu_usage")
+                .and_then(|u| u.get("percpu_usage"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len() as u64)
+                .filter(|&c| c > 0)
+        })
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as u64)
+                .unwrap_or(1)
+        });
+
+    let baseline = prev_cpu.or_else(|| {
+        let pre = st.get("precpu_stats")?;
+        let pre_tot = pre
+            .get("cpu_usage")
+            .and_then(|u| u.get("total_usage"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let pre_sys = pre
+            .get("system_cpu_usage")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        (pre_tot > 0 && pre_sys > 0).then_some((pre_tot, pre_sys))
+    });
+
+    let mut cpu_pct = 0.0;
+    if let Some((prev_tot, prev_sys)) = baseline {
+        let d_cpu = total_u.saturating_sub(prev_tot);
+        let d_sys = sys_u.saturating_sub(prev_sys);
+        if d_sys > 0 {
+            cpu_pct = round1((d_cpu as f64 / d_sys as f64) * (online_cpus as f64) * 100.0);
+        }
+    }
+    (cpu_pct, Some((total_u, sys_u)))
+}
+
+#[cfg(unix)]
+async fn docker_unix_get_json_with_timeout(
+    sock_path: &Path,
+    req_path: &str,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const MAX_DOCKER_HTTP_BYTES: usize = 2 * 1024 * 1024;
 
-    tokio::time::timeout(CMD_TIMEOUT, async {
+    if timeout.is_zero() {
+        return None;
+    }
+
+    tokio::time::timeout(timeout, async {
         let mut stream = tokio::net::UnixStream::connect(sock_path).await.ok()?;
         let req = format!(
             "GET {req_path} HTTP/1.1\r\nHost: docker\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -2162,5 +2336,191 @@ tmpfs 102400 0 102400 0% /host/run
             decode_http_response_body(chunked).as_deref(),
             Some(b"[{\"Id\":\"abc\"}]" as &[u8])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_stats_cpu_falls_back_to_precpu_stats_and_prefers_prev_sample() {
+        // First sample with populated precpu_stats (no prev_cpu yet):
+        // d_cpu = 500, d_sys = 2000, online_cpus = 2 => (500 / 2000) * 2 * 100 = 50.0%
+        let stats_with_precpu = serde_json::json!({
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 1500 },
+                "system_cpu_usage": 12000,
+                "online_cpus": 2
+            },
+            "precpu_stats": {
+                "cpu_usage": { "total_usage": 1000 },
+                "system_cpu_usage": 10000
+            }
+        });
+        let (pct, sample) = compute_docker_stats_cpu_pct(&stats_with_precpu, None);
+        assert!((pct - 50.0).abs() < 0.01, "got {pct}");
+        assert_eq!(sample, Some((1500, 12000)));
+
+        // When prev_cpu is present, it takes precedence over precpu_stats:
+        // d_cpu = 1500 - 1250 = 250, d_sys = 12000 - 11000 = 1000, online_cpus = 2 => 50.0%
+        // Let's use distinct prev_cpu giving 25.0%: d_cpu = 250, d_sys = 2000 => 25.0%
+        let (pct2, sample2) = compute_docker_stats_cpu_pct(&stats_with_precpu, Some((1250, 10000)));
+        assert!((pct2 - 25.0).abs() < 0.01, "got {pct2}");
+        assert_eq!(sample2, Some((1500, 12000)));
+
+        // Zeroed precpu_stats (one-shot=true) without prev_cpu yields 0.0% while seeding sample.
+        let stats_oneshot = serde_json::json!({
+            "cpu_stats": {
+                "cpu_usage": { "total_usage": 2000 },
+                "system_cpu_usage": 20000,
+                "online_cpus": 4
+            },
+            "precpu_stats": {
+                "cpu_usage": { "total_usage": 0 },
+                "system_cpu_usage": 0
+            }
+        });
+        let (pct3, sample3) = compute_docker_stats_cpu_pct(&stats_oneshot, None);
+        assert_eq!(pct3, 0.0);
+        assert_eq!(sample3, Some((2000, 20000)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_docker_sampler_bounds_concurrency_budget_and_warms_cpu_deltas() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sock_dir = std::env::temp_dir().join(format!(
+            "oarchat-agent-docker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let stats_call_count = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let stats_calls_srv = Arc::clone(&stats_call_count);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let stats_calls = Arc::clone(&stats_calls_srv);
+                let cur_in_flight = Arc::clone(&in_flight_srv);
+                let peak_in_flight = Arc::clone(&max_in_flight_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+
+                    let body = if path == "/containers/json?all=1" {
+                        let mut list = Vec::new();
+                        for idx in 0..12usize {
+                            let id = format!("c{idx:011}ffff");
+                            list.push(serde_json::json!({
+                                "Id": id,
+                                "Names": [format!("/svc-{idx}")],
+                                "Image": "app:v1",
+                                "State": "running",
+                                "Status": "Up 1 hour"
+                            }));
+                        }
+                        serde_json::to_string(&list).unwrap()
+                    } else if path.contains("/stats") {
+                        let active = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_in_flight.fetch_max(active, Ordering::SeqCst);
+                        // Container 11 intentionally stalls past the test budget.
+                        if path.contains("c00000000011") {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                        cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let call_n = stats_calls.fetch_add(1, Ordering::SeqCst);
+                        // Second pass (call_n >= 11) advances ticks to produce 25.0% CPU on 2 cores.
+                        let (tot, sys) = if call_n < 11 {
+                            (1_000u64, 10_000u64)
+                        } else {
+                            (1_250u64, 12_000u64)
+                        };
+                        serde_json::json!({
+                            "cpu_stats": {
+                                "cpu_usage": { "total_usage": tot },
+                                "system_cpu_usage": sys,
+                                "online_cpus": 2
+                            },
+                            "precpu_stats": {
+                                "cpu_usage": { "total_usage": 0 },
+                                "system_cpu_usage": 0
+                            },
+                            "memory_stats": { "usage": 104_857_600u64, "limit": 1_073_741_824u64 }
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "RestartCount": 1,
+                            "State": { "OOMKilled": false }
+                        })
+                        .to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut collector = HostCollector::default();
+        let started = Instant::now();
+        let pass1 = collector
+            .sample_docker_via_unix_socket_with_budget(&sock_path, Duration::from_millis(250))
+            .await
+            .expect("first pass succeeds within budget");
+        let elapsed = started.elapsed();
+
+        assert_eq!(pass1.len(), 12);
+        // Must respect overall budget rather than waiting 3s for the stalled container.
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "exceeded budget: {elapsed:?}"
+        );
+        // Concurrency must be bounded to MAX_DOCKER_CONCURRENCY (8) and actually run in parallel (> 1).
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_DOCKER_CONCURRENCY).contains(&peak),
+            "unexpected peak concurrency: {peak}"
+        );
+        // First pass seeded prev_container_cpu for the fast containers.
+        assert!(collector.prev_container_cpu.len() >= 10);
+        // Stalled container 11 timed out and fell back to zero stats instead of stalling heartbeat.
+        assert_eq!(pass1[11].cpu_pct, 0.0);
+
+        // Second pass uses seeded prev_container_cpu -> reports real non-zero CPU % even with one-shot=true.
+        let pass2 = collector
+            .sample_docker_via_unix_socket_with_budget(&sock_path, Duration::from_millis(250))
+            .await
+            .expect("second pass succeeds");
+        assert!(
+            (pass2[0].cpu_pct - 25.0).abs() < 0.1,
+            "expected ~25.0% CPU on second pass, got {}",
+            pass2[0].cpu_pct
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

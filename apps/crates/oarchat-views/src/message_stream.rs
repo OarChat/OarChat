@@ -279,7 +279,7 @@ impl StreamHoverGate {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn on_scroll_end(self) {
         let was_active = self
             .state
@@ -367,7 +367,7 @@ impl StreamHoverGate {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn enter_row(self, id: Uuid, sig: Signal<bool>) {
         self.enter_row_with_bar(id, sig, sig);
     }
@@ -390,7 +390,7 @@ impl StreamHoverGate {
         let _ = bar_sig.try_set(false);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn leave_row(self, id: Uuid, sig: Signal<bool>) {
         self.leave_row_with_bar(id, sig, sig);
     }

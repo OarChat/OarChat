@@ -77,6 +77,83 @@ impl StagedMediaDraft {
     }
 }
 
+/// Returns `true` when the active platform's codec can actually bake a 90° clockwise
+/// rotation for `draft` on send (videos and animated GIFs are never rotated; formats
+/// unsupported by the active platform's decoder are also excluded).
+pub fn can_rotate_staged_media(draft: &StagedMediaDraft) -> bool {
+    if draft.is_video {
+        return false;
+    }
+    let low_mime = draft
+        .mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let low_name = draft.name.trim().to_ascii_lowercase();
+    if low_mime == "image/gif" || low_name.ends_with(".gif") {
+        return false;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    {
+        if matches!(
+            low_mime.as_str(),
+            "image/heic" | "image/heif" | "image/avif" | "image/tiff"
+        ) || low_name.ends_with(".heic")
+            || low_name.ends_with(".heif")
+            || low_name.ends_with(".avif")
+            || low_name.ends_with(".tif")
+            || low_name.ends_with(".tiff")
+        {
+            return false;
+        }
+        if (low_mime == "image/bmp" || low_name.ends_with(".bmp"))
+            && let StagedMediaSource::Bytes(ref b) = draft.source
+            && !crate::media::is_decodable_bmp_header(b)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Matches a `MediaStagingState` against the active composer target (`Main` matches
+/// `active_channel_id`; `Thread` matches `active_thread_root_id`, allowing replies inside
+/// `RailView::Threads` where `active_channel_id` stays on the last Home channel).
+pub(crate) fn stashed_matches_active_scope(
+    st: &MediaStagingState,
+    scope: ComposerScope,
+    active_ch: Uuid,
+    active_thread: Option<Uuid>,
+) -> bool {
+    if st.scope != scope {
+        return false;
+    }
+    match scope {
+        ComposerScope::Main => st.channel_id == active_ch,
+        ComposerScope::Thread => st.thread_root_id.is_some() && st.thread_root_id == active_thread,
+    }
+}
+
+/// Returns the active `media_staging` session ID ONLY when it is not currently sending and
+/// targets the exact same `(scope, channel_id, thread_root_id)` as `target`.
+pub fn matching_append_session_id(
+    store: ClientStore,
+    target: AttachmentUploadTarget,
+) -> Option<Uuid> {
+    store.media_staging.with_untracked(|opt| {
+        opt.as_ref()
+            .filter(|st| {
+                !st.sending
+                    && st.scope == target.scope
+                    && st.channel_id == target.channel_id
+                    && st.thread_root_id == target.thread_root_id
+            })
+            .map(|st| st.session_id)
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPrepareProgress {
     pub completed: usize,
@@ -299,7 +376,7 @@ pub fn maybe_auto_send_after_upload_settled(
     {
         return;
     }
-    if store.active_channel_id.get_untracked() != channel_id {
+    if scope == ComposerScope::Main && store.active_channel_id.get_untracked() != channel_id {
         store.pending_media_auto_send.set(None);
         return;
     }
@@ -441,7 +518,8 @@ fn spawn_preview_generation(store: ClientStore, session_id: Uuid, drafts: Vec<St
                     match source {
                         StagedMediaSource::Bytes(ref b) => {
                             let _ = name;
-                            crate::media::make_thumbnail_data_uri(&mime, b, 960)
+                            crate::media::make_thumbnail_data_uri_wasm_async(&mime, b, 960)
+                                .await
                                 .map(SharedString::from)
                         }
                         StagedMediaSource::FilePath(_) => None,
@@ -451,14 +529,29 @@ fn spawn_preview_generation(store: ClientStore, session_id: Uuid, drafts: Vec<St
             let Some(uri) = preview_uri else {
                 return;
             };
+            let mut applied = false;
             store.media_staging.update(|opt| {
                 if let Some(st) = opt.as_mut()
                     && st.session_id == session_id
                     && let Some(it) = st.items.iter_mut().find(|x| x.id == item_id)
                 {
-                    it.preview_uri = Some(uri);
+                    it.preview_uri = Some(uri.clone());
+                    applied = true;
                 }
             });
+            if !applied {
+                store.stashed_media_staging.update(|opt| {
+                    if let Some(st) = opt.as_mut()
+                        && let Some(it) = st.items.iter_mut().find(|x| x.id == item_id)
+                    {
+                        it.preview_uri = Some(uri.clone());
+                        applied = true;
+                    }
+                });
+            }
+            if !applied {
+                crate::state::revoke_blob_url_if_needed(uri.as_str());
+            }
         });
     }
 }
@@ -487,6 +580,12 @@ pub fn ingest_picked_files_into_staging(
             },
             nsh_core::picker::PickedStatus::Read => {
                 let bytes = f.data.bytes().to_vec();
+                if bytes.len() as u64 > max_bytes {
+                    return NativePickedMedia::TooLarge {
+                        name: f.name,
+                        size: bytes.len() as u64,
+                    };
+                }
                 let mime = crate::media::normalize_upload_mime(&f.mime, &f.name, &bytes);
                 let name = if f.name.trim().is_empty() {
                     let ext = crate::media::extension_for_mime(&mime).unwrap_or("bin");
@@ -628,12 +727,24 @@ pub fn ingest_native_picked_into_staging(
     // Truncate to available attachment slots BEFORE opening/updating MediaStaging or showing
     // quota dialogs so overflow files are cleaned up immediately and empty staging is never stranded.
     let remaining_slots = store.remaining_attachment_slots_untracked(target.scope);
-    let existing_count = store.media_staging.with_untracked(|opt| {
-        opt.as_ref()
-            .filter(|st| Some(st.session_id) == append_session_id)
-            .map(|st| st.items.len())
-            .unwrap_or(0)
+    let can_append_existing = append_session_id.is_some_and(|existing_sid| {
+        store.media_staging.with_untracked(|opt| {
+            opt.as_ref().is_some_and(|st| {
+                st.session_id == existing_sid
+                    && !st.sending
+                    && st.scope == target.scope
+                    && st.channel_id == target.channel_id
+                    && st.thread_root_id == target.thread_root_id
+            })
+        })
     });
+    let existing_count = if can_append_existing {
+        store
+            .media_staging
+            .with_untracked(|opt| opt.as_ref().map(|st| st.items.len()).unwrap_or(0))
+    } else {
+        0
+    };
     let allow_more = remaining_slots.saturating_sub(existing_count);
     let mut overflow = Vec::new();
     if drafts.len() > allow_more {
@@ -698,11 +809,7 @@ pub fn ingest_native_picked_into_staging(
     }
 
     let spawned_drafts = drafts.clone();
-    let session_id = if let Some(existing_sid) = append_session_id
-        && store
-            .media_staging
-            .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.session_id == existing_sid))
-    {
+    let session_id = if can_append_existing && let Some(existing_sid) = append_session_id {
         batch(|| {
             store.media_staging.update(|opt| {
                 if let Some(st) = opt.as_mut() {
@@ -1119,22 +1226,25 @@ pub fn trigger_mobile_camera_for_scope(
 fn original_prefers_jpeg_fallback(name: &str, mime: &str) -> bool {
     let m = mime.trim().to_ascii_lowercase();
     let low = name.to_ascii_lowercase();
-    matches!(m.as_str(), "image/jpeg" | "image/jpg" | "image/heic" | "image/heif")
-        || low.ends_with(".jpg")
+    matches!(
+        m.as_str(),
+        "image/jpeg" | "image/jpg" | "image/heic" | "image/heif"
+    ) || low.ends_with(".jpg")
         || low.ends_with(".jpeg")
         || low.ends_with(".heic")
         || low.ends_with(".heif")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_single_staged_item_sync(
     item: StagedMediaDraft,
     original_quality: bool,
     max_bytes: u64,
 ) -> PendingUploadCandidate {
-    let turns = if item.is_video {
-        0
-    } else {
+    let turns = if can_rotate_staged_media(&item) {
         item.rotation_quarter_turns % 4
+    } else {
+        0
     };
     let spoiler = item.is_spoiler;
     let finalize = |name: String, mime: String, bytes: Vec<u8>| -> PendingUploadCandidate {
@@ -1157,9 +1267,10 @@ fn prepare_single_staged_item_sync(
     };
 
     match item.source {
-        #[cfg(not(target_arch = "wasm32"))]
         StagedMediaSource::FilePath(ref path) => {
-            // Single-pass hardware rotation + compression on iOS / macOS / Android
+            // Single-pass hardware rotation + compression on iOS / macOS / Android.
+            // Note: staging file deletion is deferred to the caller on commit/discard so
+            // switching channels mid-compression for stashed media never destroys files.
             let native_out = if !original_quality {
                 oarchat_nshm::compress_staged_media_standard(
                     path,
@@ -1175,7 +1286,7 @@ fn prepare_single_staged_item_sync(
             } else {
                 None
             };
-            let cand = if let Some((cname, cmime, cbytes)) = native_out {
+            if let Some((cname, cmime, cbytes)) = native_out {
                 finalize(cname, cmime, cbytes)
             } else {
                 match std::fs::metadata(path) {
@@ -1220,14 +1331,8 @@ fn prepare_single_staged_item_sync(
                         name: apply_spoiler_attachment_name(&item.name, spoiler),
                     },
                 }
-            };
-            oarchat_nshm::cleanup_staging_file(path);
-            cand
+            }
         }
-        #[cfg(target_arch = "wasm32")]
-        StagedMediaSource::FilePath(_) => PendingUploadCandidate::Empty {
-            name: apply_spoiler_attachment_name(&item.name, spoiler),
-        },
         StagedMediaSource::Bytes(arc_bytes) => {
             let mut out_name = item.name.clone();
             let mut out_mime = item.mime.clone();
@@ -1246,10 +1351,7 @@ fn prepare_single_staged_item_sync(
                     )
                 } else if turns != 0 {
                     oarchat_nshm::rotate_image_bytes_original(
-                        &out_bytes,
-                        &out_name,
-                        &out_mime,
-                        turns,
+                        &out_bytes, &out_name, &out_mime, turns,
                     )
                 } else {
                     None
@@ -1267,11 +1369,9 @@ fn prepare_single_staged_item_sync(
                     } else {
                         None
                     };
-                    if let Some((rname, rmime, rbytes)) =
-                        crate::media::transform_staged_image_bytes(
-                            &out_bytes, &out_name, &out_mime, target_dim, turns, jq,
-                        )
-                    {
+                    if let Some((rname, rmime, rbytes)) = crate::media::transform_staged_image_bytes(
+                        &out_bytes, &out_name, &out_mime, target_dim, turns, jq,
+                    ) {
                         out_name = rname;
                         out_mime = rmime;
                         out_bytes = rbytes;
@@ -1281,6 +1381,81 @@ fn prepare_single_staged_item_sync(
             finalize(out_name, out_mime, out_bytes)
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn prepare_single_staged_item_wasm_async(
+    item: StagedMediaDraft,
+    original_quality: bool,
+    max_bytes: u64,
+) -> PendingUploadCandidate {
+    let turns = if can_rotate_staged_media(&item) {
+        item.rotation_quarter_turns % 4
+    } else {
+        0
+    };
+    let spoiler = item.is_spoiler;
+    let finalize = |name: String, mime: String, bytes: Vec<u8>| -> PendingUploadCandidate {
+        let final_name = apply_spoiler_attachment_name(&name, spoiler);
+        if bytes.is_empty() {
+            PendingUploadCandidate::Empty { name: final_name }
+        } else if bytes.len() as u64 > max_bytes {
+            PendingUploadCandidate::TooLarge {
+                name: final_name,
+                size_bytes: Some(bytes.len() as u64),
+                limit_bytes: max_bytes,
+            }
+        } else {
+            PendingUploadCandidate::Valid {
+                name: final_name,
+                mime,
+                bytes,
+            }
+        }
+    };
+
+    match item.source {
+        StagedMediaSource::FilePath(_) => PendingUploadCandidate::Empty {
+            name: apply_spoiler_attachment_name(&item.name, spoiler),
+        },
+        StagedMediaSource::Bytes(arc_bytes) => {
+            let mut out_name = item.name.clone();
+            let mut out_mime = item.mime.clone();
+            let mut out_bytes = (*arc_bytes).clone();
+
+            if !item.is_video && (turns != 0 || !original_quality) {
+                let target_dim = (!original_quality).then_some(STANDARD_PHOTO_MAX_DIM);
+                let jq = if !original_quality {
+                    Some(STANDARD_PHOTO_JPEG_QUALITY)
+                } else if original_prefers_jpeg_fallback(&out_name, &out_mime) {
+                    Some(0.94)
+                } else {
+                    None
+                };
+                if let Some((rname, rmime, rbytes)) =
+                    crate::media::transform_staged_image_bytes_wasm_async(
+                        &out_bytes, &out_name, &out_mime, target_dim, turns, jq,
+                    )
+                    .await
+                {
+                    out_name = rname;
+                    out_mime = rmime;
+                    out_bytes = rbytes;
+                }
+            }
+            finalize(out_name, out_mime, out_bytes)
+        }
+    }
+}
+
+fn collect_staging_file_paths(items: &[StagedMediaDraft]) -> Vec<PathBuf> {
+    items
+        .iter()
+        .filter_map(|item| match item.source {
+            StagedMediaSource::FilePath(ref p) => Some(p.clone()),
+            StagedMediaSource::Bytes(_) => None,
+        })
+        .collect()
 }
 
 fn cleanup_staging_state_resources(st: &MediaStagingState) {
@@ -1302,7 +1477,10 @@ fn over_limit_message(s: ClientStore, st: &MediaStagingState, max_bytes: u64) ->
     if !st.original_quality {
         return None;
     }
-    let offending = st.items.iter().find(|i| i.original_size_bytes > max_bytes)?;
+    let offending = st
+        .items
+        .iter()
+        .find(|i| i.original_size_bytes > max_bytes)?;
     let lim = crate::billing_view::format_upload_limit_label(max_bytes as i64);
     let sz = format_file_size(offending.original_size_bytes);
     Some(s.tr_args(
@@ -1351,6 +1529,7 @@ fn commit_media_staging_state_async(
     let scope = st.scope;
     let items = st.items.clone();
     let session_id = st.session_id;
+    let staging_paths = collect_staging_file_paths(&st.items);
 
     crate::live_api::spawn_app(async move {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1365,20 +1544,30 @@ fn commit_media_staging_state_async(
             .unwrap_or_default();
 
         #[cfg(target_arch = "wasm32")]
-        let prepared_candidates: Vec<PendingUploadCandidate> = items
-            .into_iter()
-            .map(|item| prepare_single_staged_item_sync(item, original_quality, max_bytes))
-            .collect();
+        let prepared_candidates: Vec<PendingUploadCandidate> = {
+            // Yield first so `st.sending = true` ("Sending...") paints immediately on Web.
+            nsh_core::prelude::next_frame().await;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(
+                    prepare_single_staged_item_wasm_async(item, original_quality, max_bytes).await,
+                );
+                nsh_core::prelude::next_frame().await;
+            }
+            out
+        };
 
         if from_active_overlay {
             let still_same = store
                 .media_staging
                 .with_untracked(|opt| opt.as_ref().is_some_and(|s| s.session_id == session_id));
             if !still_same {
+                cleanup_staging_paths_async(staging_paths);
                 return;
             }
             if !target.matches_store(store) {
                 dismiss_media_staging_and_cleanup(store);
+                cleanup_staging_paths_async(staging_paths);
                 return;
             }
             if let Some(cur) = store.media_staging.get_untracked() {
@@ -1389,12 +1578,44 @@ fn commit_media_staging_state_async(
                 }
             }
         } else {
-            if !target.matches_store(store) {
+            let still_same_stashed = store
+                .stashed_media_staging
+                .with_untracked(|opt| opt.as_ref().is_some_and(|s| s.session_id == session_id));
+            if !still_same_stashed {
+                cleanup_staging_paths_async(staging_paths);
                 return;
             }
-            for item in &st.items {
-                if let Some(ref uri) = item.preview_uri {
-                    crate::state::revoke_blob_url_if_needed(uri.as_str());
+            if !target.matches_store(store) {
+                if target.matches_workspace_session(store) {
+                    // User switched to another channel/thread while compressing: restore
+                    // `sending = false` so stashed items + temp files stay intact on return.
+                    store.stashed_media_staging.update(|opt| {
+                        if let Some(cur) = opt.as_mut()
+                            && cur.session_id == session_id
+                        {
+                            cur.sending = false;
+                        }
+                    });
+                } else {
+                    if let Some(cur) = store.stashed_media_staging.get_untracked()
+                        && cur.session_id == session_id
+                    {
+                        store.stashed_media_staging.set(None);
+                        for item in &cur.items {
+                            if let Some(ref uri) = item.preview_uri {
+                                crate::state::revoke_blob_url_if_needed(uri.as_str());
+                            }
+                        }
+                    }
+                    cleanup_staging_paths_async(staging_paths);
+                }
+                return;
+            }
+            if let Some(cur) = store.stashed_media_staging.get_untracked() {
+                for item in &cur.items {
+                    if let Some(ref uri) = item.preview_uri {
+                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+                    }
                 }
             }
         }
@@ -1415,9 +1636,12 @@ fn commit_media_staging_state_async(
                 ) {
                     store.overlay.set(None);
                 }
+            } else {
+                store.stashed_media_staging.set(None);
             }
             merge_caption_into_composer_draft(store, scope, caption);
         });
+        cleanup_staging_paths_async(staging_paths);
 
         let summary = crate::live_api_ext::ingest_composer_upload_candidates_detailed(
             store,
@@ -1501,6 +1725,10 @@ pub fn stash_media_staging_to_composer(store: ClientStore) {
     let scope = st.scope;
     let prev_stashed = store.stashed_media_staging.get_untracked();
     if let Some(mut prev) = prev_stashed {
+        if prev.sending {
+            store.show_uploading_wait_toast();
+            return;
+        }
         if prev.scope == st.scope
             && prev.channel_id == st.channel_id
             && prev.thread_root_id == st.thread_root_id
@@ -1546,9 +1774,8 @@ pub fn reopen_stashed_media_staging(
     let Some(mut st) = store.stashed_media_staging.get_untracked() else {
         return;
     };
-    if st.scope != scope
-        || st.channel_id != active_ch
-        || st.thread_root_id != active_thread
+    if st.sending
+        || !stashed_matches_active_scope(&st, scope, active_ch, active_thread)
         || st.items.is_empty()
     {
         return;
@@ -1573,9 +1800,8 @@ pub fn remove_stashed_media_item(store: ClientStore, scope: ComposerScope, idx: 
     let mut empty = false;
     store.stashed_media_staging.update(|opt| {
         if let Some(st) = opt.as_mut()
-            && st.scope == scope
-            && st.channel_id == active_ch
-            && st.thread_root_id == active_thread
+            && !st.sending
+            && stashed_matches_active_scope(st, scope, active_ch, active_thread)
             && idx < st.items.len()
         {
             removed = Some(st.items.remove(idx));
@@ -1595,9 +1821,44 @@ pub fn remove_stashed_media_item(store: ClientStore, scope: ComposerScope, idx: 
 }
 
 pub fn discard_stashed_media_staging_for_scope(store: ClientStore, scope: ComposerScope) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    let matches = store.stashed_media_staging.with_untracked(|opt| {
+        opt.as_ref()
+            .is_some_and(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread))
+    });
+    if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
+        store.stashed_media_staging.set(None);
+        cleanup_staging_state_resources(&prev);
+    }
+}
+
+pub fn discard_stashed_media_staging_for_channel(store: ClientStore, channel_id: Uuid) {
     let matches = store
         .stashed_media_staging
-        .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.scope == scope));
+        .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.channel_id == channel_id));
+    if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
+        store.stashed_media_staging.set(None);
+        cleanup_staging_state_resources(&prev);
+    }
+}
+
+pub fn discard_stashed_media_staging_for_channel_or_roots(
+    store: ClientStore,
+    channel_id: Option<Uuid>,
+    root_ids: &std::collections::HashSet<Uuid>,
+) {
+    if channel_id.is_none() && root_ids.is_empty() {
+        return;
+    }
+    let matches = store.stashed_media_staging.with_untracked(|opt| {
+        opt.as_ref().is_some_and(|st| {
+            channel_id.is_some_and(|cid| st.channel_id == cid)
+                || st.thread_root_id.is_some_and(|rid| root_ids.contains(&rid))
+        })
+    });
     if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
         store.stashed_media_staging.set(None);
         cleanup_staging_state_resources(&prev);
@@ -1618,9 +1879,38 @@ pub fn has_stashed_media_for_scope(store: ClientStore, scope: ComposerScope) -> 
         .flatten();
     store.stashed_media_staging.with(|opt| {
         opt.as_ref().is_some_and(|st| {
-            st.scope == scope
-                && st.channel_id == active_ch
-                && st.thread_root_id == active_thread
+            stashed_matches_active_scope(st, scope, active_ch, active_thread)
+                && !st.items.is_empty()
+        })
+    })
+}
+
+pub fn is_stashed_media_sending_for_scope(store: ClientStore, scope: ComposerScope) -> bool {
+    let active_ch = store.active_channel_id.get();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get())
+        .flatten();
+    store.stashed_media_staging.with(|opt| {
+        opt.as_ref().is_some_and(|st| {
+            st.sending
+                && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+                && !st.items.is_empty()
+        })
+    })
+}
+
+pub fn is_stashed_media_sending_for_scope_untracked(
+    store: ClientStore,
+    scope: ComposerScope,
+) -> bool {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.with_untracked(|opt| {
+        opt.as_ref().is_some_and(|st| {
+            st.sending
+                && stashed_matches_active_scope(st, scope, active_ch, active_thread)
                 && !st.items.is_empty()
         })
     })
@@ -1633,11 +1923,7 @@ pub fn stashed_media_count_untracked(store: ClientStore, scope: ComposerScope) -
         .flatten();
     store.stashed_media_staging.with_untracked(|opt| {
         opt.as_ref()
-            .filter(|st| {
-                st.scope == scope
-                    && st.channel_id == active_ch
-                    && st.thread_root_id == active_thread
-            })
+            .filter(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread))
             .map_or(0, |st| st.items.len())
     })
 }
@@ -1649,15 +1935,23 @@ pub fn try_commit_stashed_media_for_scope(store: ClientStore, scope: ComposerSco
     let active_thread = (scope == ComposerScope::Thread)
         .then(|| store.active_thread_root_id.get_untracked())
         .flatten();
-    let Some(st) = store.stashed_media_staging.get_untracked() else {
+    let Some(mut st) = store.stashed_media_staging.get_untracked() else {
         return false;
     };
-    if st.scope != scope
-        || st.channel_id != active_ch
-        || st.thread_root_id != active_thread
-        || st.items.is_empty()
-    {
+    if !stashed_matches_active_scope(&st, scope, active_ch, active_thread) || st.items.is_empty() {
         return false;
+    }
+    if st.sending {
+        store.show_uploading_wait_toast();
+        return true;
+    }
+    if store.is_live_restoring_untracked() {
+        store.toast_warn("errOfflineCached");
+        return true;
+    }
+    if store.live_mode.get_untracked() && !store.is_live_connected_untracked() {
+        store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+        return true;
     }
     let Some(target) = AttachmentUploadTarget::capture_for_scope(store, scope) else {
         return false;
@@ -1668,7 +1962,14 @@ pub fn try_commit_stashed_media_for_scope(store: ClientStore, scope: ComposerSco
         reopen_stashed_media_staging(store, scope, None);
         return true;
     }
-    store.stashed_media_staging.set(None);
+    st.sending = true;
+    store.stashed_media_staging.update(|opt| {
+        if let Some(cur) = opt.as_mut()
+            && cur.session_id == st.session_id
+        {
+            cur.sending = true;
+        }
+    });
     commit_media_staging_state_async(store, st, target, String::new(), false);
     true
 }
@@ -1712,7 +2013,7 @@ fn mutate_active_rotate_cw(s: ClientStore) {
             && !st.items.is_empty()
         {
             let i = st.active_index.min(st.items.len() - 1);
-            if !st.items[i].is_video {
+            if can_rotate_staged_media(&st.items[i]) {
                 st.items[i].rotation_quarter_turns = (st.items[i].rotation_quarter_turns + 1) % 4;
             }
         }
@@ -1853,7 +2154,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             return view().h(px(0.0)).into_element();
         }
         let st = s.media_staging.get();
-        let (idx, total, sending, is_video, is_spoiler, dest_has_hash, dest_label) = match st {
+        let (idx, total, sending, can_rotate, is_spoiler, dest_has_hash, dest_label) = match st {
             Some(ref st) if !st.items.is_empty() => {
                 let i = st.active_index.min(st.items.len() - 1);
                 let cur = &st.items[i];
@@ -1862,7 +2163,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                     i + 1,
                     st.items.len(),
                     st.sending,
-                    cur.is_video,
+                    can_rotate_staged_media(cur),
                     cur.is_spoiler,
                     has_hash,
                     dest,
@@ -1881,8 +2182,8 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 dismiss_media_staging_and_cleanup(s);
             }
         })
-        .w(px(40.0))
-        .h(px(40.0))
+        .w(px(44.0))
+        .h(px(44.0))
         .rounded(px(R::FULL))
         .bg(P::lightbox_circle_bg())
         .border_1()
@@ -1964,14 +2265,14 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
         };
 
         let mut right_actions = ui_row(6.0).items_center().flex_shrink_0();
-        if total > 0 && !is_video {
+        if total > 0 && can_rotate {
             right_actions = right_actions.child(
                 ui_pressable("media-staging-rotate-btn", move || {
                     more_menu_open.set(false);
                     mutate_active_rotate_cw(s);
                 })
-                .w(px(40.0))
-                .h(px(40.0))
+                .w(px(44.0))
+                .h(px(44.0))
                 .rounded(px(R::FULL))
                 .bg(P::lightbox_circle_bg())
                 .border_1()
@@ -1989,8 +2290,8 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                         more_menu_open.update(|v| *v = !*v);
                     }
                 })
-                .w(px(40.0))
-                .h(px(40.0))
+                .w(px(44.0))
+                .h(px(44.0))
                 .rounded(px(R::FULL))
                 .bg(if more_active {
                     P::obsidian_sheet_accent_bg()
@@ -2016,7 +2317,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 )),
             );
         } else {
-            right_actions = right_actions.child(view().w(px(40.0)).h(px(40.0)));
+            right_actions = right_actions.child(view().w(px(44.0)).h(px(44.0)));
         }
 
         ui_row(8.0)
@@ -2059,7 +2360,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             mutate_active_toggle_spoiler(s);
         })
         .w_full()
-        .min_h(px(40.0))
+        .min_h(px(44.0))
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(8.0))
@@ -2116,12 +2417,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(ui_txt(
-                    k,
-                    11.0,
-                    FontWeight::NORMAL,
-                    P::lightbox_ink_muted(),
-                ))
+                .child(ui_txt(k, 11.0, FontWeight::NORMAL, P::lightbox_ink_muted()))
                 .child(view().flex_1().min_w(px(0.0)).items_end().child(val_txt))
         };
 
@@ -2138,7 +2434,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             mutate_remove_item_at(s, None);
         })
         .w_full()
-        .min_h(px(40.0))
+        .min_h(px(44.0))
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(8.0))
@@ -2428,8 +2724,8 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                     })
                     .absolute()
                     .left(px(12.0))
-                    .w(px(40.0))
-                    .h(px(40.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
                     .rounded(px(R::FULL))
                     .bg(P::lightbox_circle_bg())
                     .border_1()
@@ -2445,15 +2741,19 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                     })
                     .absolute()
                     .right(px(12.0))
-                    .w(px(40.0))
-                    .h(px(40.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
                     .rounded(px(R::FULL))
                     .bg(P::lightbox_circle_bg())
                     .border_1()
                     .border_color(P::lightbox_border())
                     .items_center()
                     .justify_center()
-                    .child(tide_icon(I::ChevronRight, 18.0, P::lightbox_ink()));
+                    .child(tide_icon(
+                        I::ChevronRight,
+                        18.0,
+                        P::lightbox_ink(),
+                    ));
 
                     let active_i = st.active_index.min(st.items.len() - 1);
                     let mut dots_row = ui_row(5.0).items_center();
@@ -2678,10 +2978,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 }
                 _ => {
                     if final_drag_x.abs() > 0.5 && !s.reduce_motion_memo.get_untracked() {
-                        drop(
-                            mobile_drag_x_anim
-                                .spring(0.0, nsh_core::element::Spring::new(240.0)),
-                        );
+                        drop(mobile_drag_x_anim.spring(0.0, nsh_core::element::Spring::new(240.0)));
                     } else {
                         mobile_drag_x_anim.set(0.0);
                     }
@@ -3008,8 +3305,10 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                                     });
                                 })
                                 .flex_shrink_0()
-                                .px(px(9.0))
-                                .py(px(5.0))
+                                .min_h(px(44.0))
+                                .px(px(10.0))
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(7.0))
                                 .bg(P::obsidian_sheet_card())
                                 .border_1()
@@ -3025,9 +3324,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             },
         );
 
-        col.child(quality_row)
-            .child(over_limit_warn)
-            .into_element()
+        col.child(quality_row).child(over_limit_warn).into_element()
     });
 
     // Statically mounted caption `input()` OUTSIDE `dynamic(...)` so typing, CJK IME preedit,
@@ -3073,15 +3370,17 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
     let send_btn = dynamic(move || {
         let _loc = s.locale.get();
         let max_bytes = s.effective_max_upload_bytes_untracked();
-        let (total, sending, preparing_active, over_limit) = s.media_staging.with(|opt| match opt {
-            Some(st) => (
-                st.items.len(),
-                st.sending,
-                st.preparing.is_some(),
-                st.original_quality && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
-            ),
-            None => (0, false, false, false),
-        });
+        let (total, sending, preparing_active, over_limit) =
+            s.media_staging.with(|opt| match opt {
+                Some(st) => (
+                    st.items.len(),
+                    st.sending,
+                    st.preparing.is_some(),
+                    st.original_quality
+                        && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
+                ),
+                None => (0, false, false, false),
+            });
         let send_lbl = if sending {
             s.tr("mediaStagingSending")
         } else if total <= 1 {
@@ -3545,7 +3844,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                 .border_1()
                 .border_color(P::lightbox_border());
 
-            if !is_video {
+            if can_rotate_staged_media(cur) {
                 tools = tools.child(
                     ui_pressable("media-staging-rotate-btn", move || {
                         mutate_active_rotate_cw(s);
@@ -3557,7 +3856,11 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     .items_center()
                     .justify_center()
                     .tooltip(oarchat_tooltip(s.t("mediaStagingRotateTooltip")))
-                    .child(tide_icon(I::RotateCw, 15.0, P::lightbox_ink_soft())),
+                    .child(tide_icon(
+                        I::RotateCw,
+                        15.0,
+                        P::lightbox_ink_soft(),
+                    )),
                 );
             }
 
@@ -3637,7 +3940,11 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     .items_center()
                     .justify_center()
                     .tooltip(oarchat_tooltip(s.t("mediaStagingRemoveTooltip")))
-                    .child(tide_icon(I::Trash, 15.0, P::obsidian_sheet_danger_fg())),
+                    .child(tide_icon(
+                        I::Trash,
+                        15.0,
+                        P::obsidian_sheet_danger_fg(),
+                    )),
                 );
 
             matte = matte.child(view().absolute().top(px(10.0)).right(px(10.0)).child(tools));
@@ -3876,25 +4183,22 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             let scope = st.scope;
             let rem = remaining_slots.saturating_sub(total);
             film_row = film_row.child(
-                view()
-                    .key("media-staging-add-more")
-                    .pt(px(5.0))
-                    .child(
-                        ui_pressable("media-staging-add-more-btn", move || {
-                            trigger_add_more_for_staging(s, scope, sid, rem);
-                        })
-                        .w(px(52.0))
-                        .h(px(52.0))
-                        .rounded(px(R::MD))
-                        .bg(P::subtle())
-                        .border_1()
-                        .border_color(P::line_strong())
-                        .hover(|h| h.bg(P::accent_soft()).border_color(P::accent_border()))
-                        .items_center()
-                        .justify_center()
-                        .tooltip(oarchat_tooltip(s.t("mediaStagingAddMoreTooltip")))
-                        .child(tide_icon(I::Plus, 18.0, P::ink3())),
-                    ),
+                view().key("media-staging-add-more").pt(px(5.0)).child(
+                    ui_pressable("media-staging-add-more-btn", move || {
+                        trigger_add_more_for_staging(s, scope, sid, rem);
+                    })
+                    .w(px(52.0))
+                    .h(px(52.0))
+                    .rounded(px(R::MD))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line_strong())
+                    .hover(|h| h.bg(P::accent_soft()).border_color(P::accent_border()))
+                    .items_center()
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(s.t("mediaStagingAddMoreTooltip")))
+                    .child(tide_icon(I::Plus, 18.0, P::ink3())),
+                ),
             );
         }
 
@@ -4043,7 +4347,12 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             .border_color(P::line())
             .items_center()
             .justify_between()
-            .child(ui_row(10.0).items_center().child(quality_seg).child(size_group))
+            .child(
+                ui_row(10.0)
+                    .items_center()
+                    .child(quality_seg)
+                    .child(size_group),
+            )
             .child(
                 ui_txt(spec_hint, 11.0, FontWeight::NORMAL, P::ink3())
                     .font_family(F::MONO)
@@ -4161,15 +4470,17 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
     let footer = dynamic(move || {
         let _loc = s.locale.get();
         let max_bytes = s.effective_max_upload_bytes_untracked();
-        let (total, sending, preparing_active, over_limit) = s.media_staging.with(|opt| match opt {
-            Some(st) => (
-                st.items.len(),
-                st.sending,
-                st.preparing.is_some(),
-                st.original_quality && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
-            ),
-            None => (0, false, false, false),
-        });
+        let (total, sending, preparing_active, over_limit) =
+            s.media_staging.with(|opt| match opt {
+                Some(st) => (
+                    st.items.len(),
+                    st.sending,
+                    st.preparing.is_some(),
+                    st.original_quality
+                        && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
+                ),
+                None => (0, false, false, false),
+            });
         let can_act = total > 0 && !sending && !preparing_active && !over_limit;
         let send_lbl = if sending {
             s.tr("mediaStagingSending")
@@ -4179,11 +4490,12 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             let cnt = total.to_string();
             s.tr_args("mediaStagingSendCount", &[("count", &cnt)])
         };
-        let send_shortcut = if cfg!(target_os = "macos") {
-            "⌘↵"
-        } else {
-            "Ctrl+↵"
-        };
+        let send_shortcut =
+            if nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos")) {
+                "⌘↵"
+            } else {
+                "Ctrl+↵"
+            };
 
         let hints = ui_row(10.0)
             .items_center()
@@ -4546,7 +4858,7 @@ pub fn overlay_camera_permission_denied(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
         StagedMediaDraft, StagedMediaSource, estimate_standard_bytes, format_media_duration,
@@ -4582,7 +4894,10 @@ mod tests {
             let mut writer = enc.write_header().expect("png header");
             writer.write_image_data(&rgba).expect("png data");
         }
-        assert_eq!(crate::media::probe_image_dimensions(&png_bytes), Some((6, 4)));
+        assert_eq!(
+            crate::media::probe_image_dimensions(&png_bytes),
+            Some((6, 4))
+        );
 
         let draft = StagedMediaDraft {
             id: Uuid::new_v4(),
@@ -4613,13 +4928,20 @@ mod tests {
                     Some((4, 6)),
                     "90° CW rotation must bake swapped pixel dimensions into uploaded image"
                 );
-                let (rw, rh, rrgba) = crate::media::decode_avatar_rgba(&bytes).expect("decode rotated png");
+                let (rw, rh, rrgba) =
+                    crate::media::decode_avatar_rgba(&bytes).expect("decode rotated png");
                 assert_eq!((rw, rh), (4, 6));
                 // Source left half (x < 3) was red; after 90° CW rotation, top half (y < 3) MUST be red!
                 let top_px = &rrgba[0..4];
                 let bot_px = &rrgba[((5 * 4) * 4)..((5 * 4) * 4 + 4)];
-                assert!(top_px[0] > 180 && top_px[2] < 80, "top pixel must be red after 90° CW: {top_px:?}");
-                assert!(bot_px[2] > 180 && bot_px[0] < 80, "bottom pixel must be blue after 90° CW: {bot_px:?}");
+                assert!(
+                    top_px[0] > 180 && top_px[2] < 80,
+                    "top pixel must be red after 90° CW: {top_px:?}"
+                );
+                assert!(
+                    bot_px[2] > 180 && bot_px[0] < 80,
+                    "bottom pixel must be blue after 90° CW: {bot_px:?}"
+                );
             }
             other => panic!("expected Valid rotated spoiler candidate, got {other:?}"),
         }
@@ -4632,12 +4954,19 @@ mod tests {
                 assert_eq!(display_attachment_name(&name), "whiteboard.jpg");
                 assert_eq!(mime, "image/jpeg");
                 assert_eq!(crate::media::probe_image_dimensions(&bytes), Some((4, 6)));
-                let (rw, rh, rrgba) = crate::media::decode_avatar_rgba(&bytes).expect("decode rotated jpeg");
+                let (rw, rh, rrgba) =
+                    crate::media::decode_avatar_rgba(&bytes).expect("decode rotated jpeg");
                 assert_eq!((rw, rh), (4, 6));
                 let top_px = &rrgba[0..4];
                 let bot_px = &rrgba[((5 * 4) * 4)..((5 * 4) * 4 + 4)];
-                assert!(top_px[0] > 150 && top_px[2] < 100, "JPEG top pixel must be red after 90° CW: {top_px:?}");
-                assert!(bot_px[2] > 150 && bot_px[0] < 100, "JPEG bottom pixel must be blue after 90° CW: {bot_px:?}");
+                assert!(
+                    top_px[0] > 150 && top_px[2] < 100,
+                    "JPEG top pixel must be red after 90° CW: {top_px:?}"
+                );
+                assert!(
+                    bot_px[2] > 150 && bot_px[0] < 100,
+                    "JPEG bottom pixel must be blue after 90° CW: {bot_px:?}"
+                );
             }
             other => panic!("expected Valid Standard rotated JPEG candidate, got {other:?}"),
         }
@@ -4655,9 +4984,11 @@ mod tests {
                 }
             }
         }
-        let pure_jpg = crate::media::encode_jpeg_baseline(pw, ph, &p_rgba, 0.82).expect("baseline jpeg");
+        let pure_jpg =
+            crate::media::encode_jpeg_baseline(pw, ph, &p_rgba, 0.82).expect("baseline jpeg");
         assert!(pure_jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
-        let (jw, jh, jrgba) = crate::media::decode_avatar_rgba(&pure_jpg).expect("zune-jpeg decode");
+        let (jw, jh, jrgba) =
+            crate::media::decode_avatar_rgba(&pure_jpg).expect("zune-jpeg decode");
         assert_eq!((jw, jh), (16, 8));
         assert!(jrgba[0] > 150 && jrgba[2] < 100);
         let right_i = 12 * 4;

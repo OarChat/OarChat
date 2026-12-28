@@ -28,6 +28,40 @@ fn copy_text(store: ClientStore, val: String) {
     });
 }
 
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_caddy_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_caddy_upstream(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_whitespace() && !c.is_control() && !matches!(c, '{' | '}' | '"' | '\''))
+        .collect()
+}
+
 fn build_alert_channel_picker(
     store: ClientStore,
     id_prefix: &'static str,
@@ -257,6 +291,9 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
     let dismiss = move || {
         an.dismiss_active_modal();
     };
+    let close = move || {
+        an.close_modal();
+    };
     match modal {
         AnalyticsModal::None => view().key("pulse-modal-none"),
         AnalyticsModal::CreateSite => {
@@ -363,7 +400,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     store.tr("pulseSettingsCancel"),
                     V::Secondary,
                     vp,
-                    dismiss,
+                    close,
                 ))
                 .child(dynamic(move || {
                     oarchat_action_button(
@@ -389,7 +426,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 body,
                 footer,
             )
@@ -408,10 +445,14 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
             let fsteps_in = oarchat_input(
                 "pulse-funnel-steps",
                 an.funnel_steps_in,
-                "/, /pricing, event:signup_complete",
+                &store.tr("pulseFunnelStepsPlaceholder"),
                 vp,
                 false,
             )
+            .multiline(true)
+            .submit_behavior(SubmitBehavior::Newline)
+            .min_h(px(76.0))
+            .py(px(8.0))
             .element_ref(&fsteps_ref);
 
             let body = ui_col(12.0)
@@ -439,7 +480,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     store.tr("pulseSettingsCancel"),
                     V::Secondary,
                     vp,
-                    dismiss,
+                    close,
                 ))
                 .child(dynamic(move || {
                     oarchat_action_button(
@@ -465,7 +506,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 body,
                 footer,
             )
@@ -822,6 +863,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     move || {
                         batch(|| {
                             an.settings_ai_key_in.set(String::new());
+                            an.settings_clear_ai_key_in.set(false);
                             an.settings_draft_loaded_site_id.set(None);
                             an.modal.set(AnalyticsModal::ConfirmDeleteSite);
                         });
@@ -840,7 +882,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 store.tr("pulseSettingsCancel"),
                 V::Secondary,
                 vp,
-                dismiss,
+                close,
             ));
             if is_admin {
                 footer = footer.child(dynamic(move || {
@@ -875,7 +917,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 scroll_body,
                 footer,
             )
@@ -936,8 +978,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 let mut need_adclient_hint = false;
                 if !is_cf && ag_mode != "off" {
                     if let Some(ac) = adclient {
+                        let ag_mode_esc = escape_html_attr(ag_mode);
+                        let ac_esc = escape_html_attr(ac);
                         ag_attrs.push_str(&format!(
-                            r#" data-adguard="{ag_mode}" data-adclient="{ac}""#
+                            r#" data-adguard="{ag_mode_esc}" data-adclient="{ac_esc}""#
                         ));
                         if ag_timeout != 350 {
                             ag_attrs.push_str(&format!(r#" data-adguard-timeout="{ag_timeout}""#));
@@ -947,8 +991,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     }
                 }
                 let api_base = an.ingest_endpoint_base.get();
+                let api_base_esc = escape_html_attr(&api_base);
+                let site_id_esc = escape_html_attr(&site_id);
                 let direct_snippet = format!(
-                    r#"<script defer src="{api_base}/f.js" data-site="{site_id}" data-api="{api_base}"{cf_attr}{spa_attr}{hp_attr}{ag_attrs}></script>"#
+                    r#"<script defer src="{api_base_esc}/f.js" data-site="{site_id_esc}" data-api="{api_base_esc}"{cf_attr}{spa_attr}{hp_attr}{ag_attrs}></script>"#
                 );
                 let proxy_tok = if is_admin {
                     an.last_created_proxy_secret
@@ -962,9 +1008,12 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 // Strip trailing `/_pulse` so Caddy `reverse_proxy` receives ONLY the upstream origin,
                 // and use `handle /_pulse/*` (never `handle_path`) so single-port & dedicated-port both work (Round-2 Medium #14).
                 let trimmed_api = api_base.trim_end_matches('/');
-                let upstream_origin = trimmed_api.strip_suffix("/_pulse").unwrap_or(trimmed_api);
+                let upstream_origin = sanitize_caddy_upstream(
+                    trimmed_api.strip_suffix("/_pulse").unwrap_or(trimmed_api),
+                );
+                let proxy_tok_esc = escape_caddy_quoted(&proxy_tok);
                 let caddy_snippet = format!(
-                    "handle /_pulse/* {{\n  reverse_proxy {upstream_origin} {{\n    header_up Host {{upstream_hostport}}\n    header_up X-Oar-Proxy-Token \"{proxy_tok}\"\n    header_up X-Oar-Client-IP {{remote_host}}\n    header_up X-Oar-Client-HTTP-Version {{http.request.proto}}\n  }}\n}}"
+                    "handle /_pulse/* {{\n  reverse_proxy {upstream_origin} {{\n    header_up Host {{upstream_hostport}}\n    header_up X-Oar-Proxy-Token \"{proxy_tok_esc}\"\n    header_up X-Oar-Client-IP {{remote_host}}\n    header_up X-Oar-Client-HTTP-Version {{http.request.proto}}\n  }}\n}}"
                 );
 
                 let mut col = ui_col(12.0).w_full();
@@ -1033,7 +1082,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 store.tr("pulseSettingsCancel"),
                 V::Primary,
                 vp,
-                dismiss,
+                close,
             ));
 
             oarchat_dialog_dismissible(
@@ -1042,7 +1091,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 scroll()
                     .max_h(px(420.0))
                     .w_full()
@@ -1127,7 +1176,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     store.tr("pulseSettingsCancel"),
                     V::Secondary,
                     vp,
-                    dismiss,
+                    close,
                 ))
                 .child(dynamic(move || {
                     oarchat_action_button(
@@ -1152,7 +1201,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 body,
                 footer,
             )
@@ -1232,7 +1281,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 store.tr("pulseSettingsCancel"),
                 V::Secondary,
                 vp,
-                dismiss,
+                close,
             ));
 
             oarchat_dialog_dismissible(
@@ -1241,7 +1290,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 body,
                 footer,
             )
@@ -1350,7 +1399,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 store.tr("pulseSettingsCancel"),
                 V::Secondary,
                 vp,
-                dismiss,
+                close,
             ));
 
             oarchat_dialog_dismissible(
@@ -1359,7 +1408,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 scroll()
                     .max_h(px(380.0))
                     .w_full()
@@ -1380,7 +1429,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 &store.tr("pulseAdguardEndShadow"),
                 true,
                 vp,
-                dismiss,
+                close,
                 move || analytics_api::update_adguard_mode(store, &mode, true),
             )
         }
@@ -1392,7 +1441,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
             &store.tr("pulseSettingsDeleteSite"),
             true,
             vp,
-            dismiss,
+            close,
             move || analytics_api::delete_active_site(store),
         ),
         AnalyticsModal::ConfirmRotateProxySecret => oarchat_confirm_dialog(
@@ -1447,7 +1496,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
             &store.tr("pulseFunnelDeleteBtn"),
             true,
             vp,
-            dismiss,
+            close,
             move || analytics_api::delete_funnel(store, fid),
         ),
         AnalyticsModal::ConfirmBlocklist {
@@ -1490,7 +1539,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     store.tr("pulseSettingsCancel"),
                     V::Secondary,
                     vp,
-                    dismiss,
+                    close,
                 ))
                 .child(dynamic(move || {
                     let sub_inner = sub_c.clone();
@@ -1523,7 +1572,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 body,
                 footer,
             )
@@ -1649,7 +1698,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 store.tr("pulseSettingsCancel"),
                 V::Primary,
                 vp,
-                dismiss,
+                close,
             ));
 
             oarchat_dialog_dismissible(
@@ -1658,7 +1707,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 None,
                 vp,
                 || true,
-                dismiss,
+                close,
                 scroll()
                     .max_h(px(420.0))
                     .w_full()
@@ -1667,5 +1716,42 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 footer,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_html_attr_escapes_all_special_characters() {
+        assert_eq!(
+            escape_html_attr(r#"ca-pub-1"><script>alert('x')&1</script>"#),
+            "ca-pub-1&quot;&gt;&lt;script&gt;alert(&#x27;x&#x27;)&amp;1&lt;/script&gt;"
+        );
+        assert_eq!(
+            escape_html_attr("https://app.oarchat.com/_pulse"),
+            "https://app.oarchat.com/_pulse"
+        );
+    }
+
+    #[test]
+    fn caddy_snippet_sanitizers_preserve_valid_values_and_block_breakout() {
+        assert_eq!(
+            sanitize_caddy_upstream("https://app.oarchat.com"),
+            "https://app.oarchat.com"
+        );
+        assert_eq!(
+            sanitize_caddy_upstream("https://app.oarchat.com\n} evil {"),
+            "https://app.oarchat.comevil"
+        );
+        assert_eq!(
+            escape_caddy_quoted("prx_live_secret_xyz987"),
+            "prx_live_secret_xyz987"
+        );
+        assert_eq!(
+            escape_caddy_quoted("prx_\"bad\\\nline"),
+            "prx_\\\"bad\\\\line"
+        );
     }
 }

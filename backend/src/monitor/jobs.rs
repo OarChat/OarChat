@@ -739,19 +739,20 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
 
 /// Idempotently rolls up recent completed raw samples into `1m` buckets and `1m` buckets into
 /// `15m` buckets (used by 7d/30d charts), then prunes expired samples beyond retention windows.
-/// Uses a transaction-scoped advisory lock (`pg_try_advisory_xact_lock`) for multi-replica safety.
+/// Uses a session-scoped `DetachedAdvisoryLock` so multi-replica exclusion spans both the rollup
+/// transaction and all subsequent batched retention `DELETE`s without holding a transaction open.
 pub async fn run_sample_rollup_and_retention(state: &AppState) -> anyhow::Result<()> {
+    let Some(lock) = DetachedAdvisoryLock::try_acquire(&state.db, LOCK_SAMPLE_ROLLUP).await? else {
+        return Ok(());
+    };
+    let result = run_sample_rollup_and_retention_locked(state).await;
+    lock.release().await;
+    result
+}
+
+async fn run_sample_rollup_and_retention_locked(state: &AppState) -> anyhow::Result<()> {
     let now = Utc::now();
     let mut tx = state.db.begin().await?;
-    let got_lock: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
-    )
-    .bind(LOCK_SAMPLE_ROLLUP)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !got_lock {
-        return Ok(());
-    }
 
     // 1. Roll up recent completed raw minute buckets -> `1m` (bounded lookback uses
     //    `idx_monitor_samples_gran_ts` instead of rescanning all 25h of raw rows every 5m).

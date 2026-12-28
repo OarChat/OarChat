@@ -103,9 +103,16 @@ fn format_rule_threshold(store: ClientStore, metric_kind: &str, threshold: f64) 
     }
 }
 
-fn render_period_switcher(store: ClientStore, id_prefix: &'static str) -> View {
+fn render_period_switcher(
+    store: ClientStore,
+    id_prefix: &'static str,
+    vp: ViewportProfile,
+) -> View {
     let mon = store.monitor;
     let cur_period = mon.period.get();
+    let label_sz = T::scaled(T::CAPTION, vp.text_scale);
+    let label_lh = T::scaled_line_height(T::CAPTION_LINE_HEIGHT_PX, vp.text_scale);
+    let pad_x = if vp.is_touch { 6.0 } else { 8.0 };
     let mut p_row = ui_row(2.0)
         .p(px(2.0))
         .rounded(px(R::SM))
@@ -121,24 +128,31 @@ fn render_period_switcher(store: ClientStore, id_prefix: &'static str) -> View {
                     monitor_api::fetch_node_detail(store, nid);
                 }
             })
-            .px(px(8.0))
+            .min_h(px(if vp.is_touch { 44.0 } else { 26.0 }))
+            .min_w(px(if vp.is_touch { 44.0 } else { 0.0 }))
+            .px(px(pad_x))
             .py(px(4.0))
             .rounded(px(6.0))
+            .items_center()
+            .justify_center()
             .bg(if active {
                 P::surface()
             } else {
                 P::transparent()
             })
-            .child(ui_txt(
-                p,
-                T::CAPTION,
-                if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                },
-                if active { P::ink() } else { P::ink2() },
-            )),
+            .child(
+                ui_txt(
+                    p,
+                    label_sz,
+                    if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                    if active { P::ink() } else { P::ink2() },
+                )
+                .line_height(px(label_lh)),
+            ),
         );
     }
     p_row
@@ -206,6 +220,7 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
     monitor_api::ensure_monitor_poller(store);
 
     let mon = store.monitor;
+    let has_overview = computed(move || mon.overview.with(Option::is_some));
     let fleet_stage = computed(move || {
         mon.overview.with(|ov| match ov {
             None => FleetDataStage::Loading,
@@ -241,14 +256,20 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
         let vf = store.viewport_flags_memo.get();
         let is_compact = vp.width < 760.0 || vp.is_touch || vf.is_compact_shell;
         let is_admin = store.is_workspace_admin_or_owner();
-        let err_msg = mon.error_msg.get();
+        let overview_present = has_overview.get();
+        let blocking_err = if overview_present {
+            None
+        } else {
+            mon.error_msg.get()
+        };
         let stage = fleet_stage.get();
 
         let header = render_header(store, vp, is_compact, is_admin);
         let tab_bar = dynamic(move || render_section_tabs(store, vp, is_compact));
 
-        let content = if let Some(msg) = err_msg {
+        let content = if let Some(msg) = blocking_err {
             ui_card(16.0, R::MD)
+                .test_id("beacon-error-card")
                 .w_full()
                 .bg(P::red_soft())
                 .border_1()
@@ -260,7 +281,10 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
                     store.tr("beaconRetry"),
                     V::Secondary,
                     vp,
-                    move || monitor_api::hydrate_monitor(store, true),
+                    move || {
+                        mon.error_msg.set(None);
+                        monitor_api::hydrate_monitor(store, true);
+                    },
                 )))
         } else {
             let sec = if vf.is_compact_shell && mon.section.get() == MonitorSection::NodeDetail {
@@ -270,7 +294,7 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
                 mon.section.get()
             };
             let is_empty_fleet = stage == FleetDataStage::Empty;
-            match sec {
+            let section_view = match sec {
                 MonitorSection::Alerts => render_alerts_section(store, vp, is_compact, is_admin),
                 MonitorSection::Fleet if is_empty_fleet => render_empty_state(store, vp, is_admin),
                 MonitorSection::NodeDetail if is_empty_fleet => {
@@ -296,6 +320,43 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
                 MonitorSection::NodeDetail => {
                     render_node_detail_body(store, vp, is_compact, is_admin, false)
                 }
+            };
+            if overview_present {
+                let inline_err = dynamic(move || {
+                    let Some(msg) = mon.error_msg.get() else {
+                        return view().h(px(0.0)).into_element();
+                    };
+                    ui_row(8.0)
+                        .test_id("beacon-inline-error")
+                        .w_full()
+                        .mb(px(12.0))
+                        .p(px(10.0))
+                        .rounded(px(R::MD))
+                        .bg(P::red_soft())
+                        .border_1()
+                        .border_color(P::danger_border())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            ui_txt(msg, T::CAPTION, FontWeight::MEDIUM, P::red_text())
+                                .flex_1()
+                                .min_w(px(0.0)),
+                        )
+                        .child(oarchat_button(
+                            "beacon-error-retry",
+                            store.tr("beaconRetry"),
+                            V::Secondary,
+                            vp,
+                            move || {
+                                mon.error_msg.set(None);
+                                monitor_api::hydrate_monitor(store, true);
+                            },
+                        ))
+                        .into_element()
+                });
+                ui_col(0.0).w_full().child(inline_err).child(section_view)
+            } else {
+                section_view
             }
         };
 
@@ -718,11 +779,12 @@ fn render_header(
 
     let mut right_row = ui_row(6.0).items_center().flex_shrink_0();
     if !is_compact {
-        right_row = right_row.child(render_period_switcher(store, "beacon-period"));
+        right_row = right_row.child(render_period_switcher(store, "beacon-period", vp));
     }
 
     right_row = right_row.child(
         ui_pressable("beacon-refresh-btn", move || {
+            mon.error_msg.set(None);
             monitor_api::hydrate_monitor(store, true);
             store.show_toast(store.tr("beaconToastRefreshed"), OpsToastTone::Info);
         })
@@ -2421,9 +2483,7 @@ fn render_node_detail_body(
         ));
 
     let body = match sub {
-        MonitorNodeSubTab::Metrics => {
-            render_node_metrics_subtab(store, &detail, is_compact, vp.is_touch)
-        }
+        MonitorNodeSubTab::Metrics => render_node_metrics_subtab(store, &detail, vp, is_compact),
         MonitorNodeSubTab::Docker => render_node_docker_subtab(store, &detail),
         MonitorNodeSubTab::Processes => render_node_procs_subtab(store, &detail),
         MonitorNodeSubTab::Probes => render_node_probes_subtab(store, &detail, vp, is_admin),
@@ -2458,10 +2518,11 @@ fn render_node_detail_body(
 fn render_node_metrics_subtab(
     store: ClientStore,
     detail: &MonitorNodeDetailResponse,
+    vp: ViewportProfile,
     is_compact: bool,
-    is_touch: bool,
 ) -> View {
     let ch_h = if is_compact { 114.0 } else { 142.0 };
+    let is_touch = vp.is_touch;
     let c_cpu = render_metric_chart(
         store,
         &detail.series,
@@ -2570,7 +2631,7 @@ fn render_node_metrics_subtab(
             ui_row(6.0)
                 .w_full()
                 .justify_end()
-                .child(render_period_switcher(store, "beacon-compact-period")),
+                .child(render_period_switcher(store, "beacon-compact-period", vp)),
         );
     }
     out_col.child(charts_layout).child(parts_card)
@@ -2947,12 +3008,13 @@ fn render_alerts_section(
                 loc,
                 inc.triggered_at,
             )];
-            if let Some(ref who) = inc.acked_by_name
+            if is_acked
+                && let Some(ref who) = inc.acked_by_name
                 && !who.is_empty()
             {
                 meta_items.push(store.tr_args("beaconIncidentAckedBy", &[("name", who)]));
             }
-            if let Some(until) = inc.muted_until {
+            if is_muted && let Some(until) = inc.muted_until {
                 let until_str = oarchat_i18n::formatters::format_local_short_datetime(loc, until);
                 meta_items.push(store.tr_args("beaconIncidentMutedUntil", &[("time", &until_str)]));
             }
@@ -4342,7 +4404,7 @@ mod tests {
             for idx in 1..=16 {
                 chs.push(crate::state::ChannelItem::new_basic(
                     Uuid::from_u128(0x9000 + idx as u128),
-                    &format!("ops-chan-{idx:02}"),
+                    format!("ops-chan-{idx:02}"),
                     "",
                     "public",
                 ));
@@ -4359,7 +4421,7 @@ mod tests {
                     region: "Tokyo".into(),
                     rule_id: Some("mrule-ssl".into()),
                     severity: "info".into(),
-                    status: "open".into(),
+                    status: "acked".into(),
                     title: "SSL certificate expiring in 12d".into(),
                     detail: "api.acme.dev: 12d left".into(),
                     channel_id: None,

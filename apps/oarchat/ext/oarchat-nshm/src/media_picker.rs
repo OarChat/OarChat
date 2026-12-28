@@ -853,6 +853,7 @@ pub(crate) mod media_helpers {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple_image_codec {
     use super::media_helpers::replace_extension;
+    use objc2::rc::autoreleasepool;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use std::ffi::c_void;
     use std::path::Path;
@@ -862,11 +863,8 @@ mod apple_image_codec {
         static kCFBooleanTrue: *const c_void;
         static kCFTypeDictionaryKeyCallBacks: u8;
         static kCFTypeDictionaryValueCallBacks: u8;
-        fn CFDataCreate(
-            allocator: *const c_void,
-            bytes: *const u8,
-            length: isize,
-        ) -> *const c_void;
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize)
+        -> *const c_void;
         fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
         fn CFDataGetLength(the_data: *const c_void) -> isize;
         fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
@@ -927,10 +925,7 @@ mod apple_image_codec {
         static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
         static kCGImageDestinationLossyCompressionQuality: *const c_void;
 
-        fn CGImageSourceCreateWithURL(
-            url: *const c_void,
-            options: *const c_void,
-        ) -> *const c_void;
+        fn CGImageSourceCreateWithURL(url: *const c_void, options: *const c_void) -> *const c_void;
         fn CGImageSourceCreateWithData(
             data: *const c_void,
             options: *const c_void,
@@ -1088,7 +1083,11 @@ mod apple_image_codec {
             unsafe { kCGImageSourceCreateThumbnailWithTransform },
             unsafe { kCGImageSourceThumbnailMaxPixelSize },
         ];
-        let vals = [unsafe { kCFBooleanTrue }, unsafe { kCFBooleanTrue }, max_px_num];
+        let vals = [
+            unsafe { kCFBooleanTrue },
+            unsafe { kCFBooleanTrue },
+            max_px_num,
+        ];
         let opts = unsafe {
             CFDictionaryCreate(
                 std::ptr::null(),
@@ -1193,7 +1192,11 @@ mod apple_image_codec {
             let out_bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             let low = name.to_ascii_lowercase();
             let needs_compat = low.ends_with(".heic") || low.ends_with(".heif");
-            if skip_if_not_smaller && turns == 0 && !needs_compat && (out_bytes.len() as u64) >= orig_len {
+            if skip_if_not_smaller
+                && turns == 0
+                && !needs_compat
+                && (out_bytes.len() as u64) >= orig_len
+            {
                 return None;
             }
             if encode_as_jpeg {
@@ -1260,8 +1263,10 @@ mod apple_image_codec {
     fn original_prefers_jpeg(name: &str, mime: &str) -> bool {
         let m = mime.trim().to_ascii_lowercase();
         let low = name.to_ascii_lowercase();
-        matches!(m.as_str(), "image/jpeg" | "image/jpg" | "image/heic" | "image/heif")
-            || low.ends_with(".jpg")
+        matches!(
+            m.as_str(),
+            "image/jpeg" | "image/jpg" | "image/heic" | "image/heif"
+        ) || low.ends_with(".jpg")
             || low.ends_with(".jpeg")
             || low.ends_with(".heic")
             || low.ends_with(".heif")
@@ -1274,19 +1279,21 @@ mod apple_image_codec {
         jpeg_quality: f32,
         rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
-        let orig_len = std::fs::metadata(path).ok()?.len();
-        let src = create_source_from_path(path)?;
-        unsafe {
-            encode_cg_source(
-                src.0,
-                name,
-                orig_len,
-                Some(max_dim),
-                Some(jpeg_quality),
-                rotation_quarter_turns,
-                true,
-            )
-        }
+        autoreleasepool(|_| {
+            let orig_len = std::fs::metadata(path).ok()?.len();
+            let src = create_source_from_path(path)?;
+            unsafe {
+                encode_cg_source(
+                    src.0,
+                    name,
+                    orig_len,
+                    Some(max_dim),
+                    Some(jpeg_quality),
+                    rotation_quarter_turns,
+                    true,
+                )
+            }
+        })
     }
 
     pub(super) fn compress_image_bytes_jpeg(
@@ -1296,19 +1303,21 @@ mod apple_image_codec {
         jpeg_quality: f32,
         rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
-        let orig_len = bytes.len() as u64;
-        let src = create_source_from_bytes(bytes)?;
-        unsafe {
-            encode_cg_source(
-                src.0,
-                name,
-                orig_len,
-                Some(max_dim),
-                Some(jpeg_quality),
-                rotation_quarter_turns,
-                true,
-            )
-        }
+        autoreleasepool(|_| {
+            let orig_len = bytes.len() as u64;
+            let src = create_source_from_bytes(bytes)?;
+            unsafe {
+                encode_cg_source(
+                    src.0,
+                    name,
+                    orig_len,
+                    Some(max_dim),
+                    Some(jpeg_quality),
+                    rotation_quarter_turns,
+                    true,
+                )
+            }
+        })
     }
 
     pub(super) fn rotate_image_path_original(
@@ -1317,12 +1326,22 @@ mod apple_image_codec {
         mime: &str,
         rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
-        let orig_len = std::fs::metadata(path).ok()?.len();
-        let src = create_source_from_path(path)?;
-        let jq = original_prefers_jpeg(name, mime).then_some(0.95);
-        unsafe {
-            encode_cg_source(src.0, name, orig_len, None, jq, rotation_quarter_turns, false)
-        }
+        autoreleasepool(|_| {
+            let orig_len = std::fs::metadata(path).ok()?.len();
+            let src = create_source_from_path(path)?;
+            let jq = original_prefers_jpeg(name, mime).then_some(0.95);
+            unsafe {
+                encode_cg_source(
+                    src.0,
+                    name,
+                    orig_len,
+                    None,
+                    jq,
+                    rotation_quarter_turns,
+                    false,
+                )
+            }
+        })
     }
 
     pub(super) fn rotate_image_bytes_original(
@@ -1331,12 +1350,22 @@ mod apple_image_codec {
         mime: &str,
         rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
-        let orig_len = bytes.len() as u64;
-        let src = create_source_from_bytes(bytes)?;
-        let jq = original_prefers_jpeg(name, mime).then_some(0.95);
-        unsafe {
-            encode_cg_source(src.0, name, orig_len, None, jq, rotation_quarter_turns, false)
-        }
+        autoreleasepool(|_| {
+            let orig_len = bytes.len() as u64;
+            let src = create_source_from_bytes(bytes)?;
+            let jq = original_prefers_jpeg(name, mime).then_some(0.95);
+            unsafe {
+                encode_cg_source(
+                    src.0,
+                    name,
+                    orig_len,
+                    None,
+                    jq,
+                    rotation_quarter_turns,
+                    false,
+                )
+            }
+        })
     }
 }
 
@@ -3397,6 +3426,14 @@ mod android_picker {
         (None, None, None)
     }
 
+    fn recycle_bitmap(env: &mut JNIEnv<'_>, bmp: &JObject<'_>) {
+        if !bmp.is_null() {
+            let _ = clear_exc(env);
+            let _ = env.call_method(bmp, "recycle", "()V", &[]);
+            let _ = clear_exc(env);
+        }
+    }
+
     fn transform_bitmap_jni(
         path: &Path,
         name: &str,
@@ -3405,42 +3442,53 @@ mod android_picker {
         quality_pct: i32,
         rotation_quarter_turns: u8,
     ) -> Option<(String, String, Vec<u8>)> {
+        const MAX_ORIGINAL_BITMAP_DIM: i32 = 16_384;
+        const MAX_ORIGINAL_BITMAP_PIXELS: u64 = 64_000_000;
+
         let path_str = path.to_str()?;
         let turns = rotation_quarter_turns % 4;
         with_android_ctx(|env, _| {
-            let jpath = env
-                .new_string(path_str)
-                .map_err(|e| format!("new_string failed: {e}"))?;
+            let jpath_res = env.new_string(path_str);
+            let jpath_exc = clear_exc(env);
+            let jpath = match jpath_res {
+                Ok(s) if !jpath_exc && !s.is_null() => s,
+                Ok(_) => return Err("new_string returned null".into()),
+                Err(e) => return Err(format!("new_string failed: {e}")),
+            };
             // Read EXIF orientation so we bake EXIF + user rotation in one Matrix pass.
             let mut exif_orient: i32 = 1;
             if let Ok(exif) = env.new_object(
                 "android/media/ExifInterface",
                 "(Ljava/lang/String;)V",
                 &[JValue::Object(&jpath)],
-            ) {
-                if !clear_exc(env)
-                    && let Ok(tag) = env.new_string("Orientation")
-                    && let Ok(o) = env
-                        .call_method(
-                            &exif,
-                            "getAttributeInt",
-                            "(Ljava/lang/String;I)I",
-                            &[JValue::Object(&tag), JValue::Int(1)],
-                        )
-                        .and_then(|v| v.i())
-                {
-                    if !clear_exc(env) {
-                        exif_orient = o;
-                    }
-                }
+            ) && !clear_exc(env)
+                && !exif.is_null()
+                && let Ok(tag) = env.new_string("Orientation")
+                && !clear_exc(env)
+                && let Ok(o) = env
+                    .call_method(
+                        &exif,
+                        "getAttributeInt",
+                        "(Ljava/lang/String;I)I",
+                        &[JValue::Object(&tag), JValue::Int(1)],
+                    )
+                    .and_then(|v| v.i())
+                && !clear_exc(env)
+            {
+                exif_orient = o;
             }
             let _ = clear_exc(env);
 
             // Probe bounds first so huge camera photos use hardware `inSampleSize`.
-            let opts = env
-                .new_object("android/graphics/BitmapFactory$Options", "()V", &[])
-                .map_err(|e| format!("BitmapFactory$Options failed: {e}"))?;
+            let opts_res = env.new_object("android/graphics/BitmapFactory$Options", "()V", &[]);
+            let opts_exc = clear_exc(env);
+            let opts = match opts_res {
+                Ok(o) if !opts_exc && !o.is_null() => o,
+                Ok(_) => return Err("BitmapFactory$Options returned null".into()),
+                Err(e) => return Err(format!("BitmapFactory$Options failed: {e}")),
+            };
             let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(1));
+            let _ = clear_exc(env);
             let _ = env.call_static_method(
                 "android/graphics/BitmapFactory",
                 "decodeFile",
@@ -3448,65 +3496,148 @@ mod android_picker {
                 &[JValue::Object(&jpath), JValue::Object(&opts)],
             );
             let _ = clear_exc(env);
-            let raw_w = env.get_field(&opts, "outWidth", "I").and_then(|v| v.i()).unwrap_or(0);
-            let raw_h = env.get_field(&opts, "outHeight", "I").and_then(|v| v.i()).unwrap_or(0);
+            let raw_w = env
+                .get_field(&opts, "outWidth", "I")
+                .and_then(|v| v.i())
+                .unwrap_or(0);
+            let _ = clear_exc(env);
+            let raw_h = env
+                .get_field(&opts, "outHeight", "I")
+                .and_then(|v| v.i())
+                .unwrap_or(0);
+            let _ = clear_exc(env);
             if raw_w <= 0 || raw_h <= 0 {
                 return Err("unreadable bitmap bounds".into());
+            }
+
+            let raw_pixels = (raw_w as u64).saturating_mul(raw_h as u64);
+            if max_dim.is_none()
+                && (raw_w > MAX_ORIGINAL_BITMAP_DIM
+                    || raw_h > MAX_ORIGINAL_BITMAP_DIM
+                    || raw_pixels > MAX_ORIGINAL_BITMAP_PIXELS)
+            {
+                return Err("bitmap dimensions exceed original rotation safety cap".into());
             }
 
             let mut sample_size: i32 = 1;
             if let Some(limit) = max_dim {
                 let lim = limit.clamp(640, 4096) as i32;
                 let longer = raw_w.max(raw_h);
-                while longer / (sample_size * 2) >= lim {
-                    sample_size *= 2;
+                while let Some(next_sample) = sample_size.checked_mul(2) {
+                    if longer / next_sample >= lim {
+                        sample_size = next_sample;
+                    } else {
+                        break;
+                    }
                 }
             }
             let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(0));
+            let _ = clear_exc(env);
             let _ = env.set_field(&opts, "inSampleSize", "I", JValue::Int(sample_size));
+            let _ = clear_exc(env);
 
-            let bmp = env
+            let bmp_res = env
                 .call_static_method(
                     "android/graphics/BitmapFactory",
                     "decodeFile",
                     "(Ljava/lang/String;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
                     &[JValue::Object(&jpath), JValue::Object(&opts)],
                 )
-                .and_then(|v| v.l())
-                .map_err(|e| format!("decodeFile failed: {e}"))?;
-            if clear_exc(env) || bmp.is_null() {
-                return Err("BitmapFactory.decodeFile returned null".into());
+                .and_then(|v| v.l());
+            let decode_exc = clear_exc(env);
+            let bmp = match bmp_res {
+                Ok(obj) if !decode_exc && !obj.is_null() => obj,
+                Ok(obj) => {
+                    recycle_bitmap(env, &obj);
+                    return Err("BitmapFactory.decodeFile returned null".into());
+                }
+                Err(e) => return Err(format!("decodeFile failed: {e}")),
+            };
+
+            let bw_res = env
+                .call_method(&bmp, "getWidth", "()I", &[])
+                .and_then(|v| v.i());
+            let bw_exc = clear_exc(env);
+            let bh_res = env
+                .call_method(&bmp, "getHeight", "()I", &[])
+                .and_then(|v| v.i());
+            let bh_exc = clear_exc(env);
+            let (bw, bh) = match (bw_res, bh_res) {
+                (Ok(w), Ok(h)) if !bw_exc && !bh_exc && w > 0 && h > 0 => (w, h),
+                _ => {
+                    recycle_bitmap(env, &bmp);
+                    return Err("zero bitmap dimensions".into());
+                }
+            };
+            let decoded_pixels = (bw as u64).saturating_mul(bh as u64);
+            if max_dim.is_none()
+                && (bw > MAX_ORIGINAL_BITMAP_DIM
+                    || bh > MAX_ORIGINAL_BITMAP_DIM
+                    || decoded_pixels > MAX_ORIGINAL_BITMAP_PIXELS)
+            {
+                recycle_bitmap(env, &bmp);
+                return Err("decoded bitmap dimensions exceed safety cap".into());
             }
 
-            let bw = env.call_method(&bmp, "getWidth", "()I", &[]).and_then(|v| v.i()).unwrap_or(0);
-            let bh = env.call_method(&bmp, "getHeight", "()I", &[]).and_then(|v| v.i()).unwrap_or(0);
-            if bw <= 0 || bh <= 0 {
-                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
-                return Err("zero bitmap dimensions".into());
-            }
-
-            let matrix = env
-                .new_object("android/graphics/Matrix", "()V", &[])
-                .map_err(|e| format!("Matrix failed: {e}"))?;
+            let matrix_res = env.new_object("android/graphics/Matrix", "()V", &[]);
+            let matrix_exc = clear_exc(env);
+            let matrix = match matrix_res {
+                Ok(m) if !matrix_exc && !m.is_null() => m,
+                Ok(_) => {
+                    recycle_bitmap(env, &bmp);
+                    return Err("Matrix returned null".into());
+                }
+                Err(e) => {
+                    recycle_bitmap(env, &bmp);
+                    return Err(format!("Matrix failed: {e}"));
+                }
+            };
             let (exif_deg, flip_x) =
                 super::media_helpers::exif_orientation_to_deg_and_flip(exif_orient);
             if flip_x {
-                let _ = env.call_method(&matrix, "postScale", "(FF)Z", &[JValue::Float(-1.0), JValue::Float(1.0)]);
+                let res = env.call_method(
+                    &matrix,
+                    "postScale",
+                    "(FF)Z",
+                    &[JValue::Float(-1.0), JValue::Float(1.0)],
+                );
+                if clear_exc(env) || res.is_err() {
+                    recycle_bitmap(env, &bmp);
+                    return Err("Matrix.postScale(flip) failed".into());
+                }
             }
             let total_deg = (exif_deg + f32::from(turns) * 90.0) % 360.0;
             if total_deg.abs() > 0.1 {
-                let _ = env.call_method(&matrix, "postRotate", "(F)Z", &[JValue::Float(total_deg)]);
+                let res = env.call_method(
+                    &matrix,
+                    "postRotate",
+                    "(F)Z",
+                    &[JValue::Float(total_deg)],
+                );
+                if clear_exc(env) || res.is_err() {
+                    recycle_bitmap(env, &bmp);
+                    return Err("Matrix.postRotate failed".into());
+                }
             }
             if let Some(limit) = max_dim {
                 let lim = limit.clamp(640, 4096) as f32;
                 let longer = bw.max(bh) as f32;
                 if longer > lim {
                     let s = lim / longer;
-                    let _ = env.call_method(&matrix, "postScale", "(FF)Z", &[JValue::Float(s), JValue::Float(s)]);
+                    let res = env.call_method(
+                        &matrix,
+                        "postScale",
+                        "(FF)Z",
+                        &[JValue::Float(s), JValue::Float(s)],
+                    );
+                    if clear_exc(env) || res.is_err() {
+                        recycle_bitmap(env, &bmp);
+                        return Err("Matrix.postScale(resize) failed".into());
+                    }
                 }
             }
 
-            let transformed = env
+            let transformed_res = env
                 .call_static_method(
                     "android/graphics/Bitmap",
                     "createBitmap",
@@ -3521,29 +3652,63 @@ mod android_picker {
                         JValue::Bool(1),
                     ],
                 )
-                .and_then(|v| v.l())
-                .map_err(|e| format!("createBitmap failed: {e}"))?;
-            if clear_exc(env) || transformed.is_null() {
-                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
-                return Err("createBitmap returned null".into());
-            }
+                .and_then(|v| v.l());
+            let create_exc = clear_exc(env);
+            let transformed = match transformed_res {
+                Ok(obj) if !create_exc && !obj.is_null() => obj,
+                Ok(obj) => {
+                    let same = !obj.is_null() && env.is_same_object(&bmp, &obj).unwrap_or(false);
+                    let _ = clear_exc(env);
+                    if !same {
+                        recycle_bitmap(env, &obj);
+                    }
+                    recycle_bitmap(env, &bmp);
+                    return Err("createBitmap returned null".into());
+                }
+                Err(e) => {
+                    recycle_bitmap(env, &bmp);
+                    return Err(format!("createBitmap failed: {e}"));
+                }
+            };
             let same_obj = env.is_same_object(&bmp, &transformed).unwrap_or(false);
+            let _ = clear_exc(env);
             if !same_obj {
-                let _ = env.call_method(&bmp, "recycle", "()V", &[]);
+                recycle_bitmap(env, &bmp);
             }
 
-            let baos = env
-                .new_object("java/io/ByteArrayOutputStream", "()V", &[])
-                .map_err(|e| format!("ByteArrayOutputStream failed: {e}"))?;
+            let baos_res = env.new_object("java/io/ByteArrayOutputStream", "()V", &[]);
+            let baos_exc = clear_exc(env);
+            let baos = match baos_res {
+                Ok(obj) if !baos_exc && !obj.is_null() => obj,
+                Ok(_) => {
+                    recycle_bitmap(env, &transformed);
+                    return Err("ByteArrayOutputStream returned null".into());
+                }
+                Err(e) => {
+                    recycle_bitmap(env, &transformed);
+                    return Err(format!("ByteArrayOutputStream failed: {e}"));
+                }
+            };
             let fmt_field = if encode_jpeg { "JPEG" } else { "PNG" };
-            let fmt_obj = env
+            let fmt_res = env
                 .get_static_field(
                     "android/graphics/Bitmap$CompressFormat",
                     fmt_field,
                     "Landroid/graphics/Bitmap$CompressFormat;",
                 )
-                .and_then(|v| v.l())
-                .map_err(|e| format!("CompressFormat.{fmt_field} failed: {e}"))?;
+                .and_then(|v| v.l());
+            let fmt_exc = clear_exc(env);
+            let fmt_obj = match fmt_res {
+                Ok(obj) if !fmt_exc && !obj.is_null() => obj,
+                Ok(_) => {
+                    recycle_bitmap(env, &transformed);
+                    return Err(format!("CompressFormat.{fmt_field} returned null"));
+                }
+                Err(e) => {
+                    recycle_bitmap(env, &transformed);
+                    return Err(format!("CompressFormat.{fmt_field} failed: {e}"));
+                }
+            };
             let ok = env
                 .call_method(
                     &transformed,
@@ -3557,25 +3722,43 @@ mod android_picker {
                 )
                 .and_then(|v| v.z())
                 .unwrap_or(false);
-            let _ = env.call_method(&transformed, "recycle", "()V", &[]);
-            if clear_exc(env) || !ok {
+            let compress_exc = clear_exc(env);
+            recycle_bitmap(env, &transformed);
+            if compress_exc || !ok {
                 return Err("Bitmap.compress failed".into());
             }
-            let jbytes = env
+            let jbytes_res = env
                 .call_method(&baos, "toByteArray", "()[B", &[])
-                .and_then(|v| v.l())
-                .map_err(|e| format!("toByteArray failed: {e}"))?;
-            let arr = jni::objects::JByteArray::from(jbytes);
-            let out_bytes = env
-                .convert_byte_array(&arr)
-                .map_err(|e| format!("convert_byte_array failed: {e}"))?;
+                .and_then(|v| v.l());
+            let to_bytes_exc = clear_exc(env);
+            let jbytes = match jbytes_res {
+                Ok(obj) if !to_bytes_exc && !obj.is_null() => obj,
+                Ok(_) => return Err("toByteArray returned null".into()),
+                Err(e) => return Err(format!("toByteArray failed: {e}")),
+            };
+            let arr = JByteArray::from(jbytes);
+            let out_bytes_res = env.convert_byte_array(&arr);
+            let conv_exc = clear_exc(env);
+            let out_bytes = match out_bytes_res {
+                Ok(bytes) if !conv_exc => bytes,
+                Ok(_) => return Err("convert_byte_array threw exception".into()),
+                Err(e) => return Err(format!("convert_byte_array failed: {e}")),
+            };
             if out_bytes.is_empty() {
                 return Err("empty compressed bitmap".into());
             }
             if encode_jpeg {
-                Ok((replace_extension(name, "jpg"), "image/jpeg".to_string(), out_bytes))
+                Ok((
+                    replace_extension(name, "jpg"),
+                    "image/jpeg".to_string(),
+                    out_bytes,
+                ))
             } else {
-                Ok((replace_extension(name, "png"), "image/png".to_string(), out_bytes))
+                Ok((
+                    replace_extension(name, "png"),
+                    "image/png".to_string(),
+                    out_bytes,
+                ))
             }
         })
         .ok()
@@ -3625,8 +3808,10 @@ mod android_picker {
     ) -> Option<(String, String, Vec<u8>)> {
         let m = mime.trim().to_ascii_lowercase();
         let low = name.to_ascii_lowercase();
-        let prefer_jpeg = matches!(m.as_str(), "image/jpeg" | "image/jpg" | "image/heic" | "image/heif")
-            || low.ends_with(".jpg")
+        let prefer_jpeg = matches!(
+            m.as_str(),
+            "image/jpeg" | "image/jpg" | "image/heic" | "image/heif"
+        ) || low.ends_with(".jpg")
             || low.ends_with(".jpeg")
             || low.ends_with(".heic")
             || low.ends_with(".heif");
@@ -4031,7 +4216,7 @@ mod android_picker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::media_helpers::{
         BatchMemoryBudget, MAX_BATCH_MEMORY_BYTES, compose_filename, copy_file_to_staging_bounded,

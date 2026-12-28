@@ -305,11 +305,7 @@ impl MonitorClientState {
         let rid = rule.id.clone();
         let name = rule.name.clone();
         let kind = rule.metric_kind.clone();
-        let th = if (rule.threshold.fract()).abs() < 0.01 {
-            format!("{:.0}", rule.threshold)
-        } else {
-            format!("{:.1}", rule.threshold)
-        };
+        let th = rule.threshold.to_string();
         let dur = rule.duration_secs.to_string();
         let cd = rule.cooldown_secs.to_string();
         let sev = rule.severity.clone();

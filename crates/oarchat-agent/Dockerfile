@@ -1,9 +1,8 @@
 # Multi-stage Pure Rust OarChat Beacon Agent container image (`ghcr.io/oarchat/agent`).
-# Run with read-only host mounts and zero inbound ports:
+# Run with read-only host mounts and zero inbound ports (auto-detects `/host` when mounted):
 #   docker run -d --name oarchat-agent --restart unless-stopped \
 #     --net=host --pid=host \
 #     -v /:/host:ro -v /var/run/docker.sock:/var/run/docker.sock:ro \
-#     -e OARCHAT_HOST_ROOT=/host \
 #     -e OARCHAT_SERVER='https://chat.example.com' \
 #     -e OARCHAT_AGENT_TOKEN='ocm_live_...' \
 #     ghcr.io/oarchat/agent:latest
@@ -39,7 +38,5 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=builder /usr/local/bin/oarchat-agent /usr/local/bin/oarchat-agent
 COPY --from=builder /usr/src/oarchat/THIRD_PARTY_NOTICES /app/THIRD_PARTY_NOTICES
-
-ENV OARCHAT_HOST_ROOT=/host
 
 ENTRYPOINT ["/usr/local/bin/oarchat-agent"]

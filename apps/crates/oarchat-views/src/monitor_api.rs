@@ -165,13 +165,17 @@ pub fn ensure_monitor_poller(store: ClientStore) {
                 break;
             }
             if !mon.loading.get_untracked() && !mon.busy.get_untracked() {
-                hydrate_monitor(store, true);
+                hydrate_monitor_inner(store, true, false);
             }
         }
     });
 }
 
 pub fn hydrate_monitor(store: ClientStore, force: bool) {
+    hydrate_monitor_inner(store, force, force);
+}
+
+fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: bool) {
     if store.is_workspace_guest_untracked() {
         return;
     }
@@ -201,10 +205,12 @@ pub fn hydrate_monitor(store: ClientStore, force: bool) {
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let seq = next_seq(mon.hydrate_seq);
-    mon.loading.set(true);
-    if mon.overview.with_untracked(Option::is_none) {
-        mon.error_msg.set(None);
-    }
+    batch(|| {
+        mon.loading.set(true);
+        if clear_existing_error || mon.overview.with_untracked(Option::is_none) {
+            mon.error_msg.set(None);
+        }
+    });
 
     spawn_app(async move {
         let ov_path = format!("/v1/workspaces/{ws_id}/monitor/overview");
@@ -1028,8 +1034,18 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
         mon.incidents.update(|list| {
             if let Some(inc) = list.iter_mut().find(|i| i.id == incident_id) {
                 match action {
-                    "ack" => inc.status = "acked".to_string(),
-                    "unack" | "unmute" => {
+                    "ack" => {
+                        inc.status = "acked".to_string();
+                        inc.muted_until = None;
+                    }
+                    "unack" => {
+                        inc.status = "open".to_string();
+                        inc.acked_by = None;
+                        inc.acked_by_name = None;
+                        inc.acked_at = None;
+                        inc.muted_until = None;
+                    }
+                    "unmute" => {
                         inc.status = "open".to_string();
                         inc.muted_until = None;
                     }
@@ -1347,6 +1363,33 @@ pub fn delete_probe(store: ClientStore, node_id: String, probe_id: String, probe
     });
 }
 
+fn is_valid_rule_threshold(metric_kind: &str, threshold: f64) -> bool {
+    if !threshold.is_finite() {
+        return false;
+    }
+    match metric_kind.trim().to_ascii_lowercase().as_str() {
+        "cpu" | "ram" | "disk" => (0.1..=100.0).contains(&threshold),
+        "offline" => (1.0..=86_400.0).contains(&threshold),
+        "probe_down" => {
+            (1.0..=24.0).contains(&threshold) && (1.0..=24.0).contains(&threshold.round())
+        }
+        "container_restart" => (1.0..=500.0).contains(&threshold),
+        "ssl_expiry" => (0.0..=3650.0).contains(&threshold),
+        _ => false,
+    }
+}
+
+fn parse_rule_secs(raw: &str, default_when_empty: i32) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(default_when_empty);
+    }
+    trimmed
+        .parse::<i32>()
+        .ok()
+        .filter(|v| (0..=86_400).contains(v))
+}
+
 pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
     if store.is_workspace_guest_untracked() {
         return;
@@ -1359,8 +1402,7 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
     if name.is_empty() {
         return;
     }
-    let metric_kind = mon.rule_metric_kind.get_untracked();
-    let Ok(threshold) = mon.rule_threshold.get_untracked().trim().parse::<f64>() else {
+    let show_invalid_rule_toast = || {
         store.show_toast(
             oarchat_i18n::api_error_text::api_error_text(
                 store.locale.get_untracked(),
@@ -1369,22 +1411,27 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
             ),
             OpsToastTone::Error,
         );
+    };
+    let metric_kind = mon.rule_metric_kind.get_untracked();
+    let Some(threshold) = mon
+        .rule_threshold
+        .get_untracked()
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|&v| is_valid_rule_threshold(&metric_kind, v))
+    else {
+        show_invalid_rule_toast();
         return;
     };
-    let duration_secs = mon
-        .rule_duration_secs
-        .get_untracked()
-        .trim()
-        .parse::<i32>()
-        .unwrap_or(0)
-        .clamp(0, 86_400);
-    let cooldown_secs = mon
-        .rule_cooldown_secs
-        .get_untracked()
-        .trim()
-        .parse::<i32>()
-        .unwrap_or(900)
-        .clamp(0, 86_400);
+    let Some(duration_secs) = parse_rule_secs(&mon.rule_duration_secs.get_untracked(), 0) else {
+        show_invalid_rule_toast();
+        return;
+    };
+    let Some(cooldown_secs) = parse_rule_secs(&mon.rule_cooldown_secs.get_untracked(), 900) else {
+        show_invalid_rule_toast();
+        return;
+    };
     let severity = mon.rule_severity.get_untracked();
     let channel_id = mon.rule_channel_id.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();

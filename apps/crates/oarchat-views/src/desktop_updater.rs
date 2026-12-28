@@ -433,7 +433,7 @@ fn parse_strict_https_url(url: &str) -> Option<(String, &str)> {
         target_os = "macos",
         target_os = "windows",
         all(target_os = "linux", not(target_env = "ohos")),
-        test
+        all(test, not(target_arch = "wasm32"))
     )),
     allow(dead_code)
 )]

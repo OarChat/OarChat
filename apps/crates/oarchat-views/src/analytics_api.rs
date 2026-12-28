@@ -589,11 +589,25 @@ pub fn refresh_active_section(store: ClientStore) {
             });
         }
         AnalyticsSection::Ai => {
+            let need_settings = resolve_ai_report_lang_override(
+                an.customized_ai_lang.get_untracked(),
+                an.site_settings.get_untracked().as_ref(),
+                &site_id,
+            )
+            .is_none();
             spawn_app(async move {
                 let path = format!("/v1/analytics/sites/{site_id}/ai-reports");
                 let res =
                     authed_request_typed::<Vec<AnalyticsAiReportDto>>(store, "GET", &path, None)
                         .await;
+                let fetched_settings = if need_settings {
+                    let st_path = format!("/v1/analytics/sites/{site_id}/settings");
+                    authed_request_typed::<AnalyticsSiteSettingsDto>(store, "GET", &st_path, None)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 if !same_ws_session(store, sgen, wgen, ws_id)
                     || an.section_seq.get_untracked() != seq
                 {
@@ -604,6 +618,13 @@ pub fn refresh_active_section(store: ClientStore) {
                     return;
                 }
                 batch(|| {
+                    if let Some(st) = fetched_settings {
+                        let lang = st.ai_lang.trim().to_ascii_lowercase();
+                        an.site_settings.set(Some(st));
+                        if lang == "en" || lang == "zh" {
+                            an.customized_ai_lang.set(Some(lang));
+                        }
+                    }
                     match res {
                         Ok(list) => an.ai_reports.set(list),
                         Err(err) => an
@@ -1117,6 +1138,7 @@ pub fn create_site(store: ClientStore) {
                     an.create_site_busy.set(false);
                     an.sites.update(|v| v.push(resp.site));
                     an.active_site_id.set(Some(id.clone()));
+                    an.customized_ai_lang.set(Some(lang.to_string()));
                     if still_in_create {
                         an.last_created_proxy_secret
                             .set(Some((id, resp.proxy_secret)));
@@ -1269,7 +1291,7 @@ pub fn save_settings_draft(store: ClientStore) {
                     }
                 }
             });
-            an.ai_lang_customized.set(true);
+            an.customized_ai_lang.set(Some(ai_lang.clone()));
             an.settings_ai_key_in.set(String::new());
             an.settings_clear_ai_key_in.set(false);
             an.settings_draft_loaded_site_id.set(None);
@@ -1298,7 +1320,7 @@ pub fn save_settings_draft(store: ClientStore) {
         push_alerts_enabled: Some(push_alerts_enabled),
         honeypot_enabled: Some(honeypot_enabled),
         ai_provider: Some(ai_provider),
-        ai_lang: Some(ai_lang),
+        ai_lang: Some(ai_lang.clone()),
         ai_base_url: (!ai_base_url.is_empty()).then_some(ai_base_url),
         ai_model: (!ai_model.is_empty()).then_some(ai_model),
         ai_api_key: ai_api_key_payload,
@@ -1330,7 +1352,7 @@ pub fn save_settings_draft(store: ClientStore) {
                     if an.active_site_id.get_untracked().as_deref() == Some(site_id.as_str()) {
                         // Invalidate any stale in-flight `load_site_settings_for_modal` response (Round-3 Medium #5).
                         next_seq(an.settings_seq);
-                        an.ai_lang_customized.set(true);
+                        an.customized_ai_lang.set(Some(ai_lang));
                         an.settings_ai_key_in.set(String::new());
                         an.settings_clear_ai_key_in.set(false);
                         an.settings_draft_loaded_site_id.set(None);
@@ -1977,6 +1999,21 @@ pub fn revoke_api_token(store: ClientStore, token_id: Uuid) {
     });
 }
 
+fn resolve_ai_report_lang_override(
+    customized_ai_lang: Option<String>,
+    site_settings: Option<&AnalyticsSiteSettingsDto>,
+    site_id: &str,
+) -> Option<String> {
+    customized_ai_lang
+        .or_else(|| {
+            site_settings
+                .filter(|s| s.site_id == site_id)
+                .map(|s| s.ai_lang.clone())
+        })
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| l == "en" || l == "zh")
+}
+
 pub fn generate_ai_report(store: ClientStore) {
     let an = store.analytics;
     // Prevent duplicate concurrent paid LLM calls (Item #50).
@@ -2012,34 +2049,43 @@ pub fn generate_ai_report(store: ClientStore) {
         an.ai_reports.update(|list| list.insert(0, report));
         return;
     }
-    let req_lang = if an.ai_lang_customized.get_untracked() {
-        an.site_settings
-            .get_untracked()
-            .filter(|s| s.site_id == site_id)
-            .map(|s| s.ai_lang)
-            .unwrap_or_else(|| {
-                if store.locale.get_untracked() == oarchat_i18n::Locale::En {
-                    "en".to_string()
-                } else {
-                    "zh".to_string()
-                }
-            })
-    } else if an
-        .site_settings
-        .get_untracked()
-        .filter(|s| s.site_id == site_id)
-        .is_some_and(|s| s.ai_lang.eq_ignore_ascii_case("en"))
-        || store.locale.get_untracked() == oarchat_i18n::Locale::En
-    {
-        "en".to_string()
-    } else {
-        "zh".to_string()
-    };
+    let mut req_lang = resolve_ai_report_lang_override(
+        an.customized_ai_lang.get_untracked(),
+        an.site_settings.get_untracked().as_ref(),
+        &site_id,
+    );
     let seq = next_seq(an.ai_seq);
     an.ai_generating.set(true);
     spawn_app(async move {
+        if req_lang.is_none() {
+            let st_path = format!("/v1/analytics/sites/{site_id}/settings");
+            if let Ok(st) =
+                authed_request_typed::<AnalyticsSiteSettingsDto>(store, "GET", &st_path, None).await
+            {
+                if !same_ws_session(store, sgen, wgen, ws_id) || an.ai_seq.get_untracked() != seq {
+                    return;
+                }
+                if !same_site_context(store, sgen, wgen, ws_id, &site_id) {
+                    an.ai_generating.set(false);
+                    return;
+                }
+                let lang = st.ai_lang.trim().to_ascii_lowercase();
+                batch(|| {
+                    an.site_settings.set(Some(st));
+                    if lang == "en" || lang == "zh" {
+                        an.customized_ai_lang.set(Some(lang.clone()));
+                    }
+                });
+                if lang == "en" || lang == "zh" {
+                    req_lang = Some(lang);
+                }
+            }
+        }
         let path = format!("/v1/analytics/sites/{site_id}/ai-reports");
-        let body = Some(json!({ "period": period, "lang": req_lang }));
+        let body = Some(match req_lang {
+            Some(lang) => json!({ "period": period, "lang": lang }),
+            None => json!({ "period": period }),
+        });
         match authed_request_typed::<AnalyticsAiReportDto>(store, "POST", &path, body).await {
             Ok(report) => {
                 if !same_ws_session(store, sgen, wgen, ws_id) || an.ai_seq.get_untracked() != seq {
@@ -2161,4 +2207,59 @@ pub fn share_card_to_channel(store: ClientStore) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_settings(site_id: &str, ai_lang: &str) -> AnalyticsSiteSettingsDto {
+        AnalyticsSiteSettingsDto {
+            site_id: site_id.to_string(),
+            honeypot_enabled: true,
+            android_sensors_enabled: true,
+            env_corroboration_enabled: true,
+            clean_max_score: 29,
+            suspect_max_score: 59,
+            invalid_alert_pct: 15.0,
+            dc_alert_pct: 20.0,
+            fake_search_alert_pct: 10.0,
+            adguard_timeout_ms: 350,
+            raw_retain_days: 90,
+            estimated_rows_7d: 0,
+            estimated_rows_total: 0,
+            ai_provider: "openai".to_string(),
+            ai_model: "gpt-4o-mini".to_string(),
+            ai_base_url: "https://api.openai.com/v1".to_string(),
+            ai_has_api_key: false,
+            ai_lang: ai_lang.to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_ai_report_lang_preserves_saved_or_loaded_site_lang_and_avoids_locale_override() {
+        // Saved `zh` in live mode persists even after `site_settings` is invalidated to `None`.
+        assert_eq!(
+            resolve_ai_report_lang_override(Some("zh".to_string()), None, "site-a"),
+            Some("zh".to_string())
+        );
+        // Loaded site settings with `zh` are preserved (never overridden by English UI locale).
+        let st_zh = sample_settings("site-a", "zh");
+        assert_eq!(
+            resolve_ai_report_lang_override(None, Some(&st_zh), "site-a"),
+            Some("zh".to_string())
+        );
+        // Loaded site settings with `en` are preserved.
+        let st_en = sample_settings("site-a", "en");
+        assert_eq!(
+            resolve_ai_report_lang_override(None, Some(&st_en), "site-a"),
+            Some("en".to_string())
+        );
+        // Mismatched site settings or unloaded state omits `lang` so server `stored_ai_lang` wins.
+        assert_eq!(
+            resolve_ai_report_lang_override(None, Some(&st_en), "site-b"),
+            None
+        );
+        assert_eq!(resolve_ai_report_lang_override(None, None, "site-a"), None);
+    }
 }

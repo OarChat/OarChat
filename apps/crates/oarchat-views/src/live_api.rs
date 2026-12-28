@@ -2684,7 +2684,7 @@ compact_items! {
         store.persist_boot_snapshot();
         Some((next_sgen, apply_ws, switched))
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn apply_restored_me_envelope(
         store: ClientStore,
         sgen: u64,
@@ -5661,13 +5661,23 @@ compact_items! {
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(val.clone())
             {
-                parsed_an.push((dto.id, dto.client_msg_id, card));
+                let effective = if store.is_workspace_guest_untracked() {
+                    oarchat_protocol::AnalyticsCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                parsed_an.push((dto.id, dto.client_msg_id, effective));
             }
             if let Some(val) = dto.body.get("monitor_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::MonitorCardDto>(val.clone())
             {
-                parsed_mon.push((dto.id, dto.client_msg_id, card));
+                let effective = if store.is_workspace_guest_untracked() {
+                    oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                parsed_mon.push((dto.id, dto.client_msg_id, effective));
             }
         }
         if !parsed.is_empty() {

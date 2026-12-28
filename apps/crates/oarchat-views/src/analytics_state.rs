@@ -258,8 +258,9 @@ pub struct AnalyticsClientState {
     /// Site ID whose Settings draft inputs have been populated from matching server `/settings`
     /// (prevents concurrent Overview `/settings` from unlocking Save while inputs hold defaults — Round-2 High #7).
     pub settings_draft_loaded_site_id: Signal<Option<String>>,
-    /// True once the admin explicitly saves `ai_lang` in Settings for the active site.
-    pub ai_lang_customized: Signal<bool>,
+    /// Persisted site `ai_lang` (`"en"` / `"zh"`) from `/settings` fetch or `PATCH` save so
+    /// generating an AI report honors the site's saved language even when `site_settings` is invalidated.
+    pub customized_ai_lang: Signal<Option<String>>,
     // Modal form signals (isolated from live site state until submitted)
     pub create_name: Signal<String>,
     pub create_domains: Signal<String>,
@@ -383,7 +384,7 @@ impl AnalyticsClientState {
             revoke_token_busy: signal(false),
             funnel_busy: signal(false),
             settings_draft_loaded_site_id: signal(None),
-            ai_lang_customized: signal(false),
+            customized_ai_lang: signal(None),
             create_name: signal(String::new()),
             create_domains: signal(String::new()),
             create_consent_free: signal(false),
@@ -525,7 +526,7 @@ impl AnalyticsClientState {
             self.settings_ai_key_in.set(String::new());
             self.settings_clear_ai_key_in.set(false);
             self.settings_draft_loaded_site_id.set(None);
-            self.ai_lang_customized.set(false);
+            self.customized_ai_lang.set(None);
             self.settings_draft.set(AnalyticsSettingsDraft::default());
             self.embed_spa_enabled.set(false);
             self.funnel_name_in.set(String::new());
@@ -603,9 +604,15 @@ impl AnalyticsClientState {
             ai_provider: matching_st
                 .as_ref()
                 .map_or_else(|| "openai".to_string(), |x| x.ai_provider.clone()),
-            ai_lang: matching_st
-                .as_ref()
-                .map_or_else(|| "zh".to_string(), |x| x.ai_lang.clone()),
+            ai_lang: matching_st.as_ref().map_or_else(
+                || {
+                    self.customized_ai_lang
+                        .get_untracked()
+                        .filter(|l| l == "en" || l == "zh")
+                        .unwrap_or_else(|| "zh".to_string())
+                },
+                |x| x.ai_lang.clone(),
+            ),
             ai_base_url: matching_st.as_ref().map_or_else(
                 || "https://api.openai.com/v1".to_string(),
                 |x| x.ai_base_url.clone(),
@@ -671,6 +678,7 @@ impl AnalyticsClientState {
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_error.set(None);
             self.site_settings.set(Some(st.clone()));
+            self.customized_ai_lang.set(Some(st.ai_lang.clone()));
             if self.modal.get_untracked() == AnalyticsModal::Settings
                 && draft_matches_site
                 && !already_loaded
@@ -711,13 +719,7 @@ impl AnalyticsClientState {
     }
 
     pub fn cancel_settings_draft(self) {
-        batch(|| {
-            self.settings_ai_key_in.set(String::new());
-            self.settings_clear_ai_key_in.set(false);
-            self.settings_draft_loaded_site_id.set(None);
-            self.settings_error.set(None);
-            self.modal.set(AnalyticsModal::None);
-        });
+        self.close_modal();
     }
 
     /// Closes open modals/popovers, clears hydration/loading/busy flags, invalidates in-flight
@@ -883,48 +885,49 @@ impl AnalyticsClientState {
         });
     }
 
-    /// Unified modal dismissal (used by Cancel buttons, backdrop clicks, and Escape key — Round-2 Low #21)
-    /// ensuring one-time secrets, `visitor_seq`, and draft flags are always cleaned up consistently.
+    /// Unconditionally closes any open Pulse modal (including nested confirmation dialogs) and
+    /// scrubs all ephemeral secrets, settings draft state, and pending visitor detail fetches.
+    ///
+    /// Use `close_modal()` for route transitions and full modal teardown; keep
+    /// `dismiss_active_modal()` for single-step Cancel / Escape navigation inside dialogs.
+    pub fn close_modal(self) {
+        batch(|| {
+            self.modal.set(AnalyticsModal::None);
+            self.last_created_proxy_secret.set(None);
+            self.last_created_token.set(None);
+            self.settings_ai_key_in.set(String::new());
+            self.settings_clear_ai_key_in.set(false);
+            self.settings_draft.update(|d| d.ai_api_key.clear());
+            self.settings_draft_loaded_site_id.set(None);
+            self.settings_error.set(None);
+            self.visitor_detail.set(None);
+            self.visitor_seq.update(|n| *n = n.wrapping_add(1));
+        });
+    }
+
+    /// Unified single-step modal dismissal (used by Cancel buttons and Escape key — Round-2 Low #21):
+    /// steps back to the parent modal for the 4 nested confirmation dialogs and delegates all other
+    /// modals to [`Self::close_modal`] so ephemeral secrets and pending fetches are always scrubbed.
     pub fn dismiss_active_modal(self) -> bool {
         let cur = self.modal.get_untracked();
         if cur == AnalyticsModal::None {
             return false;
         }
-        batch(|| {
-            match cur {
-                AnalyticsModal::Settings => {
-                    self.settings_ai_key_in.set(String::new());
-                    self.settings_clear_ai_key_in.set(false);
-                    self.settings_draft_loaded_site_id.set(None);
-                    self.settings_error.set(None);
-                }
-                AnalyticsModal::Embed => {
-                    self.last_created_proxy_secret.set(None);
-                }
-                AnalyticsModal::ApiTokens => {
-                    self.last_created_token.set(None);
-                }
-                AnalyticsModal::VisitorDetail => {
-                    self.visitor_seq.update(|n| *n = n.wrapping_add(1));
-                    self.visitor_detail.set(None);
-                }
-                AnalyticsModal::ConfirmRotateProxySecret => {
-                    self.modal.set(AnalyticsModal::Embed);
-                    return;
-                }
-                AnalyticsModal::ConfirmRevokeToken(_) => {
-                    self.modal.set(AnalyticsModal::ApiTokens);
-                    return;
-                }
-                AnalyticsModal::ConfirmRotatePublicShare
-                | AnalyticsModal::ConfirmDisablePublicShare => {
-                    self.modal.set(AnalyticsModal::PublicShare);
-                    return;
-                }
-                _ => {}
+        match cur {
+            AnalyticsModal::ConfirmRotateProxySecret => {
+                self.modal.set(AnalyticsModal::Embed);
             }
-            self.modal.set(AnalyticsModal::None);
-        });
+            AnalyticsModal::ConfirmRevokeToken(_) => {
+                self.modal.set(AnalyticsModal::ApiTokens);
+            }
+            AnalyticsModal::ConfirmRotatePublicShare
+            | AnalyticsModal::ConfirmDisablePublicShare => {
+                self.modal.set(AnalyticsModal::PublicShare);
+            }
+            _ => {
+                self.close_modal();
+            }
+        }
         true
     }
 
@@ -969,7 +972,7 @@ impl AnalyticsClientState {
             self.funnel_busy.set(false);
             self.settings_error.set(None);
             self.settings_draft_loaded_site_id.set(None);
-            self.ai_lang_customized.set(false);
+            self.customized_ai_lang.set(None);
             self.sites.set(Vec::new());
             self.active_site_id.set(None);
             self.chart_hover_idx.set(None);
@@ -1201,7 +1204,10 @@ impl AnalyticsClientState {
         let prev_uv = ((uv as f64) * 0.91).round() as i64;
         let prev_sessions = ((sessions as f64) * 0.89).round() as i64;
         let prev_clean_pv = ((clean_pv as f64) * 0.88).round() as i64;
-        let prev_pv = ((pv as f64) * 0.92).round() as i64;
+        let prev_suspect_pv = ((suspect_pv as f64) * 0.95).round() as i64;
+        let prev_bot_pv = ((bot_pv as f64) * 0.95).round() as i64;
+        let prev_crawler_pv = ((crawler_pv as f64) * 0.92).round() as i64;
+        let prev_pv = prev_clean_pv + prev_suspect_pv + prev_bot_pv + prev_crawler_pv;
         let suspect_uv = ((suspect_pv as f64) * 0.45).round() as i64;
         let bot_uv = ((bot_pv as f64) * 0.35).round() as i64;
         let crawler_uv = ((crawler_pv as f64) * 0.50).round() as i64;
@@ -1217,7 +1223,11 @@ impl AnalyticsClientState {
             let b_crawl = ((crawler_pv as f64) * w).round() as i64;
             let b_uv = ((uv as f64) * w * 1.15).round() as i64;
             let pb_clean = ((prev_clean_pv as f64) * pw).round() as i64;
-            let pb_pv = ((prev_pv as f64) * pw).round() as i64;
+            let pb_suspect = ((prev_suspect_pv as f64) * pw).round() as i64;
+            let pb_bot = ((prev_bot_pv as f64) * pw).round() as i64;
+            let pb_risk = pb_suspect + pb_bot;
+            let pb_crawl = ((prev_crawler_pv as f64) * pw).round() as i64;
+            let pb_pv = pb_clean + pb_risk + pb_crawl;
             let pb_uv = ((prev_uv as f64) * pw * 1.15).round() as i64;
             series.push(AnalyticsSeriesPointDto {
                 label: b_ts.format("%m-%d").to_string(),
@@ -1232,7 +1242,7 @@ impl AnalyticsClientState {
                 prev_clean_pv: pb_clean,
                 prev_uv: pb_uv,
                 prev_sessions: ((pb_uv as f64) * 1.2).round() as i64,
-                prev_risk_pv: (pb_pv - pb_clean).max(0),
+                prev_risk_pv: pb_risk,
             });
         }
 
@@ -2132,6 +2142,78 @@ mod tests {
             // Second call must be a pure idempotent no-op
             an.clear_for_guest_downgrade();
             assert_eq!(an.seq_snapshot_untracked(), after_first);
+
+            // Item #11: dismiss_active_modal steps back for the 4 confirmation dialogs while
+            // close_modal tears down unconditionally, scrubs all ephemeral state, and bumps visitor_seq.
+            let confirm_pairs = [
+                (
+                    AnalyticsModal::ConfirmRotateProxySecret,
+                    AnalyticsModal::Embed,
+                ),
+                (
+                    AnalyticsModal::ConfirmRevokeToken(Uuid::new_v4()),
+                    AnalyticsModal::ApiTokens,
+                ),
+                (
+                    AnalyticsModal::ConfirmRotatePublicShare,
+                    AnalyticsModal::PublicShare,
+                ),
+                (
+                    AnalyticsModal::ConfirmDisablePublicShare,
+                    AnalyticsModal::PublicShare,
+                ),
+            ];
+            for (confirm_modal, expected_parent) in confirm_pairs {
+                an.last_created_proxy_secret
+                    .set(Some((active_site.id.clone(), "prx_keep".into())));
+                an.last_created_token.set(Some("oca_live_keep".into()));
+                an.modal.set(confirm_modal.clone());
+                assert!(an.dismiss_active_modal());
+                assert_eq!(an.modal.get_untracked(), expected_parent);
+
+                // Full teardown via close_modal closes nested confirmation dialogs directly
+                an.settings_ai_key_in.set("sk-temp".into());
+                an.settings_clear_ai_key_in.set(true);
+                an.settings_draft_loaded_site_id
+                    .set(Some(active_site.id.clone()));
+                an.settings_error.set(Some("err".into()));
+                if let Some(vis) = an
+                    .visitors
+                    .get_untracked()
+                    .and_then(|v| v.visitors.into_iter().next())
+                {
+                    an.visitor_detail.set(Some(AnalyticsVisitorDetailResponse {
+                        site_id: active_site.id.clone(),
+                        visitor: vis,
+                        timeline: Vec::new(),
+                    }));
+                }
+                let vis_seq_before = an.visitor_seq.get_untracked();
+                an.modal.set(confirm_modal);
+                an.close_modal();
+                assert_eq!(an.modal.get_untracked(), AnalyticsModal::None);
+                assert_eq!(an.last_created_proxy_secret.get_untracked(), None);
+                assert_eq!(an.last_created_token.get_untracked(), None);
+                assert!(an.settings_ai_key_in.get_untracked().is_empty());
+                assert!(!an.settings_clear_ai_key_in.get_untracked());
+                assert_eq!(an.settings_draft_loaded_site_id.get_untracked(), None);
+                assert_eq!(an.settings_error.get_untracked(), None);
+                assert!(an.visitor_detail.get_untracked().is_none());
+                assert_ne!(an.visitor_seq.get_untracked(), vis_seq_before);
+            }
+
+            // Item #12: demo prev_risk_pv excludes benign crawler traffic
+            let ov = an.overview.get_untracked().expect("demo overview");
+            assert!(ov.crawler_pv > 0);
+            for pt in &ov.series {
+                assert!(
+                    pt.prev_risk_pv < (pt.prev_pv - pt.prev_clean_pv),
+                    "prev_risk_pv ({}) must exclude benign prev crawlers (prev_pv={}, prev_clean_pv={})",
+                    pt.prev_risk_pv,
+                    pt.prev_pv,
+                    pt.prev_clean_pv
+                );
+            }
 
             // Reactive convergence check (no infinite loop when called inside dynamic)
             an.create_site_busy.set(true);

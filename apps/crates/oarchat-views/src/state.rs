@@ -104,12 +104,18 @@ pub struct EmojiMemoryRecord {
     pub last_used_ms: i64,
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedEmojiMemory {
     #[serde(default)]
     pub(crate) v: u8,
     #[serde(default)]
     pub(crate) skin_tone: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub(crate) skin_tone_updated_ms: i64,
     #[serde(default)]
     pub(crate) items: Vec<EmojiMemoryRecord>,
 }
@@ -2102,6 +2108,7 @@ define_client_store! {
         pub emoji_memory_records: Vec<EmojiMemoryRecord>,
         pub emoji_memory_loaded_user: Option<Uuid>,
         pub emoji_skin_tone_dirty: bool,
+        pub emoji_skin_tone_updated_ms: i64,
         pub emoji_sync_gen: u64,
         pub emoji_sync_inflight: Option<u64>,
         pub emoji_sync_pending: bool,
@@ -3170,6 +3177,8 @@ impl_store_inlines! {
         self.hydrate_emoji_memory_for_user(self.current_user_id.get_untracked());
         let valid = oarchat_i18n::emoji_catalog::SKIN_TONES.contains(&tone.as_str());
         let normalized = if valid { tone } else { String::new() };
+        let now_ms = Utc::now().timestamp_millis();
+        self.emoji_skin_tone_updated_ms.replace(now_ms);
         self.emoji_skin_tone_dirty.replace(true);
         self.emoji_skin_tone.set(normalized);
         self.persist_emoji_memory();
@@ -3232,10 +3241,12 @@ impl_store_inlines! {
             return;
         };
         let skin_tone = self.emoji_skin_tone.get_untracked();
+        let skin_tone_updated_ms = self.emoji_skin_tone_updated_ms.with(|t| *t);
         let items = self.emoji_memory_records.with(|v| v.clone());
         let payload = PersistedEmojiMemory {
             v: 1,
             skin_tone,
+            skin_tone_updated_ms,
             items,
         };
         if let Ok(json) = serde_json::to_string(&payload) {
@@ -3249,14 +3260,16 @@ impl_store_inlines! {
         }
         self.hydrate_emoji_memory_for_user(Some(uid));
         let skin_tone = self.emoji_skin_tone.get_untracked();
+        let skin_tone_updated_ms = self.emoji_skin_tone_updated_ms.with(|t| *t);
         let items = self.emoji_memory_records.with(|v| v.clone());
         let dirty = self.emoji_skin_tone_dirty.with(|d| *d);
-        if items.is_empty() && skin_tone.is_empty() && !dirty {
+        if items.is_empty() && skin_tone.is_empty() && !dirty && skin_tone_updated_ms == 0 {
             return None;
         }
         Some(PersistedEmojiMemory {
             v: 1,
             skin_tone,
+            skin_tone_updated_ms,
             items,
         })
     }
@@ -3273,28 +3286,33 @@ impl_store_inlines! {
         let remote = remote_val.and_then(parse_persisted_emoji_memory_value);
         let local_items = self.emoji_memory_records.with(|v| v.clone());
         let local_tone = self.emoji_skin_tone.get_untracked();
+        let local_tone_ts = self.emoji_skin_tone_updated_ms.with(|t| *t);
         let skin_dirty = self.emoji_skin_tone_dirty.with(|d| *d);
         let now_ms = Utc::now().timestamp_millis();
 
-        let (merged_items, next_tone) = match remote.as_ref() {
+        let (merged_items, next_tone, next_tone_ts) = match remote.as_ref() {
             Some(rem) => {
                 let merged = merge_emoji_memory_records(&local_items, &rem.items, now_ms);
-                let tone = if skin_dirty {
-                    local_tone.clone()
-                } else if !rem.skin_tone.is_empty() {
-                    rem.skin_tone.clone()
+                // Respect unsynced local changes or strictly newer offline timestamps (including
+                // explicit resets to `""`). Otherwise accept the authoritative remote `skin_tone`
+                // even when empty (`""` = default yellow) so resets propagate instead of resurrecting.
+                let (tone, tone_ts) = if skin_dirty || local_tone_ts > rem.skin_tone_updated_ms {
+                    (local_tone.clone(), local_tone_ts)
                 } else {
-                    local_tone.clone()
+                    (rem.skin_tone.clone(), rem.skin_tone_updated_ms)
                 };
-                (merged, tone)
+                (merged, tone, tone_ts)
             }
-            None => (local_items.clone(), local_tone.clone()),
+            None => (local_items.clone(), local_tone.clone(), local_tone_ts),
         };
 
-        let local_changed = merged_items != local_items || next_tone != local_tone;
+        let local_changed = merged_items != local_items
+            || next_tone != local_tone
+            || next_tone_ts != local_tone_ts;
         if local_changed {
             let ranked = rank_recent_emojis(&merged_items, now_ms);
             self.emoji_memory_records.replace(merged_items.clone());
+            self.emoji_skin_tone_updated_ms.replace(next_tone_ts);
             batch(|| {
                 self.emoji_skin_tone.set(next_tone.clone());
                 self.recent_emojis.set(ranked);
@@ -3302,13 +3320,13 @@ impl_store_inlines! {
             self.persist_emoji_memory();
         }
 
-        if merged_items.is_empty() && next_tone.is_empty() {
+        if merged_items.is_empty() && next_tone.is_empty() && next_tone_ts == 0 {
             return false;
         }
         match remote.as_ref() {
             None => true,
             Some(rem) => {
-                if next_tone != rem.skin_tone {
+                if next_tone != rem.skin_tone || next_tone_ts > rem.skin_tone_updated_ms {
                     return true;
                 }
                 merged_items.iter().any(|loc| {
@@ -3339,6 +3357,8 @@ impl_store_inlines! {
             let tone = if valid_tone { mem.skin_tone } else { String::new() };
             let ranked = rank_recent_emojis(&mem.items, now_ms);
             self.emoji_memory_records.replace(mem.items);
+            self.emoji_skin_tone_updated_ms
+                .replace(mem.skin_tone_updated_ms);
             batch(|| {
                 self.emoji_skin_tone.set(tone);
                 self.recent_emojis.set(ranked);
@@ -3934,6 +3954,7 @@ impl_store_inlines! {
         for draft in removed {
             self.release_draft_previews_and_orphans(draft, true);
         }
+        crate::media_staging::discard_stashed_media_staging_for_channel(self, channel_id);
     }
     pub(crate) fn discard_stashed_thread_attachments_for_channel_or_roots(
         self,
@@ -3969,6 +3990,11 @@ impl_store_inlines! {
         for draft in removed {
             self.release_draft_previews_and_orphans(draft, true);
         }
+        crate::media_staging::discard_stashed_media_staging_for_channel_or_roots(
+            self,
+            channel_id,
+            root_ids,
+        );
     }
     pub(crate) fn discard_stashed_thread_attachments_for_roots(self, root_ids: &HashSet<Uuid>) {
         self.discard_stashed_thread_attachments_for_channel_or_roots(None, root_ids);
@@ -3988,6 +4014,8 @@ impl_store_inlines! {
         for draft in drafts {
             self.release_draft_previews_and_orphans(draft, cancel_remote_orphans);
         }
+        crate::media_staging::discard_all_stashed_media_staging(self);
+        self.pending_media_auto_send.set(None);
         let remaining_flags: Vec<_> = self.active_upload_cancels.with(|m| m.drain().map(|(_, f)| f).collect());
         for flag in remaining_flags {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4441,10 +4469,12 @@ impl_store_inlines! {
     pub fn has_active_uploads(self, scope: ComposerScope) -> bool {
         let rich = self.upload_items_signal(scope).with(|list| list.iter().any(ComposerUploadItem::is_active));
         rich || (scope == ComposerScope::Main && self.uploading_files.with(|u| !u.is_empty()))
+            || crate::media_staging::is_stashed_media_sending_for_scope(self, scope)
     }
     pub fn has_active_uploads_untracked(self, scope: ComposerScope) -> bool {
         let rich = self.upload_items_signal(scope).with_untracked(|list| list.iter().any(ComposerUploadItem::is_active));
         rich || (scope == ComposerScope::Main && self.uploading_files.with_untracked(|u| !u.is_empty()))
+            || crate::media_staging::is_stashed_media_sending_for_scope_untracked(self, scope)
     }
     pub fn remaining_attachment_slots_untracked(self, scope: ComposerScope) -> usize {
         let staged = self.pending_attachments_signal(scope).with_untracked(Vec::len);
@@ -7927,6 +7957,7 @@ compact_items! {
                 self.emoji_memory_records.with(Vec::clear);
                 self.emoji_memory_loaded_user.replace(None);
                 self.emoji_skin_tone_dirty.replace(false);
+                self.emoji_skin_tone_updated_ms.replace(0);
                 self.emoji_sync_gen.replace(0);
                 self.emoji_sync_inflight.replace(None);
                 self.emoji_sync_pending.replace(false);
@@ -9312,32 +9343,44 @@ compact_items! {
                     }
                 });
             }
-            if let Some(an_val) = message.body.get("analytics_card")
+            if found_ch
+                && let Some(an_val) = message.body.get("analytics_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
             {
+                let effective = if self.is_workspace_guest_untracked() {
+                    oarchat_protocol::AnalyticsCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
                 let mkey = msg.stable_key();
                 let mid = msg.id;
                 self.analytics_cards.update(|m| {
-                    m.insert(mkey, card.clone());
-                    m.insert(mid, card.clone());
+                    m.insert(mkey, effective.clone());
+                    m.insert(mid, effective.clone());
                     if !client_id.is_nil() {
-                        m.insert(client_id, card);
+                        m.insert(client_id, effective);
                     }
                 });
             }
-            if let Some(mon_val) = message.body.get("monitor_card")
+            if found_ch
+                && let Some(mon_val) = message.body.get("monitor_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone())
             {
+                let effective = if self.is_workspace_guest_untracked() {
+                    oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
                 let mkey = msg.stable_key();
                 let mid = msg.id;
-                let is_live_alert = !card.redacted && card.card_kind == "alert";
+                let is_live_alert = !effective.redacted && effective.card_kind == "alert";
                 self.monitor_cards.update(|m| {
-                    m.insert(mkey, card.clone());
-                    m.insert(mid, card.clone());
+                    m.insert(mkey, effective.clone());
+                    m.insert(mid, effective.clone());
                     if !client_id.is_nil() {
-                        m.insert(client_id, card);
+                        m.insert(client_id, effective);
                     }
                 });
                 if is_live_alert {
@@ -9681,10 +9724,14 @@ compact_items! {
             }
         }
         fn ws_on_msg_updated(self, locale: Locale, message: MessageDto) {
+            let mut found_ch = false;
             if self.channels.with_untracked(|chs| {
-                chs.iter().find(|c| c.id == message.channel_id).is_some_and(|ch| {
+                if let Some(ch) = chs.iter().find(|c| c.id == message.channel_id) {
+                    found_ch = true;
                     ch.cleared_before_seq > 0 && message.seq <= ch.cleared_before_seq
-                })
+                } else {
+                    false
+                }
             }) {
                 return;
             }
@@ -9752,38 +9799,53 @@ compact_items! {
                     }
                 }
             });
-            let parsed_analytics = message.body.get("analytics_card").and_then(|an_val| {
-                serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone()).ok()
-            });
-            self.analytics_cards.update(|m| {
-                if let Some(card) = parsed_analytics {
-                    m.insert(updated.id, card.clone());
-                    if let Some(ck) = updated.client_key {
-                        m.insert(ck, card);
+            if found_ch {
+                let is_guest = self.is_workspace_guest_untracked();
+                let parsed_analytics = message.body.get("analytics_card").and_then(|an_val| {
+                    serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
+                        .ok()
+                });
+                self.analytics_cards.update(|m| {
+                    if let Some(card) = parsed_analytics {
+                        let effective = if is_guest {
+                            oarchat_protocol::AnalyticsCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
                     }
-                } else {
-                    m.remove(&updated.id);
-                    if let Some(ck) = updated.client_key {
-                        m.remove(&ck);
+                });
+                let parsed_monitor = message.body.get("monitor_card").and_then(|mon_val| {
+                    serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone())
+                        .ok()
+                });
+                self.monitor_cards.update(|m| {
+                    if let Some(card) = parsed_monitor {
+                        let effective = if is_guest {
+                            oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
                     }
-                }
-            });
-            let parsed_monitor = message.body.get("monitor_card").and_then(|mon_val| {
-                serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone()).ok()
-            });
-            self.monitor_cards.update(|m| {
-                if let Some(card) = parsed_monitor {
-                    m.insert(updated.id, card.clone());
-                    if let Some(ck) = updated.client_key {
-                        m.insert(ck, card);
-                    }
-                } else {
-                    m.remove(&updated.id);
-                    if let Some(ck) = updated.client_key {
-                        m.remove(&ck);
-                    }
-                }
-            });
+                });
+            }
             let parsed_em = message.body.get("email_meta").and_then(|v| {
                 serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(v.clone()).ok()
             });
@@ -11447,14 +11509,23 @@ compact_items! {
                 self.show_uploading_wait_toast();
                 return false;
             }
-            if crate::media_staging::try_commit_stashed_media_for_scope(self, ComposerScope::Main) {
-                return true;
-            }
+            let has_stashed =
+                crate::media_staging::stashed_media_count_untracked(self, ComposerScope::Main) > 0;
             let attachments = self.pending_attachments.get();
-            if body.is_empty() && attachments.is_empty() { return false; }
+            if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
                 self.toast_warn("errOfflineCached");
                 return false;
+            }
+            if has_stashed {
+                if self.live_mode.get_untracked() && !self.is_live_connected_untracked() {
+                    self.show_toast(self.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+                    return false;
+                }
+                if crate::media_staging::try_commit_stashed_media_for_scope(self, ComposerScope::Main)
+                {
+                    return true;
+                }
             }
             if !body.is_empty() {
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -11624,17 +11695,26 @@ compact_items! {
                 self.show_uploading_wait_toast();
                 return false;
             }
-            if crate::media_staging::try_commit_stashed_media_for_scope(
-                self,
-                ComposerScope::Thread,
-            ) {
-                return true;
-            }
+            let has_stashed =
+                crate::media_staging::stashed_media_count_untracked(self, ComposerScope::Thread)
+                    > 0;
             let attachments = self.thread_pending_attachments.get();
-            if body.is_empty() && attachments.is_empty() { return false; }
+            if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
                 self.toast_warn("errOfflineCached");
                 return false;
+            }
+            if has_stashed {
+                if self.live_mode.get_untracked() && !self.is_live_connected_untracked() {
+                    self.show_toast(self.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+                    return false;
+                }
+                if crate::media_staging::try_commit_stashed_media_for_scope(
+                    self,
+                    ComposerScope::Thread,
+                ) {
+                    return true;
+                }
             }
             if !body.is_empty() {
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -13109,7 +13189,7 @@ compact_items! {
                 self.monitor.mobile_node_open.set(false);
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
-                self.analytics.dismiss_active_modal();
+                self.analytics.close_modal();
                 self.analytics.dismiss_popovers();
                 self.apps_search_query.set(String::new());
                 self.apps_category_filter.set(WorkspaceAppCategory::All);
@@ -13672,7 +13752,7 @@ compact_items! {
                 }
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
-                let _ = self.analytics.dismiss_active_modal();
+                self.analytics.close_modal();
                 self.analytics.dismiss_popovers();
             });
         }

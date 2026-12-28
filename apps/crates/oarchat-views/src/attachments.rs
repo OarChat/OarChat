@@ -1378,7 +1378,7 @@ att_fns! {
                 },
                 move || {
                     let reveal_k = vid_spoiler_key_tap.clone();
-                    ui_pressable(&format!("att-video-spoiler-veil-{fid}"), move || {
+                    let mut veil = ui_pressable(&format!("att-video-spoiler-veil-{fid}"), move || {
                         s.toggle_spoiler_revealed(reveal_k.clone());
                     })
                     .absolute()
@@ -1406,7 +1406,20 @@ att_fns! {
                                         P::lightbox_ink(),
                                     )),
                             ),
-                    )
+                    );
+                    if touch && let Some(orig) = origin {
+                        let msg_id = orig.message_id;
+                        veil = veil.on_long_press(move |_: &()| {
+                            let resolved_id = resolve_origin_message_id(s, msg_id);
+                            dismiss_keyboard();
+                            s.trigger_haptic(nsh_core::Haptic::Impact(
+                                nsh_core::HapticImpact::Medium,
+                            ));
+                            s.overlay
+                                .set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+                        });
+                    }
+                    veil
                 },
             ));
         if !touch {
@@ -1879,21 +1892,10 @@ fn staged_file_emblem(badge: &FileBadgeStyle, compact: bool, touch: bool, failed
         badge.bg
     };
     let glyph = if badge.is_code_glyph {
-        ui_txt(
-            "{ }",
-            if touch {
-                11.0
-            } else if compact {
-                11.0
-            } else {
-                11.0
-            },
-            FontWeight::BOLD,
-            badge.fg,
-        )
-        .font_family(TideFontFamilies::MONO)
-        .line_height(px(13.0))
-        .into_element()
+        ui_txt("{ }", 11.0, FontWeight::BOLD, badge.fg)
+            .font_family(TideFontFamilies::MONO)
+            .line_height(px(13.0))
+            .into_element()
     } else {
         tide_icon(
             badge.icon,
@@ -2283,7 +2285,7 @@ fn render_staged_attachment_tile(
             }
         });
         let hov = signal(false);
-        let tip_name = att.name.clone();
+        let tip_name = display_attachment_name(&att.name).to_string();
         let tip_sz = att.size_bytes;
         let mut tile = ui_pressable(&format!("composer-preview-att-{id}"), move || {
             open_staged_attachment_preview(s, &att_preview);
@@ -2430,7 +2432,7 @@ fn render_staged_attachment_tile(
             meta_row = meta_row.child(
                 text(meta)
                     .truncate()
-                    .text_size(px(if touch { 11.0 } else { 11.0 }))
+                    .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(P::ink3()),
             );
@@ -2833,7 +2835,7 @@ fn render_upload_item_tile(
         ))
         .child(
             text(status_text_fn)
-                .text_size(px(if touch { 11.0 } else { 11.0 }))
+                .text_size(px(11.0))
                 .font_weight(if is_failed {
                     FontWeight::MEDIUM
                 } else {
@@ -3348,9 +3350,12 @@ pub fn render_composer_attachment_tray(
             .flatten();
         let (stashed_media, stashed_original) = s.stashed_media_staging.with(|opt| match opt {
             Some(st)
-                if st.scope == scope
-                    && st.channel_id == active_ch
-                    && st.thread_root_id == active_thread =>
+                if crate::media_staging::stashed_matches_active_scope(
+                    st,
+                    scope,
+                    active_ch,
+                    active_thread,
+                ) =>
             {
                 (
                     st.items
@@ -3435,9 +3440,7 @@ fn render_composer_attachment_tray_inner(
         .then(|| s.active_thread_root_id.get_untracked())
         .flatten();
     let stashed_state = s.stashed_media_staging.get_untracked().filter(|st| {
-        st.scope == scope
-            && st.channel_id == active_ch
-            && st.thread_root_id == active_thread
+        crate::media_staging::stashed_matches_active_scope(st, scope, active_ch, active_thread)
             && !st.items.is_empty()
     });
     if pending.is_empty() && uploads.is_empty() && stashed_state.is_none() {
@@ -3563,7 +3566,7 @@ fn render_composer_attachment_tray_inner(
                 .justify_center()
                 .child(ui_txt(
                     s.tr("composerRetryAllUploads"),
-                    if touch { 11.0 } else { 11.0 },
+                    11.0,
                     FontWeight::SEMIBOLD,
                     P::red(),
                 ));
@@ -3735,19 +3738,23 @@ fn render_composer_attachment_tray_inner(
             let rm_btn = ui_pressable(&format!("media-staging-stashed-remove-{idx}"), move || {
                 crate::media_staging::remove_stashed_media_item(s, scope, rm_idx);
             })
-            .w(px(20.0))
-            .h(px(20.0))
+            .w(px(if touch { 44.0 } else { 20.0 }))
+            .h(px(if touch { 44.0 } else { 20.0 }))
             .rounded(px(R::FULL))
             .hover(|h| h.bg(P::red_soft()))
             .items_center()
             .justify_center()
-            .child(tide_icon(I::Close, 11.5, P::ink3()));
+            .child(tide_icon(
+                I::Close,
+                if touch { 14.0 } else { 11.5 },
+                P::ink3(),
+            ));
             strip = strip.child(
-                ui_row(6.0)
+                ui_row(if touch { 2.0 } else { 6.0 })
                     .key(format!("stashed-media-{}", draft.id))
-                    .h(px(38.0))
+                    .h(px(if touch { 44.0 } else { 38.0 }))
                     .pl(px(5.0))
-                    .pr(px(6.0))
+                    .pr(px(if touch { 0.0 } else { 6.0 }))
                     .rounded(px(9.0))
                     .bg(P::subtle())
                     .border_1()
@@ -3762,7 +3769,7 @@ fn render_composer_attachment_tray_inner(
                 crate::media_staging::reopen_stashed_media_staging(s, scope, None);
             })
             .key("media-staging-reopen-pill")
-            .h(px(34.0))
+            .h(px(if touch { 44.0 } else { 34.0 }))
             .px(px(10.0))
             .rounded(px(R::SM))
             .bg(P::accent_soft())

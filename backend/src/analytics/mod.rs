@@ -351,15 +351,15 @@ impl SubnetBurstTracker {
             st.last_prune = now;
         }
         let key = (site_id.to_string(), subnet_hash.to_string());
-        if !st.counts.contains_key(&key) && st.counts.len() >= MAX_SUBNET_BURST_ENTRIES {
-            if let Some(oldest_key) = st
+        if !st.counts.contains_key(&key)
+            && st.counts.len() >= MAX_SUBNET_BURST_ENTRIES
+            && let Some(oldest_key) = st
                 .counts
                 .iter()
                 .min_by_key(|(_, (ts, _))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                st.counts.remove(&oldest_key);
-            }
+        {
+            st.counts.remove(&oldest_key);
         }
         let entry = st.counts.entry(key).or_insert((now, 0));
         if now.saturating_duration_since(entry.0) >= Duration::from_secs(60) {

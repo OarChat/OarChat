@@ -462,7 +462,7 @@ mod mobile_shell;
 mod vault_gate;
 
 use blocks::*;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use blocks::{editor_position_to_utf16_offset, format_readonly_code_fence};
 pub use channel_panel::channel_notebook_panel;
 pub(crate) use channel_panel::render_notebook_card_el;

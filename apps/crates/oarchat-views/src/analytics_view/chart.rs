@@ -25,7 +25,7 @@ pub(crate) fn metric_value(p: &AnalyticsSeriesPointDto, metric: AnalyticsChartMe
         AnalyticsChartMetric::Uv => p.uv,
         AnalyticsChartMetric::Sessions => p.sessions,
         AnalyticsChartMetric::CleanPv => p.clean_pv,
-        AnalyticsChartMetric::RiskPv => (p.pv - p.clean_pv).max(p.risk_pv),
+        AnalyticsChartMetric::RiskPv => p.risk_pv,
     }
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn prev_metric_value(p: &AnalyticsSeriesPointDto, metric: AnalyticsCh
         AnalyticsChartMetric::Uv => p.prev_uv,
         AnalyticsChartMetric::Sessions => p.prev_sessions,
         AnalyticsChartMetric::CleanPv => p.prev_clean_pv,
-        AnalyticsChartMetric::RiskPv => (p.prev_pv - p.prev_clean_pv).max(p.prev_risk_pv),
+        AnalyticsChartMetric::RiskPv => p.prev_risk_pv,
     }
 }
 
@@ -690,4 +690,33 @@ pub fn render_trend_chart(
         .child(readout)
         .child(plot_row)
         .child(axis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn risk_pv_metric_excludes_benign_crawler_traffic() {
+        let point = AnalyticsSeriesPointDto {
+            label: "05-01".to_string(),
+            bucket_start: Utc::now(),
+            pv: 1_000,
+            clean_pv: 700,
+            uv: 400,
+            sessions: 450,
+            // 180 benign crawlers + 120 actual risk PV (suspect + bot)
+            risk_pv: 120,
+            partial: false,
+            prev_pv: 900,
+            prev_clean_pv: 650,
+            prev_uv: 360,
+            prev_sessions: 400,
+            // 160 benign crawlers + 90 actual prev risk PV
+            prev_risk_pv: 90,
+        };
+        assert_eq!(metric_value(&point, AnalyticsChartMetric::RiskPv), 120);
+        assert_eq!(prev_metric_value(&point, AnalyticsChartMetric::RiskPv), 90);
+    }
 }

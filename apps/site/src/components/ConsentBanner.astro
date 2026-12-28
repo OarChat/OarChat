@@ -344,9 +344,8 @@ const copy = isZh
     }
 
     function commitChoice(analytics) {
-      var wasGranted = effectiveAnalytics() || gaLoaded;
       writeSavedConsent(analytics);
-      applyConsent(analytics, wasGranted && !analytics);
+      applyConsent(analytics, !analytics);
       hideBanner();
       if (modal) {
         modal.classList.remove('is-open');

@@ -452,7 +452,7 @@ async fn main() -> Result<()> {
     let mut collector = HostCollector::with_host_root(cfg.host_root.clone());
 
     if cfg.print_sample {
-        collector.warmup().await;
+        collector.warmup(cfg.include_docker).await;
         let sample = collector
             .collect(cfg.include_docker, cfg.interval_secs as u32)
             .await;
@@ -476,7 +476,7 @@ async fn main() -> Result<()> {
             eprintln!("oarchat-agent shutting down cleanly");
             return Ok(());
         }
-        _ = collector.warmup() => {}
+        _ = collector.warmup(cfg.include_docker) => {}
     }
 
     let mut active_interval_secs = cfg.interval_secs;

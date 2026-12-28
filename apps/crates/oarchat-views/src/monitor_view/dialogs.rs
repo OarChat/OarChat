@@ -156,15 +156,22 @@ fn render_destructive_confirm_dialog<F>(
     body_msg: String,
     confirm_label: String,
     vp: ViewportProfile,
-    dismiss: impl Fn() + Copy + 'static,
     on_confirm: F,
 ) -> View
 where
     F: Fn() + Clone + 'static,
 {
     let mon = store.monitor;
+    let dismiss = move || mon.close_modal();
     let body = text(body_msg)
         .text_size(px(vp.ui_body_size()))
+        .line_height(px(T::scaled_line_height(
+            [
+                T::BODY_DESKTOP_LINE_HEIGHT_PX,
+                T::BODY_MOBILE_LINE_HEIGHT_PX,
+            ][vp.is_touch as usize],
+            vp.text_scale,
+        )))
         .text_color(P::ink2());
     let cancel_ref = element_ref();
     let cancel_id = format!("{dialog_id}-cancel");
@@ -269,6 +276,8 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
         MonitorModal::None => view().key("beacon-modal-none"),
         MonitorModal::AddNode => {
             let has_token = computed(move || mon.created_token_once.with(Option::is_some));
+            let name_ref = element_ref();
+            let region_ref = element_ref();
             let body = dynamic(move || {
                 if has_token.get() {
                     return dynamic(move || {
@@ -375,6 +384,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                     vp,
                                     false,
                                 )
+                                .element_ref(&name_ref)
                                 .w_full(),
                             ),
                     )
@@ -395,6 +405,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                     vp,
                                     false,
                                 )
+                                .element_ref(&region_ref)
                                 .w_full(),
                             ),
                     )
@@ -443,7 +454,11 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         !busy,
                         false,
                         false,
-                        move || monitor_api::create_node(store),
+                        move || {
+                            name_ref.commit_composition();
+                            region_ref.commit_composition();
+                            monitor_api::create_node(store);
+                        },
                     ));
                 }
                 row
@@ -461,6 +476,8 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
             )
         }
         MonitorModal::EditNode { node_id } => {
+            let name_ref = element_ref();
+            let region_ref = element_ref();
             let group_row =
                 render_group_chips_picker(store, "beacon-edit-grp", mon.edit_group_key, vp);
             let ch_row = render_scrollable_alert_channel_chips(
@@ -488,6 +505,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 vp,
                                 false,
                             )
+                            .element_ref(&name_ref)
                             .w_full(),
                         ),
                 )
@@ -508,6 +526,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 vp,
                                 false,
                             )
+                            .element_ref(&region_ref)
                             .w_full(),
                         ),
                 )
@@ -555,7 +574,11 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         !mon.busy.get(),
                         false,
                         false,
-                        move || monitor_api::update_node(store, nid.clone()),
+                        move || {
+                            name_ref.commit_composition();
+                            region_ref.commit_composition();
+                            monitor_api::update_node(store, nid.clone());
+                        },
                     )
                 }));
 
@@ -579,7 +602,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 msg,
                 store.tr("beaconDeleteConfirm"),
                 vp,
-                dismiss,
                 move || monitor_api::delete_node(store, node_id.clone(), node_name.clone()),
             )
         }
@@ -596,7 +618,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 msg,
                 store.tr("beaconProbeDeleteConfirm"),
                 vp,
-                dismiss,
                 move || {
                     monitor_api::delete_probe(
                         store,
@@ -680,6 +701,11 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 vp,
             );
 
+            let name_ref = element_ref();
+            let threshold_ref = element_ref();
+            let duration_ref = element_ref();
+            let cooldown_ref = element_ref();
+
             let mut body = ui_col(10.0).w_full().child(
                 ui_col(5.0)
                     .w_full()
@@ -697,6 +723,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                             vp,
                             false,
                         )
+                        .element_ref(&name_ref)
                         .w_full(),
                     ),
             );
@@ -736,6 +763,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                         vp,
                                         false,
                                     )
+                                    .element_ref(&threshold_ref)
                                     .w_full(),
                                 ),
                         )
@@ -757,6 +785,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                         vp,
                                         false,
                                     )
+                                    .element_ref(&duration_ref)
                                     .w_full(),
                                 ),
                         )
@@ -778,6 +807,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                         vp,
                                         false,
                                     )
+                                    .element_ref(&cooldown_ref)
                                     .w_full(),
                                 ),
                         ),
@@ -826,7 +856,13 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         !mon.busy.get(),
                         false,
                         false,
-                        move || monitor_api::save_alert_rule(store, rid.clone()),
+                        move || {
+                            name_ref.commit_composition();
+                            threshold_ref.commit_composition();
+                            duration_ref.commit_composition();
+                            cooldown_ref.commit_composition();
+                            monitor_api::save_alert_rule(store, rid.clone());
+                        },
                     )
                 }));
 
@@ -850,7 +886,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 msg,
                 store.tr("beaconRuleDeleteConfirm"),
                 vp,
-                dismiss,
                 move || monitor_api::delete_alert_rule(store, rule_id.clone(), rule_name.clone()),
             )
         }
@@ -911,6 +946,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
 
             // Keep `beacon-share-note` statically mounted outside the channel-list `dynamic`
             // so workspace message updates never unmount the input or interrupt IME composition.
+            let note_ref = element_ref();
             let body = ui_col(12.0)
                 .w_full()
                 .child(ui_txt(
@@ -937,6 +973,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 vp,
                                 false,
                             )
+                            .element_ref(&note_ref)
                             .w_full(),
                         ),
                 );
@@ -962,7 +999,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         !mon.busy.get(),
                         false,
                         false,
-                        move || monitor_api::share_card_to_channel(store, nid.clone()),
+                        move || {
+                            note_ref.commit_composition();
+                            monitor_api::share_card_to_channel(store, nid.clone());
+                        },
                     )
                 }));
 
@@ -998,6 +1038,8 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
             });
             // Keep inputs outside reactive `probe_kind` dynamic so toggling chips never unmounts inputs,
             // while driving `beacon-probe-target`'s placeholder reactively from `mon.probe_kind`.
+            let name_ref = element_ref();
+            let target_ref = element_ref();
             let body = ui_col(12.0)
                 .w_full()
                 .child(
@@ -1017,6 +1059,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 vp,
                                 false,
                             )
+                            .element_ref(&name_ref)
                             .w_full(),
                         ),
                 )
@@ -1038,6 +1081,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                         store.tr("beaconProbeTargetHttpsPlaceholder")
                                     }
                                 })
+                                .element_ref(&target_ref)
                                 .w_full(),
                         ),
                 )
@@ -1074,7 +1118,11 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         !mon.busy.get(),
                         false,
                         false,
-                        move || monitor_api::add_probe(store, nid.clone()),
+                        move || {
+                            name_ref.commit_composition();
+                            target_ref.commit_composition();
+                            monitor_api::add_probe(store, nid.clone());
+                        },
                     )
                 }));
 

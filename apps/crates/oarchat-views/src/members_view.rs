@@ -500,12 +500,8 @@ fn build_quick_invite_section(
                     .flex_1()
                     .min_w(px(0.0))
                     .child(
-                        tsb(
-                            store.tr("inviteQuickShareTitle"),
-                            if narrow_card { 14.0 } else { 14.0 },
-                            P::ink(),
-                        )
-                        .line_height(px(20.0)),
+                        tsb(store.tr("inviteQuickShareTitle"), 14.0, P::ink())
+                            .line_height(px(20.0)),
                     )
                     .child(
                         tc(store.tr("inviteQuickShareEmpty"), 12.0, P::ink3())

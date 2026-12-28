@@ -2329,7 +2329,7 @@ compact_items! {
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_synced_apns_registration_cache() -> bool {
         LAST_SYNCED_APNS_REGISTRATION
             .lock()
@@ -3574,14 +3574,21 @@ compact_items! {
                 let Some(emoji_mem) = store.snapshot_persisted_emoji_memory() else {
                     break;
                 };
-                if let Ok(val) = serde_json::to_value(&emoji_mem) {
-                    let _ = authed_request(
+                let sent_sync_gen = store.emoji_sync_gen.with(|g| *g);
+                if let Ok(val) = serde_json::to_value(&emoji_mem)
+                    && let Ok(resp) = authed_request_typed::<UserPreferencesResponse>(
                         store,
                         "PATCH",
                         "/v1/me/preferences",
                         Some(json!({ "emoji_memory": val })),
                     )
-                    .await;
+                    .await
+                    && current_session_generation() == sgen
+                {
+                    crate::local_cache::cache_user_preferences_json(resp.data);
+                    if store.emoji_sync_gen.with(|g| *g) == sent_sync_gen {
+                        store.emoji_skin_tone_dirty.replace(false);
+                    }
                 }
                 if current_session_generation() != sgen
                     || !store.emoji_sync_pending.with(|p| *p)
@@ -4031,7 +4038,7 @@ compact_items! {
         spawn_authed_ok(store, "PATCH", format!("/v1/channels/{channel_id}"), to_val(&req), move |_| apply_channel_patch_local(store, channel_id, name, topic, kind));
     }
     const PINNED_LIST_SERVER_LIMIT: usize = 100;
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn apply_pinned_dtos(
         store: ClientStore,
         channel_id: Uuid,
@@ -5939,7 +5946,7 @@ compact_items! {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn apply_unfurl_outcome_for_test(
         store: ClientStore,
         raw_url: &str,
@@ -12943,7 +12950,12 @@ compact_items! {
                     .get_untracked(&(id, MediaVariant::Original))
             })
             .filter(|u| u.starts_with("data:image/"))
-            .or_else(|| fallback_url.filter(|u| u.starts_with("data:image/")));
+            .or_else(|| {
+                fallback_url
+                    .as_ref()
+                    .filter(|u| u.starts_with("data:image/"))
+                    .cloned()
+            });
         if let Some(ref uri) = ram_uri
             && exceeds_clipboard_data_uri_limit(uri.as_str())
         {
@@ -12979,7 +12991,11 @@ compact_items! {
         #[cfg(target_arch = "wasm32")]
         {
             let live_connected = store.is_live_connected_untracked();
-            if !live_connected && ram_uri.is_none() && file_id.is_none() {
+            let blob_fallback = fallback_url
+                .as_ref()
+                .filter(|u| u.starts_with("blob:"))
+                .cloned();
+            if !live_connected && ram_uri.is_none() && file_id.is_none() && blob_fallback.is_none() {
                 store.toast_ok("mediaImageCopiedToast");
                 return;
             }
@@ -13001,10 +13017,38 @@ compact_items! {
                         });
                     }
                 };
-                // Tier 0/1: RAM WebP or persistent Web Cache Storage hit (zero network).
+                // Tier 0/1: RAM WebP, local `blob:` URL (e.g. Live Support attachments),
+                // or persistent Web Cache Storage hit (zero network).
                 let mut resolved_bytes: Option<(Vec<u8>, String)> = ram_uri
                     .as_ref()
                     .and_then(|u| crate::media::decode_image_data_uri(u.as_str()));
+                if resolved_bytes.is_none()
+                    && let Some(ref blob_u) = blob_fallback
+                    && let Some(win) = web_sys::window()
+                {
+                    use wasm_bindgen::JsCast as _;
+                    if let Ok(resp_val) =
+                        crate::media::await_js_promise(win.fetch_with_str(blob_u.as_str())).await
+                        && let Ok(resp) = resp_val.dyn_into::<web_sys::Response>()
+                        && resp.ok()
+                        && let Ok(ab_prom) = resp.array_buffer()
+                        && let Ok(ab) = crate::media::await_js_promise(ab_prom).await
+                    {
+                        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                        if (bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
+                            clear_dl();
+                            if !store.live_mode.get_untracked()
+                                || is_same_live_session(store, sgen, expected_uid)
+                            {
+                                store.toast_err("mediaCopyImageTooLargeToast");
+                            }
+                            return;
+                        }
+                        if let Some(safe_mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) {
+                            resolved_bytes = Some((bytes, safe_mime.to_string()));
+                        }
+                    }
+                }
                 if resolved_bytes.is_none()
                     && let (Some(fid), Some(uid)) = (file_id, expected_uid)
                     && !norm_origin.is_empty()

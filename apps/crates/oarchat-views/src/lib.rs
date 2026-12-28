@@ -12222,7 +12222,10 @@ mod tests {
         assert_eq!(billing_view::format_storage_bytes(0), "0\u{00A0}B");
         assert_eq!(billing_view::format_storage_bytes(512), "512\u{00A0}B");
         assert_eq!(billing_view::format_storage_bytes(1536), "2\u{00A0}KB");
-        assert_eq!(billing_view::format_storage_bytes(142 * MIB), "142\u{00A0}MB");
+        assert_eq!(
+            billing_view::format_storage_bytes(142 * MIB),
+            "142\u{00A0}MB"
+        );
         assert_eq!(
             billing_view::format_storage_bytes(15 * MIB / 10),
             "1.5\u{00A0}MB"
@@ -12232,7 +12235,10 @@ mod tests {
             billing_view::format_storage_bytes(15 * GIB / 10),
             "1.5\u{00A0}GB"
         );
-        assert_eq!(billing_view::format_storage_bytes(100 * GIB), "100\u{00A0}GB");
+        assert_eq!(
+            billing_view::format_storage_bytes(100 * GIB),
+            "100\u{00A0}GB"
+        );
         assert_eq!(billing_view::format_storage_bytes(2 * TIB), "2\u{00A0}TB");
 
         assert_eq!(
@@ -50834,8 +50840,9 @@ mod tests {
             .expect("spoiler preview veil visible");
         app.press("id:media-staging-remove-btn")
             .expect("remove active item from more menu");
-        app.wait_for("id:media-staging-dest-pill")
-            .expect("single remaining item shows clean destination pill instead of redundant 1 / 1");
+        app.wait_for("id:media-staging-dest-pill").expect(
+            "single remaining item shows clean destination pill instead of redundant 1 / 1",
+        );
         app.wait_for("staging_cnt=1 orig=Some(true)")
             .expect("one staged item remains");
 
@@ -50960,7 +50967,8 @@ mod tests {
         app.press_key("right").expect("arrow right to second item");
         app.wait_for("desk_cnt=2 idx=1 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
             .expect("arrow right advances to item 1");
-        app.press_key("left").expect("arrow left back to first item");
+        app.press_key("left")
+            .expect("arrow left back to first item");
         app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
             .expect("arrow left returns to item 0");
 
@@ -51341,7 +51349,11 @@ mod tests {
             let a2 = Uuid::parse_str("00000000-0000-0000-0000-00000000b102").unwrap();
             let a3 = Uuid::parse_str("00000000-0000-0000-0000-00000000b103").unwrap();
             for id in [a1, a2, a3] {
-                store.insert_resolved_file_url(id, crate::state::MediaVariant::Original, png_uri.clone());
+                store.insert_resolved_file_url(
+                    id,
+                    crate::state::MediaVariant::Original,
+                    png_uri.clone(),
+                );
             }
             let atts = vec![
                 AttachmentItem {

@@ -50,6 +50,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      commit_sha: ${{ steps.checkout_sha.outputs.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,8 +63,34 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Resolve checkout ref
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CHECKOUT_REF=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            CLEAN_VER="${INPUT_TAG#v}"
+            if [[ ! "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+              echo "::error::Invalid SemVer tag '${INPUT_TAG}' (expected e.g. v1.0.4 or 1.0.4)"
+              exit 1
+            fi
+            CHECKOUT_REF="refs/tags/v${CLEAN_VER}"
+          fi
+          echo "ref=${CHECKOUT_REF}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.ref }}
+
+      - name: Record checked-out commit SHA
+        id: checkout_sha
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -156,7 +184,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          GIT_SHA: ${{ github.sha }}
+          GIT_SHA: ${{ needs.build.outputs.commit_sha || github.sha }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
@@ -249,6 +277,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      commit_sha: ${{ steps.checkout_sha.outputs.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -260,8 +290,34 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Resolve checkout ref
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CHECKOUT_REF=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            CLEAN_VER="${INPUT_TAG#v}"
+            if [[ ! "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+              echo "::error::Invalid SemVer tag '${INPUT_TAG}' (expected e.g. v1.0.4 or 1.0.4)"
+              exit 1
+            fi
+            CHECKOUT_REF="refs/tags/v${CLEAN_VER}"
+          fi
+          echo "ref=${CHECKOUT_REF}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.ref }}
+
+      - name: Record checked-out commit SHA
+        id: checkout_sha
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -355,7 +411,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          GIT_SHA: ${{ github.sha }}
+          GIT_SHA: ${{ needs.build-agent.outputs.commit_sha || github.sha }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
         run: |

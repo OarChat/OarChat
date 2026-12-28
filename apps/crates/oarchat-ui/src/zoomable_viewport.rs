@@ -238,7 +238,7 @@ impl GallerySwipeState {
                 } else if allow_vertical_dismiss
                     && vy >= FLICK_VY
                     && vy > vx.abs() * 1.2
-                    && self.raw_dy >= 0.0
+                    && self.raw_dy > 0.0
                 {
                     GallerySwipeAxis::VerticalDismiss
                 } else {
@@ -253,9 +253,7 @@ impl GallerySwipeState {
                 let w = fin_pos(stage_w, 360.0).max(200.0);
                 let commit_dist = (w * 0.16).clamp(42.0, 72.0);
                 let delta = if vx.abs() >= FLICK_VX {
-                    if self.raw_dx.abs() >= commit_dist
-                        && self.raw_dx.signum() != vx.signum()
-                    {
+                    if self.raw_dx.abs() >= commit_dist && self.raw_dx.signum() != vx.signum() {
                         0
                     } else if vx < 0.0 {
                         1
@@ -277,7 +275,17 @@ impl GallerySwipeState {
                 }
             }
             GallerySwipeAxis::VerticalDismiss if allow_vertical_dismiss => {
-                if self.drag_y >= 96.0 || (self.drag_y >= 24.0 && vy >= FLICK_VY) {
+                let eff_drag_y = if self.axis == GallerySwipeAxis::Undecided {
+                    self.raw_dy.max(0.0)
+                } else {
+                    self.drag_y
+                };
+                if eff_drag_y >= 96.0
+                    || (eff_drag_y >= 24.0 && vy >= FLICK_VY)
+                    || (self.axis == GallerySwipeAxis::Undecided
+                        && self.raw_dy > 0.0
+                        && vy >= FLICK_VY)
+                {
                     GallerySwipeRelease::Dismiss
                 } else {
                     GallerySwipeRelease::None
@@ -322,7 +330,10 @@ mod tests {
         // First image (0/3) dragged right by +200pt gets damped rubber-band feedback.
         let (dx, dy) = sw.update(200.0, 4.0, 0, 3, 390.0, true);
         assert_eq!(sw.axis, GallerySwipeAxis::Horizontal);
-        assert!(dx > 0.0 && dx < 60.0, "expected damped rubber-band, got {dx}");
+        assert!(
+            dx > 0.0 && dx < 60.0,
+            "expected damped rubber-band, got {dx}"
+        );
         assert_eq!(dy, 0.0);
         let (rel, _) = sw.finish(600.0, 0.0, 0, 3, 390.0, true);
         assert_eq!(rel, GallerySwipeRelease::None);
@@ -353,6 +364,50 @@ mod tests {
         assert_eq!(dy, 50.0);
         let (rel_vert, _) = sw.finish(-800.0, 100.0, 1, 3, 390.0, true);
         assert_eq!(rel_vert, GallerySwipeRelease::None);
+    }
+
+    #[test]
+    fn gallery_swipe_undecided_quick_downward_flick_dismisses_and_guards_non_downward_lifts() {
+        let mut sw = GallerySwipeState::default();
+
+        // 1. Sub-threshold quick downward flick (axis stays Undecided, drag_y == 0) dismisses.
+        let (dx, dy) = sw.update(0.5, 3.0, 1, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::Undecided);
+        assert_eq!((dx, dy), (0.0, 0.0));
+        let (rel, _) = sw.finish(40.0, 650.0, 1, 3, 390.0, true);
+        assert_eq!(rel, GallerySwipeRelease::Dismiss);
+
+        // 2. Zero downward displacement or upward pull must never dismiss even with downward vy.
+        let _ = sw.update(0.0, 0.0, 1, 3, 390.0, true);
+        assert_eq!(
+            sw.finish(0.0, 700.0, 1, 3, 390.0, true).0,
+            GallerySwipeRelease::None
+        );
+        let _ = sw.update(0.0, -10.0, 1, 3, 390.0, true);
+        assert_eq!(
+            sw.finish(0.0, 700.0, 1, 3, 390.0, true).0,
+            GallerySwipeRelease::None
+        );
+
+        // 3. Quick downward flick respects `allow_vertical_dismiss = false`.
+        let _ = sw.update(0.5, 3.0, 1, 3, 390.0, false);
+        assert_eq!(
+            sw.finish(40.0, 700.0, 1, 3, 390.0, false).0,
+            GallerySwipeRelease::None
+        );
+
+        // 4. Locked vertical drag dismisses on deep drag or short drag + flick.
+        let _ = sw.update(0.0, 100.0, 1, 3, 390.0, true);
+        assert_eq!(sw.axis, GallerySwipeAxis::VerticalDismiss);
+        assert_eq!(
+            sw.finish(0.0, 0.0, 1, 3, 390.0, true).0,
+            GallerySwipeRelease::Dismiss
+        );
+        let _ = sw.update(0.0, 28.0, 1, 3, 390.0, true);
+        assert_eq!(
+            sw.finish(0.0, 600.0, 1, 3, 390.0, true).0,
+            GallerySwipeRelease::Dismiss
+        );
     }
 
     #[test]

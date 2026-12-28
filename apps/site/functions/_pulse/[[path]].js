@@ -114,6 +114,53 @@ export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
   return out;
 }
 
+function payloadTooLargeResponse() {
+  return new Response('payload_too_large', {
+    status: 413,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+async function readBoundedRequestBody(request, maxBytes) {
+  if (request.body == null) {
+    return new Uint8Array(0);
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const chunk =
+        value instanceof Uint8Array
+          ? value
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 function failOpenVerifyResponse(originHeader) {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
@@ -158,23 +205,12 @@ export async function onRequest(context) {
   if (method === 'POST') {
     const declaredLen = parseInt(request.headers.get('content-length') || '0', 10);
     if (Number.isFinite(declaredLen) && declaredLen > MAX_POST_BODY_BYTES) {
-      return new Response('payload_too_large', {
-        status: 413,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        },
-      });
+      await request.body?.cancel?.();
+      return payloadTooLargeResponse();
     }
-    const bodyBuf = await request.arrayBuffer();
-    if (bodyBuf.byteLength > MAX_POST_BODY_BYTES) {
-      return new Response('payload_too_large', {
-        status: 413,
-        headers: {
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        },
-      });
+    const bodyBuf = await readBoundedRequestBody(request, MAX_POST_BODY_BYTES);
+    if (bodyBuf === null) {
+      return payloadTooLargeResponse();
     }
     init.body = bodyBuf;
   }
@@ -208,6 +244,7 @@ export async function onRequest(context) {
   }
 
   if (isVerifyEndpoint && upstreamRes.status >= 500) {
+    await upstreamRes.body?.cancel?.();
     return failOpenVerifyResponse(originHeader);
   }
 
@@ -217,8 +254,12 @@ export async function onRequest(context) {
     if (val) respHeaders.set(name, val);
   }
   respHeaders.set('X-Content-Type-Options', 'nosniff');
-  if (!isScriptGet || upstreamRes.status >= 400) {
+  if (!isScriptGet || (upstreamRes.status !== 200 && upstreamRes.status !== 304)) {
     respHeaders.set('Cache-Control', 'no-store');
+  }
+
+  if (method === 'HEAD') {
+    await upstreamRes.body?.cancel?.();
   }
 
   return new Response(method === 'HEAD' ? null : upstreamRes.body, {

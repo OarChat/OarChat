@@ -8666,6 +8666,18 @@ fn overlay_image_lightbox(
         }
     };
 
+    let matching_support_att = move |cfid: Option<Uuid>, curl: &Option<SharedString>| {
+        if cfid.is_some() {
+            return None;
+        }
+        let target_u = curl.as_ref()?;
+        s.support.lightbox_attachment.with_untracked(|opt| {
+            opt.as_ref()
+                .filter(|(u, _)| u == target_u)
+                .map(|(_, att)| att.clone())
+        })
+    };
+
     let do_copy_image = {
         let ci = cur_item_untracked.clone();
         move || {
@@ -8684,6 +8696,8 @@ fn overlay_image_lightbox(
                     (!nm.trim().is_empty()).then_some(nm),
                     (!mm.trim().is_empty()).then_some(mm),
                 );
+            } else if let Some(att) = matching_support_att(cfid, &curl) {
+                crate::support_api::download_support_attachment(s, att);
             } else {
                 open_safe_url(s, &resolve_file_url_untracked(s, cfid, &curl));
             }
@@ -8700,6 +8714,8 @@ fn overlay_image_lightbox(
                     (!nm.trim().is_empty()).then_some(nm),
                     (!mm.trim().is_empty()).then_some(mm),
                 );
+            } else if let Some(att) = matching_support_att(cfid, &curl) {
+                crate::support_api::download_support_attachment(s, att);
             } else {
                 open_safe_url(s, &resolve_file_url_untracked(s, cfid, &curl));
             }
@@ -8716,6 +8732,8 @@ fn overlay_image_lightbox(
                     (!nm.trim().is_empty()).then_some(nm),
                     (!mm.trim().is_empty()).then_some(mm),
                 );
+            } else if let Some(att) = matching_support_att(cfid, &curl) {
+                crate::support_api::download_support_attachment(s, att);
             } else {
                 let u = resolve_file_url_untracked(s, cfid, &curl);
                 if !u.is_empty() && oarchat_markdown::is_safe_link_url(&u) {
@@ -8813,7 +8831,13 @@ fn overlay_image_lightbox(
                 return Some(ImageSrc::from(SharedString::from(bundled)));
             }
             curl.as_ref()
-                .filter(|u| is_valid_untrusted_image_uri(u))
+                .filter(|u| {
+                    if matching_support_att(cfid, &curl).is_some() {
+                        is_valid_resolved_image_uri(u)
+                    } else {
+                        is_valid_untrusted_image_uri(u)
+                    }
+                })
                 .map(|u| ImageSrc::from(u.clone()))
         })
     };
@@ -8825,9 +8849,13 @@ fn overlay_image_lightbox(
                 s.resolved_file_urls
                     .watch((id, MV::Original))
                     .is_some_and(|u| is_valid_resolved_image_uri(&u))
-            }) || curl
-                .as_ref()
-                .is_some_and(|u| is_valid_untrusted_image_uri(u))
+            }) || curl.as_ref().is_some_and(|u| {
+                if matching_support_att(cfid, &curl).is_some() {
+                    is_valid_resolved_image_uri(u)
+                } else {
+                    is_valid_untrusted_image_uri(u)
+                }
+            })
         })
     };
 

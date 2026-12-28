@@ -29,7 +29,7 @@ pub(crate) fn check_wasm_sync_fallback_bounds(bytes: &[u8]) -> Option<(u32, u32)
 }
 
 macro_rules! media_fns {
-    ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
+    ($($(#[$m:meta])* $vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($(#[$m])* $vis fn $n($($a)*) -> $r { $b })* };
 }
 
 media_fns! {
@@ -244,7 +244,123 @@ media_fns! {
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return decode_webp_rgba(bytes);
         }
-        decode_png_rgba(bytes).or_else(|| decode_jpeg_rgba(bytes)).or_else(|| decode_webp_rgba(bytes))
+        if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+            return decode_bmp_rgba(bytes);
+        }
+        decode_png_rgba(bytes)
+            .or_else(|| decode_jpeg_rgba(bytes))
+            .or_else(|| decode_webp_rgba(bytes))
+            .or_else(|| decode_bmp_rgba(bytes))
+    };
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn is_decodable_bmp_header(bytes: &[u8]) -> bool => {
+        if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+            return false;
+        }
+        let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        if dib_size < 40 || 14usize.saturating_add(dib_size) > pixel_offset {
+            return false;
+        }
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
+        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+        if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN || planes != 1 || compression != 0 {
+            return false;
+        }
+        if bpp != 24 && bpp != 32 {
+            return false;
+        }
+        let (w, h) = (raw_w as u32, raw_h.unsigned_abs());
+        if check_bounds(w, h).is_none() {
+            return false;
+        }
+        let bpp_bytes = (bpp / 8) as usize;
+        let Some(row_bytes) = (w as usize).checked_mul(bpp_bytes) else {
+            return false;
+        };
+        let Some(stride) = row_bytes.checked_add(3).map(|n| n & !3) else {
+            return false;
+        };
+        let Some(total) = stride.checked_mul(h as usize).and_then(|n| pixel_offset.checked_add(n)) else {
+            return false;
+        };
+        total <= bytes.len()
+    };
+    fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+            return None;
+        }
+        let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        if dib_size < 40 || 14usize.checked_add(dib_size)? > pixel_offset {
+            return None;
+        }
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
+        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+        if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN || planes != 1 || compression != 0 {
+            return None;
+        }
+        if bpp != 24 && bpp != 32 {
+            return None;
+        }
+        let w = raw_w as u32;
+        let h = raw_h.unsigned_abs();
+        let top_down = raw_h < 0;
+        let px_n = check_bounds(w, h)?;
+        let bpp_bytes = (bpp / 8) as usize;
+        let row_bytes = (w as usize).checked_mul(bpp_bytes)?;
+        let stride = row_bytes.checked_add(3)? & !3;
+        let data_end = pixel_offset.checked_add(stride.checked_mul(h as usize)?)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let mut rgba = vec![255u8; px_n.checked_mul(4)?];
+        let mut any_nonzero_alpha = false;
+        let uw = w as usize;
+        let uh = h as usize;
+        for y in 0..uh {
+            let src_y = if top_down { y } else { uh - 1 - y };
+            let src_row_off = pixel_offset + src_y * stride;
+            let dst_row_off = y * uw * 4;
+            if bpp == 24 {
+                for x in 0..uw {
+                    let s = src_row_off + x * 3;
+                    let d = dst_row_off + x * 4;
+                    rgba[d] = bytes[s + 2];
+                    rgba[d + 1] = bytes[s + 1];
+                    rgba[d + 2] = bytes[s];
+                    rgba[d + 3] = 255;
+                }
+            } else {
+                for x in 0..uw {
+                    let s = src_row_off + x * 4;
+                    let d = dst_row_off + x * 4;
+                    let a = bytes[s + 3];
+                    if a != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    rgba[d] = bytes[s + 2];
+                    rgba[d + 1] = bytes[s + 1];
+                    rgba[d + 2] = bytes[s];
+                    rgba[d + 3] = a;
+                }
+            }
+        }
+        if bpp == 32 && !any_nonzero_alpha {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        Some((w, h, rgba))
     };
     fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
         let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -2541,6 +2657,258 @@ mod web_avatar {
         };
         Some((orig_png, ow, oh, thumb_png, actual_tw, actual_th))
     }
+
+    pub(super) async fn make_thumbnail_web_canvas(
+        bytes: &[u8],
+        mime: &str,
+        max_dim: u32,
+    ) -> Result<Option<(String, Vec<u8>)>, ()> {
+        let win = web_sys::window().ok_or(())?;
+        let doc = win.document().ok_or(())?;
+        let eff_mime = detect_mime_from_magic_bytes(bytes).unwrap_or(mime);
+        let blob = make_blob(bytes, eff_mime).ok_or(())?;
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).map_err(|_| ())?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .map_err(|_| ())?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(|_| ())?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih).ok_or(())?;
+        let (tw, th) = compute_retina_thumbnail_dims(iw, ih, max_dim);
+        if tw >= iw && th >= ih {
+            return Ok(None);
+        }
+        let canvas = doc
+            .create_element("canvas")
+            .map_err(|_| ())?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| ())?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| ())?
+            .ok_or(())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| ())?;
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(
+            &bitmap.0,
+            0.0,
+            0.0,
+            f64::from(tw),
+            f64::from(th),
+        )
+        .map_err(|_| ())?;
+        if eff_mime == "image/png" || eff_mime == "image/webp" {
+            let png = canvas_to_png_bytes(&canvas).await.ok_or(())?;
+            Ok(Some(("image/png".to_string(), png)))
+        } else {
+            let jpg = canvas_to_jpeg_bytes(&canvas, 0.82).await.ok_or(())?;
+            Ok(Some(("image/jpeg".to_string(), jpg)))
+        }
+    }
+
+    pub(super) async fn make_thumbnail_cooperative(
+        mime: &str,
+        bytes: &[u8],
+        max_dim: u32,
+    ) -> Option<String> {
+        let perf = web_sys::window().and_then(|w| w.performance());
+        nsh_core::prelude::next_frame().await;
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
+        } else {
+            check_wasm_sync_fallback_bounds(bytes)?;
+            let (dw, dh, drgba) = decode_avatar_rgba(bytes)?;
+            if dw > WASM_SYNC_FALLBACK_MAX_DIM
+                || dh > WASM_SYNC_FALLBACK_MAX_DIM
+                || (dw as usize).saturating_mul(dh as usize) > WASM_SYNC_FALLBACK_MAX_PX
+            {
+                return None;
+            }
+            (dw, dh, drgba)
+        };
+        yield_if_over_budget(&perf, &mut t0).await;
+        let (tw, th) = compute_retina_thumbnail_dims(w, h, max_dim);
+        if tw >= w && th >= h {
+            return Some(bytes_to_data_uri_budgeted_wasm(mime, bytes).await);
+        }
+        let png = downscale_and_encode_png_cooperative(&raw, w, h, tw, th, &perf, &mut t0).await?;
+        Some(bytes_to_data_uri_budgeted_wasm("image/png", &png).await)
+    }
+
+    pub(super) async fn transform_staged_image_web_canvas(
+        bytes: &[u8],
+        name: &str,
+        mime: &str,
+        max_dim: Option<u32>,
+        quarter_turns_cw: u8,
+        jpeg_quality: Option<f32>,
+    ) -> Result<Option<(String, String, Vec<u8>)>, ()> {
+        let win = web_sys::window().ok_or(())?;
+        let doc = win.document().ok_or(())?;
+        let eff_mime = detect_mime_from_magic_bytes(bytes).unwrap_or(mime);
+        let blob = make_blob(bytes, eff_mime).ok_or(())?;
+        // Browser `createImageBitmap` decodes & applies EXIF orientation off the main thread.
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).map_err(|_| ())?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .map_err(|_| ())?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(|_| ())?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih).ok_or(())?;
+        let turns = quarter_turns_cw % 4;
+        let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+        let (tw, th, resized) = if let Some(limit) = max_dim {
+            let (cw, ch) = compute_retina_thumbnail_dims(rw, rh, limit.clamp(640, 4096));
+            (cw, ch, cw < rw || ch < rh)
+        } else {
+            (rw, rh, false)
+        };
+        if turns == 0 && !resized && jpeg_quality.is_none() {
+            return Ok(None);
+        }
+        let canvas = doc
+            .create_element("canvas")
+            .map_err(|_| ())?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| ())?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| ())?
+            .ok_or(())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| ())?;
+        if jpeg_quality.is_some() {
+            // Matte semi-transparent pixels over opaque white before JPEG encoding.
+            ctx.set_fill_style_str("white");
+            ctx.fill_rect(0.0, 0.0, f64::from(tw), f64::from(th));
+        }
+        ctx.save();
+        let _ = ctx.translate(f64::from(tw) * 0.5, f64::from(th) * 0.5);
+        if turns != 0 {
+            let _ = ctx.rotate(f64::from(turns) * std::f64::consts::FRAC_PI_2);
+        }
+        let (dw, dh) = if turns % 2 == 1 {
+            (f64::from(th), f64::from(tw))
+        } else {
+            (f64::from(tw), f64::from(th))
+        };
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap.0, -dw * 0.5, -dh * 0.5, dw, dh)
+            .map_err(|_| ())?;
+        ctx.restore();
+
+        let (stem, _) = crate::attachments::split_filename_and_extension(name);
+        let base_stem = if stem.is_empty() { "image" } else { stem };
+        if let Some(jq) = jpeg_quality {
+            let encoded = canvas_to_jpeg_bytes(&canvas, f64::from(jq.clamp(0.45, 0.96)))
+                .await
+                .ok_or(())?;
+            if turns == 0 && encoded.len() >= bytes.len() {
+                return Ok(None);
+            }
+            Ok(Some((
+                format!("{base_stem}.jpg"),
+                "image/jpeg".to_string(),
+                encoded,
+            )))
+        } else {
+            let encoded = canvas_to_png_bytes(&canvas).await.ok_or(())?;
+            if turns == 0 && encoded.len() >= bytes.len() {
+                return Ok(None);
+            }
+            Ok(Some((
+                format!("{base_stem}.png"),
+                "image/png".to_string(),
+                encoded,
+            )))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn make_thumbnail_data_uri_wasm_async(
+    mime: &str,
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<String> {
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        m.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+    ) || bytes.is_empty()
+    {
+        return None;
+    }
+    nsh_core::prelude::next_frame().await;
+    if bytes.len() <= 1_536 * 1024 {
+        return Some(bytes_to_data_uri_budgeted_wasm(&m, bytes).await);
+    }
+    match web_avatar::make_thumbnail_web_canvas(bytes, &m, max_dim).await {
+        Ok(Some((out_mime, out_bytes))) => {
+            return Some(bytes_to_data_uri_budgeted_wasm(&out_mime, &out_bytes).await);
+        }
+        Ok(None) => {
+            // Browser Canvas succeeded and confirmed no downscale is needed; keep original bytes.
+            return Some(bytes_to_data_uri_budgeted_wasm(&m, bytes).await);
+        }
+        Err(()) => {}
+    }
+    web_avatar::make_thumbnail_cooperative(&m, bytes, max_dim).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn transform_staged_image_bytes_wasm_async(
+    bytes: &[u8],
+    name: &str,
+    mime: &str,
+    max_dim: Option<u32>,
+    quarter_turns_cw: u8,
+    jpeg_quality: Option<f32>,
+) -> Option<(String, String, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let low_name = name.trim().to_ascii_lowercase();
+    if m == "image/gif" || low_name.ends_with(".gif") {
+        return None;
+    }
+    let turns = quarter_turns_cw % 4;
+    if turns == 0 && max_dim.is_none() && jpeg_quality.is_none() {
+        return None;
+    }
+    if let Ok(res) =
+        web_avatar::transform_staged_image_web_canvas(bytes, name, &m, max_dim, turns, jpeg_quality)
+            .await
+    {
+        // `Ok(Some(..))` = encoded via Canvas; `Ok(None)` = Canvas confirmed original bytes are
+        // already optimal (do NOT fall through to synchronous software re-encode!).
+        return res;
+    }
+    // Software fallback strictly bounded by `check_wasm_sync_fallback_bounds` + frame yield.
+    nsh_core::prelude::next_frame().await;
+    check_wasm_sync_fallback_bounds(bytes)?;
+    transform_staged_image_bytes(bytes, name, &m, max_dim, turns, jpeg_quality)
 }
 
 #[derive(Debug, Clone)]

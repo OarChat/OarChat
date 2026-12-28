@@ -2491,7 +2491,7 @@ fn plan_card_emphasis(billing: &WorkspaceBillingDto, is_yearly: bool) -> PlanCar
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn primary_cta_ids(billing: &WorkspaceBillingDto, is_yearly: bool) -> Vec<&'static str> {
     let e = plan_card_emphasis(billing, is_yearly);
     let mut out = Vec::new();

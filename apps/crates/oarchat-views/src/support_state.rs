@@ -62,6 +62,9 @@ pub struct SupportClientState {
     /// Non-reactive in-flight deduplication set for authenticated image attachment loads so
     /// `ensure_support_attachment_image_uri` never writes reactive signals during render.
     pub in_flight_attachment_images: Stored<HashSet<Uuid>>,
+    /// Active support attachment currently displayed in `ActiveOverlay::ImageLightbox`
+    /// (`(cached_uri, dto)`), enabling full-size data-URI display and authenticated Save/Share.
+    pub lightbox_attachment: Signal<Option<(SharedString, SupportAttachmentDto)>>,
     /// Tracks the last unknown `channel_id` probed via `fetch_support_sessions` for Push Relay
     /// deep links so we never loop-refetch on non-support UUIDs.
     pub probed_push_session_id: Signal<Option<Uuid>>,
@@ -125,6 +128,7 @@ impl SupportClientState {
             attachment_image_uris: signal(HashMap::new()),
             attachment_image_uri_order: signal(VecDeque::new()),
             in_flight_attachment_images: stored(HashSet::new()),
+            lightbox_attachment: signal(None),
             probed_push_session_id: signal(None),
             inspector_open: signal(true),
             narrow_inspector_drawer_open: signal(false),
@@ -452,6 +456,7 @@ impl SupportClientState {
             self.attachment_image_uris.set(HashMap::new());
             self.attachment_image_uri_order.set(VecDeque::new());
             self.in_flight_attachment_images.with(|s| s.clear());
+            self.lightbox_attachment.set(None);
             self.probed_push_session_id.set(None);
             self.narrow_inspector_drawer_open.set(false);
             self.desktop_assignee_menu_open.set(false);

@@ -464,7 +464,13 @@ pub async fn compute_overview(
                  AND o.visitor_id = e.visitor_id
                  AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
                 WHERE e.site_id = $1
-                  AND e.received_at >= GREATEST($2, date_trunc('hour', now(), 'UTC') - interval '3 hours')
+                  AND e.received_at >= GREATEST(
+                      $2,
+                      COALESCE(
+                          (SELECT MIN(bucket_hour) FROM dirty_h),
+                          date_trunc('hour', now(), 'UTC')
+                      ) - interval '2 hours'
+                  )
                   AND e.received_at <= $3
                   AND e.session_id IN (SELECT DISTINCT session_id FROM tail_evs)
              ),
@@ -507,15 +513,15 @@ pub async fn compute_overview(
                     CASE MAX(
                         CASE verdict
                             WHEN 'bot' THEN 4
-                            WHEN 'suspect' THEN 3
-                            WHEN 'crawler' THEN 2
+                            WHEN 'clean' THEN 3
+                            WHEN 'suspect' THEN 2
                             ELSE 1
                         END
                     )
                         WHEN 4 THEN 'bot'
-                        WHEN 3 THEN 'suspect'
-                        WHEN 2 THEN 'crawler'
-                        ELSE 'clean'
+                        WHEN 3 THEN 'clean'
+                        WHEN 2 THEN 'suspect'
+                        ELSE 'crawler'
                     END AS verdict
                 FROM (
                     SELECT visitor_id, verdict
@@ -768,7 +774,13 @@ pub async fn compute_overview(
 
     // Unfiltered `prev` comparison from `analytics_rollup_daily` + `analytics_sessions` whenever
     // `use_rollup_fast_path` is active OR `prev_start` predates the oldest attached raw partition!
-    if !has_filters && (use_rollup_fast_path || prev_outside_raw_retention || prev_pv == 0) {
+    // Restricted to multi-day periods (`!hourly`, i.e. `7d`/`30d`/`90d`) because UTC daily rollups
+    // cannot represent sub-day/hourly windows and `raw_retain_days >= 7` always covers `today`/`24h`.
+    if !has_filters
+        && !hourly
+        && matches!(period, "7d" | "30d" | "90d")
+        && (use_rollup_fast_path || prev_outside_raw_retention || prev_pv == 0)
+    {
         let rollup = sqlx::query(
             "SELECT
                 COALESCE(SUM(pv), 0)::bigint AS pv,
@@ -1349,59 +1361,148 @@ pub async fn compute_breakdown(
         && (approx_rows > 200_000 || (cur_outside_raw_retention && approx_rows > 0));
     if let (true, Some(rdim)) = (use_dim_rollup, rollup_dim_name) {
         let include_start_boundary_raw = !cur_outside_raw_retention;
-        let dim_rollup_sql = format!(
-            "WITH dirty_days AS (
-                SELECT DISTINCT (bucket_hour AT TIME ZONE 'UTC')::date AS d
-                FROM analytics_rollup_dirty
-                WHERE site_id = $1 AND bucket_hour >= date_trunc('hour', $3, 'UTC')
-                UNION
-                SELECT ($4 AT TIME ZONE 'UTC')::date
-                UNION
-                SELECT ($3 AT TIME ZONE 'UTC')::date WHERE $6::bool
-             ),
-             combined AS (
-                SELECT
-                    r.dim_key,
-                    r.pv,
-                    r.clean_pv,
-                    r.uv,
-                    r.sessions
-                FROM analytics_rollup_dim_daily r
-                WHERE r.site_id = $1
-                  AND r.dimension = $2
-                  AND r.bucket_date >= ($3 AT TIME ZONE 'UTC')::date
-                  AND r.bucket_date <= ($4 AT TIME ZONE 'UTC')::date
-                  AND NOT EXISTS (SELECT 1 FROM dirty_days dd WHERE dd.d = r.bucket_date)
-                UNION ALL
-                SELECT
-                    {col_expr} AS dim_key,
-                    COUNT(*)::bigint AS pv,
-                    COUNT(*) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS clean_pv,
-                    COUNT(DISTINCT e.visitor_id) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS uv,
-                    COUNT(DISTINCT e.session_id) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS sessions
-                FROM analytics_events e
-                JOIN dirty_days dd ON dd.d = (e.received_at AT TIME ZONE 'UTC')::date
-                LEFT JOIN analytics_verdict_overrides o
-                  ON o.site_id = e.site_id
-                 AND o.visitor_id = e.visitor_id
-                 AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
-                WHERE e.site_id = $1
-                  AND e.kind = 'pageview'
-                  AND e.received_at >= $3
-                  AND e.received_at <= $4
-                GROUP BY 1
-             )
-             SELECT
-                dim_key,
-                SUM(pv)::bigint AS pv,
-                SUM(clean_pv)::bigint AS clean_pv,
-                LEAST(SUM(uv), SUM(clean_pv))::bigint AS uv,
-                LEAST(SUM(sessions), SUM(clean_pv))::bigint AS sessions
-             FROM combined
-             GROUP BY dim_key
-             ORDER BY clean_pv DESC, pv DESC
-             LIMIT $5"
-        );
+        let dim_rollup_sql = if entry_col_expr.is_some() {
+            let live_dim_expr = if rdim == "source" {
+                "p.entry_source"
+            } else {
+                "p.entry_channel"
+            };
+            format!(
+                "WITH dirty_days AS (
+                    SELECT DISTINCT (bucket_hour AT TIME ZONE 'UTC')::date AS d
+                    FROM analytics_rollup_dirty
+                    WHERE site_id = $1 AND bucket_hour >= date_trunc('hour', $3, 'UTC')
+                    UNION
+                    SELECT ($4 AT TIME ZONE 'UTC')::date
+                    UNION
+                    SELECT ($3 AT TIME ZONE 'UTC')::date WHERE $6::bool
+                 ),
+                 dirty_ranges AS (
+                    SELECT
+                        CASE
+                            WHEN EXISTS (SELECT 1 FROM dirty_days prev WHERE prev.d = dd.d - 1)
+                            THEN (dd.d::timestamp AT TIME ZONE 'UTC')
+                            ELSE (dd.d::timestamp AT TIME ZONE 'UTC') - interval '30 minutes'
+                        END AS r_start,
+                        ((dd.d + 1)::timestamp AT TIME ZONE 'UTC') AS r_end
+                    FROM dirty_days dd
+                 ),
+                 dirty_pvs AS (
+                    SELECT
+                        e.received_at,
+                        e.visitor_id,
+                        e.session_id,
+                        FIRST_VALUE(COALESCE(NULLIF(e.referrer_host, ''), 'Direct')) OVER (
+                            PARTITION BY e.session_id ORDER BY e.received_at ASC, e.id ASC
+                        ) AS entry_source,
+                        FIRST_VALUE(e.channel_group) OVER (
+                            PARTITION BY e.session_id ORDER BY e.received_at ASC, e.id ASC
+                        ) AS entry_channel,
+                        COALESCE(o.verdict, e.verdict) AS eff_verdict
+                    FROM dirty_ranges dr
+                    JOIN analytics_events e
+                      ON e.site_id = $1
+                     AND e.kind = 'pageview'
+                     AND e.received_at >= GREATEST($3 - interval '30 minutes', dr.r_start)
+                     AND e.received_at < dr.r_end
+                     AND e.received_at <= $4
+                    LEFT JOIN analytics_verdict_overrides o
+                      ON o.site_id = e.site_id
+                     AND o.visitor_id = e.visitor_id
+                     AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
+                 ),
+                 combined AS (
+                    SELECT
+                        r.dim_key,
+                        r.pv,
+                        r.clean_pv,
+                        r.uv,
+                        r.sessions
+                    FROM analytics_rollup_dim_daily r
+                    WHERE r.site_id = $1
+                      AND r.dimension = $2
+                      AND r.bucket_date >= ($3 AT TIME ZONE 'UTC')::date
+                      AND r.bucket_date <= ($4 AT TIME ZONE 'UTC')::date
+                      AND NOT EXISTS (SELECT 1 FROM dirty_days dd WHERE dd.d = r.bucket_date)
+                    UNION ALL
+                    SELECT
+                        {live_dim_expr} AS dim_key,
+                        COUNT(*)::bigint AS pv,
+                        COUNT(*) FILTER (WHERE p.eff_verdict = 'clean')::bigint AS clean_pv,
+                        COUNT(DISTINCT p.visitor_id) FILTER (WHERE p.eff_verdict = 'clean')::bigint AS uv,
+                        COUNT(DISTINCT p.session_id) FILTER (WHERE p.eff_verdict = 'clean')::bigint AS sessions
+                    FROM dirty_pvs p
+                    JOIN dirty_days dd ON dd.d = (p.received_at AT TIME ZONE 'UTC')::date
+                    WHERE p.received_at >= $3
+                      AND p.received_at <= $4
+                    GROUP BY 1
+                 )
+                 SELECT
+                    dim_key,
+                    SUM(pv)::bigint AS pv,
+                    SUM(clean_pv)::bigint AS clean_pv,
+                    LEAST(SUM(uv), SUM(clean_pv))::bigint AS uv,
+                    LEAST(SUM(sessions), SUM(clean_pv))::bigint AS sessions
+                 FROM combined
+                 GROUP BY dim_key
+                 ORDER BY clean_pv DESC, pv DESC
+                 LIMIT $5"
+            )
+        } else {
+            format!(
+                "WITH dirty_days AS (
+                    SELECT DISTINCT (bucket_hour AT TIME ZONE 'UTC')::date AS d
+                    FROM analytics_rollup_dirty
+                    WHERE site_id = $1 AND bucket_hour >= date_trunc('hour', $3, 'UTC')
+                    UNION
+                    SELECT ($4 AT TIME ZONE 'UTC')::date
+                    UNION
+                    SELECT ($3 AT TIME ZONE 'UTC')::date WHERE $6::bool
+                 ),
+                 combined AS (
+                    SELECT
+                        r.dim_key,
+                        r.pv,
+                        r.clean_pv,
+                        r.uv,
+                        r.sessions
+                    FROM analytics_rollup_dim_daily r
+                    WHERE r.site_id = $1
+                      AND r.dimension = $2
+                      AND r.bucket_date >= ($3 AT TIME ZONE 'UTC')::date
+                      AND r.bucket_date <= ($4 AT TIME ZONE 'UTC')::date
+                      AND NOT EXISTS (SELECT 1 FROM dirty_days dd WHERE dd.d = r.bucket_date)
+                    UNION ALL
+                    SELECT
+                        {col_expr} AS dim_key,
+                        COUNT(*)::bigint AS pv,
+                        COUNT(*) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS clean_pv,
+                        COUNT(DISTINCT e.visitor_id) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS uv,
+                        COUNT(DISTINCT e.session_id) FILTER (WHERE COALESCE(o.verdict, e.verdict) = 'clean')::bigint AS sessions
+                    FROM analytics_events e
+                    JOIN dirty_days dd ON dd.d = (e.received_at AT TIME ZONE 'UTC')::date
+                    LEFT JOIN analytics_verdict_overrides o
+                      ON o.site_id = e.site_id
+                     AND o.visitor_id = e.visitor_id
+                     AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
+                    WHERE e.site_id = $1
+                      AND e.kind = 'pageview'
+                      AND e.received_at >= $3
+                      AND e.received_at <= $4
+                    GROUP BY 1
+                 )
+                 SELECT
+                    dim_key,
+                    SUM(pv)::bigint AS pv,
+                    SUM(clean_pv)::bigint AS clean_pv,
+                    LEAST(SUM(uv), SUM(clean_pv))::bigint AS uv,
+                    LEAST(SUM(sessions), SUM(clean_pv))::bigint AS sessions
+                 FROM combined
+                 GROUP BY dim_key
+                 ORDER BY clean_pv DESC, pv DESC
+                 LIMIT $5"
+            )
+        };
         let rows = sqlx::query(sqlx::AssertSqlSafe(dim_rollup_sql))
             .bind(site_id)
             .bind(rdim)
@@ -1432,10 +1533,11 @@ pub async fn compute_breakdown(
         });
     }
 
-    // Whenever any acquisition filter (`source`, `channel`, `utm_*`, `ft_source`) is active,
-    // evaluate acquisition predicates strictly against each session's ENTRY `pageview` so
-    // page 2+ internal navigations and `leave` events never cross-contaminate `Direct` / `(none)`!
-    let use_session_acq = filter.has_acquisition_filters();
+    // Whenever any acquisition filter (`source`, `channel`, `utm_*`, `ft_source`) is active OR
+    // the requested breakdown dimension itself is an acquisition dimension (`entry_col_expr.is_some()`),
+    // evaluate acquisition predicates and grouping strictly against each session's ENTRY `pageview`
+    // so page 2+ internal navigations and `leave` events never cross-contaminate `Direct` / `(none)`!
+    let use_session_acq = filter.has_acquisition_filters() || entry_col_expr.is_some();
     let sample_pct = consistent_hash_sample_pct(period, has_filters, approx_rows);
     let scale = 100.0 / f64::from(sample_pct);
 

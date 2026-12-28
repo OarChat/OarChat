@@ -28,15 +28,16 @@ use crate::analytics_state::{
     AnalyticsDeviceSubDim, AnalyticsGeoSubDim, AnalyticsMobileBdTab, AnalyticsModal,
     AnalyticsSection, AnalyticsSourceSubDim,
 };
-use crate::state::{ClientStore, RailView, WorkspaceAppId};
+use crate::state::{ClientStore, RailView, RightPanel, ViewportFlags, WorkspaceAppId};
+use crate::workspace_chrome::SidebarChromeLayout;
 use nsh_core::prelude::*;
 use oarchat_protocol::{AnalyticsBreakdownResponse, AnalyticsCardDto, AnalyticsSiteDto};
 use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    ContextMenuAction, OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P,
-    TideIcon as I, ViewportProfile, oarchat_action_button, oarchat_badge, oarchat_button,
-    oarchat_filter_chip, oarchat_modal_sheet, oarchat_tooltip, tide_icon, ui_card, ui_col,
-    ui_divider, ui_pressable, ui_row, ui_txt,
+    ContextMenuAction, FoldPosture, OarChatButtonVariant as V, OarChatScrollExt,
+    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, oarchat_action_button, oarchat_badge,
+    oarchat_button, oarchat_filter_chip, oarchat_modal_sheet, oarchat_tooltip, tide_icon, ui_card,
+    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -85,6 +86,56 @@ fn delta_tone_color(good: Option<bool>) -> AdaptiveColor {
     }
 }
 
+/// Computes the actual horizontal width available to `analytics_pane_view` after accounting for
+/// the shell's Left Icon Rail, docked Apps sidebar, docked Right Inspector, or foldable hinge.
+fn effective_pane_width(store: ClientStore, vp: ViewportProfile, vf: ViewportFlags) -> f32 {
+    if vf.is_compact_shell {
+        return vp.width.max(0.0);
+    }
+    let safe_h = if vp.is_touch {
+        vp.chrome.safe_left.max(0.0) + vp.chrome.safe_right.max(0.0)
+    } else {
+        0.0
+    };
+    let apps_sidebar_w = if store.rail_view.get() == RailView::Apps
+        && !store.apps_sidebar_collapsed.get()
+        && !vf.sidebar_as_drawer
+    {
+        if vp.width < 900.0 { 216.0 } else { 232.0 }
+    } else {
+        0.0
+    };
+    match store.fold_geometry.get().posture {
+        FoldPosture::BookVertical {
+            hinge_left,
+            hinge_right,
+        } => {
+            let left_w = (hinge_left - vp.chrome.safe_left.max(0.0) - 6.0).max(220.0);
+            let gutter_w = (hinge_right - hinge_left + 12.0).max(12.0);
+            let outer_w = (vp.width - safe_h).max(0.0);
+            (outer_w - left_w - gutter_w - apps_sidebar_w - 8.0).max(0.0)
+        }
+        FoldPosture::TabletopHorizontal { .. } => {
+            (vp.width - safe_h - apps_sidebar_w - 16.0).max(0.0)
+        }
+        FoldPosture::Flat => {
+            let rail_w = SidebarChromeLayout::resolve(&vp).rail_width;
+            let right_panel_w = if !vf.right_panel_as_overlay {
+                match store.right_panel.get() {
+                    RightPanel::None => 0.0,
+                    RightPanel::Pinned => 364.0 + 8.0,
+                    RightPanel::ChannelNotebook => 400.0 + 8.0,
+                    RightPanel::ChannelSettings => 344.0 + 8.0,
+                    _ => 320.0 + 8.0,
+                }
+            } else {
+                0.0
+            };
+            (vp.width - safe_h - rail_w - apps_sidebar_w - right_panel_w - 8.0).max(0.0)
+        }
+    }
+}
+
 /// Main shared Pulse workspace view rendered in both Desktop Island (`rail_workspace_view`)
 /// and Mobile Hub (`MobileRoute::Rail`).
 pub fn analytics_pane_view(store: ClientStore) -> View {
@@ -111,7 +162,8 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
         let vf = store.viewport_flags_memo.get();
         let is_touch = vp.is_touch;
         let is_mobile_shell = vf.is_compact_shell;
-        let is_compact = vp.width < 760.0 || is_touch || is_mobile_shell;
+        let pane_w = effective_pane_width(store, vp, vf);
+        let is_compact = pane_w < 760.0 || is_touch || is_mobile_shell;
         let an = store.analytics;
         let sites = an.sites.get();
         let active_site = an.active_site();
@@ -152,7 +204,7 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
             let sec = an.section.get();
             match sec {
                 AnalyticsSection::Overview => {
-                    render_overview_section(store, vp, is_compact, is_mobile_shell)
+                    render_overview_section(store, vp, pane_w, is_compact, is_mobile_shell)
                 }
                 AnalyticsSection::Quality => render_quality_section(store, vp, is_compact),
                 AnalyticsSection::AdGuard => render_adguard_section(store, vp, is_admin),
@@ -216,6 +268,7 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
             .child(render_overlays(
                 store,
                 vp,
+                pane_w,
                 is_mobile_shell,
                 is_admin,
                 &sites,
@@ -582,6 +635,7 @@ fn render_mobile_header(
             }
         });
     })
+    .flex_shrink_0()
     .min_w(px(44.0))
     .min_h(px(44.0))
     .items_center()
@@ -598,6 +652,9 @@ fn render_mobile_header(
             an.dismiss_popovers();
             an.site_menu_open.set(true);
         })
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .min_h(px(44.0))
         .px(px(10.0))
         .rounded(px(R::MD))
@@ -607,14 +664,19 @@ fn render_mobile_header(
         .gap(px(1.0))
         .child(
             ui_row(4.0)
+                .max_w_full()
                 .items_center()
-                .child(ui_txt(
-                    site.name.clone(),
-                    T::BODY_MOBILE,
-                    FontWeight::SEMIBOLD,
-                    P::ink(),
-                ))
-                .child(tide_icon(I::ChevronDown, 13.0, P::ink3())),
+                .child(
+                    ui_txt(
+                        site.name.clone(),
+                        T::BODY_MOBILE,
+                        FontWeight::SEMIBOLD,
+                        P::ink(),
+                    )
+                    .min_w(px(0.0))
+                    .truncate(),
+                )
+                .child(tide_icon(I::ChevronDown, 13.0, P::ink3()).flex_shrink_0()),
         )
         .child(
             ui_row(5.0)
@@ -638,21 +700,28 @@ fn render_mobile_header(
         )
     } else {
         view()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .min_h(px(44.0))
             .items_center()
             .justify_center()
-            .child(ui_txt(
-                store.tr("pulseTitle"),
-                T::BODY_MOBILE,
-                FontWeight::SEMIBOLD,
-                P::ink(),
-            ))
+            .child(
+                ui_txt(
+                    store.tr("pulseTitle"),
+                    T::BODY_MOBILE,
+                    FontWeight::SEMIBOLD,
+                    P::ink(),
+                )
+                .truncate(),
+            )
     };
 
     let more_btn = ui_pressable("pulse-more-actions-btn", move || {
         an.dismiss_popovers();
         an.more_menu_open.set(true);
     })
+    .flex_shrink_0()
     .min_w(px(44.0))
     .min_h(px(44.0))
     .items_center()
@@ -763,6 +832,7 @@ fn render_section_tabs(
 fn render_overlays(
     store: ClientStore,
     vp: ViewportProfile,
+    pane_w: f32,
     is_mobile_shell: bool,
     is_admin: bool,
     sites: &[AnalyticsSiteDto],
@@ -776,14 +846,41 @@ fn render_overlays(
         return view();
     }
 
+    let has_rendered_overlay = if is_mobile_shell {
+        site_open || more_open
+    } else {
+        site_open || (active_site.is_some() && (rt_open || more_open))
+    };
+    if !has_rendered_overlay {
+        if is_mobile_shell && rt_open {
+            an.realtime_popover_open.set(false);
+        }
+        if !is_mobile_shell && active_site.is_none() {
+            if rt_open {
+                an.realtime_popover_open.set(false);
+            }
+            if more_open {
+                an.more_menu_open.set(false);
+            }
+        }
+        return view();
+    }
+
     on_key_with(
         "Escape",
         KeyOptions {
             when: nsh_core::keymap::When::Always,
+            pass_through: true,
             ..Default::default()
         },
         move |_| {
-            if !store.is_escape_consumed_untracked() && an.has_open_popover_untracked() {
+            if !store.is_escape_consumed_untracked()
+                && store.has_mounted_pulse_popover_untracked()
+                && !store.has_mounted_pulse_modal_untracked()
+                && store.overlay.with_untracked(Option::is_none)
+                && !store.workspace_menu_open.get_untracked()
+                && !store.command_palette_open.get_untracked()
+            {
                 an.dismiss_popovers();
                 store.mark_escape_consumed();
             }
@@ -915,6 +1012,10 @@ fn render_overlays(
                 move || an.dismiss_popovers(),
             );
         }
+        if rt_open {
+            an.realtime_popover_open.set(false);
+        }
+        return view();
     }
 
     // Desktop floating popovers with outside-click backdrop dismissal (zero header layout jump!)
@@ -927,11 +1028,11 @@ fn render_overlays(
 
     if site_open {
         let active_id = active_site.map(|s| s.id.as_str());
-        let mut col = ui_col(2.0).w_full();
+        let mut site_rows = ui_col(2.0).w_full();
         for s in sites {
             let sid = s.id.clone();
             let selected = active_id == Some(sid.as_str());
-            col = col.child(
+            site_rows = site_rows.child(
                 ui_pressable(&format!("pulse-site-{}", s.id), move || {
                     an.dismiss_popovers();
                     if an.active_site_id.get_untracked().as_deref() != Some(sid.as_str()) {
@@ -978,6 +1079,13 @@ fn render_overlays(
                 ),
             );
         }
+        let site_scroll = scroll()
+            .w_full()
+            .max_h(px(280.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(true)
+            .child(site_rows);
+        let mut col = ui_col(2.0).w_full().child(site_scroll);
         if is_admin {
             col = col.child(ui_divider()).child(
                 ui_pressable("pulse-site-menu-add", move || {
@@ -1001,12 +1109,14 @@ fn render_overlays(
                 )),
             );
         }
+        let site_w = (pane_w - 24.0).clamp(0.0, 248.0);
+        let site_left = (pane_w - site_w - 12.0).clamp(12.0, 120.0);
         let card = view()
             .test_id("pulse-site-popover")
             .absolute()
             .top(px(50.0))
-            .left(px(120.0))
-            .w(px(248.0))
+            .left(px(site_left))
+            .w(px(site_w))
             .p(px(6.0))
             .rounded(px(R::MD))
             .bg(P::surface())
@@ -1018,7 +1128,7 @@ fn render_overlays(
         return view().absolute().inset_0().child(backdrop).child(card);
     }
 
-    if rt_open {
+    if rt_open && active_site.is_some() {
         let (rt_pv_30m, spark) = an.overview.with(|o| {
             o.as_ref()
                 .map(|x| (x.rt_pv_30m, x.rt_spark.clone()))
@@ -1055,12 +1165,14 @@ fn render_overlays(
                 );
             }
         }
+        let rt_w = (pane_w - 24.0).clamp(0.0, 276.0);
+        let rt_left = (pane_w - rt_w - 12.0).clamp(12.0, 220.0);
         let rt_card = view()
             .test_id("pulse-realtime-popover")
             .absolute()
             .top(px(50.0))
-            .left(px(220.0))
-            .w(px(276.0))
+            .left(px(rt_left))
+            .w(px(rt_w))
             .p(px(12.0))
             .rounded(px(R::MD))
             .bg(P::surface())
@@ -1116,6 +1228,10 @@ fn render_overlays(
                     )),
             );
         return view().absolute().inset_0().child(backdrop).child(rt_card);
+    }
+
+    if !more_open || active_site.is_none() {
+        return view();
     }
 
     // Desktop `⋯` More Actions Popover
@@ -1351,6 +1467,7 @@ fn comparison_kpi_card(
             .bg(P::surface())
             .border_1()
             .border_color(P::line())
+            .overflow_hidden()
             .child(inner)
     }
 }
@@ -1399,6 +1516,7 @@ fn build_purity_bar(
 fn render_overview_section(
     store: ClientStore,
     vp: ViewportProfile,
+    pane_w: f32,
     is_compact: bool,
     is_mobile_shell: bool,
 ) -> View {
@@ -1553,14 +1671,25 @@ fn render_overview_section(
     let c4 = comparison_kpi_card(
         "pulse-kpi-bounce",
         false,
-        format!("{bounce_pct:.1}%"),
-        prev.map(|p| format_pp_delta(bounce_pct, p.bounce_engaged_ratio * 100.0, true)),
+        if ov.sessions > 0 {
+            format!("{bounce_pct:.1}%")
+        } else {
+            "—".to_string()
+        },
+        prev.map(|p| {
+            if ov.sessions > 0 && p.sessions > 0 {
+                format_pp_delta(bounce_pct, p.bounce_engaged_ratio * 100.0, true)
+            } else {
+                ("—".to_string(), None)
+            }
+        }),
         store.tr("pulseKpiBounceShort"),
         None,
-        prev.map_or_else(
-            || no_prior.clone(),
-            |p| format!("{cmp_prefix} {:.1}%", p.bounce_engaged_ratio * 100.0),
-        ),
+        prev.filter(|p| ov.sessions > 0 && p.sessions > 0)
+            .map_or_else(
+                || no_prior.clone(),
+                |p| format!("{cmp_prefix} {:.1}%", p.bounce_engaged_ratio * 100.0),
+            ),
         false,
         None,
     );
@@ -1582,20 +1711,32 @@ fn render_overview_section(
     let c6 = comparison_kpi_card(
         "pulse-kpi-human-rate",
         false,
-        format!("{clean_pct:.1}%"),
-        prev.map(|p| format_pp_delta(clean_pct, p.clean_ratio * 100.0, false)),
+        if ov.pv > 0 {
+            format!("{clean_pct:.1}%")
+        } else {
+            "—".to_string()
+        },
+        prev.map(|p| {
+            if ov.pv > 0 && p.pv > 0 {
+                format_pp_delta(clean_pct, p.clean_ratio * 100.0, false)
+            } else {
+                ("—".to_string(), None)
+            }
+        }),
         store.tr("pulseKpiHumanRate"),
         None,
-        prev.map_or_else(
-            || {
-                format!(
-                    "{} {:.1}%",
-                    store.tr("pulseKpiRiskRate"),
-                    ov.risk_ratio * 100.0
-                )
-            },
-            |p| format!("{cmp_prefix} {:.1}%", p.clean_ratio * 100.0),
-        ),
+        match prev {
+            Some(p) if ov.pv > 0 && p.pv > 0 => {
+                format!("{cmp_prefix} {:.1}%", p.clean_ratio * 100.0)
+            }
+            Some(_) => no_prior.clone(),
+            None if ov.pv > 0 => format!(
+                "{} {:.1}%",
+                store.tr("pulseKpiRiskRate"),
+                ov.risk_ratio * 100.0
+            ),
+            None => no_prior.clone(),
+        },
         cur_m == AnalyticsChartMetric::RiskPv,
         Some(Box::new(move || {
             an.chart_metric.set(AnalyticsChartMetric::RiskPv);
@@ -1635,7 +1776,7 @@ fn render_overview_section(
                     .child(c5)
                     .child(c6),
             )
-    } else if vp.width < 1120.0 {
+    } else if pane_w < 1120.0 {
         ui_col(8.0)
             .w_full()
             .child(

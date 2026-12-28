@@ -112,7 +112,7 @@ fn canonical_trusted_api_origin(origin: &str) -> Option<String> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn canonical_trusted_api_origin_with_loopback(
     origin: &str,
     allow_loopback: bool,
@@ -2007,7 +2007,7 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         let _ = store.analytics.dismiss_active_modal();
         return true;
     }
-    if compact_shell && store.has_mounted_pulse_popover_untracked() {
+    if store.has_mounted_pulse_popover_untracked() {
         store.analytics.dismiss_popovers();
         return true;
     }
@@ -2053,7 +2053,7 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
         || store.has_mounted_pulse_modal()
-        || (is_compact && store.has_mounted_pulse_popover())
+        || store.has_mounted_pulse_popover()
         || (!is_compact
             && store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
@@ -2080,9 +2080,7 @@ fn handle_aux_back_button(store: ClientStore) {
         store.has_mounted_pulse_modal_untracked() => {
             let _ = store.analytics.dismiss_active_modal();
         },
-        store.viewport_flags_memo.get_untracked().is_compact_shell
-            && store.has_mounted_pulse_popover_untracked() =>
-        {
+        store.has_mounted_pulse_popover_untracked() => {
             store.analytics.dismiss_popovers();
         },
         store.settings_open.get_untracked()
@@ -13581,6 +13579,19 @@ mod tests {
             store.analytics.modal.set(AnalyticsModal::ApiTokens);
             handle_aux_back_button(store);
             assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
+            assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+
+            // 3b. Mounted Pulse popover traps Back & dismisses via Back / Aux Back on non-compact shells too.
+            store.analytics.more_menu_open.set(true);
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(handle_modal_back_press(store, false));
+            assert!(!store.analytics.more_menu_open.get_untracked());
+            assert!(!has_modal_back_trap_for_shell(store, false));
+
+            store.analytics.realtime_popover_open.set(true);
+            handle_aux_back_button(store);
+            assert!(!store.analytics.realtime_popover_open.get_untracked());
             assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
 
             // 4. Compact-shell Developer Docs Aux Back requires mobile_settings_detail_open.

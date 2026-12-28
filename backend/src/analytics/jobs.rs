@@ -16,10 +16,14 @@ use crate::models::{attach_analytics_card, normalize_body_full_with_limits_and_c
 use crate::state::AppState;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use oarchat_protocol::AnalyticsCardDto;
+use serde_json::Value;
 use sqlx::{PgPool, Row};
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 use uuid::Uuid;
+
+pub const PULSE_SYSTEM_SENDER_NAME: &str = "OarChat Pulse";
+pub const PULSE_SYSTEM_ICON_EMOJI: &str = "📊";
 
 const LOCK_PARTITIONS: i32 = 7_042_001;
 const LOCK_ROLLUP: i32 = 7_042_002;
@@ -385,7 +389,9 @@ pub async fn run_incremental_rollup(pool: &PgPool) -> anyhow::Result<usize> {
         .await?;
 
         // Recompute top daily dimension rollups (`page`, `source`, `channel`, `country`,
-        // `device`, `browser`, `os`) in a SINGLE scan of the day's pageviews (read by `compute_breakdown`).
+        // `device`, `browser`, `os`) in a SINGLE scan of the day's pageviews (plus 30m
+        // cross-midnight session-entry lookback so `'source'` and `'channel'` attribute every
+        // pageview to its session's entry referrer/channel, matching `compute_breakdown`).
         sqlx::query(
             "DELETE FROM analytics_rollup_dim_daily WHERE site_id = $1 AND bucket_date = $2",
         )
@@ -394,13 +400,18 @@ pub async fn run_incremental_rollup(pool: &PgPool) -> anyhow::Result<usize> {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "WITH day_pvs AS (
+            "WITH windowed_pvs AS (
                 SELECT
+                    e.received_at,
                     e.visitor_id,
                     e.session_id,
                     e.path,
-                    COALESCE(NULLIF(e.referrer_host, ''), 'Direct') AS source_key,
-                    e.channel_group,
+                    FIRST_VALUE(COALESCE(NULLIF(e.referrer_host, ''), 'Direct')) OVER (
+                        PARTITION BY e.session_id ORDER BY e.received_at ASC, e.id ASC
+                    ) AS source_key,
+                    FIRST_VALUE(e.channel_group) OVER (
+                        PARTITION BY e.session_id ORDER BY e.received_at ASC, e.id ASC
+                    ) AS channel_group,
                     COALESCE(NULLIF(e.country, ''), 'Unknown') AS country_key,
                     e.device,
                     e.browser,
@@ -411,8 +422,23 @@ pub async fn run_incremental_rollup(pool: &PgPool) -> anyhow::Result<usize> {
                   ON o.site_id = e.site_id AND o.visitor_id = e.visitor_id AND o.bucket_date = $4
                 WHERE e.site_id = $1
                   AND e.kind = 'pageview'
-                  AND e.received_at >= $2
+                  AND e.received_at >= ($2 - interval '30 minutes')
                   AND e.received_at < $3
+             ),
+             day_pvs AS (
+                SELECT
+                    visitor_id,
+                    session_id,
+                    path,
+                    source_key,
+                    channel_group,
+                    country_key,
+                    device,
+                    browser,
+                    os,
+                    is_clean
+                FROM windowed_pvs
+                WHERE received_at >= $2
              ),
              dim_agg AS (
                 SELECT
@@ -508,6 +534,8 @@ pub async fn run_layer3_cluster_reclassification(pool: &PgPool) -> anyhow::Resul
 
     // Upsert 12-hour composite blocklist entries for newly detected Layer-3 bot clusters so
     // `/v` and `/in` block them immediately upon `sync_blocklist_from_db`.
+    // Join `analytics_verdict_overrides` so already-overridden `'bot'` visitors never
+    // resurrect deleted `layer3_cluster_auto` rows or accumulate phantom hits / rolling TTLs.
     sqlx::query(
         "WITH clusters AS (
             SELECT e.site_id,
@@ -517,12 +545,16 @@ pub async fn run_layer3_cluster_reclassification(pool: &PgPool) -> anyhow::Resul
             FROM analytics_events e
             JOIN analytics_sites s ON s.id = e.site_id AND s.deleted_at IS NULL
             JOIN workspaces w ON w.id = s.workspace_id AND w.suspended_at IS NULL
+            LEFT JOIN analytics_verdict_overrides o
+              ON o.site_id = e.site_id
+             AND o.visitor_id = e.visitor_id
+             AND o.bucket_date = (e.received_at AT TIME ZONE 'UTC')::date
             WHERE e.received_at >= $1
               AND e.ip_subnet_hash IS NOT NULL AND e.ip_subnet_hash <> ''
               AND e.fp_hash IS NOT NULL AND e.fp_hash <> '' AND e.fp_hash <> '*'
-              AND e.verdict IN ('clean', 'suspect')
+              AND COALESCE(o.verdict, e.verdict) IN ('clean', 'suspect')
             GROUP BY e.site_id, e.ip_subnet_hash, e.fp_hash
-            HAVING COUNT(DISTINCT e.visitor_id) >= 5 AND AVG(e.bot_score) >= 35
+            HAVING COUNT(DISTINCT e.visitor_id) >= 5 AND AVG(COALESCE(o.bot_score, e.bot_score)) >= 35
             LIMIT 200
          )
          INSERT INTO analytics_blocklist (
@@ -779,34 +811,6 @@ pub async fn run_anomaly_alert_evaluation(state: &AppState) -> anyhow::Result<us
 
     let mut sent = 0usize;
     for alert in pending_pushes {
-        // Defense in depth: verify target channel is still regular (`public`/`private`), belongs
-        // to the same workspace, and contains ZERO active external Guests before posting!
-        let valid_sender: Option<Uuid> = sqlx::query_scalar(
-            "SELECT m.user_id
-             FROM channels c
-             JOIN memberships m ON m.workspace_id = c.workspace_id
-             WHERE c.id = $1
-               AND c.workspace_id = $2
-               AND c.kind IN ('public', 'private')
-               AND m.role IN ('owner', 'admin')
-               AND m.deactivated_at IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM channel_members cm
-                   JOIN memberships gm ON gm.user_id = cm.user_id AND gm.workspace_id = $2
-                   WHERE cm.channel_id = c.id AND gm.role = 'guest' AND gm.deactivated_at IS NULL
-               )
-             ORDER BY (m.role = 'owner') DESC, m.joined_at ASC
-             LIMIT 1",
-        )
-        .bind(alert.channel_id)
-        .bind(alert.workspace_id)
-        .fetch_optional(&state.db)
-        .await?;
-
-        let Some(sender_id) = valid_sender else {
-            continue;
-        };
-
         let is_en = alert.ai_lang.eq_ignore_ascii_case("en");
         let clean_name = truncate_clean_text(&alert.site_name, 60);
         let (title, badge, summary) = if is_en {
@@ -846,62 +850,235 @@ pub async fn run_anomaly_alert_evaluation(state: &AppState) -> anyhow::Result<us
             continue;
         };
         attach_analytics_card(&mut body, &card);
+        body["sender_name"] = Value::String(PULSE_SYSTEM_SENDER_NAME.to_string());
+        body["icon_emoji"] = Value::String(PULSE_SYSTEM_ICON_EMOJI.to_string());
+        body["system_source"] = Value::String("pulse".to_string());
 
-        let updated = sqlx::query(
-            "UPDATE analytics_sites
-             SET last_alert_at = now()
-             WHERE id = $1
-               AND deleted_at IS NULL
-               AND (last_alert_at IS NULL OR last_alert_at < now() - interval '6 hours')",
+        // Single atomic dispatch transaction following global lock order
+        // (`workspaces FOR SHARE` -> `channels FOR NO KEY UPDATE` -> `analytics_sites FOR NO KEY UPDATE`)
+        // so concurrent guest joins cannot race with card insertion, private/owner-unjoined channels
+        // receive alerts via the dedicated `OarChat Pulse` system identity, and failed posts never
+        // burn the 6-hour cooldown.
+        let mut tx = state.db.begin().await?;
+        let anchor_user_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT w.created_by
+             FROM workspaces w
+             WHERE w.id = $1 AND w.suspended_at IS NULL
+             FOR SHARE",
         )
-        .bind(&alert.site_id)
-        .execute(&state.db)
+        .bind(alert.workspace_id)
+        .fetch_optional(&mut *tx)
         .await?;
-        if updated.rows_affected() == 0 {
+        let Some(anchor_user_id) = anchor_user_id else {
+            continue;
+        };
+        if crate::billing::ensure_workspace_writable_in_tx(&mut tx, alert.workspace_id)
+            .await
+            .is_err()
+        {
             continue;
         }
 
-        if let Ok(created) = crate::messages::create_message_detailed(
-            &state.db,
+        let ch_kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM channels WHERE id = $1 AND workspace_id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(alert.channel_id)
+        .bind(alert.workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(ch_kind.as_deref(), Some("public" | "private")) {
+            continue;
+        }
+
+        let has_guest: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM channel_members cm
+                JOIN memberships wm
+                  ON wm.workspace_id = $1 AND wm.user_id = cm.user_id AND wm.deactivated_at IS NULL
+                WHERE cm.channel_id = $2 AND wm.role = 'guest'
+            )",
+        )
+        .bind(alert.workspace_id)
+        .bind(alert.channel_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_guest {
+            continue;
+        }
+
+        let site_ready: Option<String> = sqlx::query_scalar(
+            "SELECT id
+             FROM analytics_sites
+             WHERE id = $1
+               AND workspace_id = $2
+               AND deleted_at IS NULL
+               AND push_alerts_enabled = true
+               AND linked_channel_id = $3
+               AND (last_alert_at IS NULL OR last_alert_at < now() - interval '6 hours')
+             FOR NO KEY UPDATE",
+        )
+        .bind(&alert.site_id)
+        .bind(alert.workspace_id)
+        .bind(alert.channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if site_ready.is_none() {
+            continue;
+        }
+
+        sqlx::query("UPDATE analytics_sites SET last_alert_at = now() WHERE id = $1")
+            .bind(&alert.site_id)
+            .execute(&mut *tx)
+            .await?;
+
+        match crate::messages::create_integration_message_detailed_in_tx(
+            &mut tx,
             alert.channel_id,
-            sender_id,
+            anchor_user_id,
+            None,
             Uuid::new_v4(),
             body,
-            None,
+            true,
         )
         .await
         {
-            crate::api::broadcast_server_message(state, &created).await;
-            sent += 1;
+            Ok(created) => {
+                tx.commit().await?;
+                crate::api::broadcast_server_message(state, &created).await;
+                sent += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    site_id = %alert.site_id,
+                    channel_id = %alert.channel_id,
+                    "failed to post pulse anomaly alert card"
+                );
+            }
         }
     }
     Ok(sent)
 }
 
 /// Instance-level & per-site retention sweeper:
-/// 1. Removes expired composite blocklist entries, tombstoned site events/quarantine, per-site
-///    `raw_retain_days` expirations, and bounded retention windows across ALL non-partitioned
-///    analytics tables (`quarantine`, `verdict_overrides`, `rollup_hourly`, `edge_hourly`,
-///    `sessions`, `rollup_dim_daily`, `rollup_daily`, `ai_reports`, `job_runs`).
-/// 2. Finalizes any pending detached partitions first, then detaches (`CONCURRENTLY`, non-blocking!)
-///    and drops daily partitions older than the effective retention horizon.
-/// Guarantees zero advisory-lock leaks even on task cancellation by detaching the connection from
-/// `PgPool` for Step 2 (Critical #4, Item #39, Round-2 High #5 & Medium #12).
+/// 1. Discovers and detaches (`CONCURRENTLY`/`FINALIZE`) + drops expired daily partitions FIRST,
+///    decoupled from row-level deletions so large orphan sweeps can never starve partition expiry.
+/// 2. Sweeps expired composite blocklist entries, tombstoned/orphan site events (using a recursive
+///    loose index skip-scan over `analytics_events_site_time_idx` so the hourly check is
+///    `O(distinct_sites * log N)` and only runs indexed `DELETE ... WHERE site_id = ANY($1)` when
+///    orphan/deleted sites actually exist), per-site `raw_retain_days` expirations, and bounded
+///    retention windows across ALL non-partitioned analytics tables.
+///
+/// Guarantees zero advisory-lock leaks even on task cancellation by holding `LOCK_RETENTION` on a
+/// connection detached from `PgPool` across all phases.
 pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::Result<usize> {
     let base_retain = retention_days.clamp(7, 730);
 
-    // Step 1: Transaction-scoped lock to sweep auxiliary tables, per-site retention, & discover expired partitions.
-    let target_parts: Vec<(String, bool, bool)> = {
-        let mut tx = pool.begin().await?;
-        let got_lock: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
-        )
-        .bind(LOCK_RETENTION)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !got_lock {
-            return Ok(0);
+    use sqlx::Connection;
+    let mut lock_conn = pool.acquire().await?.detach();
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext(COALESCE(current_schema(), '')), $1)",
+    )
+    .bind(LOCK_RETENTION)
+    .fetch_one(&mut lock_conn)
+    .await?;
+    if !got_lock {
+        let _ = lock_conn.close().await;
+        return Ok(0);
+    }
+
+    let mut dropped = 0usize;
+    let work_res: anyhow::Result<()> = async {
+        // Phase 1: Lightweight metadata discovery of effective retention horizon and expired /
+        // detach-pending partitions (decoupled from any row-level DELETE work).
+        let (eff_part_retain, cutoff, hourly_cutoff, target_parts) = {
+            let mut meta_tx = pool.begin().await?;
+            sqlx::query("SET LOCAL statement_timeout = '5000ms'")
+                .execute(&mut *meta_tx)
+                .await?;
+            let max_site_retain: Option<i32> = sqlx::query_scalar(
+                "SELECT MAX(raw_retain_days) FROM analytics_sites WHERE deleted_at IS NULL",
+            )
+            .fetch_one(&mut *meta_tx)
+            .await?;
+            let eff_part_retain = max_site_retain
+                .map(|d| (d.clamp(7, 365) as u32).max(base_retain))
+                .unwrap_or(base_retain)
+                .clamp(7, 730);
+            let cutoff = Utc::now().date_naive() - Duration::days(i64::from(eff_part_retain));
+            let hourly_cutoff = Utc::now() - Duration::days(i64::from(eff_part_retain.max(180)));
+
+            let parts: Vec<(String, bool)> = sqlx::query_as(
+                "SELECT c.relname::text, i.inhdetachpending
+                 FROM pg_inherits i
+                 JOIN pg_class p ON p.oid = i.inhparent
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE p.relname = 'analytics_events'
+                   AND n.nspname = current_schema()
+                   AND c.relname ~ '^analytics_events_[0-9]{4}_[0-9]{2}_[0-9]{2}$'
+                 ORDER BY i.inhdetachpending DESC, c.relname ASC",
+            )
+            .fetch_all(&mut *meta_tx)
+            .await?;
+            meta_tx.commit().await?;
+
+            let target_parts: Vec<(String, bool, bool)> = parts
+                .into_iter()
+                .filter_map(|(name, detach_pending)| {
+                    let is_expired = name
+                        .strip_prefix("analytics_events_")
+                        .and_then(|d| NaiveDate::parse_from_str(d, "%Y_%m_%d").ok())
+                        .is_some_and(|day| day < cutoff);
+                    (detach_pending || is_expired).then_some((name, detach_pending, is_expired))
+                })
+                .collect();
+            (eff_part_retain, cutoff, hourly_cutoff, target_parts)
+        };
+
+        // Phase 2: Detach & drop expired daily partitions FIRST (`DETACH PARTITION CONCURRENTLY /
+        // FINALIZE` cannot run inside a transaction block; runs directly on `lock_conn`).
+        if !target_parts.is_empty() {
+            sqlx::query("SET lock_timeout = '3s'")
+                .execute(&mut lock_conn)
+                .await?;
+            for (name, detach_pending, is_expired) in target_parts {
+                let detach_sql = if detach_pending {
+                    format!("ALTER TABLE analytics_events DETACH PARTITION {name} FINALIZE")
+                } else {
+                    format!("ALTER TABLE analytics_events DETACH PARTITION {name} CONCURRENTLY")
+                };
+                if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(detach_sql))
+                    .execute(&mut lock_conn)
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        partition = %name,
+                        detach_pending,
+                        "failed to detach expired analytics partition"
+                    );
+                    continue;
+                }
+                if is_expired {
+                    let drop_sql = format!("DROP TABLE IF EXISTS {name}");
+                    match sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+                        .execute(&mut lock_conn)
+                        .await
+                    {
+                        Ok(_) => dropped += 1,
+                        Err(err) => {
+                            tracing::warn!(%err, partition = %name, "failed to drop detached analytics partition");
+                        }
+                    }
+                }
+            }
         }
+
+        // Phase 3: Sweep blocklist, quarantine, orphan/deleted sites (via loose index skip-scan),
+        // per-site `raw_retain_days`, and bounded non-partitioned auxiliary tables.
+        let mut tx = pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '15000ms'")
             .execute(&mut *tx)
             .await?;
@@ -910,8 +1087,6 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
             .execute(&mut *tx)
             .await?;
 
-        // Purge any straggler or orphan rows belonging to soft-deleted/crypto-shredded sites OR
-        // hard-deleted workspaces (where `ON DELETE CASCADE` already removed `analytics_sites`).
         sqlx::query(
             "DELETE FROM analytics_events_quarantine q
              WHERE NOT EXISTS (
@@ -921,28 +1096,48 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
         )
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "DELETE FROM analytics_events e
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM analytics_sites s
-                 WHERE s.id = e.site_id AND s.deleted_at IS NULL
-             )",
+
+        // Recursive loose index skip-scan over `analytics_events_site_time_idx (site_id, received_at DESC)`
+        // discovers distinct `site_id`s in `O(distinct_sites * log N)` and only touches rows when
+        // orphan or soft-deleted `site_id`s actually exist.
+        let orphan_site_ids: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE distinct_sites AS (
+                (
+                    SELECT e.site_id
+                    FROM analytics_events e
+                    ORDER BY e.site_id ASC
+                    LIMIT 1
+                )
+                UNION ALL
+                SELECT (
+                    SELECT e.site_id
+                    FROM analytics_events e
+                    WHERE e.site_id > ds.site_id
+                    ORDER BY e.site_id ASC
+                    LIMIT 1
+                )
+                FROM distinct_sites ds
+                WHERE ds.site_id IS NOT NULL
+             )
+             SELECT ds.site_id
+             FROM distinct_sites ds
+             WHERE ds.site_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM analytics_sites s
+                   WHERE s.id = ds.site_id AND s.deleted_at IS NULL
+               )",
         )
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
 
-        // Respect per-site `raw_retain_days`: keep partitions alive up to `MAX(base_retain, max_site_retain)`
-        // while pruning older events for sites configured with shorter `raw_retain_days`!
-        let max_site_retain: Option<i32> = sqlx::query_scalar(
-            "SELECT MAX(raw_retain_days) FROM analytics_sites WHERE deleted_at IS NULL",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let eff_part_retain = max_site_retain
-            .map(|d| (d.clamp(7, 365) as u32).max(base_retain))
-            .unwrap_or(base_retain)
-            .clamp(7, 730);
+        if !orphan_site_ids.is_empty() {
+            sqlx::query("DELETE FROM analytics_events WHERE site_id = ANY($1::text[])")
+                .bind(&orphan_site_ids)
+                .execute(&mut *tx)
+                .await?;
+        }
 
+        // Respect per-site `raw_retain_days` shorter than the shared partition retention horizon.
         sqlx::query(
             "DELETE FROM analytics_events e
              USING analytics_sites s
@@ -954,9 +1149,6 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
         .bind(eff_part_retain as i32)
         .execute(&mut *tx)
         .await?;
-
-        let cutoff = Utc::now().date_naive() - Duration::days(i64::from(eff_part_retain));
-        let hourly_cutoff = Utc::now() - Duration::days(i64::from(eff_part_retain.max(180)));
 
         // Sweep all non-partitioned auxiliary tables so none grow without bound.
         sqlx::query(
@@ -998,96 +1190,16 @@ pub async fn run_retention_sweep(pool: &PgPool, retention_days: u32) -> anyhow::
             .execute(&mut *tx)
             .await?;
 
-        let parts: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT c.relname::text, i.inhdetachpending
-             FROM pg_inherits i
-             JOIN pg_class p ON p.oid = i.inhparent
-             JOIN pg_class c ON c.oid = i.inhrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE p.relname = 'analytics_events'
-               AND n.nspname = current_schema()
-               AND c.relname ~ '^analytics_events_[0-9]{4}_[0-9]{2}_[0-9]{2}$'
-             ORDER BY i.inhdetachpending DESC, c.relname ASC",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-
         tx.commit().await?;
-        parts
-            .into_iter()
-            .filter_map(|(name, detach_pending)| {
-                let is_expired = name
-                    .strip_prefix("analytics_events_")
-                    .and_then(|d| NaiveDate::parse_from_str(d, "%Y_%m_%d").ok())
-                    .is_some_and(|day| day < cutoff);
-                (detach_pending || is_expired).then_some((name, detach_pending, is_expired))
-            })
-            .collect()
-    };
-
-    if target_parts.is_empty() {
-        return Ok(0);
-    }
-
-    // Step 2: `DETACH PARTITION ... CONCURRENTLY / FINALIZE` cannot run inside a transaction block.
-    use sqlx::Connection;
-    let mut conn = pool.acquire().await?.detach();
-    let got_lock: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(hashtext(COALESCE(current_schema(), '')), $1)",
-    )
-    .bind(LOCK_RETENTION)
-    .fetch_one(&mut conn)
-    .await?;
-    if !got_lock {
-        let _ = conn.close().await;
-        return Ok(0);
-    }
-
-    let mut dropped = 0usize;
-    let work_res: anyhow::Result<()> = async {
-        sqlx::query("SET lock_timeout = '3s'")
-            .execute(&mut conn)
-            .await?;
-        for (name, detach_pending, is_expired) in target_parts {
-            let detach_sql = if detach_pending {
-                format!("ALTER TABLE analytics_events DETACH PARTITION {name} FINALIZE")
-            } else {
-                format!("ALTER TABLE analytics_events DETACH PARTITION {name} CONCURRENTLY")
-            };
-            if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(detach_sql))
-                .execute(&mut conn)
-                .await
-            {
-                tracing::warn!(
-                    %err,
-                    partition = %name,
-                    detach_pending,
-                    "failed to detach expired analytics partition"
-                );
-                continue;
-            }
-            if is_expired {
-                let drop_sql = format!("DROP TABLE IF EXISTS {name}");
-                match sqlx::query(sqlx::AssertSqlSafe(drop_sql))
-                    .execute(&mut conn)
-                    .await
-                {
-                    Ok(_) => dropped += 1,
-                    Err(err) => {
-                        tracing::warn!(%err, partition = %name, "failed to drop detached analytics partition");
-                    }
-                }
-            }
-        }
         Ok(())
     }
     .await;
 
     let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext(COALESCE(current_schema(), '')), $1)")
         .bind(LOCK_RETENTION)
-        .execute(&mut conn)
+        .execute(&mut lock_conn)
         .await;
-    let _ = conn.close().await;
+    let _ = lock_conn.close().await;
 
     work_res?;
     Ok(dropped)

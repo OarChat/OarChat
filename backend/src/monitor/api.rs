@@ -236,11 +236,29 @@ fn validate_rule_threshold(metric_kind: &str, raw_threshold: f64) -> ApiResult<f
             }
             Ok(raw_threshold)
         }
-        "offline" | "container_restart" | "probe_down" => {
+        "offline" => {
             if !(1.0..=86_400.0).contains(&raw_threshold) {
                 return Err(ApiError::bad_request(
                     "monitor_rule_threshold_invalid",
-                    "Alert threshold must be between 1 and 86400",
+                    "Offline alert threshold must be between 1 and 86400 seconds",
+                ));
+            }
+            Ok(raw_threshold)
+        }
+        "probe_down" => {
+            if !(1.0..=24.0).contains(&raw_threshold) || raw_threshold.round() > 24.0 {
+                return Err(ApiError::bad_request(
+                    "monitor_rule_threshold_invalid",
+                    "Probe down alert threshold must be between 1 and 24 consecutive failures",
+                ));
+            }
+            Ok(raw_threshold)
+        }
+        "container_restart" => {
+            if !(1.0..=500.0).contains(&raw_threshold) {
+                return Err(ApiError::bad_request(
+                    "monitor_rule_threshold_invalid",
+                    "Container restart alert threshold must be between 1 and 500",
                 ));
             }
             Ok(raw_threshold)
@@ -1301,7 +1319,7 @@ pub async fn act_on_incident(
     let affected = match action.as_str() {
         "ack" => sqlx::query(
             "UPDATE monitor_incidents i
-                 SET status = 'acked', acked_by = $2, acked_at = now()
+                 SET status = 'acked', acked_by = $2, acked_at = now(), muted_until = NULL
                  FROM monitor_nodes n
                  WHERE i.id = $1
                    AND n.id = i.node_id
@@ -1315,7 +1333,7 @@ pub async fn act_on_incident(
         .rows_affected(),
         "unack" => sqlx::query(
             "UPDATE monitor_incidents i
-                 SET status = 'open', acked_by = NULL, acked_at = NULL
+                 SET status = 'open', acked_by = NULL, acked_at = NULL, muted_until = NULL
                  FROM monitor_nodes n
                  WHERE i.id = $1
                    AND n.id = i.node_id
@@ -2638,6 +2656,8 @@ compute_sha256() {{
     sha256sum "$1" | awk '{{print $1}}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{{print $1}}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{{print $NF}}'
   else
     echo ""
   fi
@@ -2665,8 +2685,13 @@ else
       fi
     fi
     if [ -n "$EXPECTED_SHA256" ]; then
-      ACTUAL_SHA256="$(compute_sha256 "$TMP_BIN")"
-      if [ -n "$ACTUAL_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+      EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+      ACTUAL_SHA256="$(compute_sha256 "$TMP_BIN" | tr '[:upper:]' '[:lower:]')"
+      if [ -z "$ACTUAL_SHA256" ]; then
+        echo "Error: cannot verify SHA-256 for $ASSET_NAME (install sha256sum, shasum, or openssl)" >&2
+        exit 1
+      fi
+      if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
         echo "Error: SHA-256 mismatch for $ASSET_NAME (expected $EXPECTED_SHA256, got $ACTUAL_SHA256)" >&2
         exit 1
       fi
@@ -2802,6 +2827,9 @@ mod tests {
         assert!(script.contains("systemctl restart oarchat-agent"));
         assert!(script.contains("com.oarchat.agent"));
         assert!(script.contains("oarchat-agent-checksums.txt"));
+        assert!(script.contains("openssl dgst -sha256"));
+        assert!(script.contains("tr '[:upper:]' '[:lower:]'"));
+        assert!(script.contains("if [ -z \"$ACTUAL_SHA256\" ]; then"));
         assert!(script.contains("PID_FILE="));
         assert!(!script.contains("OARCHAT_AGENT_TOKEN=\"$TOKEN\""));
 
@@ -2831,8 +2859,17 @@ mod tests {
         assert!(validate_rule_threshold("cpu", 105.0).is_err());
         assert!(validate_rule_threshold("ram", 0.0).is_err());
         assert!(validate_rule_threshold("disk", f64::NAN).is_err());
+        assert!(validate_rule_threshold("offline", 1.0).is_ok());
+        assert!(validate_rule_threshold("offline", 86_400.0).is_ok());
+        assert!(validate_rule_threshold("offline", 86_401.0).is_err());
         assert!(validate_rule_threshold("probe_down", 1.0).is_ok());
+        assert!(validate_rule_threshold("probe_down", 24.0).is_ok());
         assert!(validate_rule_threshold("probe_down", 0.0).is_err());
+        assert!(validate_rule_threshold("probe_down", 25.0).is_err());
+        assert!(validate_rule_threshold("container_restart", 1.0).is_ok());
+        assert!(validate_rule_threshold("container_restart", 500.0).is_ok());
+        assert!(validate_rule_threshold("container_restart", 0.0).is_err());
+        assert!(validate_rule_threshold("container_restart", 501.0).is_err());
         assert!(validate_rule_threshold("ssl_expiry", 0.0).is_ok());
         assert!(validate_rule_threshold("ssl_expiry", 14.0).is_ok());
         assert!(validate_rule_threshold("ssl_expiry", 9999.0).is_err());

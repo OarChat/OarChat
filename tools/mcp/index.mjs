@@ -171,6 +171,7 @@ const TOOLS = [
       required: ['site_id'],
       properties: {
         site_id: { type: 'string' },
+        period: { type: 'string', enum: ['today', '24h', '7d', '30d', '90d'], default: '7d' },
         verdict: { type: 'string', enum: ['clean', 'suspect', 'bot', 'crawler'] },
         limit: { type: 'integer', default: 25, minimum: 1, maximum: 100 },
       },
@@ -227,6 +228,25 @@ function validateDimension(raw) {
     throw new InvalidParamsError(`Invalid dimension: ${d}`);
   }
   return d;
+}
+
+function validateLimit(raw, defaultVal, maxVal) {
+  if (raw === undefined || raw === null) return defaultVal;
+  let parsed;
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw)) {
+      throw new InvalidParamsError(`Invalid limit: must be an integer between 1 and ${maxVal}`);
+    }
+    parsed = raw;
+  } else if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
+    parsed = Number.parseInt(raw.trim(), 10);
+  } else {
+    throw new InvalidParamsError(`Invalid limit: must be an integer between 1 and ${maxVal}`);
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxVal) {
+    throw new InvalidParamsError(`Invalid limit: must be an integer between 1 and ${maxVal}`);
+  }
+  return parsed;
 }
 
 function extractCrossFilters(args) {
@@ -304,10 +324,7 @@ async function handleToolCall(name, rawArgs) {
     }
     case 'pulse_breakdown': {
       const sid = validateSiteId(args.site_id);
-      const lim =
-        args.limit !== undefined && args.limit !== null
-          ? Math.max(1, Math.min(50, parseInt(String(args.limit), 10) || 15))
-          : 15;
+      const lim = validateLimit(args.limit, 15, 50);
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/breakdown`, {
         dimension: validateDimension(args.dimension),
         period: validatePeriod(args.period),
@@ -342,11 +359,9 @@ async function handleToolCall(name, rawArgs) {
           throw new InvalidParamsError('Invalid verdict: must be clean, suspect, bot, or crawler');
         }
       }
-      const lim =
-        args.limit !== undefined && args.limit !== null
-          ? Math.max(1, Math.min(100, parseInt(String(args.limit), 10) || 25))
-          : 25;
+      const lim = validateLimit(args.limit, 25, 100);
       return pulseFetch(`/v1/analytics/sites/${encodeURIComponent(sid)}/visitors`, {
+        period: validatePeriod(args.period),
         verdict,
         limit: lim,
       });

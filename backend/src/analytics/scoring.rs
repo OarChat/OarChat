@@ -971,10 +971,11 @@ fn contains_dangerous_url_or_scheme(compact: &str) -> bool {
         || compact.contains("vbscript:")
         || has_dangerous_data_uri(compact)
         || has_protocol_relative_url(compact)
+        || starts_with_obfuscated_dangerous_scheme(compact)
 }
 
 fn starts_with_obfuscated_dangerous_scheme(compact: &str) -> bool {
-    let stripped = compact.trim_start_matches(['(', '<', '"', '\'']);
+    let stripped = compact.trim_start_matches(['(', '<', '"', '\'', '[', '*', '_', '~', '`']);
     stripped.starts_with("http://")
         || stripped.starts_with("https://")
         || stripped.starts_with("javascript:")
@@ -985,6 +986,16 @@ fn starts_with_obfuscated_dangerous_scheme(compact: &str) -> bool {
                 .bytes()
                 .next()
                 .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'['))
+}
+
+fn matches_obfuscated_dangerous_scheme(acc: &str, delim_offsets: &[usize]) -> bool {
+    if starts_with_obfuscated_dangerous_scheme(acc) {
+        return true;
+    }
+    delim_offsets.iter().any(|&off| {
+        acc.get(off..)
+            .is_some_and(starts_with_obfuscated_dangerous_scheme)
+    })
 }
 
 /// Strips all markdown/HTML/bare external URLs and dangerous URI schemes (`http://`, `https://`,
@@ -1016,40 +1027,41 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
 
     let mut sanitized_lines = Vec::new();
     for line in out.lines() {
-        let mut tokens: Vec<&str> = line
-            .split_whitespace()
-            .map(|tok| {
-                let compact = compact_lowercase(tok);
-                if contains_dangerous_url_or_scheme(&compact) {
-                    "[link-removed]"
-                } else {
-                    tok
-                }
-            })
-            .collect();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
 
-        // Catch whitespace-split dangerous schemes starting at token boundaries
-        // (e.g. `java\tscript:alert(1)`, `java script:alert(1)`, `h t t p s : / / evil.tld`,
-        // `data : text/html,...`, `/ / evil.tld`) WITHOUT concatenating benign prose words like
+        // Catch both single-token dangerous URLs/schemes AND whitespace-split dangerous schemes
+        // starting at token boundaries, Markdown wrappers (`**`, `[`, ...), or HTML/CSS attribute
+        // / function delimiters (`=`, `(`) — e.g. `href="java\tscript:alert(1)"`,
+        // `src="data : text/html,..."`, `href="/ /evil.example/x"`, `url(java script:alert(1))`,
+        // `**https ://evil.tld/phish**` — WITHOUT concatenating benign prose words like
         // `"Traffic data: 1,200 UV"` or `"UV/PV"` + `"/day"` into false positives.
         let mut line_words: Vec<&str> = Vec::with_capacity(tokens.len());
         let mut idx = 0usize;
         while idx < tokens.len() {
-            if tokens[idx] == "[link-removed]" {
+            let first_compact = compact_lowercase(tokens[idx]);
+            if contains_dangerous_url_or_scheme(&first_compact) {
+                let mut end = idx;
+                if (first_compact.ends_with("//") || first_compact.ends_with(':'))
+                    && end + 1 < tokens.len()
+                {
+                    end += 1;
+                }
                 line_words.push("[link-removed]");
-                idx += 1;
+                idx = end + 1;
                 continue;
             }
-            let mut acc = String::new();
+
+            let delim_offsets: Vec<usize> = first_compact
+                .match_indices(['=', '('])
+                .map(|(pos, ch)| pos + ch.len())
+                .collect();
+
+            let mut acc = first_compact;
             let mut matched_end: Option<usize> = None;
             let limit = (idx + 14).min(tokens.len());
-            for (end, tok) in tokens.iter().enumerate().take(limit).skip(idx) {
-                if *tok == "[link-removed]" {
-                    break;
-                }
-                // Only join across whitespace if `idx` starts a plausible scheme prefix!
+            for (end, tok) in tokens.iter().enumerate().take(limit).skip(idx + 1) {
                 acc.push_str(&compact_lowercase(tok));
-                if end > idx && starts_with_obfuscated_dangerous_scheme(&acc) {
+                if matches_obfuscated_dangerous_scheme(&acc, &delim_offsets) {
                     matched_end = Some(end);
                     break;
                 }
@@ -1061,7 +1073,6 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
                     .collect();
                 if (span_compact.ends_with(':') || span_compact.ends_with("//"))
                     && end + 1 < tokens.len()
-                    && tokens[end + 1] != "[link-removed]"
                 {
                     end += 1;
                 }
@@ -1072,7 +1083,6 @@ pub fn strip_external_links_from_ai_text(raw: &str) -> String {
                 idx += 1;
             }
         }
-        tokens.clear();
         sanitized_lines.push(line_words.join(" "));
     }
     sanitized_lines.join("\n")
@@ -1517,19 +1527,34 @@ mod tests {
         let js_md = strip_external_links_from_ai_text("[A] and [Click](javascript:alert(1))");
         assert_eq!(js_md, "[A] and Click");
 
-        // Embedded, mixed-case, and whitespace-obfuscated dangerous schemes
+        // Embedded, mixed-case, attribute/CSS-prefixed, Markdown-wrapped, and whitespace-obfuscated
+        // dangerous schemes & external links
         for payload in [
             r#"Click href="javascript:alert(1)" now"#,
             "Run JaVaScRiPt:void(0) now",
             "Run java\tscript:alert(1) now",
             "Run java script : alert(1) now",
+            r#"Click href="java	script:alert(1)" now"#,
+            r#"Click href="java script:alert(1)" now"#,
+            r#"Click a[href="https ://evil.tld/phish"] now"#,
+            r#"Click a[href="https : / / evil.tld/phish"] now"#,
             r#"Load href="data:text/html,<script>alert(1)</script>" now"#,
+            r#"Load src="data : text/html,<script>alert(1)</script>" now"#,
             "Load DATA:image/svg+xml,payload now",
             "Load data : text/html,payload now",
             r#"Exec href="vbscript:msgbox(1)" now"#,
             "Exec Vb\tScript:msgbox(1) now",
             "Open //evil.example/phish now",
             r#"Open href="//evil.example/x" now"#,
+            r#"Open href="/ /evil.example/x" now"#,
+            "Style url(java script:alert(1)) now",
+            r#"Style style="background:url(java script:alert(1))" now"#,
+            "Visit **https ://evil.tld/phish** now",
+            "Visit **https : / / evil.tld/phish** now",
+            "Visit [https ://evil.tld/phish] now",
+            "Visit **java script:alert(1)** now",
+            "Visit [java script:alert(1)] now",
+            "Visit `//evil.example/x` now",
         ] {
             let cleaned = strip_external_links_from_ai_text(payload);
             let low = cleaned
@@ -1541,6 +1566,9 @@ mod tests {
                 !low.contains("javascript:")
                     && !low.contains("data:")
                     && !low.contains("vbscript:")
+                    && !low.contains("https://")
+                    && !low.contains("http://")
+                    && !low.contains("evil.tld")
                     && !low.contains("//evil"),
                 "payload `{payload}` leaked dangerous content in `{cleaned}`"
             );
@@ -1550,9 +1578,14 @@ mod tests {
             );
         }
 
-        // Benign analytics summary text (including `data: ` colons and `UV/PV` slashes) stays completely intact
-        let benign =
-            "[Pulse] Traffic data: 1,200 UV on /docs/intro (UV/PV ratio: 0.92, clean/total: 92.5%)";
-        assert_eq!(strip_external_links_from_ai_text(benign), benign);
+        // Benign analytics summary text (including colons, `=`, `(`, ratios, and Markdown wrappers)
+        // stays completely intact without false positives.
+        for benign in [
+            "[Pulse] Traffic data: 1,200 UV on /docs/intro (UV/PV ratio: 0.92, clean/total: 92.5%)",
+            "**Summary:** ratio = 1 / 2, fn(data: 100), key=value on /pricing (clean: 95%)",
+            "Top path: `/docs/api` — metric(p95) = 180ms; status: healthy",
+        ] {
+            assert_eq!(strip_external_links_from_ai_text(benign), benign);
+        }
     }
 }

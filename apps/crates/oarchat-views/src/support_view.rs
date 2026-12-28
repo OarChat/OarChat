@@ -2260,18 +2260,25 @@ fn message_attachments_view(store: ClientStore, atts: &[SupportAttachmentDto]) -
                             .with_untracked(|m| m.get(&aid).cloned())
                             .filter(|u| !u.is_empty());
                         if let Some(uri) = cached_uri {
-                            // Directly reuse main chat zoomable ImageLightbox overlay.
-                            store.overlay.set(Some(ActiveOverlay::ImageLightbox {
-                                file_id: None,
-                                title: att_dl.file_name.clone(),
-                                url: Some(uri),
-                                size_bytes: att_dl.size_bytes.max(0) as u64,
-                                width: None,
-                                height: None,
-                                gallery: Vec::new(),
-                                index: 0,
-                                origin: None,
-                            }));
+                            // Directly reuse main chat zoomable ImageLightbox overlay while
+                            // recording the attachment metadata for high-res data-URI & Save/Share.
+                            batch(|| {
+                                store.lightbox_zoom.set(Default::default());
+                                store.lightbox_rotation_deg.set(0);
+                                sup.lightbox_attachment
+                                    .set(Some((uri.clone(), att_dl.clone())));
+                                store.overlay.set(Some(ActiveOverlay::ImageLightbox {
+                                    file_id: None,
+                                    title: att_dl.file_name.clone(),
+                                    url: Some(uri),
+                                    size_bytes: att_dl.size_bytes.max(0) as u64,
+                                    width: None,
+                                    height: None,
+                                    gallery: Vec::new(),
+                                    index: 0,
+                                    origin: None,
+                                }));
+                            });
                         } else {
                             download_support_attachment(store, att_dl.clone());
                         }
@@ -3000,9 +3007,9 @@ fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
 
     // Selection-aware multiline Markdown formatting (`oarchat_markdown::apply_markdown`),
     // matching main chat `composer_editor.rs` + keyboard shortcuts (`mod+b/i/e`, `mod+enter`).
-    let init_u16 = sup
-        .composer_draft
-        .with_untracked(|d| d.encode_utf16().count());
+    let init_draft = sup.composer_draft.get_untracked();
+    let init_u16 = init_draft.encode_utf16().count();
+    let last_input_text: Stored<String> = stored(init_draft);
     let local_sel: Signal<(usize, usize)> = signal((init_u16, init_u16));
     let has_native_sel: Stored<bool> = stored(false);
     let last_native_sel: Stored<(usize, usize)> = stored((init_u16, init_u16));
@@ -3013,6 +3020,20 @@ fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
         if sel != last_native_sel.get() {
             last_native_sel.replace(sel);
             controlled_sel.set((sel.0 as u32, sel.1 as u32));
+        }
+    });
+    // Keep `local_sel` / `has_native_sel` synchronized whenever `sup.composer_draft` is
+    // programmatically replaced or appended (mentions, canned replies, quotes, emoji picker,
+    // or draft clear after send) without touching `controlled_sel` during normal typing.
+    effect(move || {
+        let cur = sup.composer_draft.get();
+        if last_input_text.with(|prev| prev != &cur) {
+            let end = cur.encode_utf16().count();
+            last_input_text.replace(cur);
+            has_native_sel.replace(false);
+            last_native_sel.replace((end, end));
+            local_sel.set((end, end));
+            controlled_sel.set((end as u32, end as u32));
         }
     });
 
@@ -3029,6 +3050,7 @@ fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
             sel = (e, e);
         }
         let r = oarchat_markdown::apply_markdown(&cur, sel.0, sel.1, mode);
+        last_input_text.replace(r.message.clone());
         has_native_sel.replace(true);
         batch(|| {
             sup.composer_draft.set(r.message);
@@ -3141,11 +3163,7 @@ fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
             .line_height(px(body_lh))
             .text_color(P::ink())
             .value(move || sup.composer_draft.get())
-            .selected_range(move || {
-                let max_u16 = sup.composer_draft.with(|d| d.encode_utf16().count()) as u32;
-                let (s, e) = controlled_sel.get();
-                (s.min(max_u16), e.min(max_u16))
-            })
+            .selected_range(move || controlled_sel.get())
             .placeholder(ph_reactive)
             .submit_behavior(move || {
                 if !is_touch_kb
@@ -3161,6 +3179,7 @@ fn composer_view(store: ClientStore, sid: Uuid, mobile: bool) -> View {
             .on_focus(move |_: &()| focused.set(true))
             .on_blur(move |_: &()| focused.set(false))
             .on_change(move |v: &str| {
+                last_input_text.replace(v.to_string());
                 sup.composer_draft.set(v.to_string());
             })
             .on_selection_change(move |sel: &nsh_core::element::Selection| {
@@ -3888,10 +3907,13 @@ fn visitor_inspector_body(
                             .w(px(if is_mobile_sheet { 36.0 } else { 24.0 }))
                             .h(px(if is_mobile_sheet { 32.0 } else { 24.0 }))
                             .rounded(px(R::SM))
-                            .bg(P::brand_surface())
+                            .bg(P::accent_soft())
+                            .border_1()
+                            .border_color(P::accent_border())
+                            .hover(|st| st.bg(P::subtle()))
                             .items_center()
                             .justify_center()
-                            .child(tide_icon(I::Check, 12.0, P::on_brand())),
+                            .child(tide_icon(I::Check, 12.0, P::accent())),
                     )
                     .child(
                         ui_pressable("support-tag-cancel-btn", move || {
@@ -4313,13 +4335,13 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                     .bg(if is_resolved {
                         P::surface()
                     } else {
-                        P::brand_surface()
+                        P::accent_soft()
                     })
                     .border_1()
                     .border_color(if is_resolved {
                         P::line_strong()
                     } else {
-                        P::transparent()
+                        P::accent_border()
                     })
                     .flex_row()
                     .items_center()
@@ -4327,11 +4349,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                     .child(tide_icon(
                         if is_resolved { I::RotateCcw } else { I::Check },
                         13.0,
-                        if is_resolved {
-                            P::ink2()
-                        } else {
-                            P::on_brand()
-                        },
+                        if is_resolved { P::ink2() } else { P::accent() },
                     ))
                     .child(tsb(
                         if is_resolved {
@@ -4340,11 +4358,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                             store.t("supportMobileResolveShort")
                         },
                         T::MICRO,
-                        if is_resolved {
-                            P::ink2()
-                        } else {
-                            P::on_brand()
-                        },
+                        if is_resolved { P::ink2() } else { P::accent() },
                     ));
 
                 let context_strip = ui_row(8.0)
@@ -4540,7 +4554,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                     if is_resolved {
                         BVar::Secondary
                     } else {
-                        BVar::Primary
+                        BVar::Soft
                     },
                     vp,
                     true,
@@ -5038,8 +5052,8 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
             .child(stream)
             .child(resolved_notice)
             .child(composer_view(store, sid, mobile))
-            .child(desktop_assignee_overlay)
             .child(medium_inspector_drawer)
+            .child(desktop_assignee_overlay)
             .child(mobile_inspector_sheet)
             .child(mobile_assignee_sheet)
     });
@@ -5708,7 +5722,7 @@ mod tests {
     fn collapses_consecutive_public_messages_within_five_minutes_only() {
         let sid = Uuid::new_v4();
         let ws = Uuid::new_v4();
-        let base = Utc::now();
+        let base = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 6, 15, 12, 0, 0).unwrap();
         let mk =
             |kind: SupportSenderKind, author: &str, agent: Option<Uuid>, internal: bool, dt| {
                 SupportMessageDto {
@@ -5725,24 +5739,24 @@ mod tests {
                     created_at: dt,
                 }
             };
-        let v1 = mk(SupportSenderKind::Visitor, "lala", None, false, base);
+        let v1 = mk(SupportSenderKind::Visitor, "alice", None, false, base);
         let v2 = mk(
             SupportSenderKind::Visitor,
-            "lala",
+            "alice",
             None,
             false,
             base + chrono::Duration::seconds(90),
         );
         let v3 = mk(
             SupportSenderKind::Visitor,
-            "lala",
+            "alice",
             None,
             false,
             base + chrono::Duration::seconds(360),
         );
         let note = mk(
             SupportSenderKind::Internal,
-            "kaka",
+            "bob",
             Some(Uuid::new_v4()),
             true,
             base + chrono::Duration::seconds(100),

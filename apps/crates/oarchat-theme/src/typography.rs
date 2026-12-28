@@ -129,8 +129,8 @@ mod tests {
         assert_eq!(TideTypography::inline_code_size(15.0), 13.0);
         assert_eq!(TideTypography::inline_code_size(14.0), 12.5);
         assert_eq!(TideTypography::inline_code_size(12.0), 11.5);
-        assert!(TideTypography::TRACKING_DISPLAY_PX < 0.0);
-        assert!(TideTypography::TRACKING_EYEBROW_PX > 0.0);
+        assert_eq!(TideTypography::TRACKING_DISPLAY_PX, -0.4);
+        assert_eq!(TideTypography::TRACKING_EYEBROW_PX, 0.7);
         assert_eq!(TideTypography::PROSE_MAX_WIDTH_PX, 660.0);
         assert_eq!(TideTypography::CHAT_PROSE_MAX_WIDTH_PX, 680.0);
     }

@@ -947,7 +947,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                     .child(
                         ui_txt(
                             lbl,
-                            T::scaled(if touch { 13.0 } else { 13.0 }, p.text_scale),
+                            T::scaled(13.0, p.text_scale),
                             FontWeight::SEMIBOLD,
                             P::ink(),
                         )

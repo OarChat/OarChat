@@ -1149,12 +1149,12 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
     if (!consentScript || !bootstrapScript) {
       errors.push('Missing Consent Mode v2 bootstrap or ConsentBanner inline script in Home EN');
     } else {
-      const runConsentScenario = ({ mode, gpc = false, saved = null, initialCookies = '' }) => {
+      const runConsentScenario = ({ mode, gpc = false, saved = null, initialCookies = '', initialStorage = {} }) => {
         const doc = makeMockDomFromHtml(homeEnHtml);
         const appendedScripts = [];
         const cookieWrites = [];
         const listeners = new Map();
-        const storage = new Map();
+        const storage = new Map(Object.entries(initialStorage));
         if (saved !== null) storage.set('oarchat-consent-v1', JSON.stringify(saved));
 
         const wrapEl = (el) => {
@@ -1202,6 +1202,7 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
           localStorage: {
             getItem: (k) => (storage.has(k) ? storage.get(k) : null),
             setItem: (k, v) => storage.set(k, String(v)),
+            removeItem: (k) => storage.delete(k),
           },
           encodeURIComponent,
           Date,
@@ -1227,7 +1228,14 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       }
 
       // B) Opt-out region (US/SG/JP/etc.): banner hidden, gtag/js auto-loaded, analytics_storage default granted, ad_* denied
-      const us = runConsentScenario({ mode: 'opt-out', initialCookies: '_ga=GA1.1.123; _ga_ZM0MVN4M8J=GS1.1' });
+      const pvKeys = ['_pv_id', '_pv_sid', '_pv_ft', '_pv_v'];
+      const seededCookies = '_ga=GA1.1.123; _ga_ZM0MVN4M8J=GS1.1; _pv_id=pv1; _pv_sid=pvs1; _pv_ft=pvft1; _pv_v=1';
+      const seededStorage = { _pv_id: 'pv1', _pv_sid: 'pvs1', _pv_ft: 'pvft1', _pv_v: '1' };
+      const us = runConsentScenario({
+        mode: 'opt-out',
+        initialCookies: seededCookies,
+        initialStorage: seededStorage,
+      });
       const usBanner = us.doc.getElementById('oarchat-consent-banner');
       const usDefaultCall = us.win.dataLayer.find((args) => args[0] === 'consent' && args[1] === 'default');
       if (
@@ -1241,14 +1249,33 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       ) {
         errors.push('Consent runtime (opt-out): must auto-load GA4 silently without persisting implicit localStorage');
       }
-      // Revoking default-on analytics in opt-out region must clear _ga cookies & persist opt-out
+      // Revoking default-on analytics in opt-out region must clear _ga* and _pv_* cookies & storage
       us.win.oarchatConsent.set(false);
       if (
         us.win.oarchatConsent.hasAnalytics() !== false ||
         !us.cookieWrites.some((c) => c.startsWith('_ga=; Max-Age=0')) ||
-        !us.cookieWrites.some((c) => c.startsWith('_ga_ZM0MVN4M8J=; Max-Age=0'))
+        !us.cookieWrites.some((c) => c.startsWith('_ga_ZM0MVN4M8J=; Max-Age=0')) ||
+        !pvKeys.every((k) => us.cookieWrites.some((c) => c.startsWith(`${k}=; Max-Age=0`))) ||
+        !pvKeys.every((k) => !us.storage.has(k))
       ) {
-        errors.push('Consent runtime (opt-out revocation): opting out from default-on must clear _ga* cookies');
+        errors.push('Consent runtime (opt-out revocation): opting out from default-on must clear _ga* and _pv_* cookies and storage');
+      }
+
+      // B2) Opt-in region explicit rejection ("Essential only"): must also purge stale _ga* and _pv_* cookies & storage
+      const euReject = runConsentScenario({
+        mode: 'opt-in',
+        initialCookies: seededCookies,
+        initialStorage: seededStorage,
+      });
+      euReject.win.oarchatConsent.set(false);
+      if (
+        euReject.win.oarchatConsent.hasAnalytics() !== false ||
+        !euReject.cookieWrites.some((c) => c.startsWith('_ga=; Max-Age=0')) ||
+        !euReject.cookieWrites.some((c) => c.startsWith('_ga_ZM0MVN4M8J=; Max-Age=0')) ||
+        !pvKeys.every((k) => euReject.cookieWrites.some((c) => c.startsWith(`${k}=; Max-Age=0`))) ||
+        !pvKeys.every((k) => !euReject.storage.has(k))
+      ) {
+        errors.push('Consent runtime (opt-in explicit rejection): choosing Essential only must clear _ga* and _pv_* cookies and storage');
       }
 
       // C) Opt-out region WITH Global Privacy Control (GPC): must respect GPC, block GA4, keep banner hidden
@@ -1382,7 +1409,36 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       errors.push('Pulse proxy function leaked proxy token on /_pulse/f.js or cached upstream 5xx');
     }
 
-    // Oversized >64KiB POST payload MUST return 413 without calling upstream
+    // GET /_pulse/f.js MUST NOT cache 3xx redirects without Location, while preserving Cache-Control on 200/304
+    const scriptRedirectRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/f.js', { method: 'GET' }),
+      env: {
+        __PULSE_FETCH: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { Location: 'https://evil.example/', 'Cache-Control': 'public, max-age=3600' },
+          }),
+      },
+    });
+    if (scriptRedirectRes.headers.get('Cache-Control') !== 'no-store' || scriptRedirectRes.headers.has('Location')) {
+      errors.push('Pulse proxy function must force Cache-Control: no-store on 3xx responses to /_pulse/f.js');
+    }
+
+    const scriptOkRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/f.js', { method: 'GET' }),
+      env: {
+        __PULSE_FETCH: async () =>
+          new Response('// ok', {
+            status: 200,
+            headers: { 'Cache-Control': 'public, max-age=3600' },
+          }),
+      },
+    });
+    if (scriptOkRes.headers.get('Cache-Control') !== 'public, max-age=3600') {
+      errors.push('Pulse proxy function must preserve upstream Cache-Control on 200 /_pulse/f.js');
+    }
+
+    // Oversized >64KiB POST payload MUST return 413 without calling upstream (including streamed bodies without Content-Length)
     captured = null;
     const hugeRes = await pulseFn.onRequest({
       request: new Request('https://oarchat.com/_pulse/in', {
@@ -1393,6 +1449,59 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
     });
     if (hugeRes.status !== 413 || captured !== null) {
       errors.push(`Pulse proxy function must reject >64KiB POST body with 413 (got ${hugeRes.status})`);
+    }
+
+    let streamedPulls = 0;
+    let streamedCanceled = false;
+    const oversizedStream = new ReadableStream({
+      pull(controller) {
+        streamedPulls += 1;
+        controller.enqueue(new Uint8Array(20_000));
+        if (streamedPulls >= 20) controller.close();
+      },
+      cancel() {
+        streamedCanceled = true;
+      },
+    });
+    const streamedHugeRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/in', {
+        method: 'POST',
+        duplex: 'half',
+        body: oversizedStream,
+      }),
+      env: { __PULSE_FETCH: mockFetch },
+    });
+    if (streamedHugeRes.status !== 413 || !streamedCanceled || streamedPulls > 5 || captured !== null) {
+      errors.push(
+        `Pulse proxy function must incrementally cancel oversized streamed POST body (status=${streamedHugeRes.status}, canceled=${streamedCanceled}, pulls=${streamedPulls})`,
+      );
+    }
+
+    // Upstream 5xx on /_pulse/v MUST cancel upstream response body and fail-open (200 OK, ok: true)
+    let verifyErrCanceled = false;
+    const verify5xxRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/v', {
+        method: 'POST',
+        body: JSON.stringify({ site_id: 's1' }),
+      }),
+      env: {
+        __PULSE_FETCH: async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('internal error'));
+              },
+              cancel() {
+                verifyErrCanceled = true;
+              },
+            }),
+            { status: 503 },
+          ),
+      },
+    });
+    const verify5xxJson = await verify5xxRes.json();
+    if (verify5xxRes.status !== 200 || verify5xxJson.ok !== true || !verifyErrCanceled) {
+      errors.push('Pulse proxy function must cancel upstream body and fail-open on 5xx /_pulse/v');
     }
 
     // Upstream exception on /_pulse/v MUST fail-open (200 OK, ok: true)

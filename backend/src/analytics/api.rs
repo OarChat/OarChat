@@ -663,6 +663,10 @@ async fn fetch_today_pv_by_site(
             UNION
             SELECT t.sid, date_trunc('hour', now(), 'UTC')
             FROM targets t
+            UNION
+            SELECT t.sid, date_trunc('hour', t.day_start, 'UTC')
+            FROM targets t
+            WHERE date_trunc('hour', t.day_start, 'UTC') < t.day_start
          ),
          rolled AS (
             SELECT

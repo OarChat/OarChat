@@ -954,14 +954,32 @@ async fn handle_ingest(
                 .arg(600)
                 .ignore();
             if rt_redis_pv_count > 0 {
-                pipe.cmd("HINCRBY")
+                // Atomically increment the current minute bucket, refresh the 40m TTL, and prune
+                // expired minute fields whenever `HLEN > 45` so `pulse:rt_pv:{site_id}` stays O(1)
+                // bounded even on high-traffic sites whose dashboard is never opened.
+                const RT_PV_HINCRBY_PRUNE_LUA: &str = "\
+                    redis.call('HINCRBY', KEYS[1], ARGV[1], ARGV[2]) \
+                    redis.call('EXPIRE', KEYS[1], 2400) \
+                    if redis.call('HLEN', KEYS[1]) > 45 then \
+                        local cutoff = tonumber(ARGV[1]) - 35 \
+                        local stale = {} \
+                        for _, f in ipairs(redis.call('HKEYS', KEYS[1])) do \
+                            local n = tonumber(f) \
+                            if not n or n < cutoff then \
+                                stale[#stale + 1] = f \
+                            end \
+                        end \
+                        for i = 1, #stale, 1000 do \
+                            redis.call('HDEL', KEYS[1], unpack(stale, i, math.min(i + 999, #stale))) \
+                        end \
+                    end \
+                    return 1";
+                pipe.cmd("EVAL")
+                    .arg(RT_PV_HINCRBY_PRUNE_LUA)
+                    .arg(1)
                     .arg(&pv_key)
                     .arg(minute_bucket)
                     .arg(rt_redis_pv_count)
-                    .ignore()
-                    .cmd("EXPIRE")
-                    .arg(&pv_key)
-                    .arg(2400)
                     .ignore();
             }
             let _: Result<(), _> = pipe.query_async(&mut redis).await;
