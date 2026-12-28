@@ -32,7 +32,8 @@ Areas of particular security interest include:
 
 - **Tenant & Permission Isolation**: Cross-workspace data access, private channel / DM boundary bypasses, SCIM / SAML / OIDC authentication flaws, or Magic Link guest scope escapes.
 - **Zero-Peek Ops Console (`apps/ops_console` & `backend/src/ops_web.rs`)**: Any path allowing ops endpoints to read private message or draft bodies, bypass operator RBAC/CSRF, or weaken CSP.
-- **SSRF & Content Safety**: Link unfurling, webhook/S3/mail outbound requests, file upload MIME handling, and Markdown/XSS sanitization.
+- **SSRF & Content Safety**: Link unfurling, webhook/slash-command/S3/mail/SSO/import/Beacon/Pulse outbound requests (`net_guard`), file upload MIME handling, and Markdown/XSS sanitization.
+- **E2EE Notebook, Beacon Monitoring & Live Support Widget**: Zero-plaintext server storage for Notebook (`backend/src/notebook.rs`), outbound-only `ocm_live_*` agent auth and strict Guest redaction/blocking in Beacon (`backend/src/monitor/`, `crates/oarchat-agent`), and Shadow DOM / `postMessage` origin-locked sandboxed iframe CSP + `Sec-WebSocket-Protocol` visitor token isolation in Live Support (`backend/src/support_widget.rs`).
 - **Client Credential & Local Cache Security**: OS keychain storage, deep-link origin validation (`oarchat://`), desktop auto-updater Ed25519 signature verification, and same-origin Web session refresh.
 - **ID-Only Push Relay (`crates/oarchat-push-relay`)**: Rejection of plaintext fields, instance TOFU authentication, and `.oar-license` signature verification.
 

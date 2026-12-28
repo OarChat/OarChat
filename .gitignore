@@ -1,6 +1,5 @@
-# Local private operations & agent instructions (never commit)
+# Local private operations (never commit)
 /oarchat-private-deploy/
-/AGENTS.md
 /.data/
 .zcode/
 

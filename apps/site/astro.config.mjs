@@ -14,7 +14,7 @@ export default defineConfig({
   compressHTML: true,
   i18n: {
     defaultLocale: 'en',
-    locales: ['en', 'zh'],
+    locales: ['en'],
     routing: {
       prefixDefaultLocale: false,
     },

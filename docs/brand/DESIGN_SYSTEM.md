@@ -8,7 +8,7 @@
 
 1. **Quiet Restraint**: Calm ceramic surfaces, whisper-thin `1px` hairlines, generous negative space, and zero decorative noise (no neon glows, no sticker clutter, no competing accent badges).
 2. **Single Primary Focus**: Reserve `palette.brand_surface` (`#2B5B84` light / `#3B6E9C` dark) for **at most one primary CTA** per viewport, modal, or hero section. Secondary and utility actions stay neutral (`secondary` / `soft` / `ghost`).
-3. **1:1 Cross-Platform Parity**: Desktop (`shells/desktop_island.rs`) and Mobile (`shells/mobile_hub.rs`) share `>= 92%` Pure Rust UI code driven by one `ViewportProfile` signal (`kMobileShellBreakpoint = 900pt`). Mobile is touch-native (`>= 44pt` targets, full-width grouped rows with `ChevronRight`), never shrunk desktop.
+3. **1:1 Cross-Platform Parity**: Desktop (`shells/desktop_island.rs`) and Mobile (`shells/mobile_hub.rs`) share `>= 92%` Pure Rust UI code driven by one `ViewportProfile` / `ShellSizeClass` signal (`apps/crates/oarchat-ui/src/viewport_profile.rs`: compact touch shell `< 600pt`, desktop sidebar drawer `< 900pt`; native desktop windows never drop into `mobile_hub_shell`). Mobile is touch-native (`>= 44pt` targets, full-width grouped rows with `ChevronRight`), never shrunk desktop.
 4. **Legibility First**: Body copy strictly meets WCAG AAA (`>= 15:1` Light, `>= 14.1:1` Dark); brand buttons and semantic diff/alert text meet WCAG AA+ (`>= 4.5:1`–`7.0:1`), verified in unit tests.
 5. **Editorial Clarity Without Sacrificing SEO/GEO**: On `apps/site`, keep human-facing layouts airy, scannable, and illustration-led while preserving 100% crawlable static SSR HTML, `<details>` progressive disclosures, JSON-LD `@graph`, `.md` twin routes, and `llms.txt` / `llms-full.txt`.
 
@@ -107,7 +107,7 @@ Full specification: **[docs/brand/ILLUSTRATION_STANDARD.md](ILLUSTRATION_STANDAR
 - **Visual Rhythm**: Generous vertical whitespace (`80–96px` section bands), crisp 2-line headlines, 1–2 sentence scannable copy (`<= 680px` reading measure), zero box-in-box nesting, and dual-theme monoline illustrations that switch seamlessly between Light and Dark mode.
 - **100% SEO & GEO Preservation**:
   - Heavy reference tables (4-tier pricing specs, raw benchmark datasets, secondary trade-off notes) and FAQ answers live in **native semantic SSR `<details>` disclosures**—visually serene for human visitors while remaining 100% indexable by Googlebot, OAI-SearchBot, ClaudeBot, and PerplexityBot.
-  - Preserve every bilingual route (`42+` public HTML pages + `12` `noindex` auth pages), `21` Markdown twins (`*.md`), `llms.txt`, `llms-full.txt`, `sitemap.xml`, `robots.txt`, `rss.xml`, `.well-known/*` AgentReady manifests, `openapi.json`, `api/catalog.json`, JSON-LD `@graph` + `speakable`, and WebMCP registration.
+  - Preserve every canonical English public HTML route (legacy `/zh/*` paths 301-redirect in `functions/_middleware.js`), all `6` `noindex` auth handoff routes (`/invite`, `/verify`, `/magic-link`, `/reset`, `/oauth`, `/sso`), 1:1 Markdown twins (`*.md`), `llms.txt`, `llms-full.txt`, `sitemap.xml`, `robots.txt`, `rss.xml`, `.well-known/*` AgentReady manifests, `openapi.json`, `api/catalog.json`, JSON-LD `@graph` + `speakable`, and WebMCP registration.
 
 ---
 

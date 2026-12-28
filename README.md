@@ -253,10 +253,12 @@ flowchart LR
 | [`apps/site/`](apps/site/) | Zero-framework Astro static English-only SEO/GEO/AgentReady website (`install.sh`, `llms.txt`, `.well-known/agent-skills/`, `openapi.json`, `.md` twins, `/zh/*` edge 301). |
 | [`backend/`](backend/) | Single-binary Rust/Axum REST & WebSocket server, SQLx migrations, and embedded Ops Console host (`src/ops_web.rs`). |
 | [`crates/oarchat-protocol/`](crates/oarchat-protocol/) | `wasm32`-clean shared HTTP DTOs, WebSocket events, and `Utf16Offset` helpers. |
+| [`crates/oarchat-agent/`](crates/oarchat-agent/) | Ultra-lightweight pure Rust outbound server monitoring agent for OarChat Beacon (`ocm_live_*`). |
 | [`crates/oarchat-push-relay/`](crates/oarchat-push-relay/) | Official ID-Only zero-payload mobile push relay service (APNs/FCM wake-up pings). |
 | [`crates/oarchat-license/`](crates/oarchat-license/) | Local Ed25519 offline `.oar-license` verification for optional push relay pack & commercial exemptions. |
 | [`crates/oarchat-design-guard/`](crates/oarchat-design-guard/) | Static guard enforcing Quiet Precision tokens, symmetrical i18n, and client/ops isolation. |
-| [`crates/xtask/`](crates/xtask/) | Build & verification tasks (`site-build`, `verify-seo`, `ops-manifest`, `ops-verify`, `visual-check`). |
+| [`crates/xtask/`](crates/xtask/) | Build & verification tasks (`site-build`, `verify-seo`, `ops-manifest`/`ops-verify`, `web-manifest`/`web-verify`, `analytics-sdk-manifest`/`analytics-sdk-verify`, `visual-check`). |
+| [`tools/mcp/`](tools/mcp/) | Zero-dependency Node ESM Model Context Protocol (`stdio`) server for OarChat Pulse analytics. |
 | [`scripts/install.sh`](scripts/install.sh) & [`deploy/`](deploy/) | 1-line VPS installer (prebuilt GHCR + Caddy / Cloudflare Tunnel), [`render.yaml`](render.yaml), [`railway.toml`](railway.toml), Coolify, and Dokploy templates. |
 | [`.github/workflows/release-docker.yml`](.github/workflows/release-docker.yml) | Native `linux/amd64` + `linux/arm64` GHCR multi-arch release pipeline with SBOM and SLSA provenance attestations. |
 | [`contracts/`](contracts/) & [`tests/visual_baselines/`](tests/visual_baselines/) | Snapshot-tested wire contracts & 2× Retina NSH visual baselines. |

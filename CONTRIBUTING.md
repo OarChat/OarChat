@@ -20,8 +20,9 @@ Thank you for your interest in contributing to **OarChat**! Whether you are fixi
 - `apps/oarchat/` — 100% Pure Rust 6-platform client (`longbridge/nsh`) + `ext/oarchat-nshm` platform glue.
 - `apps/crates/` — Shared frontend crates (`oarchat-core`, `oarchat-i18n`, `oarchat-markdown`, `oarchat-theme`, `oarchat-ui`, `oarchat-views`).
 - `apps/ops_console/` — Isolated Pure Rust Web Admin Console (`--target web`, zero Cargo dependency edges to/from client crates).
-- `apps/site/` — Zero-framework static Astro bilingual docs & marketing site.
-- `crates/` — Shared workspace crates (`oarchat-protocol`, `oarchat-license`, `oarchat-push-relay`, `oarchat-design-guard`, `xtask`).
+- `apps/site/` — Zero-framework static Astro docs & marketing site (English-only; legacy `/zh/*` paths 301-redirect in `functions/_middleware.js`).
+- `crates/` — Shared workspace crates (`oarchat-protocol`, `oarchat-agent`, `oarchat-license`, `oarchat-push-relay`, `oarchat-design-guard`, `xtask`).
+- `tools/mcp/` — Zero-dependency Node ESM MCP server for OarChat Pulse analytics.
 - `contracts/` — Snapshot-tested HTTP and WebSocket wire contracts.
 
 ## Local Development
@@ -56,7 +57,7 @@ Run the pre-push verification gates locally:
 make fmt-check
 make lint
 make test-nsh
-cargo test -p oarchat-license -p oarchat-push-relay
+cargo test -p oarchat-agent -p oarchat-license -p oarchat-push-relay
 cargo test -p oarchat-server --features require-ops-dist --lib -- --skip integration_tests
 make test-contract
 make site-build
