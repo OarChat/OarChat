@@ -49,6 +49,10 @@ const pulseApiBase =
   (import.meta.env.PUBLIC_PULSE_API_BASE ?? '').trim().replace(/\/+$/, '') || '/_pulse';
 const pulseScriptSrc =
   (import.meta.env.PUBLIC_PULSE_SCRIPT_SRC ?? '').trim() || `${pulseApiBase}/f.js`;
+const supportWidgetKey = (import.meta.env.PUBLIC_SUPPORT_WIDGET_KEY ?? '').trim();
+const supportWidgetSrc =
+  (import.meta.env.PUBLIC_SUPPORT_WIDGET_SRC ?? '').trim() ||
+  `${(import.meta.env.PUBLIC_API_BASE_URL ?? 'https://api.oarchat.com').trim().replace(/\/+$/, '')}/widget.js`;
 const cfAnalyticsToken = (import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN ?? '').trim();
 const plausibleDomain = (import.meta.env.PUBLIC_PLAUSIBLE_DOMAIN ?? '').trim();
 const plausibleSrc =
@@ -322,6 +326,15 @@ const isCurrent = (targetBase: string) => {
           src={pulseScriptSrc}
           data-site={pulseSiteId}
           data-api={pulseApiBase}
+        />
+      )
+    }
+    {
+      !noindex && supportWidgetKey && (
+        <script
+          async
+          src={supportWidgetSrc}
+          data-oarchat-key={supportWidgetKey}
         />
       )
     }

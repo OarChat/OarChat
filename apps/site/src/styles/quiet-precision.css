@@ -9368,7 +9368,7 @@ summary:focus-visible {
 
 .oc-consent-banner {
   position: fixed;
-  right: 20px;
+  left: 20px;
   bottom: 20px;
   z-index: 90;
   width: min(392px, calc(100vw - 32px));
@@ -9666,7 +9666,7 @@ summary:focus-visible {
   .oc-consent-banner {
     left: 12px;
     right: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
     width: auto;
     padding: 14px 16px 12px;
   }

@@ -59,7 +59,7 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Known non-secret config field names, public IndexNow verification key, i18n keys, and synthetic test placeholders"
+description = "Known non-secret config field names, public IndexNow/Live-Support site keys, i18n keys, and synthetic test placeholders"
 stopwords = [
     "ci-dummy-",
     "vapid_private_key_pkcs8",
@@ -72,6 +72,7 @@ stopwords = [
     "tok-1234567890",
     "oar_siem_0123456789abcdef",
     "f66add886a22d33030605495ce3e8f79",
+    "oc_live_a86e3048770b4f653e47",
     "XChaCha20-Poly1305",
     "ROLLING_EVICT_SECRET_357159486",
     "operator-enrollment-secret-strong-32chars",

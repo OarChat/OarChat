@@ -145,6 +145,7 @@ const headersTxt = fs.readFileSync(path.join(distDir, '_headers'), 'utf8');
 for (const token of [
   'Strict-Transport-Security:',
   'Content-Security-Policy:',
+  "frame-src 'self' https://*.oarchat.com;",
   'Cross-Origin-Opener-Policy: same-origin',
   'Content-Signal: ai-train=yes, search=yes, ai-input=yes',
   'Vary: Accept',
@@ -1369,6 +1370,25 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
     const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
     if (verifyHtml.includes(pulseSiteEnv) || verifyHtml.includes('/_pulse/f.js')) {
       errors.push('noindex auth page (/verify/) must not render OarChat Pulse script');
+    }
+  }
+
+  const supportWidgetKeyEnv = (process.env.PUBLIC_SUPPORT_WIDGET_KEY || '').trim();
+  if (supportWidgetKeyEnv) {
+    const expectedWidgetSrc =
+      (process.env.PUBLIC_SUPPORT_WIDGET_SRC || '').trim() ||
+      `${(process.env.PUBLIC_API_BASE_URL || 'https://api.oarchat.com').trim().replace(/\/+$/, '')}/widget.js`;
+    if (
+      !homeEnHtml.includes(`data-oarchat-key="${supportWidgetKeyEnv}"`) ||
+      !homeEnHtml.includes(`src="${expectedWidgetSrc}"`)
+    ) {
+      errors.push(
+        `Home HTML missing configured OarChat Live Support widget script (key=${supportWidgetKeyEnv}, src=${expectedWidgetSrc})`,
+      );
+    }
+    const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
+    if (verifyHtml.includes(supportWidgetKeyEnv) || verifyHtml.includes('data-oarchat-key')) {
+      errors.push('noindex auth page (/verify/) must not render OarChat Live Support widget script');
     }
   }
 }
