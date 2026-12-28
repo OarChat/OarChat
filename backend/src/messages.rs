@@ -1592,9 +1592,9 @@ pub(crate) async fn create_message_detailed_in_tx(
     }
 
     // For direct channels, lock all DM `channel_members` rows in deterministic `user_id`
-    // order BEFORE `UPDATE channels SET last_seq = ...` so unhiding hidden participants obeys
-    // the canonical `workspaces -> memberships -> channel_members -> channels` lock order and
-    // cannot AB-BA deadlock with `leave_channel_detailed_with_default` or `hide_direct_channel`.
+    // order BEFORE locking `channels` so unhiding hidden participants obeys the canonical
+    // `workspaces -> memberships -> channel_members -> channels` lock order and cannot AB-BA
+    // deadlock with `leave_channel_detailed_with_default` or `hide_direct_channel`.
     if initial_channel_kind == "direct" {
         sqlx::query_scalar::<_, Uuid>(
             "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY user_id ASC FOR NO KEY UPDATE",
@@ -1604,11 +1604,60 @@ pub(crate) async fn create_message_detailed_in_tx(
         .await?;
     }
 
+    // Lock the channel row BEFORE incrementing `channels.last_seq`, then re-check idempotency
+    // in an independent statement so under PostgreSQL `READ COMMITTED` any concurrent sender
+    // that won the `channels` lock and committed the same `client_msg_id` is observed before
+    // consuming a sequence number (preserving gapless `channels.last_seq`).
+    let channel_kind: String =
+        sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(channel_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+
+    let existing_after_lock: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, sender_id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
+    )
+    .bind(channel_id)
+    .bind(client_msg_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((id, existing_sender)) = existing_after_lock {
+        if existing_sender != user_id {
+            return Err(ApiError::conflict(
+                "client_msg_id_conflict",
+                "消息幂等标识已被使用",
+            ));
+        }
+        let message = fetch_idempotent_message_in_tx(tx, id, user_id).await?;
+        let parent_reply_count = if let Some(pid) = message.parent_id {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(pid)
+            .fetch_one(&mut **tx)
+            .await?;
+            Some(count)
+        } else {
+            None
+        };
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count,
+            workspace_id: Some(workspace_id),
+            channel_kind,
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    }
+
     // The event log is the durable backfill sequence. A stale event left at the
     // next seq (for example by a deleted test message whose event row survived)
     // would make every send collide with `channel_events_channel_seq_idx`, so
     // skip past any seq the log already owns.
-    let seq_row = sqlx::query(
+    let seq: i64 = sqlx::query_scalar(
         "UPDATE channels
          SET last_seq = GREATEST(
              last_seq,
@@ -1616,16 +1665,12 @@ pub(crate) async fn create_message_detailed_in_tx(
              COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
          ) + 1
          WHERE id = $1
-         RETURNING last_seq, kind",
+         RETURNING last_seq",
     )
     .bind(channel_id)
     .fetch_optional(&mut **tx)
-    .await?;
-    let Some(seq_row) = seq_row else {
-        return Err(ApiError::NotFound);
-    };
-    let seq: i64 = seq_row.get("last_seq");
-    let channel_kind: String = seq_row.get("kind");
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let message_id = Uuid::new_v4();
 
     let inserted = sqlx::query(
@@ -1663,6 +1708,9 @@ pub(crate) async fn create_message_detailed_in_tx(
                 "消息幂等标识已被使用",
             ));
         }
+        // Fallback for stricter isolation levels (`REPEATABLE READ` / `SERIALIZABLE`):
+        // revert the unused `last_seq` bump before returning the idempotent result.
+        rollback_unused_channel_seq_in_tx(tx, channel_id, seq).await?;
         let message = fetch_idempotent_message_in_tx(tx, id, user_id).await?;
         let parent_reply_count = if let Some(pid) = message.parent_id {
             let count: i64 = sqlx::query_scalar(
@@ -1966,7 +2014,42 @@ async fn create_webhook_message_inner(
     {
         crate::billing::ensure_workspace_writable_in_tx(&mut tx, ws_id).await?;
     }
-    let seq_row = sqlx::query(
+    let channel_kind: String =
+        sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(channel_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+
+    let existing_after_lock: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, sender_id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
+    )
+    .bind(channel_id)
+    .bind(client_msg_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((id, existing_sender)) = existing_after_lock {
+        if existing_sender != creator_id {
+            return Err(ApiError::conflict(
+                "client_msg_id_conflict",
+                "消息幂等标识已被使用",
+            ));
+        }
+        let message = fetch_message_raw_in_tx(&mut tx, id, creator_id).await?;
+        tx.commit().await?;
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count: None,
+            workspace_id: None,
+            channel_kind,
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    }
+
+    let seq: i64 = sqlx::query_scalar(
         "UPDATE channels
          SET last_seq = GREATEST(
              last_seq,
@@ -1980,11 +2063,11 @@ async fn create_webhook_message_inner(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
-    let seq: i64 = seq_row.get("last_seq");
     let message_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO messages (id, channel_id, sender_id, seq, body, client_msg_id, parent_id)
          VALUES ($1, $2, $3, $4, $5, $6, NULL)
+         ON CONFLICT (channel_id, client_msg_id) DO NOTHING
          RETURNING created_at",
     )
     .bind(message_id)
@@ -1993,9 +2076,37 @@ async fn create_webhook_message_inner(
     .bind(seq)
     .bind(&body)
     .bind(client_msg_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    let created_at = inserted.get("created_at");
+    let Some(inserted_row) = inserted else {
+        let (id, existing_sender): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT id, sender_id FROM messages WHERE channel_id = $1 AND client_msg_id = $2",
+        )
+        .bind(channel_id)
+        .bind(client_msg_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if existing_sender != creator_id {
+            return Err(ApiError::conflict(
+                "client_msg_id_conflict",
+                "消息幂等标识已被使用",
+            ));
+        }
+        rollback_unused_channel_seq_in_tx(&mut tx, channel_id, seq).await?;
+        let message = fetch_message_raw_in_tx(&mut tx, id, creator_id).await?;
+        tx.commit().await?;
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count: None,
+            workspace_id: None,
+            channel_kind,
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    };
+    let created_at = inserted_row.get("created_at");
 
     let mentions = sync_mentions(
         &mut tx,
@@ -2071,7 +2182,7 @@ async fn create_webhook_message_inner(
         direct_mentions: mentions.direct,
         parent_reply_count: None,
         workspace_id: None,
-        channel_kind: String::new(),
+        channel_kind,
         unhidden_members: Vec::new(),
         suppressed_user_ids: Vec::new(),
     })
@@ -2311,7 +2422,45 @@ pub(crate) async fn create_integration_message_detailed_in_tx(
         });
     }
 
-    let seq_row = sqlx::query(
+    let channel_kind: String =
+        sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(channel_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+
+    let existing_after_lock: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE channel_id = $1 AND client_msg_id = $2")
+            .bind(channel_id)
+            .bind(client_msg_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some(id) = existing_after_lock {
+        let message = fetch_message_raw_in_tx(tx, id, actor_user_id).await?;
+        let parent_reply_count = if let Some(pid) = message.parent_id {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(pid)
+            .fetch_one(&mut **tx)
+            .await?;
+            Some(count)
+        } else {
+            None
+        };
+        return Ok(CreatedMessage {
+            message,
+            created: false,
+            direct_mentions: Vec::new(),
+            parent_reply_count,
+            workspace_id: Some(workspace_id),
+            channel_kind,
+            unhidden_members: Vec::new(),
+            suppressed_user_ids: Vec::new(),
+        });
+    }
+
+    let seq: i64 = sqlx::query_scalar(
         "UPDATE channels
          SET last_seq = GREATEST(
              last_seq,
@@ -2319,14 +2468,12 @@ pub(crate) async fn create_integration_message_detailed_in_tx(
              COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
          ) + 1
          WHERE id = $1
-         RETURNING last_seq, kind",
+         RETURNING last_seq",
     )
     .bind(channel_id)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(ApiError::NotFound)?;
-    let seq: i64 = seq_row.get("last_seq");
-    let channel_kind: String = seq_row.get("kind");
 
     let message_id = Uuid::new_v4();
     let inserted = sqlx::query(
@@ -2352,6 +2499,7 @@ pub(crate) async fn create_integration_message_detailed_in_tx(
         .bind(client_msg_id)
         .fetch_one(&mut **tx)
         .await?;
+        rollback_unused_channel_seq_in_tx(tx, channel_id, seq).await?;
         let message = fetch_message_raw_in_tx(tx, id, actor_user_id).await?;
         let parent_reply_count = if let Some(pid) = message.parent_id {
             let count: i64 = sqlx::query_scalar(
@@ -5202,6 +5350,26 @@ pub async fn fetch_message(
         .await?
         .pop()
         .ok_or(ApiError::NotFound)
+}
+
+async fn rollback_unused_channel_seq_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_id: Uuid,
+    allocated_seq: i64,
+) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE channels
+         SET last_seq = GREATEST(
+             COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = $1), 0),
+             COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
+         )
+         WHERE id = $1 AND last_seq = $2",
+    )
+    .bind(channel_id)
+    .bind(allocated_seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn fetch_idempotent_message_in_tx(
