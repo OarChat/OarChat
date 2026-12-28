@@ -1,0 +1,164 @@
+/**
+ * Cloudflare Pages Function: First-Party OarChat Pulse Reverse Proxy (`/_pulse/*`)
+ *
+ * Mirrors the recommended Caddy first-party reverse proxy:
+ *   - Routes `https://oarchat.com/_pulse/*` -> `https://api.oarchat.com/_pulse/*`
+ *   - Injects `X-Oar-Proxy-Token` from Cloudflare Pages encrypted secret `OARCHAT_PULSE_PROXY_TOKEN`
+ *   - Injects `X-Oar-Client-IP` (`CF-Connecting-IP`) and `X-Oar-Client-HTTP-Version` (`request.cf.httpProtocol`)
+ *   - Strictly allowlists Pulse collection routes (`/f.js`, `/in`, `/v`, `/:site/in`, `/:site/v`)
+ *     and strips caller-supplied cookies, auth headers, and spoofed proxy headers.
+ */
+
+const DEFAULT_PULSE_ORIGIN = 'https://api.oarchat.com';
+const SITE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
+
+const FORWARDED_REQUEST_HEADERS = [
+  'user-agent',
+  'accept',
+  'accept-language',
+  'content-type',
+  'origin',
+  'referer',
+  'purpose',
+  'sec-purpose',
+  'x-purpose',
+  'x-moz',
+  'sec-fetch-site',
+  'sec-fetch-mode',
+  'sec-fetch-dest',
+  'sec-ch-ua',
+  'sec-ch-ua-mobile',
+  'sec-ch-ua-platform',
+  'sec-ch-ua-platform-version',
+  'sec-ch-ua-arch',
+  'sec-ch-ua-model',
+  'sec-ch-ua-full-version-list',
+];
+
+const CONDITIONAL_GET_HEADERS = ['if-none-match', 'if-modified-since'];
+
+const FORWARDED_RESPONSE_HEADERS = [
+  'content-type',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'vary',
+  'access-control-allow-origin',
+  'access-control-allow-methods',
+  'access-control-allow-headers',
+  'access-control-max-age',
+];
+
+export function resolvePulseUpstreamPath(pathname, method) {
+  const upper = (method || 'GET').toUpperCase();
+  if (pathname === '/_pulse/f.js') {
+    if (upper === 'GET' || upper === 'HEAD') return { path: '/_pulse/f.js', status: 200 };
+    return { path: null, status: 405, allow: 'GET, HEAD' };
+  }
+
+  const isIngest =
+    pathname === '/_pulse/in' ||
+    pathname === '/_pulse/v' ||
+    (() => {
+      const m = /^\/_pulse\/([^/]+)\/(in|v)$/.exec(pathname);
+      return Boolean(m && SITE_ID_RE.test(m[1]));
+    })();
+
+  if (isIngest) {
+    if (upper === 'POST' || upper === 'OPTIONS') return { path: pathname, status: 200 };
+    return { path: null, status: 405, allow: 'POST, OPTIONS' };
+  }
+
+  return { path: null, status: 404 };
+}
+
+export function normalizeClientHttpVersion(cf) {
+  const raw = cf && typeof cf.httpProtocol === 'string' ? cf.httpProtocol.trim() : '';
+  if (!raw || raw.length > 24) return 'HTTP/2.0';
+  if (raw === 'HTTP/2') return 'HTTP/2.0';
+  if (raw === 'HTTP/3') return 'HTTP/3.0';
+  return raw;
+}
+
+export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
+  const out = new Headers();
+  for (const name of FORWARDED_REQUEST_HEADERS) {
+    const val = request.headers.get(name);
+    if (val) out.set(name, val);
+  }
+  if (isScriptGet) {
+    for (const name of CONDITIONAL_GET_HEADERS) {
+      const val = request.headers.get(name);
+      if (val) out.set(name, val);
+    }
+  }
+
+  const proxyToken =
+    env && typeof env.OARCHAT_PULSE_PROXY_TOKEN === 'string'
+      ? env.OARCHAT_PULSE_PROXY_TOKEN.trim()
+      : '';
+  if (proxyToken) {
+    out.set('X-Oar-Proxy-Token', proxyToken);
+  }
+
+  const clientIp = (request.headers.get('CF-Connecting-IP') || '').trim();
+  if (clientIp) {
+    out.set('X-Oar-Client-IP', clientIp);
+  }
+
+  out.set('X-Oar-Client-HTTP-Version', normalizeClientHttpVersion(request.cf));
+  return out;
+}
+
+export async function onRequest(context) {
+  const { request, env } = context;
+  const method = request.method.toUpperCase();
+  const url = new URL(request.url);
+  const resolved = resolvePulseUpstreamPath(url.pathname, method);
+
+  if (!resolved.path) {
+    const headers = new Headers({
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (resolved.allow) headers.set('Allow', resolved.allow);
+    return new Response(null, { status: resolved.status, headers });
+  }
+
+  const origin = (
+    env && typeof env.OARCHAT_PULSE_ORIGIN === 'string' && env.OARCHAT_PULSE_ORIGIN.trim()
+      ? env.OARCHAT_PULSE_ORIGIN.trim()
+      : DEFAULT_PULSE_ORIGIN
+  ).replace(/\/+$/, '');
+
+  const upstreamUrl = `${origin}${resolved.path}`;
+  const isScriptGet = resolved.path === '/_pulse/f.js';
+  const upstreamHeaders = buildPulseUpstreamHeaders(request, env, isScriptGet);
+
+  const init = {
+    method,
+    headers: upstreamHeaders,
+    redirect: 'manual',
+  };
+  if (method === 'POST') {
+    init.body = await request.arrayBuffer();
+  }
+
+  const fetchImpl = (env && env.__PULSE_FETCH) || fetch;
+  const upstreamRes = await fetchImpl(upstreamUrl, init);
+
+  const respHeaders = new Headers();
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
+    const val = upstreamRes.headers.get(name);
+    if (val) respHeaders.set(name, val);
+  }
+  respHeaders.set('X-Content-Type-Options', 'nosniff');
+  if (!isScriptGet) {
+    respHeaders.set('Cache-Control', 'no-store');
+  }
+
+  return new Response(method === 'HEAD' ? null : upstreamRes.body, {
+    status: upstreamRes.status,
+    headers: respHeaders,
+  });
+}

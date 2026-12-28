@@ -44,6 +44,11 @@ const {
 
 const siteOrigin = (Astro.site?.origin ?? SITE_URL).replace(/\/+$/, '');
 const gaMeasurementId = (import.meta.env.PUBLIC_GA_MEASUREMENT_ID ?? '').trim();
+const pulseSiteId = (import.meta.env.PUBLIC_PULSE_SITE_ID ?? '').trim();
+const pulseApiBase =
+  (import.meta.env.PUBLIC_PULSE_API_BASE ?? '').trim().replace(/\/+$/, '') || '/_pulse';
+const pulseScriptSrc =
+  (import.meta.env.PUBLIC_PULSE_SCRIPT_SRC ?? '').trim() || `${pulseApiBase}/f.js`;
 const cfAnalyticsToken = (import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN ?? '').trim();
 const plausibleDomain = (import.meta.env.PUBLIC_PLAUSIBLE_DOMAIN ?? '').trim();
 const plausibleSrc =
@@ -310,6 +315,16 @@ const isCurrent = (targetBase: string) => {
       )
     }
 
+    {
+      !noindex && pulseSiteId && (
+        <script
+          defer
+          src={pulseScriptSrc}
+          data-site={pulseSiteId}
+          data-api={pulseApiBase}
+        />
+      )
+    }
     {
       !noindex && cfAnalyticsToken && (
         <script

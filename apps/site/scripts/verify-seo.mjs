@@ -1276,6 +1276,103 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
   }
 }
 
+// 9. OarChat Pulse first-party reverse proxy (`functions/_pulse/[[path]].js`) & script tag verification
+{
+  const pulseFnPath = path.resolve(siteRoot, 'functions/_pulse/[[path]].js');
+  if (!fs.existsSync(pulseFnPath)) {
+    errors.push('Missing functions/_pulse/[[path]].js for OarChat Pulse first-party proxy');
+  } else {
+    const pulseFn = await import(pathToFileURL(pulseFnPath).href);
+    let captured = null;
+    const mockFetch = async (url, init) => {
+      captured = { url, init };
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 202,
+        headers: {
+          'Content-Type': 'application/json',
+          'Set-Cookie': 'should_be_stripped=1',
+        },
+      });
+    };
+
+    // Valid POST /_pulse/in injects secret proxy token, real IP, HTTP version & strips spoofed/auth headers
+    const ingestReq = new Request('https://oarchat.com/_pulse/in', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=UTF-8',
+        'User-Agent': 'Mozilla/5.0 OarChatVerify',
+        'CF-Connecting-IP': '198.51.100.42',
+        'X-Oar-Proxy-Token': 'spoofed_attacker_token',
+        'X-Oar-Client-IP': '127.0.0.1',
+        'Cookie': 'session=secret',
+        'Authorization': 'Bearer secret',
+      },
+      body: JSON.stringify({ s: 'oarchat-166a6df0', u: 'https://oarchat.com/' }),
+    });
+    Object.defineProperty(ingestReq, 'cf', { value: { httpProtocol: 'HTTP/3' } });
+
+    const ingestRes = await pulseFn.onRequest({
+      request: ingestReq,
+      env: {
+        OARCHAT_PULSE_ORIGIN: 'https://api.oarchat.com',
+        OARCHAT_PULSE_PROXY_TOKEN: 'prx_unit_test_secret_token',
+        __PULSE_FETCH: mockFetch,
+      },
+    });
+    if (
+      ingestRes.status !== 202 ||
+      !captured ||
+      captured.url !== 'https://api.oarchat.com/_pulse/in' ||
+      captured.init.headers.get('X-Oar-Proxy-Token') !== 'prx_unit_test_secret_token' ||
+      captured.init.headers.get('X-Oar-Client-IP') !== '198.51.100.42' ||
+      captured.init.headers.get('X-Oar-Client-HTTP-Version') !== 'HTTP/3.0' ||
+      captured.init.headers.has('Cookie') ||
+      captured.init.headers.has('Authorization') ||
+      ingestRes.headers.has('Set-Cookie') ||
+      ingestRes.headers.get('Cache-Control') !== 'no-store'
+    ) {
+      errors.push('Pulse proxy function failed POST /_pulse/in header injection or sanitization check');
+    }
+
+    // Disallowed paths must return 404 without calling upstream
+    captured = null;
+    for (const badPath of ['/_pulse/edge-ingest', '/_pulse/site123/edge-ingest', '/_pulse/other', '/_pulse/a/b/c']) {
+      const badRes = await pulseFn.onRequest({
+        request: new Request(`https://oarchat.com${badPath}`, { method: 'POST' }),
+        env: { OARCHAT_PULSE_PROXY_TOKEN: 'prx_unit_test_secret_token', __PULSE_FETCH: mockFetch },
+      });
+      if (badRes.status !== 404 || captured !== null) {
+        errors.push(`Pulse proxy function must reject disallowed path ${badPath} with 404`);
+      }
+    }
+
+    // Wrong HTTP method on /_pulse/f.js must return 405
+    const badMethodRes = await pulseFn.onRequest({
+      request: new Request('https://oarchat.com/_pulse/f.js', { method: 'POST' }),
+      env: { __PULSE_FETCH: mockFetch },
+    });
+    if (badMethodRes.status !== 405) {
+      errors.push(`Pulse proxy function must reject POST /_pulse/f.js with 405 (got ${badMethodRes.status})`);
+    }
+  }
+
+  const pulseSiteEnv = (process.env.PUBLIC_PULSE_SITE_ID || '').trim();
+  if (pulseSiteEnv) {
+    const expectedApi = (process.env.PUBLIC_PULSE_API_BASE || '/_pulse').trim().replace(/\/+$/, '');
+    if (
+      !homeEnHtml.includes(`data-site="${pulseSiteEnv}"`) ||
+      !homeEnHtml.includes(`data-api="${expectedApi}"`) ||
+      !homeEnHtml.includes(`src="${expectedApi}/f.js"`)
+    ) {
+      errors.push(`Home HTML missing configured OarChat Pulse script (site=${pulseSiteEnv}, api=${expectedApi})`);
+    }
+    const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
+    if (verifyHtml.includes(pulseSiteEnv) || verifyHtml.includes('/_pulse/f.js')) {
+      errors.push('noindex auth page (/verify/) must not render OarChat Pulse script');
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error('SEO/GEO/AgentReady build gate FAILED:');
   for (const err of errors) console.error('  -', err);

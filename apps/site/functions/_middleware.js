@@ -164,12 +164,16 @@ export function estimateMarkdownTokens(markdownText) {
 
 export async function onRequest(context) {
   const { request, env, next } = context;
+  const url = new URL(request.url);
+  if (url.pathname === '/_pulse' || url.pathname.startsWith('/_pulse/')) {
+    return next();
+  }
+
   const method = request.method.toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') {
     return next();
   }
 
-  const url = new URL(request.url);
   const zhRedirectTarget = resolveZhRedirect(url);
   if (zhRedirectTarget) {
     return new Response(null, {
