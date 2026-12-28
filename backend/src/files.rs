@@ -2011,8 +2011,18 @@ fns! {
     pub fn spawn_deleted_storage_object_flush(state: AppState) => {
         use std::sync::atomic::{AtomicBool, Ordering};
         static BUSY: AtomicBool = AtomicBool::new(false);
+        struct BusyGuard(&'static AtomicBool);
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         if !BUSY.swap(true, Ordering::AcqRel) {
-            tokio::spawn(async move { let _ = flush_deleted_storage_objects(&state, 64).await; BUSY.store(false, Ordering::Release); });
+            let guard = BusyGuard(&BUSY);
+            tokio::spawn(async move {
+                let _guard = guard;
+                let _ = flush_deleted_storage_objects(&state, 64).await;
+            });
         }
     };
     pub fn spawn_storage_lease_sweeper(state: AppState, interval: StdDuration) -> tokio::task::JoinHandle<()> => {

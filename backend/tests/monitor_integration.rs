@@ -2949,10 +2949,11 @@ async fn beacon_audit_fixes_probe_down_ssl_flap_df_timeout_rule_lifecycle_and_th
         .execute(&tdb.pool)
         .await
         .unwrap();
+    // Keep CPU below `low_cpu_rule` (4%) so Step 4 only evaluates probe_down + ssl_expiry incidents.
     let _ = http
         .post(format!("{base}/v1/monitor/ingest"))
         .bearer_auth(&created.agent_token)
-        .json(&sample_ingest(15.0, 25.0, 30.0, Some(10), vec![]))
+        .json(&sample_ingest(2.0, 25.0, 30.0, Some(10), vec![]))
         .send()
         .await
         .unwrap();

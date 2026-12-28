@@ -3066,6 +3066,43 @@ async fn comm_15_file_instant_reuse_dedup_refcount_gc_and_isolation() {
     let _ = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
         .await
         .unwrap();
+    // `DELETE /v1/messages/{alice_msg_id}` also spawns a background flusher that may claim the
+    // `deleted_storage_objects` row (`not_before = now() + 5m`) before the synchronous flush above
+    // runs; wait until `completed_at IS NOT NULL` so physical storage deletion has finished.
+    let flush_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let incomplete: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1 AND completed_at IS NULL",
+        )
+        .bind(&shared_object_key)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+        if incomplete == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < flush_deadline,
+            "timed out waiting for deleted_storage_objects flush to complete for {shared_object_key} (remaining incomplete: {incomplete})"
+        );
+        let ready_to_flush: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1 AND completed_at IS NULL AND not_before <= now()",
+        )
+        .bind(&shared_object_key)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+        if ready_to_flush > 0 {
+            let flushed = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
+                .await
+                .unwrap();
+            if flushed == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
     let storage = node.state.active_storage();
     assert!(
         !storage.exists(&shared_object_key).await.unwrap(),
