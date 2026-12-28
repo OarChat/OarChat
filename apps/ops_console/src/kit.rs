@@ -8,7 +8,7 @@ use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R, TideTy
 use oarchat_ui::{
     OarChatButtonVariant as V, TideAdaptivePalette as P, TideIcon, ViewportProfile,
     oarchat_action_button, oarchat_button, oarchat_input, oarchat_switch, tide_icon, ui_col,
-    ui_pressable, ui_row, ui_txt,
+    ui_eyebrow, ui_heading, ui_pressable, ui_row, ui_txt,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub fn mono(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> 
     text(c)
         .font_family(F::MONO)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .text_color(col)
         .tabular_nums()
 }
@@ -406,7 +407,11 @@ pub fn count_chip(label: impl IntoReactive<SharedString>, tone: PillTone) -> Vie
         .bg(bg)
         .border_1()
         .border_color(bd)
-        .child(mono(label, 10.5, fg).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            mono(label, T::MICRO, fg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(px(0.3)),
+        )
 }
 
 /// Centered max-width page shell to prevent ultra-wide form stretching.
@@ -414,8 +419,10 @@ pub fn page_shell(title: &str, desc: &str, right_action: Option<View>, content: 
     let titles = ui_col(4.0)
         .flex_1()
         .min_w(px(240.0))
-        .child(txt_sb(title.to_string(), 20.0, P::ink()))
-        .child(txt(desc.to_string(), T::SUBHEAD, P::ink2()).line_height(px(19.0)));
+        .child(ui_heading(title.to_string(), 20.0, P::ink()).line_height(px(26.0)))
+        .child(
+            txt(desc.to_string(), T::SUBHEAD, P::ink2()).line_height(px(T::SUBHEAD_LINE_HEIGHT_PX)),
+        );
     let mut head = ui_row(16.0)
         .w_full()
         .flex_wrap()
@@ -516,7 +523,7 @@ pub fn kpi_card(
     let top = ui_row(8.0)
         .w_full()
         .justify_between()
-        .child(txt_m(label.to_string(), T::CAPTION, P::ink2()))
+        .child(ui_eyebrow(label.to_string(), P::ink3()))
         .child(tide_icon(icon, 14.0, P::ink3()));
     let foot = ui_row(6.0)
         .w_full()
@@ -548,7 +555,12 @@ pub fn kpi_card(
         .border_1()
         .border_color(P::line())
         .child(top)
-        .child(mono(val, 22.0, val_col).font_weight(FontWeight::BOLD))
+        .child(
+            mono(val, T::DISPLAY, val_col)
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(T::DISPLAY_LINE_HEIGHT_PX))
+                .letter_spacing(px(T::TRACKING_DISPLAY_PX)),
+        )
         .child(foot)
 }
 
@@ -671,7 +683,7 @@ pub fn switch_row(id: &str, label: &str, key_hint: &str, desc: &str, sig: Signal
         ui_row(6.0)
             .flex_wrap()
             .child(txt_m(label.to_string(), T::CAPTION, P::ink()))
-            .child(mono(key_hint.to_string(), 10.5, P::ink3())),
+            .child(mono(key_hint.to_string(), T::MICRO, P::ink3())),
     );
     if !desc.is_empty() {
         left = left.child(txt(desc.to_string(), T::MICRO, P::ink3()));
@@ -706,7 +718,7 @@ pub fn labeled_field(
         P::ink(),
     ));
     if !key_hint.is_empty() {
-        hdr = hdr.child(mono(key_hint.to_string(), 10.5, P::ink3()).truncate());
+        hdr = hdr.child(mono(key_hint.to_string(), T::MICRO, P::ink3()).truncate());
     }
     let input_el = if is_multiline {
         multiline_inp(id, sig, ph, false)
@@ -744,7 +756,7 @@ pub fn secret_field(
         .child(
             ui_row(6.0)
                 .child(txt_m(label.to_string(), T::CAPTION, P::ink()))
-                .child(mono(key_hint.to_string(), 10.5, P::ink3())),
+                .child(mono(key_hint.to_string(), T::MICRO, P::ink3())),
         )
         .child(badge);
     // On `--target web`, NSH renders `multiline: true` as `<textarea>` which browsers never mask
@@ -773,7 +785,7 @@ pub fn ops_table(cols: &[(&str, f32)]) -> View {
         .border_b_1()
         .border_color(P::line());
     let hdr = cols.iter().fold(base, |r, &(l, w)| {
-        let t = txt_sb(l.to_string(), T::MICRO, P::ink2());
+        let t = ui_eyebrow(l.to_string(), P::ink3());
         r.child(if w > 0.0 { t.w(px(w)) } else { t.flex_1() })
     });
     surface_card().child(hdr)
@@ -784,8 +796,6 @@ pub fn ops_tr(id: &str, py_pt: f32, cb: impl Fn() + 'static) -> View {
         .w_full()
         .px(px(14.0))
         .py(px(py_pt))
-        .border_b_1()
-        .border_color(P::line())
         .hover(|s| s.bg(P::subtle()))
         .active(|s| s.bg(P::well()))
         .flex_row()
@@ -798,8 +808,7 @@ pub fn ops_static_tr(py_pt: f32) -> View {
         .w_full()
         .px(px(14.0))
         .py(px(py_pt))
-        .border_b_1()
-        .border_color(P::line())
+        .hover(|s| s.bg(P::subtle()))
 }
 
 pub fn ops_empty_state(icon: TideIcon, title: &str, sub: &str) -> View {
@@ -829,7 +838,7 @@ pub fn kv_tile(label: &str, val: String, is_mono: bool) -> View {
     } else {
         txt_sb(val, T::CAPTION, P::ink())
     };
-    ui_col(3.0)
+    ui_col(4.0)
         .flex_1()
         .min_w(px(195.0))
         .p(px(10.0))
@@ -837,7 +846,7 @@ pub fn kv_tile(label: &str, val: String, is_mono: bool) -> View {
         .bg(P::subtle())
         .border_1()
         .border_color(P::line())
-        .child(txt(label.to_string(), T::MICRO, P::ink3()))
+        .child(ui_eyebrow(label.to_string(), P::ink3()))
         .child(v_el)
 }
 
@@ -886,13 +895,13 @@ pub fn danger_zone_row(title: &str, desc: &str, action: View) -> View {
 pub fn fmt_bytes(bytes: i64) -> String {
     let b = bytes.max(0) as f64;
     if b >= 1_073_741_824.0 {
-        format!("{:.2} GB", b / 1_073_741_824.0)
+        format!("{:.2}\u{00A0}GB", b / 1_073_741_824.0)
     } else if b >= 1_048_576.0 {
-        format!("{:.1} MB", b / 1_048_576.0)
+        format!("{:.1}\u{00A0}MB", b / 1_048_576.0)
     } else if b >= 1024.0 {
-        format!("{:.0} KB", b / 1024.0)
+        format!("{:.0}\u{00A0}KB", b / 1024.0)
     } else {
-        format!("{bytes} B")
+        format!("{bytes}\u{00A0}B")
     }
 }
 

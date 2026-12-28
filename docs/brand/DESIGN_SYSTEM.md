@@ -47,16 +47,20 @@
 
 ## 4. Typography, Spacing & Radius
 
-Sources: `apps/crates/oarchat-theme/src/typography.rs`, `radius.rs`, `apps/oarchat/assets/fonts/`
+Full specification: **[docs/brand/TYPOGRAPHY_STANDARD.md](TYPOGRAPHY_STANDARD.md)**
 
+Sources: `apps/crates/oarchat-theme/src/typography.rs`, `radius.rs`, `apps/oarchat/assets/fonts/`, `apps/site/src/styles/quiet-precision.css`
+
+- **Hierarchy & Divider Restraint**: Establish structure with proximity first (`4px` intra-group, `20–24px` inter-group, asymmetric heading margins `top >= 2× bottom`) rather than stacking size + bold + color + decorative dividers. Reserve `1px` `P::line()` hairlines strictly for intentional structural boundaries (destructive menu separation, grouped card rows, app chrome edges).
 - **Font Stack**:
-  - UI & Body: `'Inter'` (Latin + tabular numerals `tabular-nums`) + system CJK (`PingFang SC` / `Microsoft YaHei UI` / `NotoSansSC-LinuxFallback`).
-  - Code & Metrics: `'IBM Plex Mono'` (`400` / `500` / `600`).
-- **Type Scale (with explicit pixel line heights)**:
-  - `DISPLAY`: `22pt` | `TITLE_LG`: `18pt` | `TITLE`: `16pt`
+  - UI & Body: `'Inter'` (`Inter-Variable.ttf` / `inter-latin-var.woff2` + `tabular-nums` for all aligned/ticking numerals) + system CJK (`PingFang SC` / `Microsoft YaHei UI` / `NotoSansSC-LinuxFallback`).
+  - Code & Metrics: `'IBM Plex Mono'` (`400` / `500` / `600`), scaled to `~88%` (`0.88em`) when rendered as inline code inside proportional prose.
+- **High-Density Type Scale (with explicit pixel line heights)**:
+  - `DISPLAY`: `22pt / 28px` | `TITLE_LG`: `18pt / 24px` | `TITLE`: `16pt / 22px`
   - `CHAT_BODY_MOBILE`: `16pt / 24px` | `CHAT_BODY_DESKTOP`: `15pt / 23px`
-  - `BODY_MOBILE`: `15pt` | `BODY_DESKTOP`: `14pt` | `SUBHEAD`: `13pt` | `CAPTION`: `12pt` | `MICRO`: `11pt`
-  - Dynamic accessibility text scaling: `90%–130%` (verified at `320px` narrow width).
+  - `BODY_MOBILE`: `15pt / 22px` | `BODY_DESKTOP`: `14pt / 20px` | `SUBHEAD`: `13pt / 18px` | `CAPTION`: `12pt / 17px` | `MICRO`: `11pt / 15px`
+  - Starter UI backbone: `11 / 13 / 14 / 15pt`; dynamic accessibility text scaling `90%–130%` (verified at `320px` narrow width).
+- **Measure, Wrapping & CJK+Latin**: Keep long-form prose to `640–680px` (`65ch` Latin / `40ic` CJK; tables/code/media may expand wider), tighten tracking/leading on display headlines (`-0.025em` to `-0.036em`, `1.1–1.2×`), open tracking on uppercase micro eyebrows (`+0.06em`–`+0.09em`), bind value+unit pairs with `\u{00A0}` / `&nbsp;`, and use `text-wrap: balance` (headings), `text-wrap: pretty` (prose), `text-autospace: normal`, and metric-matched `@font-face` fallbacks on web surfaces.
 - **Spacing Grid**: Strict 4pt cadence (`4 / 8 / 12 / 16 / 20 / 24`).
 - **Corner Radii (`TideRadius`)**: `XS = 6pt`, `SM = 8pt`, `MD = 10pt`, `LG = 14pt`, `FULL = 999pt`. Always maintain concentric corner math (`outer_r = inner_r + padding`).
 

@@ -2235,6 +2235,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn email_inbox_sync_isolates_channels_workspaces_and_out_of_order_mutations() {
         use nsh_core::prelude::*;

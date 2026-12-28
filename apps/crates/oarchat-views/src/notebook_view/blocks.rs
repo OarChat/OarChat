@@ -240,9 +240,9 @@ pub(super) fn render_single_note_lock_gate(
         .child(sc)
 }
 
-/// Comfortable desktop editorial canvas cap (matches Linear Docs / Apple Notes /
-/// Feishu Docs / Notion comfortable measure — fills normal 3-pane & 2-pane editors
-/// cleanly while preventing eye strain on 27"/32" ultrawide monitors).
+/// Comfortable desktop editorial canvas cap (allows tables, code blocks, and
+/// image galleries to break out wide up to 960pt while prose blocks stay within
+/// `T::PROSE_MAX_WIDTH_PX` = `660pt` per `docs/brand/TYPOGRAPHY_STANDARD.md`).
 const NOTEBOOK_DESKTOP_CANVAS_MAX_W: f32 = 960.0;
 /// Tablet / unfolded foldable canvas cap.
 const NOTEBOOK_TABLET_CANVAS_MAX_W: f32 = 860.0;
@@ -252,6 +252,24 @@ const NOTEBOOK_DESKTOP_GUTTER: f32 = 28.0;
 const NOTEBOOK_DESKTOP_EDIT_PAD_X: f32 = 16.0;
 /// Outer desktop padding in read-only / Markdown source mode (exact `44pt` parity).
 const NOTEBOOK_DESKTOP_READ_PAD_X: f32 = NOTEBOOK_DESKTOP_EDIT_PAD_X + NOTEBOOK_DESKTOP_GUTTER;
+
+fn notebook_prose_max_w(desktop_edit_gutter: bool) -> f32 {
+    if desktop_edit_gutter {
+        T::PROSE_MAX_WIDTH_PX + NOTEBOOK_DESKTOP_GUTTER * 2.0
+    } else {
+        T::PROSE_MAX_WIDTH_PX
+    }
+}
+
+fn is_wide_notebook_block(block: &NoteBlock) -> bool {
+    match block {
+        NoteBlock::Code { .. } | NoteBlock::Images { .. } => true,
+        NoteBlock::Paragraph { text, .. } => {
+            text.trim_start().starts_with('|') || text.contains("\n|")
+        }
+        _ => false,
+    }
+}
 
 fn notebook_mobile_pad_x(width: f32) -> f32 {
     if width <= 360.0 {
@@ -294,7 +312,7 @@ pub(super) fn render_document_canvas(
             .placeholder(store.tr("notebookUntitled"))
             .w_full()
             .text_size(px(if is_mobile { 22.0 } else { 26.0 }))
-            .line_height(px(if is_mobile { 30.0 } else { 34.0 }))
+            .line_height(px(if is_mobile { 28.0 } else { 32.0 }))
             .font_weight(FontWeight::BOLD)
             .text_color(P::ink())
             .bg(P::transparent())
@@ -352,7 +370,8 @@ pub(super) fn render_document_canvas(
             if is_mobile { 22.0 } else { 26.0 },
             P::ink(),
         )
-        .line_height(px(if is_mobile { 30.0 } else { 34.0 }))
+        .line_height(px(if is_mobile { 28.0 } else { 32.0 }))
+        .letter_spacing(px(T::TRACKING_DISPLAY_PX))
         .into_element()
     };
 
@@ -712,7 +731,7 @@ pub(super) fn render_document_canvas(
                         }
                     }))
                     .child(
-                        tm(store.tr("notebookTagPlaceholder"), 12.5, move || {
+                        tm(store.tr("notebookTagPlaceholder"), 12.0, move || {
                             if is_open.get() {
                                 P::accent()
                             } else {
@@ -809,6 +828,9 @@ pub(super) fn render_document_canvas(
             ))
             .child(title_el)
             .child(meta_and_tags);
+        if !is_mobile {
+            hdr = hdr.max_w(px(notebook_prose_max_w(desktop_edit_gutter)));
+        }
         if desktop_edit_gutter {
             // Align H1 title, metadata strip, and hairline divider flush with editable block
             // text columns (offset past the 28pt left drag-handle gutter + symmetric right gutter).
@@ -849,19 +871,20 @@ pub(super) fn render_document_canvas(
 
     for (b_idx, block) in note.payload.blocks.iter().enumerate() {
         let show_empty_hint = total_blocks <= 1 || b_idx + 1 == total_blocks;
-        doc = doc.child(
-            render_note_block(
-                store,
-                nid,
-                b_idx,
-                block,
-                is_mobile,
-                editable,
-                show_empty_hint,
-                hover_gate,
-            )
-            .key(block.id().to_string()),
+        let mut rendered = render_note_block(
+            store,
+            nid,
+            b_idx,
+            block,
+            is_mobile,
+            editable,
+            show_empty_hint,
+            hover_gate,
         );
+        if !is_mobile && !is_wide_notebook_block(block) {
+            rendered = rendered.max_w(px(notebook_prose_max_w(desktop_edit_gutter)));
+        }
+        doc = doc.child(rendered.key(block.id().to_string()));
     }
     if editable {
         let mut tail = view()
@@ -975,7 +998,7 @@ pub(super) fn render_markdown_source_canvas(
             }
         })
         .font_family(oarchat_theme::TideFontFamilies::MONO)
-        .text_size(px(if is_mobile { 14.0 } else { 13.5 }))
+        .text_size(px(if is_mobile { 14.0 } else { 13.0 }))
         .line_height(px(22.0))
         .text_color(P::ink())
         .on_change(move |val: &str| {
@@ -1552,11 +1575,13 @@ pub(super) fn render_note_block_inner(
                 is_mobile,
                 hov,
             );
-            let h_sz = match *level {
-                1 => 21.0,
-                3 => 15.5,
-                _ => T::TITLE_LG,
+            let (h_sz, h_pt, h_pb) = match *level {
+                1 => (21.0, 24.0, 6.0),
+                2 => (T::TITLE_LG, 24.0, 6.0),
+                3 => (T::TITLE, 18.0, 4.0),
+                _ => (T::CHAT_BODY_DESKTOP, 22.0, 5.0),
             };
+            let h_lh = (h_sz * 1.30).round();
             if editable {
                 let bid = id.clone();
                 let bid_sub = id.clone();
@@ -1578,7 +1603,7 @@ pub(super) fn render_note_block_inner(
                         .placeholder(store.tr("notebookInsertHeading"))
                         .w_full()
                         .text_size(px(h_sz))
-                        .line_height(px((h_sz * 1.35).round()))
+                        .line_height(px(h_lh))
                         .font_weight(FontWeight::BOLD)
                         .text_color(P::ink())
                         .bg(P::transparent())
@@ -1636,8 +1661,8 @@ pub(super) fn render_note_block_inner(
                     .relative()
                     .w_full()
                     .min_w(px(0.0))
-                    .pt(px(10.0))
-                    .pb(px(2.0))
+                    .pt(px(h_pt))
+                    .pb(px(h_pb))
                     .pl(px(if is_mobile { 0.0 } else { 4.0 }))
                     .pr(px(if is_mobile {
                         0.0
@@ -1722,14 +1747,14 @@ pub(super) fn render_note_block_inner(
                         .test_id(&format!("nb-h-ro-{id}"))
                         .element_ref(&h_ref)
                         .w_full()
-                        .pt(px(10.0))
+                        .pt(px((h_pt - 10.0).max(4.0)))
                         .child(crate::message_stream::render_notebook_markdown_view(
                             store,
                             note_id,
                             id,
                             &format!("{} {txt}", "#".repeat((*level).clamp(1, 6) as usize)),
                             h_sz,
-                            h_sz * 1.35,
+                            h_lh,
                             false,
                             true,
                             hover_gate,
@@ -1755,7 +1780,11 @@ pub(super) fn render_note_block_inner(
             } else {
                 T::BODY_DESKTOP
             };
-            let body_lh = if is_mobile { 24.0 } else { 23.0 };
+            let body_lh = if is_mobile {
+                T::NOTEBOOK_LINE_HEIGHT_MOBILE_PX
+            } else {
+                T::NOTEBOOK_LINE_HEIGHT_DESKTOP_PX
+            };
             if editable {
                 let bid = id.clone();
                 let bid_live = id.clone();

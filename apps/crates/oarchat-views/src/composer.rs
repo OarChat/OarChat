@@ -894,7 +894,7 @@ comp_fns! {
             _ => Cand::Empty { name: f.name },
         }).collect()
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pasted_files_to_candidates(files: &[PastedAttachmentInput<'_>]) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         pasted_files_to_candidates_with_limit(files, crate::state::MAX_UPLOAD_BYTES)
     };
@@ -924,7 +924,7 @@ comp_fns! {
             }
         }).collect()
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn handle_pasted_attachments_for_scope(
         store: ClientStore,
         scope: ComposerScope,
@@ -982,6 +982,46 @@ comp_fns! {
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         if !files.is_empty() || !too_large.is_empty() {
+            let all_stageable_media = !files.is_empty()
+                && files.iter().all(|f| {
+                    let norm = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
+                    crate::media_staging::is_stageable_media_item(f.name, &norm)
+                });
+            if all_stageable_media {
+                let mut native_items: Vec<oarchat_nshm::NativePickedMedia> = files
+                    .iter()
+                    .map(|f| {
+                        let mime = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
+                        let name = if f.name.trim().is_empty() {
+                            let ext = crate::media::extension_for_mime(&mime).unwrap_or("png");
+                            format!("paste.{ext}")
+                        } else {
+                            f.name.to_string()
+                        };
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name,
+                            mime,
+                            bytes: f.data.to_vec(),
+                        }
+                    })
+                    .collect();
+                for (nm, sz) in too_large {
+                    native_items.push(oarchat_nshm::NativePickedMedia::TooLarge {
+                        name: nm.clone(),
+                        size: sz.unwrap_or(0),
+                    });
+                }
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(store, target);
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    native_items,
+                );
+                return;
+            }
             let mut cands = pasted_files_to_candidates_with_limit(files, max_bytes);
             for (nm, sz) in too_large {
                 cands.push(crate::live_api_ext::PendingUploadCandidate::TooLarge {
@@ -1101,7 +1141,7 @@ comp_fns! {
             return;
         }
         // Desktop & Web: dispatch pick synchronously inside the click handler to preserve
-        // browser user activation.
+        // browser user activation, then route into the shared centered Pre-Send Media Staging dialog.
         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
             .max_size(max_bytes)
             .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
@@ -1113,10 +1153,41 @@ comp_fns! {
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
             };
             if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-            crate::live_api_ext::ingest_composer_upload_candidates(
+            crate::media_staging::ingest_picked_files_into_staging(
                 store,
                 target,
-                picked_files_to_candidates(picked, max_bytes),
+                max_bytes,
+                None,
+                picked,
+            );
+        });
+    };
+    pub(crate) fn trigger_desktop_pick_more_media_for_staging(
+        store: ClientStore,
+        scope: ComposerScope,
+        target: crate::live_api_ext::AttachmentUploadTarget,
+        session_id: Uuid,
+        remaining_slots: usize,
+        max_bytes: u64,
+    ) => {
+        let filter_label = store.tr("photosAndVideos");
+        let req = nsh_core::picker::FilePickRequest::new(true, remaining_slots.clamp(1, MAX_ATTACHMENTS_PER_MSG) as u32)
+            .max_size(max_bytes)
+            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
+        let pick_fut = nsh_core::prelude::pick_files(req);
+        crate::live_api::spawn_app(async move {
+            let picked = pick_fut.await;
+            let in_edit_now = match scope {
+                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
+            crate::media_staging::ingest_picked_files_into_staging(
+                store,
+                target,
+                max_bytes,
+                Some(session_id),
+                picked,
             );
         });
     };
@@ -1234,7 +1305,7 @@ comp_fns! {
             .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key)))).child(tile)
     };
     fn mobile_thumb_text_chip(id: &str, lbl: &'static str, act: impl Fn() -> bool + Copy + 'static, tip: impl Fn() -> SharedString + 'static, cb: impl Fn() + 'static) -> View => {
-        let txt = text(lbl).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD)
+        let txt = text(lbl).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
             .text_color(move || [P::ink2(), P::accent()][act() as usize]);
         let tile = view().min_w(px(38.0)).h(px(36.0)).px(px(10.0)).rounded(px(10.0))
             .bg(move || [P::surface(), P::accent_soft()][act() as usize]).border_1()
@@ -1621,7 +1692,7 @@ comp_fns! {
               .child(tide_icon(I::FileCode, 13.0, move || [P::ink3(), P::accent()][s.markdown_source_mode.get() as usize]))
               .child(ui_txt(
                   move || s.tr(if s.markdown_source_mode.get() { "composerMarkdownSourceMode" } else { "composerMarkdownWysiwygMode" }),
-                  11.5, FontWeight::MEDIUM, P::ink3(),
+                  11.0, FontWeight::MEDIUM, P::ink3(),
               ).text_color(move || [P::ink3(), P::accent()][s.markdown_source_mode.get() as usize]));
             let h_prv = h.clone();
             let prv = ui_pressable("composer-preview-toggle", move || {
@@ -1643,7 +1714,7 @@ comp_fns! {
                 }))
                 .child(ui_txt(
                     move || s.tr(if s.composer_preview_mode.get() { "hidePreview" } else { "showPreview" }),
-                    11.5, FontWeight::MEDIUM, P::ink3(),
+                    11.0, FontWeight::MEDIUM, P::ink3(),
                 ).text_color(move || [P::ink3(), P::accent()][s.composer_preview_mode.get() as usize]));
             let bar = ui_row(6.0).test_id("composer-format-bar").w_full().px(px(12.0)).py(px(6.0))
                 .bg(P::subtle()).border_b_1().border_color(P::line()).justify_between()
@@ -1963,7 +2034,7 @@ comp_fns! {
             .bg(P::surface()).border_1().border_color(P::accent_border())
             .hover(|st| st.bg(P::accent_soft()))
             .child(tide_icon(I::FileCode, 12.5, P::accent()))
-            .child(ui_txt(s.t("composerConvertPasteToFile"), 11.5, FontWeight::SEMIBOLD, P::accent()));
+            .child(ui_txt(s.t("composerConvertPasteToFile"), 11.0, FontWeight::SEMIBOLD, P::accent()));
         let conv_btn = ui_pressable("composer-convert-paste-btn", move || {
             convert_large_paste_to_attachment(s, p_conv.clone());
         }).flex_shrink_0().min_h(px(hit_h)).items_center().justify_center().child(conv_inner);
@@ -2393,7 +2464,7 @@ comp_fns! {
                                 .items_center().justify_center()
                                 .child(tide_icon(sp.icon, 14.5, move || [P::ink2(), P::accent()][(sel_idx.get() == idx) as usize]));
                             let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
-                                .child(ui_txt(sp.hint, 10.5, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
+                                .child(ui_txt(sp.hint, 11.0, FontWeight::MEDIUM, P::ink4()).font_family(TideFontFamilies::MONO));
                             let info = ui_col(1.0).flex_1().min_w(px(0.0))
                                 .child(ui_txt(s.t(sp.tk), 13.0, FontWeight::SEMIBOLD, P::ink()).truncate())
                                 .child(text(s.t(sp.dk)).truncate().text_size(px(11.0)).text_color(P::ink3()));
@@ -2437,7 +2508,7 @@ comp_fns! {
                                 .items_center().justify_center()
                                 .child(tide_icon(I::Code, 14.0, P::accent()));
                             let hint = view().flex_shrink_0().px(px(5.0)).py(px(2.0)).rounded(px(5.0)).bg(P::subtle())
-                                .child(ui_txt(s.t("slashCommandCustomTag"), 10.0, FontWeight::SEMIBOLD, P::accent()));
+                                .child(ui_txt(s.t("slashCommandCustomTag"), 11.0, FontWeight::SEMIBOLD, P::accent()));
                             let info = ui_col(1.0).flex_1().min_w(px(0.0))
                                 .child(ui_txt(cmd_hint, 13.0, FontWeight::SEMIBOLD, P::ink()).font_family(TideFontFamilies::MONO).truncate())
                                 .child(text(cmd_desc).truncate().text_size(px(11.0)).text_color(P::ink3()));
@@ -2901,6 +2972,57 @@ comp_fns! {
                     Err(()) => s.show_toast(s.tr("errFileReadFailed"), OpsToastTone::Error),
                 }
             }
+            let has_stageable = cands.iter().any(|c| match c {
+                Cand::Valid { name, mime, .. } => {
+                    crate::media_staging::is_stageable_media_item(name, mime)
+                }
+                _ => false,
+            });
+            let all_stageable_or_media_meta = has_stageable
+                && cands.iter().all(|c| match c {
+                    Cand::Valid { name, mime, .. } => {
+                        crate::media_staging::is_stageable_media_item(name, mime)
+                    }
+                    Cand::TooLarge { name, .. } => {
+                        crate::media_staging::is_stageable_media_item(name, "")
+                    }
+                    Cand::Empty { .. } => true,
+                    Cand::DirectoryUnsupported { .. } | Cand::StorageQuotaExceeded { .. } => false,
+                });
+            if all_stageable_or_media_meta {
+                let native_items: Vec<oarchat_nshm::NativePickedMedia> = cands
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        Cand::Valid { name, mime, bytes } => {
+                            Some(oarchat_nshm::NativePickedMedia::Read { name, mime, bytes })
+                        }
+                        Cand::TooLarge {
+                            name, size_bytes, ..
+                        } => Some(oarchat_nshm::NativePickedMedia::TooLarge {
+                            name,
+                            size: size_bytes.unwrap_or(0),
+                        }),
+                        Cand::Empty { name } => Some(oarchat_nshm::NativePickedMedia::Read {
+                            name,
+                            mime: String::new(),
+                            bytes: Vec::new(),
+                        }),
+                        Cand::DirectoryUnsupported { .. } | Cand::StorageQuotaExceeded { .. } => {
+                            None
+                        }
+                    })
+                    .collect();
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(s, target);
+                crate::media_staging::ingest_native_picked_into_staging(
+                    s,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    native_items,
+                );
+                return;
+            }
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
         });
     };
@@ -2927,6 +3049,22 @@ comp_fns! {
         let Some(target) = AttachmentUploadTarget::capture_for_scope(s, scope) else { return };
         let max_bytes = s.effective_max_upload_bytes_untracked();
         if !ev.files.is_empty() {
+            let all_stageable_media = ev.files.iter().all(|f| {
+                let norm = crate::media::normalize_upload_mime(&f.mime, &f.name, f.data.bytes());
+                crate::media_staging::is_stageable_media_item(&f.name, &norm)
+            });
+            if all_stageable_media {
+                let append_sid =
+                    crate::media_staging::matching_append_session_id(s, target);
+                crate::media_staging::ingest_picked_files_into_staging(
+                    s,
+                    target,
+                    max_bytes,
+                    append_sid,
+                    ev.files.clone(),
+                );
+                return;
+            }
             let cands = picked_files_to_candidates(ev.files.clone(), max_bytes);
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
             return;
@@ -3391,7 +3529,9 @@ comp_fns! {
             if store.editing_message_id.get().is_some() {
                 text_ready
             } else {
-                text_ready || store.pending_attachments.with(|a| !a.is_empty())
+                text_ready
+                    || store.pending_attachments.with(|a| !a.is_empty())
+                    || crate::media_staging::has_stashed_media_for_scope(store, ComposerScope::Main)
             }
         });
         let editing_memo = computed(move || store.editing_message_id.get().is_some());
@@ -3558,7 +3698,7 @@ comp_fns! {
                 .hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][store.formatting_bar_open.get() as usize]))
                 .tooltip(oarchat_tooltip(move || SharedString::from(store.tr(if store.formatting_bar_open.get() { "hideFormatting" } else { "showFormatting" }))))
                 .items_center().justify_center()
-                .child(text("Aa").text_size(px(if touch { 14.5 } else { 12.5 })).font_weight(FontWeight::SEMIBOLD)
+                .child(text("Aa").text_size(px(if touch { 14.0 } else { 12.0 })).font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || [P::ink3(), P::accent()][store.formatting_bar_open.get() as usize]));
             let left = ui_row(3.0)
                 .child(when(move || !is_editing(), mk_attach))
@@ -3723,7 +3863,7 @@ comp_fns! {
                             .border_1()
                             .border_color(P::line())
                             .child(
-                                ui_txt(k, 10.5, FontWeight::SEMIBOLD, P::ink3())
+                                ui_txt(k, 11.0, FontWeight::SEMIBOLD, P::ink3())
                                     .font_family(TideFontFamilies::MONO)
                                     .line_height(px(13.0)),
                             ),

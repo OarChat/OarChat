@@ -35,7 +35,7 @@ pub(super) fn render_clipboard_quick_bar(
         .gap(px(3.0))
         .child(tide_icon(ic, 14.0, fg))
         .child(
-            ui_txt(store.tr(lbl_key), 10.5, FontWeight::MEDIUM, fg)
+            ui_txt(store.tr(lbl_key), 11.0, FontWeight::MEDIUM, fg)
                 .w_full()
                 .text_center()
                 .line_height(px(13.0))
@@ -278,7 +278,7 @@ pub(super) fn render_inline_shortcut_row(
                 .border_1()
                 .border_color(P::sheet_card_border())
                 .child(
-                    ui_txt(badge, 10.0, FontWeight::MEDIUM, P::ink3())
+                    ui_txt(badge, 11.0, FontWeight::MEDIUM, P::ink3())
                         .font_family(F::MONO)
                         .line_height(px(12.0)),
                 ),
@@ -447,7 +447,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                 .child(
                     ui_txt(
                         store.tr_args("notebookTagCreateHint", &[("tag", &norm)]),
-                        12.5,
+                        12.0,
                         FontWeight::MEDIUM,
                         P::ink(),
                     )
@@ -506,7 +506,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                         .child(
                             ui_txt(
                                 display,
-                                12.5,
+                                12.0,
                                 if is_on {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -528,7 +528,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                 view().w_full().px(px(8.0)).py(px(6.0)).child(
                     ui_txt(
                         store.tr("notebookTagEmptyHint"),
-                        11.5,
+                        11.0,
                         FontWeight::NORMAL,
                         P::ink3(),
                     )
@@ -1215,7 +1215,7 @@ pub(crate) fn build_desktop_context_spec(
                         view().w_full().px(px(9.0)).pt(px(2.0)).pb(px(2.0)).child(
                             ui_txt(
                                 store.tr("notebookCtxTurnInto"),
-                                10.5,
+                                11.0,
                                 FontWeight::SEMIBOLD,
                                 P::ink3(),
                             )

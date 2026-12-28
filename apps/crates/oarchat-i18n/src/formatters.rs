@@ -69,22 +69,22 @@ macro_rules! def_fmts {
             const GB: f64 = 1024.0 * 1024.0 * 1024.0;
             const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
             if bytes < 1024 {
-                return format!("{bytes} B");
+                return format!("{bytes}\u{00A0}B");
             }
             let b = bytes as f64;
             let kb_rounded = (b / KB).round();
             if kb_rounded < 1024.0 {
-                return format!("{kb_rounded:.0} KB");
+                return format!("{kb_rounded:.0}\u{00A0}KB");
             }
             let mb_tenths = (b / MB * 10.0).round();
             if mb_tenths < 10240.0 {
-                return format!("{:.1} MB", mb_tenths / 10.0);
+                return format!("{:.1}\u{00A0}MB", mb_tenths / 10.0);
             }
             let gb_hundredths = (b / GB * 100.0).round();
             if gb_hundredths < 102400.0 {
-                return format!("{:.2} GB", gb_hundredths / 100.0);
+                return format!("{:.2}\u{00A0}GB", gb_hundredths / 100.0);
             }
-            format!("{:.2} TB", b / TB)
+            format!("{:.2}\u{00A0}TB", b / TB)
         }
         $(pub fn $f(loc: Locale, dt: DateTime<Utc>) -> String { dt.with_timezone(&Local).format([$zh, $en][(loc == Locale::En) as usize]).to_string() })+
     };
@@ -186,18 +186,18 @@ mod tests {
 
     #[test]
     fn format_bytes_handles_rounding_carry_and_terabytes() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(0), "0\u{00A0}B");
+        assert_eq!(format_bytes(1023), "1023\u{00A0}B");
+        assert_eq!(format_bytes(1024), "1\u{00A0}KB");
         // 1_048_575 would previously round to "1024 KB"
-        assert_eq!(format_bytes(1_048_575), "1.0 MB");
-        assert_eq!(format_bytes(1_048_576), "1.0 MB");
+        assert_eq!(format_bytes(1_048_575), "1.0\u{00A0}MB");
+        assert_eq!(format_bytes(1_048_576), "1.0\u{00A0}MB");
         // 1_073_741_823 would previously round to "1024.0 MB"
-        assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
-        assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
+        assert_eq!(format_bytes(1_073_741_823), "1.00\u{00A0}GB");
+        assert_eq!(format_bytes(1_073_741_824), "1.00\u{00A0}GB");
         // Terabyte boundary & carry-over
-        assert_eq!(format_bytes(1_099_511_627_775), "1.00 TB");
-        assert_eq!(format_bytes(1_099_511_627_776), "1.00 TB");
-        assert_eq!(format_bytes(2_748_779_069_440), "2.50 TB");
+        assert_eq!(format_bytes(1_099_511_627_775), "1.00\u{00A0}TB");
+        assert_eq!(format_bytes(1_099_511_627_776), "1.00\u{00A0}TB");
+        assert_eq!(format_bytes(2_748_779_069_440), "2.50\u{00A0}TB");
     }
 }

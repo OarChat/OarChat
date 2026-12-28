@@ -2,6 +2,36 @@
 
 pub mod shells;
 
+// Workaround for `nsh` 0.11.1 (fixed upstream in `longbridge/nsh#8541` for >= 0.11.2):
+// `nsh` 0.11.1 compiles pure-Rust web runtimes with `--cfg getrandom_backend="custom"` and
+// provides `env::__nsh_random_fill` in `nsh.js`, while `nsh-platform-web 0.11.1` does not yet
+// export `__getrandom_v03_custom`. Remove this shim when upgrading past `nsh 0.11.1`.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    getrandom_backend = "custom"
+))]
+mod nsh_web_getrandom_shim {
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn __nsh_random_fill(ptr: *mut u8, len: usize) -> i32;
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "Rust" fn __getrandom_v03_custom(
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<(), getrandom::Error> {
+        // SAFETY: `getrandom` supplies a writable buffer of `len` bytes, which `nsh.js`
+        // fills synchronously via `globalThis.crypto.getRandomValues`.
+        if unsafe { __nsh_random_fill(ptr, len) } == 0 {
+            Ok(())
+        } else {
+            Err(getrandom::Error::UNSUPPORTED)
+        }
+    }
+}
+
 use crate::shells::{desktop_island::desktop_island_shell, mobile_hub::mobile_hub_shell};
 use nsh_core::prelude::*;
 use oarchat_core::ParsedOarChatLink as Link;
@@ -82,7 +112,7 @@ fn canonical_trusted_api_origin(origin: &str) -> Option<String> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn canonical_trusted_api_origin_with_loopback(
     origin: &str,
     allow_loopback: bool,
@@ -410,12 +440,11 @@ fn sync_desktop_application_menu(
                     } else if target == RailView::Analytics {
                         store.open_workspace_app(oarchat_views::WorkspaceAppId::Pulse);
                     } else {
-                        if store.rail_view.get_untracked() == RailView::Apps {
-                            store.monitor.close_modal();
-                            store.monitor.dismiss_popovers();
-                            store.monitor.mobile_node_open.set(false);
-                            store.analytics.dismiss_active_modal();
-                            store.analytics.more_menu_open.set(false);
+                        if matches!(
+                            store.rail_view.get_untracked(),
+                            RailView::Apps | RailView::Analytics
+                        ) {
+                            store.dismiss_workspace_app_transient_overlays(true);
                         }
                         store.rail_view.set(target);
                     }
@@ -538,7 +567,7 @@ fn sync_desktop_application_menu(
         }),
         MI::new(store.tr("menuReleaseNotes")).on_select(|| {
             drop(open_url(
-                oarchat_views::desktop_updater::GITHUB_RELEASES_URL,
+                oarchat_views::desktop_updater::OFFICIAL_CHANGELOG_URL,
             ));
         }),
         MI::separator(),
@@ -1844,6 +1873,10 @@ fn handle_global_escape(store: ClientStore) {
             store.mark_escape_consumed();
             let _ = store.analytics.dismiss_active_modal();
         },
+        store.has_mounted_pulse_popover_untracked() => {
+            store.mark_escape_consumed();
+            store.analytics.dismiss_popovers();
+        },
         store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
             && (!store.viewport_flags_memo.get_untracked().is_compact_shell
@@ -1974,6 +2007,10 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         let _ = store.analytics.dismiss_active_modal();
         return true;
     }
+    if store.has_mounted_pulse_popover_untracked() {
+        store.analytics.dismiss_popovers();
+        return true;
+    }
     if !compact_shell
         && store.settings_open.get_untracked()
         && store.settings_section.get_untracked() == oarchat_views::SettingsSection::Developer
@@ -1992,15 +2029,11 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.support.rotate_hmac_confirm_open.set(false);
         return true;
     }
-    if !store.settings_open.get_untracked()
+    !store.settings_open.get_untracked()
         && store.rail_view.get_untracked() == RailView::Support
         && store
             .support
             .dismiss_top_mounted_workbench_popover(vp_w, is_compact)
-    {
-        return true;
-    }
-    false
 }
 
 fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
@@ -2020,6 +2053,7 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
         || store.has_mounted_pulse_modal()
+        || store.has_mounted_pulse_popover()
         || (!is_compact
             && store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
@@ -2045,6 +2079,9 @@ fn handle_aux_back_button(store: ClientStore) {
         },
         store.has_mounted_pulse_modal_untracked() => {
             let _ = store.analytics.dismiss_active_modal();
+        },
+        store.has_mounted_pulse_popover_untracked() => {
+            store.analytics.dismiss_popovers();
         },
         store.settings_open.get_untracked()
             && store.settings_section.get_untracked() == oarchat_views::SettingsSection::LiveSupport
@@ -9112,10 +9149,10 @@ mod tests {
         app.press("id:desktop-update-secondary-btn")
             .expect("close read-only release dialog");
 
-        // 6. Failed state shows GitHub fallback & Retry buttons cleanly in Settings.
+        // 6. Failed state shows official website download & Retry buttons cleanly in Settings.
         app.press("id:upd-set-failed").expect("set failed state");
-        app.wait_for("id:about-update-github-btn")
-            .expect("GitHub fallback download button shown on error");
+        app.wait_for("id:about-update-website-btn")
+            .expect("official website download button shown on error");
     }
 
     #[cfg(any(
@@ -13544,6 +13581,19 @@ mod tests {
             assert_eq!(store.analytics.modal.get_untracked(), AnalyticsModal::None);
             assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
 
+            // 3b. Mounted Pulse popover traps Back & dismisses via Back / Aux Back on non-compact shells too.
+            store.analytics.more_menu_open.set(true);
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(handle_modal_back_press(store, false));
+            assert!(!store.analytics.more_menu_open.get_untracked());
+            assert!(!has_modal_back_trap_for_shell(store, false));
+
+            store.analytics.realtime_popover_open.set(true);
+            handle_aux_back_button(store);
+            assert!(!store.analytics.realtime_popover_open.get_untracked());
+            assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+
             // 4. Compact-shell Developer Docs Aux Back requires mobile_settings_detail_open.
             store.viewport.set(oarchat_ui::ViewportProfile {
                 width: 390.0,
@@ -13760,9 +13810,14 @@ mod tests {
         mapp.wait_for("pulse-state modal=false an_more=true mon_more=true app=Some(Pulse)")
             .expect("first back must dismiss Pulse modal without popping AppsDetail");
 
-        // Second Back press pops MobileRoute::AppsDetail -> on_dismiss clears Pulse & Beacon popovers.
+        // Second Back press dismisses the mounted Pulse mobile bottom sheet (`an_more`) without popping AppsDetail.
         mapp.back()
-            .expect("second back pops AppsDetail to Apps Hub");
+            .expect("second back closes Pulse mobile bottom sheet");
+        mapp.wait_for("pulse-state modal=false an_more=false mon_more=true app=Some(Pulse)")
+            .expect("second back must dismiss Pulse mobile sheet without popping AppsDetail");
+
+        // Third Back press pops MobileRoute::AppsDetail -> on_dismiss clears remaining Beacon popovers and app.
+        mapp.back().expect("third back pops AppsDetail to Apps Hub");
         mapp.wait_for("pulse-state modal=false an_more=false mon_more=false app=None")
             .expect(
                 "MobileRoute::AppsDetail::on_dismiss must clear Pulse & Beacon popovers and app",

@@ -3699,8 +3699,10 @@ async fn run_workspace_export_job(
                 .await?;
                 // Strict Zero-Peek (#04): verify EVERY participant, historical message author,
                 // reaction author, and pin author explicitly granted boolean consent within this snapshot.
+                // Exclude automated system cards (`body ? 'system_source'`), whose internal FK
+                // `sender_id` is `workspaces.created_by` rather than a human channel author.
                 let hist_authors: Vec<Uuid> = sqlx::query_scalar(
-                    "SELECT DISTINCT sender_id FROM messages WHERE channel_id = $1",
+                    "SELECT DISTINCT sender_id FROM messages WHERE channel_id = $1 AND NOT (body ? 'system_source')",
                 )
                 .bind(ch.id)
                 .fetch_all(&mut *rtx)
@@ -3880,7 +3882,7 @@ async fn run_workspace_export_job(
                     }
                 }
                 for m in ms {
-                    if !existing_uids.contains(&m.sender_id) {
+                    if !m.sender_id.is_nil() && !existing_uids.contains(&m.sender_id) {
                         missing_uids.insert(m.sender_id);
                     }
                 }
@@ -3932,7 +3934,9 @@ async fn run_workspace_export_job(
                     pub_uids.insert(mid);
                 }
                 for m in ms {
-                    pub_uids.insert(m.sender_id);
+                    if !m.sender_id.is_nil() {
+                        pub_uids.insert(m.sender_id);
+                    }
                 }
             }
             for f in &pending_file_rows {
@@ -5881,11 +5885,17 @@ pub async fn import_workspace_archive_with_options(
         .bind(creator_id)
         .execute(&mut *tx)
         .await?;
+        let ws_anchor_uid: Uuid =
+            sqlx::query_scalar("SELECT created_by FROM workspaces WHERE id = $1")
+                .bind(ws_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(creator_id);
 
         for u in users.iter().filter(|u| u.is_member) {
             let mapped_uid = remap_uid(u.id);
             let archive_role = match u.role.as_str() {
-                "owner" | "admin" | "member" => u.role.as_str(),
+                "owner" | "admin" | "member" | "guest" => u.role.as_str(),
                 _ => "member",
             };
             let existing_ws_role: Option<String> = sqlx::query_scalar(
@@ -5919,6 +5929,20 @@ pub async fn import_workspace_archive_with_options(
             .execute(&mut *tx)
             .await?;
         }
+        // Snapshot each user's authoritative live `(role, deactivated_at)` in `ws_id` after the
+        // membership loop so merge restores into an existing workspace never auto-join live Guests
+        // or deactivated members into public channels based on stale archive roles (#29).
+        let live_membership_rows: Vec<(Uuid, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT user_id, role, deactivated_at FROM memberships WHERE workspace_id = $1",
+        )
+        .bind(ws_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let effective_ws_memberships: HashMap<Uuid, (String, Option<DateTime<Utc>>)> =
+            live_membership_rows
+                .into_iter()
+                .map(|(uid, role, deact)| (uid, (role, deact)))
+                .collect();
         if !ws_exists && users.iter().any(|u| u.is_member && !u.deactivated && u.deactivated_at.is_none()) {
             let active_owners: i64 = sqlx::query_scalar(
                 "SELECT count(*)::bigint FROM memberships WHERE workspace_id = $1 AND role = 'owner' AND deactivated_at IS NULL",
@@ -6062,10 +6086,22 @@ pub async fn import_workspace_archive_with_options(
                         .await?;
                 }
             } else if c.kind == "public" {
-                for u in users.iter().filter(|u| u.is_member && !u.deactivated) {
+                for u in users.iter().filter(|u| {
+                    u.is_member
+                        && !u.deactivated
+                        && u.deactivated_at.is_none()
+                        && u.role != "guest"
+                }) {
+                    let mapped_uid = remap_uid(u.id);
+                    let is_active_non_guest = effective_ws_memberships
+                        .get(&mapped_uid)
+                        .is_some_and(|(role, deact)| deact.is_none() && role != "guest");
+                    if !is_active_non_guest {
+                        continue;
+                    }
                     sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                         .bind(target_cid)
-                        .bind(remap_uid(u.id))
+                        .bind(mapped_uid)
                         .execute(&mut *tx)
                         .await?;
                 }
@@ -6159,6 +6195,14 @@ pub async fn import_workspace_archive_with_options(
                 }
                 m.seq
             };
+            let effective_sender_id = if m.sender_id.is_nil()
+                || (m.body.get("system_source").is_some()
+                    && !user_id_map.contains_key(&m.sender_id))
+            {
+                ws_anchor_uid
+            } else {
+                remap_uid(m.sender_id)
+            };
             let res = sqlx::query(
                 "INSERT INTO messages (id, channel_id, parent_id, sender_id, seq, body, client_msg_id, created_at, edited_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -6167,7 +6211,7 @@ pub async fn import_workspace_archive_with_options(
             .bind(m.id)
             .bind(target_cid)
             .bind(safe_parent)
-            .bind(remap_uid(m.sender_id))
+            .bind(effective_sender_id)
             .bind(effective_seq)
             .bind(&m.body)
             .bind(m.id)

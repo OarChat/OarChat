@@ -48,7 +48,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn center_v(v: View) -> View {
@@ -439,7 +442,7 @@ fn filter_segmented_control(store: ClientStore, unread_thread_count: usize, touc
         let mut inner_row = ui_row(5.0).items_center().justify_center().child(
             ui_txt(
                 store.tr(lbl_key),
-                if touch { 13.5 } else { 12.5 },
+                if touch { 13.0 } else { 12.0 },
                 if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -472,7 +475,7 @@ fn filter_segmented_control(store: ClientStore, unread_thread_count: usize, touc
                         }),
                 )
                 .child(
-                    tb(b_s, 10.5, if active { P::on_brand() } else { P::accent() }).tabular_nums(),
+                    tb(b_s, 11.0, if active { P::on_brand() } else { P::accent() }).tabular_nums(),
                 ),
             );
         }
@@ -1007,7 +1010,7 @@ fn render_thread_summary_card(
             .border_1()
             .border_color(P::line())
             .child(tide_icon(I::Bell, 10.5, P::ink3()))
-            .child(tm(store.tr("threadsFilterFollowing"), 10.5, P::ink3()).truncate())
+            .child(tm(store.tr("threadsFilterFollowing"), 11.0, P::ink3()).truncate())
     };
     let make_unread_pill = || {
         let lbl = store.tr_plural("threadsNewReplies", item.unread_reply_count as i64, &[]);
@@ -1041,7 +1044,7 @@ fn render_thread_summary_card(
     if following && !stack_meta {
         ch_hdr = ch_hdr.child(view().pl(px(2.0)).child(make_following_pill()));
     }
-    let time_el = tc(time_label, 11.5, P::ink3())
+    let time_el = tc(time_label, 11.0, P::ink3())
         .tabular_nums()
         .flex_shrink_0();
 
@@ -1089,7 +1092,7 @@ fn render_thread_summary_card(
     let mut root_sender_row = ui_row(6.0).w_full().min_w(px(0.0)).flex_wrap().child(
         tsb(
             sender_name,
-            T::scaled(if mobile { 14.0 } else { 13.5 }, vp.text_scale),
+            T::scaled(if mobile { 14.0 } else { 13.0 }, vp.text_scale),
             P::ink(),
         )
         .line_height(px(T::scaled_line_height(
@@ -1564,7 +1567,7 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
             .child(
                 tb(
                     store.tr("threadsTitle"),
-                    if compact { 16.0 } else { 15.5 },
+                    if compact { 16.0 } else { 15.0 },
                     P::ink(),
                 )
                 .line_height(px(20.0))
@@ -1853,7 +1856,7 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
                     .overflow_hidden()
                     .child(tide_icon(I::CheckCircle, 14.0, P::ink2()))
                     .child(
-                        tsb(store.tr("threadsMarkAllRead"), 12.5, P::ink2())
+                        tsb(store.tr("threadsMarkAllRead"), 12.0, P::ink2())
                             .min_w(px(0.0))
                             .truncate(),
                     );

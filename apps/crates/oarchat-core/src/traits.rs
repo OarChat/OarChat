@@ -98,6 +98,11 @@ pub trait LocalStore {
         Ok(!self.list_outbox()?.is_empty())
     }
     fn list_channel_messages(&self, channel_id: Uuid, limit: usize) -> CoreResult<Vec<MessageDto>>;
+    /// Lists all cached messages in `channel_id`, including thread replies (`parent_id IS NOT NULL`),
+    /// without a row limit (used for security scrubs such as Guest downgrade card redaction).
+    fn list_all_channel_messages(&self, channel_id: Uuid) -> CoreResult<Vec<MessageDto>> {
+        self.list_channel_messages(channel_id, usize::MAX)
+    }
     fn list_thread_replies(&self, _parent_id: Uuid, _limit: usize) -> CoreResult<Vec<MessageDto>> {
         Ok(Vec::new())
     }

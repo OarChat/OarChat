@@ -15,7 +15,7 @@ dto! {
         region: Option<String>,
         /// `"alert"` | `"snapshot"` | `"fleet_summary"`
         card_kind: String,
-        /// `"crit"` | `"warn"` | `"ok"`
+        /// `"crit"` | `"warn"` | `"info"` | `"ok"`
         #[serde(default)]
         severity: String,
         title: String,
@@ -78,7 +78,7 @@ dto! {
         id: String,
         name: String,
         target: String,
-        /// `"https"` | `"tcp"` | `"icmp"`
+        /// `"https"` | `"http"` | `"tcp"`
         probe_kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         latency_ms: Option<f64>,
@@ -192,7 +192,7 @@ dto! {
         region: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_id: Option<String>,
-        /// `"crit"` | `"warn"`
+        /// `"crit"` | `"warn"` | `"info"`
         severity: String,
         /// `"open"` | `"acked"` | `"muted"` | `"resolved"`
         status: String,
@@ -219,7 +219,7 @@ dto! {
         id: String,
         workspace_id: Uuid,
         name: String,
-        /// `"offline"` | `"cpu"` | `"ram"` | `"disk"` | `"container_restart"` | `"ssl_expiry"`
+        /// `"offline"` | `"cpu"` | `"ram"` | `"disk"` | `"container_restart"` | `"ssl_expiry"` | `"probe_down"`
         metric_kind: String,
         threshold: f64,
         duration_secs: i32,
@@ -283,7 +283,7 @@ dto! {
     struct CreateMonitorProbeRequest [PartialEq] {
         name: String,
         target: String,
-        /// `"https"` | `"tcp"`
+        /// `"https"` | `"http"` | `"tcp"`
         #[serde(default)]
         probe_kind: String,
     }

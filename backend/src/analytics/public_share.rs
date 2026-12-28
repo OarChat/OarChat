@@ -14,14 +14,16 @@ use crate::analytics::{
     PublicShareCache, PublicSiteLookup, SingleflightSlot, ct_eq, is_valid_site_id_format,
 };
 use crate::state::AppState;
+use axum::Extension;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,10 +89,18 @@ async fn validate_share_token(
     state: &AppState,
     site_id: &str,
     token: &str,
+    caller_miss_subnet: &str,
 ) -> Result<crate::analytics::SiteRuntimeMeta, Response> {
     let site = match state
         .analytics
-        .get_site_meta_public(site_id, &state.config_crypto, "pub:__unknown__", 60, 1)
+        .get_site_meta_public(
+            site_id,
+            &state.config_crypto,
+            caller_miss_subnet,
+            "pub:__unknown__",
+            60,
+            1,
+        )
         .await
     {
         PublicSiteLookup::Found(s) => *s,
@@ -99,6 +109,9 @@ async fn validate_share_token(
         }
         PublicSiteLookup::NotFound => {
             return Err(StatusCode::NOT_FOUND.into_response());
+        }
+        PublicSiteLookup::Unavailable => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
     let Some(expected_hash) = site.public_token_hash.as_deref() else {
@@ -241,6 +254,7 @@ async fn authorize_public_share_request(
     token: &str,
     headers: &HeaderMap,
     uri: &Uri,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<crate::analytics::SiteRuntimeMeta, Response> {
     verify_public_host(state, headers, uri)?;
     if !is_valid_site_id_format(site_id) {
@@ -249,7 +263,10 @@ async fn authorize_public_share_request(
         }
         return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let site = validate_share_token(state, site_id, token).await?;
+    let peer_ip = connect_info.map(|ConnectInfo(a)| a.ip());
+    let caller_miss_subnet =
+        crate::analytics::ingest::resolve_caller_miss_subnet(state, headers, peer_ip);
+    let site = validate_share_token(state, site_id, token, &caller_miss_subnet).await?;
     if !state
         .analytics
         .rate_limiter
@@ -264,10 +281,19 @@ async fn public_share_json(
     State(state): State<AppState>,
     Path((site_id, token)): Path<(String, String)>,
     Query(q): Query<PublicShareQuery>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let site = match authorize_public_share_request(&state, &site_id, &token, &headers, &uri).await
+    let site = match authorize_public_share_request(
+        &state,
+        &site_id,
+        &token,
+        &headers,
+        &uri,
+        connect_info.map(|Extension(ci)| ci),
+    )
+    .await
     {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -318,10 +344,19 @@ async fn render_public_share_page(
     State(state): State<AppState>,
     Path((site_id, token)): Path<(String, String)>,
     Query(q): Query<PublicShareQuery>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let site = match authorize_public_share_request(&state, &site_id, &token, &headers, &uri).await
+    let site = match authorize_public_share_request(
+        &state,
+        &site_id,
+        &token,
+        &headers,
+        &uri,
+        connect_info.map(|Extension(ci)| ci),
+    )
+    .await
     {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -483,6 +518,7 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             name: "Public Site".to_string(),
             allowed_domains: vec!["example.com".to_string()],
+            timezone: "UTC".to_string(),
             proxy_secret: "prx_secret".to_string(),
             site_pepper: vec![0x33; 32],
             adguard_mode: AdGuardMode::Balanced,
@@ -553,6 +589,7 @@ mod tests {
             State(state.clone()),
             Path(("bad/id!".to_string(), token.clone())),
             Query(PublicShareQuery { period: None }),
+            None,
             share_headers(),
             uri.clone(),
         )
@@ -563,6 +600,7 @@ mod tests {
             State(state.clone()),
             Path(("site-pub-1".to_string(), "wrong_token".to_string())),
             Query(PublicShareQuery { period: None }),
+            None,
             share_headers(),
             uri.clone(),
         )
@@ -576,6 +614,7 @@ mod tests {
             Query(PublicShareQuery {
                 period: Some("7d".to_string()),
             }),
+            None,
             share_headers(),
             uri.clone(),
         )
@@ -621,6 +660,7 @@ mod tests {
             Query(PublicShareQuery {
                 period: Some("7d".to_string()),
             }),
+            None,
             share_headers(),
             uri.clone(),
         )
@@ -633,6 +673,7 @@ mod tests {
             Query(PublicShareQuery {
                 period: Some("7d".to_string()),
             }),
+            None,
             share_headers(),
             uri,
         )

@@ -49,7 +49,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             .child(tide_icon(I::Plus, 14.0, P::on_brand()))
             .child(ui_txt(
                 store.t("notebookNewNote"),
-                13.5,
+                13.0,
                 FontWeight::SEMIBOLD,
                 P::on_brand(),
             )),
@@ -259,7 +259,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             .child(
                 ui_txt(
                     display,
-                    T::scaled(13.5, vp.text_scale),
+                    T::scaled(13.0, vp.text_scale),
                     FontWeight::SEMIBOLD,
                     P::accent(),
                 )
@@ -353,7 +353,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                         "notebookFoldersSectionCount",
                         &[("count", &all_folders.len().to_string())],
                     ),
-                    12.5,
+                    12.0,
                     P::ink3(),
                 )
                 .flex_1()
@@ -372,7 +372,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                 .items_center()
                 .gap(px(2.0))
                 .active(|s| s.opacity(0.75))
-                .child(tm(store.t("notebookFolderManageLink"), 12.5, P::accent()))
+                .child(tm(store.t("notebookFolderManageLink"), 12.0, P::accent()))
                 .child(tide_icon(I::ChevronRight, 13.5, P::accent())),
             );
 
@@ -463,7 +463,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                     text_col = text_col.child(
                         tc(
                             store.tr_plural("notebookFolderSubCount", sub_cnt as i64, &[]),
-                            12.5,
+                            12.0,
                             P::ink3(),
                         )
                         .line_height(px(17.0))
@@ -654,7 +654,7 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
             .child(tide_icon(I::Plus, 14.0, P::on_brand()))
             .child(ui_txt(
                 store.t("notebookNewNote"),
-                13.5,
+                13.0,
                 FontWeight::SEMIBOLD,
                 P::on_brand(),
             )),
@@ -694,7 +694,7 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
                     .child(
                         ui_txt(
                             store.tr("notebookFolderAllTitle"),
-                            15.5,
+                            15.0,
                             FontWeight::SEMIBOLD,
                             P::ink(),
                         )
@@ -702,7 +702,7 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
                         .text_center(),
                     )
                     .child(
-                        tc(store.t("notebookFolderE2eeFootnote"), 13.5, P::ink3())
+                        tc(store.t("notebookFolderE2eeFootnote"), 13.0, P::ink3())
                             .line_height(px(19.0))
                             .text_center(),
                     )
@@ -906,7 +906,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
             .child(tide_icon(I::Plus, 14.0, P::on_brand()))
             .child(ui_txt(
                 store.t("notebookNewNote"),
-                13.5,
+                13.0,
                 FontWeight::SEMIBOLD,
                 P::on_brand(),
             )),
@@ -1101,7 +1101,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                             "notebookFolderSubfolders",
                             &[("count", &subfolders.len().to_string())],
                         ),
-                        12.5,
+                        12.0,
                         P::ink3(),
                     )
                     .flex_1()
@@ -1124,7 +1124,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                     .child(tide_icon(I::Plus, 13.0, P::accent()))
                     .child(tm(
                         store.t("notebookActionNewSubfolder"),
-                        12.5,
+                        12.0,
                         P::accent(),
                     )),
                 );
@@ -1158,7 +1158,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                             .child(
                                 ui_txt(
                                     store.tr("notebookEmptyFolderTitle"),
-                                    15.5,
+                                    15.0,
                                     FontWeight::SEMIBOLD,
                                     P::ink(),
                                 )
@@ -1193,7 +1193,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                     "notebookFolderDirectNotes",
                     &[("count", &direct_note_ids.len().to_string())],
                 ),
-                12.5,
+                12.0,
                 P::ink3(),
             )));
             for nid in direct_note_ids {
@@ -1273,7 +1273,7 @@ pub(super) fn render_mobile_reorder_screen(store: ClientStore) -> View {
                 .justify_center()
                 .child(ui_txt(
                     store.t("notebookReorderDone"),
-                    13.5,
+                    13.0,
                     FontWeight::SEMIBOLD,
                     P::on_brand(),
                 )),
@@ -1523,7 +1523,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                             .child(
                                 ui_txt(
                                     store.t("notebookDoneBtn"),
-                                    13.5,
+                                    13.0,
                                     FontWeight::SEMIBOLD,
                                     P::on_brand(),
                                 )
@@ -1874,7 +1874,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                                     .child(
                                         ui_txt(
                                             store.t("notebookModeRich"),
-                                            11.5,
+                                            11.0,
                                             FontWeight::SEMIBOLD,
                                             P::ink(),
                                         )
@@ -2030,7 +2030,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                             .child(
                                 ui_txt(
                                     store.t("notebookModeMdShort"),
-                                    11.5,
+                                    11.0,
                                     FontWeight::SEMIBOLD,
                                     P::ink(),
                                 )

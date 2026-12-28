@@ -83,7 +83,12 @@ pub(crate) fn sanitize_video_ext(hint: &str) -> &'static str {
 
 /// Returns true when a tiny luma sample grid indicates a nearly solid black or
 /// solid white fade frame (so we should probe a slightly later timestamp).
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn is_blank_fade_luma_samples(lumas: &[u8]) -> bool {
     if lumas.is_empty() {
         return false;
@@ -101,7 +106,12 @@ pub(crate) fn is_blank_fade_luma_samples(lumas: &[u8]) -> bool {
 
 /// Candidate probe timestamps (in seconds) ordered to skip black fade-ins while
 /// staying near the opening keyframes for fast HTTP Range seeking.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn candidate_probe_seconds(duration_secs: Option<f64>) -> Vec<f64> {
     let mut out = Vec::with_capacity(4);
     if let Some(dur) = duration_secs.filter(|d| d.is_finite() && *d > 0.35) {
@@ -265,7 +275,11 @@ fn write_private_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Minimal JPEG SOF0/SOF2 dimension parser (used by ffmpeg output validation).
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -1155,7 +1169,11 @@ mod windows_impl {
 
 /// Rejects playlist / manifest URLs (HLS, DASH, PLS, ASX, XSPF) before passing
 /// unauthenticated URLs to `ffmpeg` so playlist demuxers cannot trigger secondary fetches.
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn is_playlist_video_url(url: &str) -> bool {
     let path_part = url
         .split(['?', '#'])
@@ -1169,7 +1187,11 @@ pub(crate) fn is_playlist_video_url(url: &str) -> bool {
 }
 
 /// Rejects playlist payloads disguised with a `.mp4`/`.mov` filename before invoking `ffmpeg`.
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn is_playlist_payload_prefix(head: &[u8]) -> bool {
     let trimmed = head
         .iter()
@@ -1319,7 +1341,7 @@ mod ffmpeg_impl {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

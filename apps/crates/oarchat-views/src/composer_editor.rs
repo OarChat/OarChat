@@ -31,7 +31,7 @@ use nsh_core::{
 use oarchat_i18n::Locale;
 use oarchat_markdown::{ALL_FORMATTING_MODES, MarkdownMode};
 use oarchat_protocol::Utf16Offset;
-use oarchat_theme::{TideFontFamilies, TideRadius as R};
+use oarchat_theme::{TideFontFamilies, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, tide_icon,
     ui_pressable, ui_row,
@@ -1338,12 +1338,12 @@ ce_fns! {
             let tbl_sz = px((bs - 1.0).max(12.5));
             let nodes: BTreeMap<String, Style> = [
                 ("paragraph", sr().text_size(px(bs)).line_height(px(lh)).text_color(P::ink()).py(px(1.0))),
-                ("heading", sr().font_weight(FontWeight::BOLD).text_color(P::ink()).py(px(2.0))),
-                ("heading[level=1]", sr().text_size(px(bs + 5.0)).line_height(px(lh + 6.0))),
-                ("heading[level=2]", sr().text_size(px(bs + 3.0)).line_height(px(lh + 4.0))),
-                ("heading[level=3]", sr().text_size(px(bs + 1.5)).line_height(px(lh + 2.0))),
+                ("heading", sr().font_weight(FontWeight::BOLD).text_color(P::ink()).pt(px(8.0)).pb(px(2.0))),
+                ("heading[level=1]", sr().text_size(px(bs + 5.0)).line_height(px(((bs + 5.0) * 1.26).round())).pt(px(12.0)).pb(px(3.0))),
+                ("heading[level=2]", sr().text_size(px(bs + 3.0)).line_height(px(((bs + 3.0) * 1.30).round())).pt(px(10.0)).pb(px(3.0))),
+                ("heading[level=3]", sr().text_size(px(bs + 1.0)).line_height(px(((bs + 1.0) * 1.34).round())).pt(px(8.0)).pb(px(2.0))),
                 ("blockquote", sr().pl(px(12.0)).pr(px(10.0)).py(px(4.0)).my(px(3.0)).border_l(px(3.0)).border_color(P::accent()).bg(blk_bg).rounded(px(5.0)).text_color(P::ink2()).italic()),
-                ("codeBlock", sr().px(px(12.0)).py(px(8.0)).my(px(4.0)).rounded(px(R::SM)).bg(blk_bg).border_1().border_color(P::line()).font_family(TideFontFamilies::MONO).text_size(px((bs - 1.5).max(12.5))).line_height(px((lh - 2.0).max(18.5))).text_color(P::ink())),
+                ("codeBlock", sr().px(px(12.0)).py(px(8.0)).my(px(4.0)).rounded(px(R::SM)).bg(blk_bg).border_1().border_color(P::line()).font_family(TideFontFamilies::MONO).text_size(px((bs - 1.5).max(12.0))).line_height(px((lh - 2.0).max(18.5))).text_color(P::ink())),
                 ("bulletList", sr().pl(px(18.0)).py(px(1.0))),
                 ("orderedList", sr().pl(px(20.0)).py(px(1.0))),
                 ("taskList", sr().pl(px(2.0)).py(px(1.0))),
@@ -1356,7 +1356,7 @@ ce_fns! {
                 ("bold", sr().font_weight(FontWeight::BOLD)),
                 ("italic", sr().italic()),
                 ("strike", sr().line_through()),
-                ("code", sr().font_family(TideFontFamilies::MONO).text_size(px((bs - 1.5).max(12.0))).text_color(P::accent()).bg(blk_bg).rounded(px(4.0))),
+                ("code", sr().font_family(TideFontFamilies::MONO).text_size(px(T::inline_code_size(bs))).text_color(P::accent()).bg(blk_bg).rounded(px(4.0))),
                 ("link", sr().text_color(P::accent()).underline()),
                 ("mention", sr().font_weight(FontWeight::MEDIUM).text_color(P::accent()).bg(P::accent_soft()).rounded(px(4.0))),
                 ("mention[kind=broadcast]", sr().font_weight(FontWeight::SEMIBOLD).text_color(P::amber_text()).bg(P::amber_soft()).rounded(px(4.0))),
@@ -2712,6 +2712,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn u3_shift_enter_hard_break_allows_mention_trigger_highlighting_and_replacement() {
         let mk = |name: &str| crate::state::MemberItem {
@@ -2839,6 +2840,7 @@ mod tests {
             .expect("U3 Shift+Enter hardBreak mention assertions passed");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn u8_reversed_selection_mention_insertion_replaces_range_and_computes_spacing_from_start() {
         #[component]
@@ -2895,6 +2897,7 @@ mod tests {
             .expect("U8 reversed selection mention assertions passed");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn nsh_0_11_markdown_format_roundtrips_underscore_email_and_inequality_prose() {
         #[component]

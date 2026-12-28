@@ -4953,6 +4953,91 @@ pub fn parse_oarchat_archive_with_limits(
                 extra_map.insert(key.to_string(), val.clone());
             }
         }
+        if let Some(sys_src) = m.body.get("system_source").and_then(Value::as_str)
+            && matches!(sys_src, "pulse" | "beacon")
+        {
+            extra_map.insert(
+                "system_source".to_string(),
+                Value::String(sys_src.to_string()),
+            );
+        }
+        if let Some(icon_raw) = m.body.get("icon_emoji").and_then(Value::as_str) {
+            let clean_icon = crate::analytics::scoring::truncate_clean_text(icon_raw, 32);
+            if !clean_icon.is_empty() {
+                extra_map.insert("icon_emoji".to_string(), Value::String(clean_icon));
+            }
+        }
+        if let Some(card_val) = m.body.get("analytics_card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(card_val.clone())
+        {
+            let clean_opt = |o: Option<String>, max: usize| {
+                o.map(|s| crate::analytics::scoring::truncate_clean_text(&s, max))
+                    .filter(|s| !s.is_empty())
+            };
+            if card.redacted {
+                card = oarchat_protocol::AnalyticsCardDto::redacted_placeholder();
+            } else {
+                card.site_id = clean_opt(card.site_id, 64);
+                card.site_name = clean_opt(card.site_name, 80);
+                card.card_kind = match card.card_kind.as_str() {
+                    "alert" | "ai_report" | "visitor_evidence" | "snapshot" => card.card_kind,
+                    _ => "snapshot".to_string(),
+                };
+                card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 160);
+                card.badge = clean_opt(card.badge, 40);
+                card.summary = crate::analytics::scoring::truncate_clean_text(&card.summary, 400);
+                card.visitor_id = clean_opt(card.visitor_id, 64);
+                card.target_section = clean_opt(card.target_section, 32);
+            }
+            if let Ok(clean_card_val) = serde_json::to_value(card) {
+                extra_map.insert("analytics_card".to_string(), clean_card_val);
+            }
+        }
+        if let Some(card_val) = m.body.get("monitor_card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::MonitorCardDto>(card_val.clone())
+        {
+            let clean_opt = |o: Option<String>, max: usize| {
+                o.map(|s| crate::analytics::scoring::truncate_clean_text(&s, max))
+                    .filter(|s| !s.is_empty())
+            };
+            let clean_f64 = |v: Option<f64>| v.filter(|x| x.is_finite());
+            if card.redacted {
+                card = oarchat_protocol::MonitorCardDto::redacted_placeholder();
+            } else {
+                card.node_id = clean_opt(card.node_id, 64);
+                card.node_name = clean_opt(card.node_name, 80);
+                card.region = clean_opt(card.region, 64);
+                card.card_kind = match card.card_kind.as_str() {
+                    "alert" | "snapshot" | "fleet_summary" => card.card_kind,
+                    _ => "snapshot".to_string(),
+                };
+                card.severity = match card.severity.as_str() {
+                    "crit" | "warn" | "info" | "ok" => card.severity,
+                    _ => "info".to_string(),
+                };
+                card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 160);
+                card.badge = clean_opt(card.badge, 40);
+                card.summary = crate::analytics::scoring::truncate_clean_text(&card.summary, 400);
+                card.cpu_pct = clean_f64(card.cpu_pct);
+                card.ram_pct = clean_f64(card.ram_pct);
+                card.disk_pct = clean_f64(card.disk_pct);
+                card.net_in_mbps = clean_f64(card.net_in_mbps);
+                card.incident_id = clean_opt(card.incident_id, 64);
+                card.target_tab = card
+                    .target_tab
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(|t| match t {
+                        "fleet" | "node" | "alerts" => Some(t.to_string()),
+                        _ => None,
+                    });
+            }
+            if let Ok(clean_card_val) = serde_json::to_value(card) {
+                extra_map.insert("monitor_card".to_string(), clean_card_val);
+            }
+        }
         let pinned_by = pin_by_msg.get(&m.id).copied();
         archive.push_message_budgeted(
             NormalizedMessage {
@@ -5477,5 +5562,183 @@ mod review_regression_tests {
             .expect_err("unfiltered parse must enforce membership channel limit");
         assert!(is_online_limit_err_msg(&err.to_string()), "{err}");
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn oarchat_parser_sanitizes_and_preserves_monitor_card_with_redaction_enforcement() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut tar = Vec::new();
+            for (name, data) in entries {
+                let mut hdr = [0u8; 512];
+                let nb = name.as_bytes();
+                hdr[..nb.len()].copy_from_slice(nb);
+                hdr[100..108].copy_from_slice(b"0000644\0");
+                hdr[108..116].copy_from_slice(b"0000000\0");
+                hdr[116..124].copy_from_slice(b"0000000\0");
+                let sz = format!("{:011o}\0", data.len());
+                hdr[124..136].copy_from_slice(sz.as_bytes());
+                hdr[136..148].copy_from_slice(b"00000000000\0");
+                hdr[148..156].fill(b' ');
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+                let ck_str = format!("{cksum:06o}\0 ");
+                hdr[148..156].copy_from_slice(ck_str.as_bytes());
+                tar.extend_from_slice(&hdr);
+                tar.extend_from_slice(data);
+                let rem = data.len() % 512;
+                if rem != 0 {
+                    tar.resize(tar.len() + (512 - rem), 0);
+                }
+            }
+            tar.resize(tar.len() + 1024, 0);
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(&tar).unwrap();
+            gz.finish().unwrap()
+        }
+
+        let ws_id = uuid::Uuid::new_v4();
+        let uid = uuid::Uuid::new_v4();
+        let cid = uuid::Uuid::new_v4();
+        let m1 = uuid::Uuid::new_v4();
+        let m2 = uuid::Uuid::new_v4();
+        let ts = "2026-12-28T00:00:00Z";
+
+        let users = format!(
+            r#"{{"id":"{uid}","email":"alice@example.com","display_name":"Alice","role":"owner","is_member":true,"deactivated":false,"created_at":"{ts}"}}"#
+        );
+        let channels = format!(
+            r#"{{"id":"{cid}","name":"ops","topic":"","kind":"public","created_by":"{uid}","created_at":"{ts}","member_ids":["{uid}"]}}"#
+        );
+        let long_title = format!("{}\x07", "T".repeat(250));
+        let long_summary = format!("{}\x00", "S".repeat(600));
+        let msg_normal = serde_json::json!({
+            "id": m1,
+            "channel_id": cid,
+            "sender_id": uuid::Uuid::nil(),
+            "sender_name": "OarChat Beacon",
+            "seq": 1,
+            "body": {
+                "text": "",
+                "system_source": "beacon",
+                "icon_emoji": "🛰️",
+                "monitor_card": {
+                    "redacted": false,
+                    "node_id": "node-123",
+                    "node_name": "prod-eu-01\u{0000}",
+                    "region": "eu-west-1",
+                    "card_kind": "unknown_kind",
+                    "severity": "bogus_sev",
+                    "title": long_title,
+                    "badge": "B".repeat(80),
+                    "summary": long_summary,
+                    "cpu_pct": 88.5,
+                    "incident_id": "inc-42",
+                    "target_tab": "invalid_tab"
+                }
+            },
+            "created_at": ts
+        });
+        let msg_redacted = serde_json::json!({
+            "id": m2,
+            "channel_id": cid,
+            "sender_id": uid,
+            "sender_name": "OarChat Beacon",
+            "seq": 2,
+            "body": {
+                "text": "",
+                "system_source": "spoofed_unknown",
+                "icon_emoji": "   ",
+                "monitor_card": {
+                    "redacted": true,
+                    "node_id": "secret-node",
+                    "node_name": "secret-host",
+                    "card_kind": "alert",
+                    "severity": "crit",
+                    "title": "Secret outage",
+                    "summary": "Sensitive IP 10.0.0.1"
+                }
+            },
+            "created_at": ts
+        });
+        let messages = format!("{msg_normal}\n{msg_redacted}\n");
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "exported_at": ts,
+            "scope": "workspace_migration",
+            "workspace_id": ws_id,
+            "workspace_name": "BeaconWS",
+            "workspace_slug": "beacon-ws",
+            "message_count": 2,
+            "channel_count": 1,
+            "file_count": 0,
+            "consented_dm_users": 0,
+            "file_checksums": {}
+        });
+
+        let raw = build_tar_gz(&[
+            ("manifest.json", manifest.to_string().as_bytes()),
+            ("data/users.jsonl", users.as_bytes()),
+            ("data/channels.jsonl", channels.as_bytes()),
+            ("data/messages.jsonl", messages.as_bytes()),
+            ("data/files.jsonl", b""),
+            ("data/reactions.jsonl", b""),
+            ("data/pins.jsonl", b""),
+        ]);
+
+        let parsed = parse_oarchat_archive(&raw, None, false).expect("parse oarchat archive");
+        assert_eq!(parsed.messages.len(), 2);
+
+        let extra1 = parsed.messages[0]
+            .extra_body
+            .as_ref()
+            .expect("extra_body for normal card");
+        assert_eq!(
+            extra1.get("system_source").and_then(|v| v.as_str()),
+            Some("beacon")
+        );
+        assert_eq!(
+            extra1.get("icon_emoji").and_then(|v| v.as_str()),
+            Some("🛰️")
+        );
+        let card1: oarchat_protocol::MonitorCardDto = serde_json::from_value(
+            extra1
+                .get("monitor_card")
+                .expect("monitor_card preserved")
+                .clone(),
+        )
+        .unwrap();
+        assert!(!card1.redacted);
+        assert_eq!(card1.node_name.as_deref(), Some("prod-eu-01"));
+        assert_eq!(card1.card_kind, "snapshot");
+        assert_eq!(card1.severity, "info");
+        assert_eq!(card1.title.chars().count(), 160);
+        assert_eq!(card1.badge.as_deref().map(|s| s.chars().count()), Some(40));
+        assert_eq!(card1.summary.chars().count(), 400);
+        assert_eq!(card1.cpu_pct, Some(88.5));
+        assert_eq!(card1.target_tab, None);
+
+        let extra2 = parsed.messages[1]
+            .extra_body
+            .as_ref()
+            .expect("extra_body for redacted card");
+        assert!(extra2.get("system_source").is_none());
+        assert!(extra2.get("icon_emoji").is_none());
+        let card2: oarchat_protocol::MonitorCardDto = serde_json::from_value(
+            extra2
+                .get("monitor_card")
+                .expect("redacted monitor_card preserved")
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            card2,
+            oarchat_protocol::MonitorCardDto::redacted_placeholder()
+        );
     }
 }

@@ -1,5 +1,7 @@
 use super::*;
-use oarchat_ui::oarchat_rich_dialog_reactive;
+use oarchat_ui::{
+    GALLERY_SLIDE_GAP, GallerySwipeRelease, GallerySwipeState, oarchat_rich_dialog_reactive,
+};
 
 pub(crate) fn render_notebook_overlay(store: ClientStore, ov: &Ov) -> Option<View> {
     let vp = store.viewport.get_untracked();
@@ -1234,7 +1236,7 @@ pub(super) fn render_share_dialog(
     };
     let header_sub = ui_txt(
         format!("{note_title} · {cur_status_text}"),
-        12.5,
+        12.0,
         FontWeight::NORMAL,
         P::ink3(),
     )
@@ -1420,7 +1422,7 @@ pub(super) fn render_share_dialog(
                         .child(
                             tm(
                                 cname_lbl,
-                                if vp.is_touch { 13.5 } else { 12.5 },
+                                if vp.is_touch { 13.0 } else { 12.0 },
                                 move || {
                                     if is_sel.get() { P::accent() } else { P::ink2() }
                                 },
@@ -1543,7 +1545,7 @@ pub(super) fn render_share_dialog(
                         if !has_key {
                             pill = pill.child(tc(
                                 store.t("notebookShareMemberPending"),
-                                10.5,
+                                11.0,
                                 P::ink3(),
                             ));
                         }
@@ -1554,7 +1556,7 @@ pub(super) fn render_share_dialog(
                 let mut inner = ui_col(8.0).w_full().child(header_row).child(chips);
                 if ready < total {
                     inner = inner.child(
-                        tc(store.t("notebookSharePendingHint"), 11.5, P::ink3())
+                        tc(store.t("notebookSharePendingHint"), 11.0, P::ink3())
                             .line_height(px(16.0)),
                     );
                 }
@@ -1589,7 +1591,7 @@ pub(super) fn render_share_dialog(
                         .line_height(px(18.0))
                     }))
                     .child(
-                        tc(store.t("notebookShareSendToggleSub"), 11.5, P::ink3())
+                        tc(store.t("notebookShareSendToggleSub"), 11.0, P::ink3())
                             .line_height(px(16.0)),
                     ),
             )
@@ -1884,7 +1886,7 @@ pub(super) fn render_folder_editor_dialog(
                     .items_center()
                     .child(tide_icon(I::BookOpen, 14.0, P::ink3()))
                     .child(
-                        tm(store.t("notebookFolderRootOption"), 13.5, P::ink2())
+                        tm(store.t("notebookFolderRootOption"), 13.0, P::ink2())
                             .flex_1()
                             .min_w(px(0.0))
                             .line_height(px(18.0))
@@ -1945,7 +1947,7 @@ pub(super) fn render_folder_editor_dialog(
                             let s = root_sel.get();
                             ui_txt(
                                 store.t("notebookFolderRootOption"),
-                                13.5,
+                                13.0,
                                 if s {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2021,7 +2023,7 @@ pub(super) fn render_folder_editor_dialog(
                                     let s = sel.get();
                                     ui_txt(
                                         cname.clone(),
-                                        13.5,
+                                        13.0,
                                         if s {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -2572,8 +2574,15 @@ pub(super) fn render_notebook_image_lightbox(
     let rot_deg = signal(0u32);
     let menu_pos: Signal<Option<(f32, f32)>> = signal(None);
     let stage_bounds = signal((0.0f32, 0.0f32));
-    let mob_drag_x = signal(0.0f32);
+    let mob_drag_x_anim = animated_value(0.0f32);
     let mob_drag_y = signal(0.0f32);
+    let swipe_state: Stored<GallerySwipeState> = stored(GallerySwipeState::default());
+    let pan_active: Stored<bool> = stored(false);
+    let last_pan_end_ms: Stored<i64> = stored(0);
+    let in_post_pan_guard = move || {
+        let last = last_pan_end_ms.get();
+        last > 0 && chrono::Utc::now().timestamp_millis().saturating_sub(last) < 260
+    };
     let drag_anchor: Stored<Option<(f32, f32)>> = stored(None);
     let pan_prev: Stored<Option<(f32, f32)>> = stored(None);
     let tap_gen: Stored<u64> = stored(0);
@@ -2771,15 +2780,17 @@ pub(super) fn render_notebook_image_lightbox(
         let items_c = std::sync::Arc::clone(&items_arc);
         let step_prev = step.clone();
         let step_next = step.clone();
+        let wheel_step = step.clone();
         let swipe_step = step;
+        let wheel_accum_x: Stored<f32> = stored(0.0);
+        let last_wheel_tick_ms: Stored<i64> = stored(0);
+        let last_wheel_step_ms: Stored<i64> = stored(0);
         let nav_sz = if is_touch { 44.0 } else { 40.0 };
         let mut stage_wrap = center_v(
             view()
                 .test_id("nb-lb-stage")
                 .relative()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.0))
+                .size_full()
                 .overflow_hidden()
                 .px(px(if is_touch { 12.0 } else { 24.0 })),
         )
@@ -2803,7 +2814,8 @@ pub(super) fn render_notebook_image_lightbox(
             pinch_start_scale.replace(zoom_state.get_untracked().scale);
             pan_prev.replace(None);
             drag_anchor.replace(None);
-            mob_drag_x.set(0.0);
+            swipe_state.with(GallerySwipeState::reset);
+            mob_drag_x_anim.set(0.0);
             mob_drag_y.set(0.0);
         })
         .on_pinch_end(move |ev: &GestureEvent| {
@@ -2836,7 +2848,29 @@ pub(super) fn render_notebook_image_lightbox(
             }
         })
         .on_wheel(move |ev: &WheelEvent| {
-            let dy = ev.delta.points(px(28.0)).y.0;
+            let delta = ev.delta.points(px(28.0));
+            let (dx, dy) = (delta.x.0, delta.y.0);
+            if len > 1
+                && zoom_state.get_untracked().scale <= 1.02
+                && dx.abs() > dy.abs() * 1.35
+                && dx.abs() > 0.5
+            {
+                let now = chrono::Utc::now().timestamp_millis();
+                if now.saturating_sub(last_wheel_tick_ms.get()) > 220 {
+                    wheel_accum_x.replace(0.0);
+                }
+                last_wheel_tick_ms.replace(now);
+                let acc = wheel_accum_x.with(|a| {
+                    *a += dx;
+                    *a
+                });
+                if now.saturating_sub(last_wheel_step_ms.get()) >= 320 && acc.abs() >= 36.0 {
+                    wheel_accum_x.replace(0.0);
+                    last_wheel_step_ms.replace(now);
+                    wheel_step(if acc > 0.0 { 1 } else { -1 });
+                }
+                return;
+            }
             if dy.abs() > 0.1 {
                 step_zoom_factor(if dy < 0.0 { 1.12 } else { 0.89 });
             }
@@ -2846,49 +2880,6 @@ pub(super) fn render_notebook_image_lightbox(
                 Cursor::Grab
             } else {
                 Cursor::Default
-            }
-        })
-        .on_press(move |ev: &PressEvent| {
-            if pinching.get() || in_post_pinch_guard() {
-                return;
-            }
-            if menu_pos.with_untracked(Option::is_some) {
-                menu_pos.set(None);
-                return;
-            }
-            if ev.clicks >= 2 {
-                tap_gen.with(|c| *c = c.wrapping_add(1));
-                let (vw, vh) = stage_vw_vh();
-                let mut z = zoom_state.get_untracked();
-                z.toggle_double_tap_at(ev.position.x.0, ev.position.y.0, vw, vh);
-                pinch_anim_synced_to.replace(z.scale);
-                zoom_state.set(z);
-                if !store.reduce_motion_memo.get_untracked() {
-                    drop(pinch_anim.spring(z.scale, nsh_core::element::Spring::new(240.0)));
-                } else {
-                    pinch_anim.set(z.scale);
-                }
-            } else if is_touch {
-                let g = tap_gen.with(|c| {
-                    *c = c.wrapping_add(1);
-                    *c
-                });
-                let zoomed = zoom_state.get_untracked().scale > 1.05;
-                ov_owner.run(|| {
-                    drop(nsh_core::prelude::spawn(async move {
-                        nsh_core::prelude::timer(std::time::Duration::from_millis(220)).await;
-                        if tap_gen.try_with(|c| *c == g) == Some(true)
-                            && menu_pos.with_untracked(Option::is_none)
-                            && !pinching.try_with(|p| *p).unwrap_or(false)
-                        {
-                            if zoomed {
-                                reset_zoom();
-                            } else {
-                                close();
-                            }
-                        }
-                    }));
-                });
             }
         })
         .child({
@@ -2943,7 +2934,7 @@ pub(super) fn render_notebook_image_lightbox(
         if is_touch {
             stage_wrap = stage_wrap
                 .on_long_press(move |ev: &PressEvent| {
-                    if pinching.get() {
+                    if pinching.get() || pan_active.get() || in_post_pan_guard() {
                         return;
                     }
                     tap_gen.with(|c| *c = c.wrapping_add(1));
@@ -2953,11 +2944,22 @@ pub(super) fn render_notebook_image_lightbox(
                 .claim_touches(nsh_core::element::TouchClaim::on_pan(
                     nsh_core::PanActivation::default(),
                 ))
+                .on_responder_grant(move |_: &nsh_core::element::ResponderEvent| {
+                    tap_gen.with(|c| *c = c.wrapping_add(1));
+                    pan_active.replace(true);
+                    pan_prev.replace(None);
+                    swipe_state.with(GallerySwipeState::reset);
+                    mob_drag_x_anim.set(0.0);
+                    mob_drag_y.set(0.0);
+                })
                 .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                    tap_gen.with(|c| *c = c.wrapping_add(1));
+                    pan_active.replace(true);
                     if pinching.get() || ev.gesture.active_touches >= 2 {
                         pinch_consumed_touch.replace(true);
                         pan_prev.replace(None);
-                        mob_drag_x.set(0.0);
+                        swipe_state.with(GallerySwipeState::reset);
+                        mob_drag_x_anim.set(0.0);
                         mob_drag_y.set(0.0);
                         return;
                     }
@@ -2981,51 +2983,102 @@ pub(super) fn render_notebook_image_lightbox(
                     } else {
                         if in_post_pinch_guard() {
                             pinch_consumed_touch.replace(true);
-                            mob_drag_x.set(0.0);
+                            swipe_state.with(GallerySwipeState::reset);
+                            mob_drag_x_anim.set(0.0);
                             mob_drag_y.set(0.0);
                             return;
                         }
-                        let (dx, dy) = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
-                        if len > 1 && dx.abs() > dy.abs() && mob_drag_y.get_untracked() <= 2.0 {
-                            mob_drag_x.set((dx * 0.55).clamp(-180.0, 180.0));
-                        } else if dy > 0.0 && dy.abs() >= dx.abs() {
-                            mob_drag_x.set(0.0);
-                            mob_drag_y.set(dy.clamp(0.0, 260.0));
-                        } else {
-                            mob_drag_x.set(0.0);
-                            mob_drag_y.set(0.0);
-                        }
+                        let (vw, _) = stage_vw_vh();
+                        let (dx, dy) = swipe_state.with(|sw| {
+                            sw.update(
+                                ev.gesture.delta.x.0,
+                                ev.gesture.delta.y.0,
+                                idx_sig.get_untracked(),
+                                len,
+                                vw,
+                                true,
+                            )
+                        });
+                        mob_drag_x_anim.set(dx);
+                        mob_drag_y.set(dy);
                     }
                 })
                 .on_responder_release(move |ev: &nsh_core::element::ResponderEvent| {
+                    tap_gen.with(|c| *c = c.wrapping_add(1));
+                    pan_active.replace(false);
+                    last_pan_end_ms.replace(chrono::Utc::now().timestamp_millis());
                     pan_prev.replace(None);
-                    let cur_y = mob_drag_y.get_untracked();
-                    let cur_x = mob_drag_x.get_untracked();
-                    mob_drag_x.set(0.0);
                     mob_drag_y.set(0.0);
                     if pinch_consumed_touch.replace(false)
                         || pinching.get()
                         || in_post_pinch_guard()
                     {
+                        swipe_state.with(GallerySwipeState::reset);
+                        mob_drag_x_anim.set(0.0);
                         return;
                     }
                     if zoom_state.get_untracked().scale <= 1.02 {
-                        if cur_y > 100.0 || ev.gesture.vy > 600.0 {
-                            close();
-                        } else if len > 1 && (cur_x.abs() > 48.0 || ev.gesture.vx.abs() > 480.0) {
-                            let delta = if cur_x < 0.0 || ev.gesture.vx < -480.0 {
-                                1
-                            } else {
-                                -1
-                            };
-                            swipe_step(delta);
+                        let (vw, _) = stage_vw_vh();
+                        let (release, final_drag_x) = swipe_state.with(|sw| {
+                            sw.finish(
+                                ev.gesture.vx,
+                                ev.gesture.vy,
+                                idx_sig.get_untracked(),
+                                len,
+                                vw,
+                                true,
+                            )
+                        });
+                        match release {
+                            GallerySwipeRelease::Dismiss => {
+                                mob_drag_x_anim.set(0.0);
+                                close();
+                            }
+                            GallerySwipeRelease::Step(delta) => {
+                                swipe_step(delta);
+                                if !store.reduce_motion_memo.get_untracked() {
+                                    let stride = vw + GALLERY_SLIDE_GAP;
+                                    let start_x = final_drag_x + (delta as f32) * stride;
+                                    let vel = (start_x * ev.gesture.vx < 0.0)
+                                        .then(|| ev.gesture.vx.clamp(-2400.0, 2400.0));
+                                    mob_drag_x_anim.set(start_x);
+                                    drop(mob_drag_x_anim.spring(
+                                        0.0,
+                                        nsh_core::element::Spring {
+                                            velocity: vel,
+                                            ..nsh_core::element::Spring::new(260.0)
+                                        },
+                                    ));
+                                } else {
+                                    mob_drag_x_anim.set(0.0);
+                                }
+                            }
+                            GallerySwipeRelease::None => {
+                                if final_drag_x.abs() > 0.5
+                                    && !store.reduce_motion_memo.get_untracked()
+                                {
+                                    drop(
+                                        mob_drag_x_anim
+                                            .spring(0.0, nsh_core::element::Spring::new(240.0)),
+                                    );
+                                } else {
+                                    mob_drag_x_anim.set(0.0);
+                                }
+                            }
                         }
+                    } else {
+                        swipe_state.with(GallerySwipeState::reset);
+                        mob_drag_x_anim.set(0.0);
                     }
                 })
                 .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                    tap_gen.with(|c| *c = c.wrapping_add(1));
+                    pan_active.replace(false);
+                    last_pan_end_ms.replace(chrono::Utc::now().timestamp_millis());
                     pinch_consumed_touch.replace(false);
                     pan_prev.replace(None);
-                    mob_drag_x.set(0.0);
+                    swipe_state.with(GallerySwipeState::reset);
+                    mob_drag_x_anim.set(0.0);
                     mob_drag_y.set(0.0);
                 });
         } else {
@@ -3056,101 +3109,170 @@ pub(super) fn render_notebook_image_lightbox(
                     drag_anchor.replace(None);
                 });
         }
-        stage_wrap
+        let stage_inner = stage_wrap
             .child(
-                center_v(view())
-                    .translate_x(move || px(zoom_state.get().offset_x + mob_drag_x.get()))
-                    .translate_y(move || px(zoom_state.get().offset_y + mob_drag_y.get()))
-                    .child(
-                        center_v(view())
-                            .bind_scale(&live_pinch_scale)
-                            .child(dynamic(move || {
-                                let Some(it) = items_c.get(idx_sig.get()) else {
-                                    return view();
-                                };
-                                let full_id = it.blob_id;
-                                let thumb_id = it.thumb_blob_id.unwrap_or(it.blob_id);
-                                let inline = it.local_preview_b64.clone();
-                                let uri_opt = nb
-                                    .full_image_uris
-                                    .watch(full_id)
-                                    .or_else(|| nb.decrypted_image_uris.watch(thumb_id))
-                                    .or_else(|| {
-                                        notebook_api::safe_notebook_local_preview_uri(
-                                            store.live_mode.get_untracked(),
-                                            inline.as_deref(),
-                                        )
-                                        .map(|s| SharedString::from(s.to_string()))
-                                    });
-                                let vp_now = store.viewport.get();
-                                let vp_h = store.viewport_height.get();
-                                let base_w = (vp_now.width - if is_touch { 24.0 } else { 88.0 })
+                center_v(view()).bind_translate_x(&mob_drag_x_anim).child(
+                    center_v(view())
+                        .translate_x(move || px(zoom_state.get().offset_x))
+                        .translate_y(move || px(zoom_state.get().offset_y + mob_drag_y.get()))
+                        .child(
+                            center_v(view())
+                                .bind_scale(&live_pinch_scale)
+                                .child(dynamic(move || {
+                                    let Some(it) = items_c.get(idx_sig.get()) else {
+                                        return view();
+                                    };
+                                    let full_id = it.blob_id;
+                                    let thumb_id = it.thumb_blob_id.unwrap_or(it.blob_id);
+                                    let inline = it.local_preview_b64.clone();
+                                    let uri_opt = nb
+                                        .full_image_uris
+                                        .watch(full_id)
+                                        .or_else(|| nb.decrypted_image_uris.watch(thumb_id))
+                                        .or_else(|| {
+                                            notebook_api::safe_notebook_local_preview_uri(
+                                                store.live_mode.get_untracked(),
+                                                inline.as_deref(),
+                                            )
+                                            .map(|s| SharedString::from(s.to_string()))
+                                        });
+                                    let vp_now = store.viewport.get();
+                                    let vp_h = store.viewport_height.get();
+                                    let base_w = (vp_now.width
+                                        - if is_touch { 24.0 } else { 88.0 })
                                     .clamp(220.0, 760.0);
-                                let base_h = (vp_h - 196.0).clamp(180.0, 520.0);
-                                let rot = rot_deg.get();
-                                let quarter_turn = rot.rem_euclid(180) == 90;
-                                let (frame_w, frame_h) = if quarter_turn {
-                                    (base_h, base_w)
-                                } else {
-                                    (base_w, base_h)
-                                };
-                                match uri_opt {
-                                    Some(uri) => view()
-                                        .test_id("nb-lb-img-frame")
-                                        .relative()
-                                        .w(px(frame_w))
-                                        .h(px(frame_h))
-                                        .rotate(deg(rot as f32))
-                                        .child(
-                                            image(ImageSrc::from(uri))
-                                                .size_full()
-                                                .rounded(px(R::MD))
-                                                .object_fit(ResizeMode::Contain),
+                                    let base_h = (vp_h - 196.0).clamp(180.0, 520.0);
+                                    let rot = rot_deg.get();
+                                    let quarter_turn = rot.rem_euclid(180) == 90;
+                                    let (frame_w, frame_h) = if quarter_turn {
+                                        (base_h, base_w)
+                                    } else {
+                                        (base_w, base_h)
+                                    };
+                                    match uri_opt {
+                                        Some(uri) => view()
+                                            .key(format!("nb-lb-img-{full_id}"))
+                                            .test_id("nb-lb-img-frame")
+                                            .relative()
+                                            .w(px(frame_w))
+                                            .h(px(frame_h))
+                                            .rotate(deg(rot as f32))
+                                            .child(
+                                                image(ImageSrc::from(uri))
+                                                    .size_full()
+                                                    .rounded(px(R::MD))
+                                                    .object_fit(ResizeMode::Contain),
+                                            ),
+                                        None => center_v(view().w(px(200.0)).h(px(160.0))).child(
+                                            tide_icon(I::Image, 32.0, P::lightbox_ink_muted()),
                                         ),
-                                    None => center_v(view().w(px(200.0)).h(px(160.0)))
-                                        .child(tide_icon(I::Image, 32.0, P::lightbox_ink_muted())),
-                                }
-                            })),
-                    ),
+                                    }
+                                })),
+                        ),
+                ),
             )
             .child(when(
                 move || len > 1 && idx_sig.get() > 0,
                 move || {
                     let sp = step_prev.clone();
-                    ui_pressable("nb-lb-prev", move || sp(-1))
-                        .absolute()
-                        .left(px(14.0))
-                        .w(px(nav_sz))
-                        .h(px(nav_sz))
-                        .rounded(px(R::FULL))
-                        .bg(P::lightbox_circle_bg())
-                        .border_1()
-                        .border_color(P::lightbox_border())
-                        .hover(|s| s.bg(P::lightbox_circle_hover()))
-                        .items_center()
-                        .justify_center()
-                        .child(tide_icon(I::ChevronLeft, 18.0, P::lightbox_ink()))
+                    ui_pressable("nb-lb-prev", move || {
+                        mob_drag_x_anim.set(0.0);
+                        sp(-1);
+                    })
+                    .absolute()
+                    .left(px(14.0))
+                    .w(px(nav_sz))
+                    .h(px(nav_sz))
+                    .rounded(px(R::FULL))
+                    .bg(P::lightbox_circle_bg())
+                    .border_1()
+                    .border_color(P::lightbox_border())
+                    .hover(|s| s.bg(P::lightbox_circle_hover()))
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(I::ChevronLeft, 18.0, P::lightbox_ink()))
                 },
             ))
             .child(when(
                 move || len > 1 && idx_sig.get() + 1 < len,
                 move || {
                     let sn = step_next.clone();
-                    ui_pressable("nb-lb-next", move || sn(1))
-                        .absolute()
-                        .right(px(14.0))
-                        .w(px(nav_sz))
-                        .h(px(nav_sz))
-                        .rounded(px(R::FULL))
-                        .bg(P::lightbox_circle_bg())
-                        .border_1()
-                        .border_color(P::lightbox_border())
-                        .hover(|s| s.bg(P::lightbox_circle_hover()))
-                        .items_center()
-                        .justify_center()
-                        .child(tide_icon(I::ChevronRight, 18.0, P::lightbox_ink()))
+                    ui_pressable("nb-lb-next", move || {
+                        mob_drag_x_anim.set(0.0);
+                        sn(1);
+                    })
+                    .absolute()
+                    .right(px(14.0))
+                    .w(px(nav_sz))
+                    .h(px(nav_sz))
+                    .rounded(px(R::FULL))
+                    .bg(P::lightbox_circle_bg())
+                    .border_1()
+                    .border_color(P::lightbox_border())
+                    .hover(|s| s.bg(P::lightbox_circle_hover()))
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(
+                        I::ChevronRight,
+                        18.0,
+                        P::lightbox_ink(),
+                    ))
                 },
-            ))
+            ));
+
+        view()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .on_press(move |ev: &PressEvent| {
+                if pinching.get()
+                    || in_post_pinch_guard()
+                    || pan_active.get()
+                    || in_post_pan_guard()
+                {
+                    return;
+                }
+                if menu_pos.with_untracked(Option::is_some) {
+                    menu_pos.set(None);
+                    return;
+                }
+                if ev.clicks >= 2 {
+                    tap_gen.with(|c| *c = c.wrapping_add(1));
+                    let (vw, vh) = stage_vw_vh();
+                    let mut z = zoom_state.get_untracked();
+                    z.toggle_double_tap_at(ev.position.x.0, ev.position.y.0, vw, vh);
+                    pinch_anim_synced_to.replace(z.scale);
+                    zoom_state.set(z);
+                    if !store.reduce_motion_memo.get_untracked() {
+                        drop(pinch_anim.spring(z.scale, nsh_core::element::Spring::new(240.0)));
+                    } else {
+                        pinch_anim.set(z.scale);
+                    }
+                } else if is_touch {
+                    let g = tap_gen.with(|c| {
+                        *c = c.wrapping_add(1);
+                        *c
+                    });
+                    let zoomed = zoom_state.get_untracked().scale > 1.05;
+                    ov_owner.run(|| {
+                        drop(nsh_core::prelude::spawn(async move {
+                            nsh_core::prelude::timer(std::time::Duration::from_millis(220)).await;
+                            if tap_gen.try_with(|c| *c == g) == Some(true)
+                                && menu_pos.with_untracked(Option::is_none)
+                                && !pinching.try_with(|p| *p).unwrap_or(false)
+                                && !pan_active.try_with(|p| *p).unwrap_or(false)
+                            {
+                                if zoomed {
+                                    reset_zoom();
+                                } else {
+                                    close();
+                                }
+                            }
+                        }));
+                    });
+                }
+            })
+            .child(stage_inner)
     };
 
     let dock_min_h = if is_touch { 44.0 } else { 32.0 };

@@ -6,15 +6,16 @@ use crate::live_api::spawn_app;
 use crate::live_api_ext::authed_request_typed;
 use crate::local_cache::current_session_generation;
 use crate::monitor_state::{MonitorModal, MonitorSection, build_demo_node_detail};
-use crate::state::ClientStore;
+use crate::state::{ClientStore, RailView, WorkspaceAppId};
 use chrono::{Duration, Utc};
 use nsh_core::prelude::*;
 use oarchat_protocol::{
-    CreateMonitorNodeRequest, CreateMonitorNodeResponse, CreateMonitorProbeRequest, MessageDto,
-    MonitorAlertRuleDto, MonitorAlertsResponse, MonitorFleetOverviewResponse,
-    MonitorIncidentActionRequest, MonitorIncidentDto, MonitorNodeDetailResponse,
-    MonitorNodeSummaryDto, MonitorProbeDto, RotateMonitorNodeTokenResponse,
-    ShareMonitorCardRequest, UpdateMonitorAlertRuleRequest, UpdateMonitorNodeRequest,
+    CreateMonitorAlertRuleRequest, CreateMonitorNodeRequest, CreateMonitorNodeResponse,
+    CreateMonitorProbeRequest, MessageDto, MonitorAlertRuleDto, MonitorAlertsResponse,
+    MonitorFleetOverviewResponse, MonitorIncidentActionRequest, MonitorIncidentDto,
+    MonitorNodeDetailResponse, MonitorNodeSummaryDto, MonitorProbeDto,
+    RotateMonitorNodeTokenResponse, ShareMonitorCardRequest, UpdateMonitorAlertRuleRequest,
+    UpdateMonitorNodeRequest,
 };
 use oarchat_theme::OpsToastTone;
 use serde_json::json;
@@ -120,7 +121,61 @@ fn same_ws_session(store: ClientStore, sgen: u64, wgen: u64, ws_id: Uuid) -> boo
         && store.active_workspace_id.get_untracked() == ws_id
 }
 
+const MONITOR_POLL_INTERVAL_SECS: u64 = 10;
+const MONITOR_REENTRY_STALE_MS: i64 = 5_000;
+
+fn is_beacon_surface_visible(store: ClientStore) -> bool {
+    (store.rail_view.get_untracked() == RailView::Apps
+        && store.active_workspace_app.get_untracked() == Some(WorkspaceAppId::Beacon))
+        || store.monitor.mobile_node_open.get_untracked()
+}
+
+/// Ensures at most one 10-second live refresh loop runs per generation (`poller_seq`) ONLY while
+/// Beacon is open in `live_mode`, and terminates older coroutines immediately across workspace
+/// switches (`reset()`), Guest downgrades (`clear_for_guest_downgrade()`), or view navigation.
+pub fn ensure_monitor_poller(store: ClientStore) {
+    if !store.live_mode.get_untracked() || store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.poller_active_seq.get_untracked() == Some(mon.poller_seq.get_untracked()) {
+        return;
+    }
+    let my_seq = next_seq(mon.poller_seq);
+    mon.poller_active_seq.set(Some(my_seq));
+    let sgen = current_session_generation();
+
+    spawn_app(async move {
+        loop {
+            timer(std::time::Duration::from_secs(MONITOR_POLL_INTERVAL_SECS)).await;
+            if mon.poller_seq.get_untracked() != my_seq {
+                if mon.poller_active_seq.get_untracked() == Some(my_seq) {
+                    mon.poller_active_seq.set(None);
+                }
+                break;
+            }
+            if current_session_generation() != sgen
+                || !store.live_mode.get_untracked()
+                || store.is_workspace_guest_untracked()
+                || !is_beacon_surface_visible(store)
+            {
+                if mon.poller_active_seq.get_untracked() == Some(my_seq) {
+                    mon.poller_active_seq.set(None);
+                }
+                break;
+            }
+            if !mon.loading.get_untracked() && !mon.busy.get_untracked() {
+                hydrate_monitor_inner(store, true, false);
+            }
+        }
+    });
+}
+
 pub fn hydrate_monitor(store: ClientStore, force: bool) {
+    hydrate_monitor_inner(store, force, force);
+}
+
+fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: bool) {
     if store.is_workspace_guest_untracked() {
         return;
     }
@@ -129,19 +184,33 @@ pub fn hydrate_monitor(store: ClientStore, force: bool) {
         return;
     }
     let mon = store.monitor;
-    if !force && mon.hydrated_workspace_id.get_untracked() == Some(ws_id) {
-        return;
-    }
     if !store.live_mode.get_untracked() {
+        if !force && mon.hydrated_workspace_id.get_untracked() == Some(ws_id) {
+            return;
+        }
         mon.seed_demo_data(ws_id);
         return;
+    }
+
+    ensure_monitor_poller(store);
+
+    let now_ms = Utc::now().timestamp_millis();
+    if !force && mon.hydrated_workspace_id.get_untracked() == Some(ws_id) {
+        let fresh = (now_ms - mon.last_synced_ms.get_untracked()) < MONITOR_REENTRY_STALE_MS;
+        if fresh || mon.loading.get_untracked() {
+            return;
+        }
     }
 
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let seq = next_seq(mon.hydrate_seq);
-    mon.loading.set(true);
-    mon.error_msg.set(None);
+    batch(|| {
+        mon.loading.set(true);
+        if clear_existing_error || mon.overview.with_untracked(Option::is_none) {
+            mon.error_msg.set(None);
+        }
+    });
 
     spawn_app(async move {
         let ov_path = format!("/v1/workspaces/{ws_id}/monitor/overview");
@@ -167,6 +236,7 @@ pub fn hydrate_monitor(store: ClientStore, force: bool) {
                     det.as_ref()
                         .is_some_and(|d| next_id.as_deref() != Some(d.node.id.as_str()))
                 });
+                let synced_ms = Utc::now().timestamp_millis();
                 batch(|| {
                     mon.overview.set(Some(resp));
                     mon.active_node_id.set(next_id.clone());
@@ -175,6 +245,7 @@ pub fn hydrate_monitor(store: ClientStore, force: bool) {
                         mon.detail_error.set(None);
                     }
                     mon.hydrated_workspace_id.set(Some(ws_id));
+                    mon.last_synced_ms.set(synced_ms);
                     mon.loading.set(false);
                     mon.error_msg.set(None);
                 });
@@ -213,11 +284,29 @@ pub fn fetch_node_detail(store: ClientStore, node_id: String) {
     let mon = store.monitor;
     let period = mon.period.get_untracked();
     if !store.live_mode.get_untracked() {
-        let demo = mon.overview.with_untracked(|ov| {
+        let latest_summary = mon.overview.with_untracked(|ov| {
             ov.as_ref()
                 .and_then(|o| o.nodes.iter().find(|n| n.id == node_id).cloned())
-                .map(|node| build_demo_node_detail(&node, &period))
         });
+        let existing_matches = mon.node_detail.with_untracked(|det| {
+            det.as_ref()
+                .is_some_and(|d| d.node.id == node_id && d.period == period)
+        });
+        if existing_matches {
+            batch(|| {
+                if let Some(summary) = latest_summary {
+                    mon.node_detail.update(|det| {
+                        if let Some(d) = det {
+                            d.node = summary;
+                        }
+                    });
+                }
+                mon.detail_loading.set(false);
+                mon.detail_error.set(None);
+            });
+            return;
+        }
+        let demo = latest_summary.map(|node| build_demo_node_detail(&node, &period));
         batch(|| {
             mon.detail_loading.set(false);
             mon.detail_error.set(None);
@@ -505,6 +594,19 @@ pub fn create_node(store: ClientStore) {
 }
 
 pub fn mute_node_one_hour(store: ClientStore, node_id: String, node_name: String) {
+    set_node_mute_minutes(store, node_id, node_name, 60);
+}
+
+pub fn unmute_node(store: ClientStore, node_id: String, node_name: String) {
+    set_node_mute_minutes(store, node_id, node_name, 0);
+}
+
+fn set_node_mute_minutes(
+    store: ClientStore,
+    node_id: String,
+    node_name: String,
+    mute_minutes: i64,
+) {
     if store.is_workspace_guest_untracked() {
         return;
     }
@@ -512,17 +614,29 @@ pub fn mute_node_one_hour(store: ClientStore, node_id: String, node_name: String
     if mon.busy.get_untracked() {
         return;
     }
+    let toast_key = if mute_minutes > 0 {
+        "beaconToastNodeMuted"
+    } else {
+        "beaconToastNodeUnmuted"
+    };
     if !store.live_mode.get_untracked() {
-        let until = Utc::now() + Duration::hours(1);
+        let next_until = (mute_minutes > 0).then(|| Utc::now() + Duration::minutes(mute_minutes));
         mon.overview.update(|ov| {
             if let Some(o) = ov
                 && let Some(n) = o.nodes.iter_mut().find(|x| x.id == node_id)
             {
-                n.muted_until = Some(until);
+                n.muted_until = next_until;
+            }
+        });
+        mon.node_detail.update(|det| {
+            if let Some(d) = det
+                && d.node.id == node_id
+            {
+                d.node.muted_until = next_until;
             }
         });
         store.show_toast(
-            store.tr_args("beaconToastNodeMuted", &[("name", &node_name)]),
+            store.tr_args(toast_key, &[("name", &node_name)]),
             OpsToastTone::Success,
         );
         return;
@@ -540,7 +654,7 @@ pub fn mute_node_one_hour(store: ClientStore, node_id: String, node_name: String
             region: None,
             group_key: None,
             alert_channel_id: None,
-            mute_minutes: Some(60),
+            mute_minutes: Some(mute_minutes),
         };
         let path = format!("/v1/monitor/nodes/{node_id}");
         let body = serde_json::to_value(req).ok();
@@ -556,7 +670,113 @@ pub fn mute_node_one_hour(store: ClientStore, node_id: String, node_name: String
                     return;
                 }
                 store.show_toast(
-                    store.tr_args("beaconToastNodeMuted", &[("name", &node_name)]),
+                    store.tr_args(toast_key, &[("name", &node_name)]),
+                    OpsToastTone::Success,
+                );
+                hydrate_monitor(store, true);
+            }
+            Err(err) => {
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && mon.busy_seq.get_untracked() == busy_seq
+                {
+                    mon.busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn update_node(store: ClientStore, node_id: String) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.busy.get_untracked() {
+        return;
+    }
+    let name = mon.edit_name.get_untracked().trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let region = mon.edit_region.get_untracked().trim().to_string();
+    let group_key = mon.edit_group_key.get_untracked();
+    let alert_channel_id = mon.edit_alert_channel_id.get_untracked();
+    let group_label = match group_key.as_str() {
+        "prod" => "Production",
+        "db" => "Database",
+        "edge" => "Edge",
+        _ => "General",
+    }
+    .to_string();
+
+    if !store.live_mode.get_untracked() {
+        mon.overview.update(|ov| {
+            if let Some(o) = ov
+                && let Some(n) = o.nodes.iter_mut().find(|x| x.id == node_id)
+            {
+                n.name = name.clone();
+                n.region = region.clone();
+                n.group_key = group_key.clone();
+                n.group_label = group_label.clone();
+                n.alert_channel_id = alert_channel_id;
+            }
+        });
+        mon.node_detail.update(|det| {
+            if let Some(d) = det
+                && d.node.id == node_id
+            {
+                d.node.name = name.clone();
+                d.node.region = region;
+                d.node.group_key = group_key;
+                d.node.group_label = group_label;
+                d.node.alert_channel_id = alert_channel_id;
+            }
+        });
+        mon.close_modal();
+        store.show_toast(
+            store.tr_args("beaconToastNodeUpdated", &[("name", &name)]),
+            OpsToastTone::Success,
+        );
+        return;
+    }
+
+    let ws_id = store.active_workspace_id.get_untracked();
+    let sgen = current_session_generation();
+    let wgen = store.current_workspace_generation_untracked();
+    let busy_seq = next_seq(mon.busy_seq);
+    mon.busy.set(true);
+
+    spawn_app(async move {
+        let req = UpdateMonitorNodeRequest {
+            name: Some(name.clone()),
+            region: Some(region),
+            group_key: Some(group_key),
+            alert_channel_id: Some(alert_channel_id),
+            mute_minutes: None,
+        };
+        let path = format!("/v1/monitor/nodes/{node_id}");
+        let body = serde_json::to_value(req).ok();
+        match authed_request_typed::<MonitorNodeSummaryDto>(store, "PATCH", &path, body).await {
+            Ok(updated) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                mon.busy.set(false);
+                if store.is_workspace_guest_untracked() {
+                    return;
+                }
+                let updated_name = updated.name.clone();
+                mon.close_modal();
+                store.show_toast(
+                    store.tr_args("beaconToastNodeUpdated", &[("name", &updated_name)]),
                     OpsToastTone::Success,
                 );
                 hydrate_monitor(store, true);
@@ -791,6 +1011,16 @@ pub fn delete_node(store: ClientStore, node_id: String, node_name: String) {
     });
 }
 
+fn incident_action_toast_key(action: &str) -> &'static str {
+    match action {
+        "unack" => "beaconToastIncidentReopened",
+        "mute" => "beaconToastIncidentMuted",
+        "unmute" => "beaconToastIncidentUnmuted",
+        "resolve" => "beaconToastIncidentResolved",
+        _ => "beaconToastIncidentAcked",
+    }
+}
+
 pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static str) {
     if store.is_workspace_guest_untracked() {
         return;
@@ -799,12 +1029,26 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
     if mon.busy.get_untracked() {
         return;
     }
+    let toast_key = incident_action_toast_key(action);
     if !store.live_mode.get_untracked() {
         mon.incidents.update(|list| {
             if let Some(inc) = list.iter_mut().find(|i| i.id == incident_id) {
                 match action {
-                    "ack" => inc.status = "acked".to_string(),
-                    "unack" | "unmute" => inc.status = "open".to_string(),
+                    "ack" => {
+                        inc.status = "acked".to_string();
+                        inc.muted_until = None;
+                    }
+                    "unack" => {
+                        inc.status = "open".to_string();
+                        inc.acked_by = None;
+                        inc.acked_by_name = None;
+                        inc.acked_at = None;
+                        inc.muted_until = None;
+                    }
+                    "unmute" => {
+                        inc.status = "open".to_string();
+                        inc.muted_until = None;
+                    }
                     "mute" => {
                         inc.status = "muted".to_string();
                         inc.muted_until = Some(Utc::now() + Duration::hours(1));
@@ -815,7 +1059,7 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
             }
             list.retain(|i| i.status != "resolved");
         });
-        store.show_toast(store.tr("beaconToastIncidentAcked"), OpsToastTone::Success);
+        store.show_toast(store.tr(toast_key), OpsToastTone::Success);
         return;
     }
 
@@ -853,7 +1097,7 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
                         }
                     });
                 });
-                store.show_toast(store.tr("beaconToastIncidentAcked"), OpsToastTone::Success);
+                store.show_toast(store.tr(toast_key), OpsToastTone::Success);
                 hydrate_monitor(store, true);
             }
             Err(err) => {
@@ -888,6 +1132,10 @@ pub fn toggle_alert_rule(store: ClientStore, rule_id: String, enabled: bool) {
         }
     });
     if !store.live_mode.get_untracked() {
+        if !enabled {
+            mon.incidents
+                .update(|list| list.retain(|i| i.rule_id.as_deref() != Some(rule_id.as_str())));
+        }
         return;
     }
     let ws_id = store.active_workspace_id.get_untracked();
@@ -925,7 +1173,15 @@ pub fn toggle_alert_rule(store: ClientStore, rule_id: String, enabled: bool) {
                             *r = updated;
                         }
                     });
+                    if !enabled {
+                        mon.incidents.update(|list| {
+                            list.retain(|i| i.rule_id.as_deref() != Some(rule_id.as_str()));
+                        });
+                    }
                 });
+                if !enabled {
+                    hydrate_monitor(store, true);
+                }
             }
             Err(err) => {
                 if !same_ws_session(store, sgen, wgen, ws_id)
@@ -969,6 +1225,7 @@ pub fn add_probe(store: ClientStore, node_id: String) {
     }
 
     if !store.live_mode.get_untracked() {
+        let created_name = name.clone();
         mon.node_detail.update(|det| {
             if let Some(d) = det {
                 d.probes.push(MonitorProbeDto {
@@ -985,6 +1242,10 @@ pub fn add_probe(store: ClientStore, node_id: String) {
             }
         });
         mon.close_modal();
+        store.show_toast(
+            store.tr_args("beaconToastProbeAdded", &[("name", &created_name)]),
+            OpsToastTone::Success,
+        );
         return;
     }
 
@@ -994,6 +1255,7 @@ pub fn add_probe(store: ClientStore, node_id: String) {
     let busy_seq = next_seq(mon.busy_seq);
     mon.busy.set(true);
     spawn_app(async move {
+        let created_name = name.clone();
         let req = CreateMonitorProbeRequest {
             name,
             target,
@@ -1013,7 +1275,338 @@ pub fn add_probe(store: ClientStore, node_id: String) {
                     return;
                 }
                 mon.close_modal();
+                store.show_toast(
+                    store.tr_args("beaconToastProbeAdded", &[("name", &created_name)]),
+                    OpsToastTone::Success,
+                );
                 fetch_node_detail(store, node_id);
+            }
+            Err(err) => {
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && mon.busy_seq.get_untracked() == busy_seq
+                {
+                    mon.busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn delete_probe(store: ClientStore, node_id: String, probe_id: String, probe_name: String) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.busy.get_untracked() {
+        return;
+    }
+    if !store.live_mode.get_untracked() {
+        mon.node_detail.update(|det| {
+            if let Some(d) = det {
+                d.probes.retain(|p| p.id != probe_id);
+            }
+        });
+        mon.close_modal();
+        store.show_toast(
+            store.tr_args("beaconToastProbeDeleted", &[("name", &probe_name)]),
+            OpsToastTone::Info,
+        );
+        return;
+    }
+
+    let ws_id = store.active_workspace_id.get_untracked();
+    let sgen = current_session_generation();
+    let wgen = store.current_workspace_generation_untracked();
+    let busy_seq = next_seq(mon.busy_seq);
+    mon.busy.set(true);
+    spawn_app(async move {
+        let path = format!("/v1/monitor/probes/{probe_id}");
+        match authed_request_typed::<serde_json::Value>(store, "DELETE", &path, None).await {
+            Ok(_) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                mon.busy.set(false);
+                if store.is_workspace_guest_untracked() {
+                    return;
+                }
+                mon.close_modal();
+                store.show_toast(
+                    store.tr_args("beaconToastProbeDeleted", &[("name", &probe_name)]),
+                    OpsToastTone::Info,
+                );
+                fetch_node_detail(store, node_id);
+                hydrate_monitor(store, true);
+            }
+            Err(err) => {
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && mon.busy_seq.get_untracked() == busy_seq
+                {
+                    mon.busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn is_valid_rule_threshold(metric_kind: &str, threshold: f64) -> bool {
+    if !threshold.is_finite() {
+        return false;
+    }
+    match metric_kind.trim().to_ascii_lowercase().as_str() {
+        "cpu" | "ram" | "disk" => (0.1..=100.0).contains(&threshold),
+        "offline" => (1.0..=86_400.0).contains(&threshold),
+        "probe_down" => {
+            (1.0..=24.0).contains(&threshold) && (1.0..=24.0).contains(&threshold.round())
+        }
+        "container_restart" => (1.0..=500.0).contains(&threshold),
+        "ssl_expiry" => (0.0..=3650.0).contains(&threshold),
+        _ => false,
+    }
+}
+
+fn parse_rule_secs(raw: &str, default_when_empty: i32) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(default_when_empty);
+    }
+    trimmed
+        .parse::<i32>()
+        .ok()
+        .filter(|v| (0..=86_400).contains(v))
+}
+
+pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.busy.get_untracked() {
+        return;
+    }
+    let name = mon.rule_name.get_untracked().trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let show_invalid_rule_toast = || {
+        store.show_toast(
+            oarchat_i18n::api_error_text::api_error_text(
+                store.locale.get_untracked(),
+                "monitor_rule_threshold_invalid",
+                None,
+            ),
+            OpsToastTone::Error,
+        );
+    };
+    let metric_kind = mon.rule_metric_kind.get_untracked();
+    let Some(threshold) = mon
+        .rule_threshold
+        .get_untracked()
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|&v| is_valid_rule_threshold(&metric_kind, v))
+    else {
+        show_invalid_rule_toast();
+        return;
+    };
+    let Some(duration_secs) = parse_rule_secs(&mon.rule_duration_secs.get_untracked(), 0) else {
+        show_invalid_rule_toast();
+        return;
+    };
+    let Some(cooldown_secs) = parse_rule_secs(&mon.rule_cooldown_secs.get_untracked(), 900) else {
+        show_invalid_rule_toast();
+        return;
+    };
+    let severity = mon.rule_severity.get_untracked();
+    let channel_id = mon.rule_channel_id.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
+
+    if !store.live_mode.get_untracked() {
+        let channel_name = channel_id.and_then(|cid| {
+            store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == cid).map(|c| c.name.clone()))
+        });
+        if let Some(ref rid) = rule_id {
+            mon.rules.update(|list| {
+                if let Some(r) = list.iter_mut().find(|x| &x.id == rid) {
+                    r.name = name.clone();
+                    r.threshold = threshold;
+                    r.duration_secs = duration_secs;
+                    r.cooldown_secs = cooldown_secs;
+                    r.severity = severity;
+                    r.channel_id = channel_id;
+                    r.channel_name = channel_name;
+                }
+            });
+        } else {
+            mon.rules.update(|list| {
+                list.push(MonitorAlertRuleDto {
+                    id: format!("mrule-demo-{}", Uuid::new_v4().simple()),
+                    workspace_id: ws_id,
+                    name: name.clone(),
+                    metric_kind,
+                    threshold,
+                    duration_secs,
+                    severity,
+                    channel_id,
+                    channel_name,
+                    enabled: true,
+                    cooldown_secs,
+                });
+            });
+        }
+        mon.close_modal();
+        store.show_toast(
+            store.tr_args("beaconToastRuleSaved", &[("name", &name)]),
+            OpsToastTone::Success,
+        );
+        return;
+    }
+
+    let sgen = current_session_generation();
+    let wgen = store.current_workspace_generation_untracked();
+    let busy_seq = next_seq(mon.busy_seq);
+    mon.busy.set(true);
+
+    spawn_app(async move {
+        let (method, path, body) = if let Some(rid) = rule_id {
+            let req = UpdateMonitorAlertRuleRequest {
+                name: Some(name.clone()),
+                threshold: Some(threshold),
+                duration_secs: Some(duration_secs),
+                severity: Some(severity),
+                channel_id: Some(channel_id),
+                enabled: None,
+                cooldown_secs: Some(cooldown_secs),
+            };
+            (
+                "PATCH",
+                format!("/v1/monitor/rules/{rid}"),
+                serde_json::to_value(req).ok(),
+            )
+        } else {
+            let req = CreateMonitorAlertRuleRequest {
+                name: name.clone(),
+                metric_kind,
+                threshold,
+                duration_secs,
+                severity,
+                channel_id,
+                enabled: Some(true),
+                cooldown_secs: Some(cooldown_secs),
+            };
+            (
+                "POST",
+                format!("/v1/workspaces/{ws_id}/monitor/rules"),
+                serde_json::to_value(req).ok(),
+            )
+        };
+        match authed_request_typed::<MonitorAlertRuleDto>(store, method, &path, body).await {
+            Ok(saved) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                mon.busy.set(false);
+                if store.is_workspace_guest_untracked() {
+                    return;
+                }
+                let saved_name = saved.name.clone();
+                mon.rules.update(|list| {
+                    if let Some(slot) = list.iter_mut().find(|x| x.id == saved.id) {
+                        *slot = saved;
+                    } else {
+                        list.push(saved);
+                    }
+                });
+                mon.close_modal();
+                store.show_toast(
+                    store.tr_args("beaconToastRuleSaved", &[("name", &saved_name)]),
+                    OpsToastTone::Success,
+                );
+                fetch_alerts(store);
+            }
+            Err(err) => {
+                if same_ws_session(store, sgen, wgen, ws_id)
+                    && mon.busy_seq.get_untracked() == busy_seq
+                {
+                    mon.busy.set(false);
+                    if !store.is_workspace_guest_untracked() {
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Error,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn delete_alert_rule(store: ClientStore, rule_id: String, rule_name: String) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.busy.get_untracked() {
+        return;
+    }
+    if !store.live_mode.get_untracked() {
+        mon.rules.update(|list| list.retain(|r| r.id != rule_id));
+        mon.incidents
+            .update(|list| list.retain(|i| i.rule_id.as_deref() != Some(rule_id.as_str())));
+        mon.close_modal();
+        store.show_toast(
+            store.tr_args("beaconToastRuleDeleted", &[("name", &rule_name)]),
+            OpsToastTone::Info,
+        );
+        return;
+    }
+
+    let ws_id = store.active_workspace_id.get_untracked();
+    let sgen = current_session_generation();
+    let wgen = store.current_workspace_generation_untracked();
+    let busy_seq = next_seq(mon.busy_seq);
+    mon.busy.set(true);
+    spawn_app(async move {
+        let path = format!("/v1/monitor/rules/{rule_id}");
+        match authed_request_typed::<serde_json::Value>(store, "DELETE", &path, None).await {
+            Ok(_) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                mon.busy.set(false);
+                if store.is_workspace_guest_untracked() {
+                    return;
+                }
+                mon.rules.update(|list| list.retain(|r| r.id != rule_id));
+                mon.incidents
+                    .update(|list| list.retain(|i| i.rule_id.as_deref() != Some(rule_id.as_str())));
+                mon.close_modal();
+                store.show_toast(
+                    store.tr_args("beaconToastRuleDeleted", &[("name", &rule_name)]),
+                    OpsToastTone::Info,
+                );
+                hydrate_monitor(store, true);
             }
             Err(err) => {
                 if same_ws_session(store, sgen, wgen, ws_id)

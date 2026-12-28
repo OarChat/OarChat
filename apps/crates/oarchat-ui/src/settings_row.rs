@@ -14,10 +14,15 @@ pub fn settings_section(title: &str, p: ViewportProfile, body: impl IntoElement)
         .child(body);
     let h = ui_txt(
         title.to_string(),
-        T::scaled(T::CAPTION, p.text_scale),
+        T::scaled(T::MICRO, p.text_scale),
         FontWeight::SEMIBOLD,
         P::ink3(),
-    );
+    )
+    .line_height(px(T::scaled_line_height(
+        T::MICRO_LINE_HEIGHT_PX,
+        p.text_scale,
+    )))
+    .letter_spacing(px(T::TRACKING_EYEBROW_PX));
     ui_col(8.0).w_full().child(h).child(c)
 }
 
@@ -29,7 +34,7 @@ pub fn settings_row(
     p: ViewportProfile,
     cb: impl Fn() + 'static,
 ) -> View {
-    let mut l = ui_col(2.0).flex_1().child(ui_txt(
+    let mut l = ui_col(4.0).flex_1().child(ui_txt(
         title.to_string(),
         p.ui_body_size(),
         FontWeight::MEDIUM,
@@ -39,6 +44,10 @@ pub fn settings_row(
         l = l.child(
             text(s.to_string())
                 .text_size(px(T::scaled(T::CAPTION, p.text_scale)))
+                .line_height(px(T::scaled_line_height(
+                    T::CAPTION_LINE_HEIGHT_PX,
+                    p.text_scale,
+                )))
                 .text_color(P::ink3()),
         );
     }
@@ -47,7 +56,12 @@ pub fn settings_row(
         r = r.child(
             text(v.to_string())
                 .text_size(px(T::scaled(T::SUBHEAD, p.text_scale)))
-                .text_color(P::ink3()),
+                .line_height(px(T::scaled_line_height(
+                    T::SUBHEAD_LINE_HEIGHT_PX,
+                    p.text_scale,
+                )))
+                .text_color(P::ink3())
+                .tabular_nums(),
         );
     }
     r = r.child(tide_icon(TideIcon::ChevronRight, 15.0, P::ink3()));

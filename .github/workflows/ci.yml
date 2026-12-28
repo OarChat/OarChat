@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  NSH_VERSION: '0.11.0'
-  RUST_TOOLCHAIN: '1.99.1'
+  NSH_VERSION: '0.11.1'
+  RUST_TOOLCHAIN: '1.101.0'
   GITLEAKS_VERSION: '8.30.1'
   CARGO_TERM_COLOR: always
   # Disable incremental compilation in CI (cannot be shared across runners and bloats caches 2-3x).
@@ -61,6 +61,7 @@ jobs:
               - '.config/nextest.toml'
               - 'Makefile'
               - 'deny.toml'
+              - 'rust-toolchain.toml'
             guards:
               - 'crates/**'
               - 'backend/**'
@@ -86,12 +87,14 @@ jobs:
               - 'tests/visual_baselines/**'
             site:
               - 'apps/site/**'
+              - 'tools/mcp/**'
               - 'scripts/install.sh'
               - 'crates/xtask/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
             docker:
               - 'backend/Dockerfile'
+              - 'crates/oarchat-agent/**'
               - 'docker-compose.yml'
               - 'infra/docker-compose.yml'
               - 'render.yaml'
@@ -292,13 +295,17 @@ jobs:
           -p oarchat-server --features require-ops-dist --lib
           -E 'test(integration_tests) | test(pubsub_keepalive_preserves_single_delivery_on_live_redis)'
 
-      - name: Run E2E integration suites (billing, comm, ops_admin, wave3, wave4)
+      - name: Run E2E integration suites (analytics, billing, comm, live_support, monitor, notebook, ops_admin, wave3, wave4)
         if: matrix.shard == 'e2e-suites'
         run: >-
           cargo nextest run --profile ci --locked --test-threads 4
           -p oarchat-server --features require-ops-dist
+          --test analytics_integration
           --test billing_integration
           --test comm_integration
+          --test live_support_integration
+          --test monitor_integration
+          --test notebook_integration
           --test ops_admin_integration
           --test wave3_integration
           --test wave4_integration
@@ -418,6 +425,7 @@ jobs:
           npm --prefix apps/site ci
           npm --prefix apps/site run build
           cargo run --locked -p xtask -- verify-seo
+          node --test tools/mcp/index.test.mjs
 
   docker-smoke:
     name: Docker Compose & Server Image Smoke Test
@@ -474,6 +482,15 @@ jobs:
           push: false
           cache-from: type=gha,scope=backend-docker
           cache-to: type=gha,scope=backend-docker,mode=max
+
+      - name: Smoke-build crates/oarchat-agent/Dockerfile (with GHA BuildKit cache)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: crates/oarchat-agent/Dockerfile
+          push: false
+          cache-from: type=gha,scope=beacon-agent-docker
+          cache-to: type=gha,scope=beacon-agent-docker,mode=max
 
   ci-gate:
     name: CI Gate

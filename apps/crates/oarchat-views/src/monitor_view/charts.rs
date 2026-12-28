@@ -215,8 +215,8 @@ pub fn render_metric_chart(
         let summary = match kind {
             MonitorChartKind::CpuLoad => format!("CPU {a:.1}% · Load {b:.2}"),
             MonitorChartKind::RamSwap => format!("RAM {a:.1}% · Swap {b:.1}%"),
-            MonitorChartKind::NetIo => format!("In {a:.1} · Out {b:.1} Mbps"),
-            MonitorChartKind::DiskIo => format!("R {a:.1} · W {b:.1} MB/s"),
+            MonitorChartKind::NetIo => format!("In {a:.1} · Out {b:.1}\u{00A0}Mbps"),
+            MonitorChartKind::DiskIo => format!("R {a:.1} · W {b:.1}\u{00A0}MB/s"),
         };
         ui_row(8.0)
             .items_center()

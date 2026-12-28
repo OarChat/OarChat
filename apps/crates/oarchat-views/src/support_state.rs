@@ -41,9 +41,14 @@ pub struct SupportClientState {
     pub messages_fetch_seq: Signal<u64>,
     pub sending_message: Signal<bool>,
     pub queue_filter: Signal<SupportQueueFilter>,
+    pub queue_search: Signal<String>,
     pub composer_mode: Signal<SupportComposerMode>,
     pub composer_draft: Signal<String>,
     pub canned_open: Signal<bool>,
+    pub emoji_picker_open: Signal<bool>,
+    pub formatting_bar_open: Signal<bool>,
+    pub adding_tag: Signal<bool>,
+    pub tag_draft: Signal<String>,
     pub mention_picker_open: Signal<bool>,
     pub mention_query: Signal<String>,
     pub pending_mention_ids: Signal<Vec<Uuid>>,
@@ -57,6 +62,9 @@ pub struct SupportClientState {
     /// Non-reactive in-flight deduplication set for authenticated image attachment loads so
     /// `ensure_support_attachment_image_uri` never writes reactive signals during render.
     pub in_flight_attachment_images: Stored<HashSet<Uuid>>,
+    /// Active support attachment currently displayed in `ActiveOverlay::ImageLightbox`
+    /// (`(cached_uri, dto)`), enabling full-size data-URI display and authenticated Save/Share.
+    pub lightbox_attachment: Signal<Option<(SharedString, SupportAttachmentDto)>>,
     /// Tracks the last unknown `channel_id` probed via `fetch_support_sessions` for Push Relay
     /// deep links so we never loop-refetch on non-support UUIDs.
     pub probed_push_session_id: Signal<Option<Uuid>>,
@@ -104,9 +112,14 @@ impl SupportClientState {
             messages_fetch_seq: signal(0),
             sending_message: signal(false),
             queue_filter: signal(SupportQueueFilter::Open),
+            queue_search: signal(String::new()),
             composer_mode: signal(SupportComposerMode::Public),
             composer_draft: signal(String::new()),
             canned_open: signal(false),
+            emoji_picker_open: signal(false),
+            formatting_bar_open: signal(false),
+            adding_tag: signal(false),
+            tag_draft: signal(String::new()),
             mention_picker_open: signal(false),
             mention_query: signal(String::new()),
             pending_mention_ids: signal(Vec::new()),
@@ -115,6 +128,7 @@ impl SupportClientState {
             attachment_image_uris: signal(HashMap::new()),
             attachment_image_uri_order: signal(VecDeque::new()),
             in_flight_attachment_images: stored(HashSet::new()),
+            lightbox_attachment: signal(None),
             probed_push_session_id: signal(None),
             inspector_open: signal(true),
             narrow_inspector_drawer_open: signal(false),
@@ -156,6 +170,7 @@ impl SupportClientState {
         }
         self.mention_picker_open.get()
             || self.canned_open.get()
+            || (!is_compact && self.emoji_picker_open.get())
             || (is_compact
                 && (self.mobile_assignee_sheet_open.get()
                     || self.mobile_inspector_sheet_open.get()))
@@ -172,6 +187,7 @@ impl SupportClientState {
         }
         self.mention_picker_open.get_untracked()
             || self.canned_open.get_untracked()
+            || (!is_compact && self.emoji_picker_open.get_untracked())
             || (is_compact
                 && (self.mobile_assignee_sheet_open.get_untracked()
                     || self.mobile_inspector_sheet_open.get_untracked()))
@@ -188,6 +204,7 @@ impl SupportClientState {
             || self.narrow_inspector_drawer_open.get()
             || self.mention_picker_open.get()
             || self.canned_open.get()
+            || self.emoji_picker_open.get()
     }
 
     pub fn has_workbench_popover_untracked(self) -> bool {
@@ -197,6 +214,7 @@ impl SupportClientState {
             || self.narrow_inspector_drawer_open.get_untracked()
             || self.mention_picker_open.get_untracked()
             || self.canned_open.get_untracked()
+            || self.emoji_picker_open.get_untracked()
     }
 
     /// Returns true if any Support popover, bottom sheet, or confirmation dialog is open.
@@ -234,6 +252,10 @@ impl SupportClientState {
                 return true;
             }
         }
+        if !is_compact && self.emoji_picker_open.get_untracked() {
+            self.emoji_picker_open.set(false);
+            return true;
+        }
         if self.mention_picker_open.get_untracked() {
             self.mention_picker_open.set(false);
             return true;
@@ -260,6 +282,10 @@ impl SupportClientState {
         }
         if self.narrow_inspector_drawer_open.get_untracked() {
             self.narrow_inspector_drawer_open.set(false);
+            return true;
+        }
+        if self.emoji_picker_open.get_untracked() {
+            self.emoji_picker_open.set(false);
             return true;
         }
         if self.mention_picker_open.get_untracked() {
@@ -291,6 +317,7 @@ impl SupportClientState {
             self.narrow_inspector_drawer_open.set(false);
             self.mention_picker_open.set(false);
             self.canned_open.set(false);
+            self.emoji_picker_open.set(false);
         });
     }
 
@@ -413,9 +440,14 @@ impl SupportClientState {
                 .set(self.messages_fetch_seq.get_untracked().wrapping_add(1));
             self.sending_message.set(false);
             self.queue_filter.set(SupportQueueFilter::Open);
+            self.queue_search.set(String::new());
             self.composer_mode.set(SupportComposerMode::Public);
             self.composer_draft.set(String::new());
             self.canned_open.set(false);
+            self.emoji_picker_open.set(false);
+            self.formatting_bar_open.set(false);
+            self.adding_tag.set(false);
+            self.tag_draft.set(String::new());
             self.mention_picker_open.set(false);
             self.mention_query.set(String::new());
             self.pending_mention_ids.set(Vec::new());
@@ -424,6 +456,7 @@ impl SupportClientState {
             self.attachment_image_uris.set(HashMap::new());
             self.attachment_image_uri_order.set(VecDeque::new());
             self.in_flight_attachment_images.with(|s| s.clear());
+            self.lightbox_attachment.set(None);
             self.probed_push_session_id.set(None);
             self.narrow_inspector_drawer_open.set(false);
             self.desktop_assignee_menu_open.set(false);

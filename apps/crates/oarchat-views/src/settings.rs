@@ -23,8 +23,8 @@ use oarchat_ui::{
     oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_brand_mark, oarchat_button,
     oarchat_dialog_banner, oarchat_dialog_field, oarchat_icon_badge, oarchat_rich_dialog,
     oarchat_sheet_inset_card, oarchat_sheet_inset_divider, oarchat_sheet_row_view,
-    oarchat_switch_visual, oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable, ui_row,
-    ui_txt, vertical_feed_fade,
+    oarchat_switch_visual, oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_eyebrow,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::sync::OnceLock;
 
@@ -38,7 +38,10 @@ fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
     ui_txt(s, sz, FontWeight::BOLD, c)
 }
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 fn center_v(v: View) -> View {
     v.items_center().justify_center()
@@ -200,7 +203,7 @@ fn settings_row(
     cb: impl Fn() + 'static,
 ) -> View {
     let (sub, val, chev) = meta;
-    let mut l = ui_col(2.0).flex_1();
+    let mut l = ui_col(4.0).flex_1();
     l = l.child(tm(ids.1.to_string(), vp.ui_body_size(), P::ink()));
     if let Some(s) = sub {
         l = l.child(tc(s, T::CAPTION, P::ink3()));
@@ -209,7 +212,7 @@ fn settings_row(
     if let Some(v) = val
         && !v.is_empty()
     {
-        r = r.child(tc(v, T::SUBHEAD, P::ink3()));
+        r = r.child(tc(v, T::SUBHEAD, P::ink3()).tabular_nums());
     }
     if let Some(w) = widget {
         r = r.child(w);
@@ -240,7 +243,7 @@ fn settings_section_inset(title: &str, rows: Vec<View>, inset_l: f32) -> View {
                 col.child(r)
             }
         });
-    let hdr = tsb(title.to_string(), T::CAPTION, P::ink3());
+    let hdr = ui_eyebrow(title.to_string(), P::ink3());
     ui_col(8.0).w_full().child(hdr).child(card)
 }
 
@@ -1212,7 +1215,8 @@ fn account_section(store: ClientStore) -> View {
     // Identity column: display name + title badge / role
     let mut meta = ui_col(0.0).flex_1().min_w(px(0.0)).child(
         tb(name, T::TITLE_LG, P::ink())
-            .line_height(px(24.0))
+            .line_height(px(T::TITLE_LG_LINE_HEIGHT_PX))
+            .letter_spacing(px(T::TRACKING_TITLE_LG_PX))
             .truncate(),
     );
     if let Some(ref ttl) = user_title {
@@ -1247,8 +1251,8 @@ fn account_section(store: ClientStore) -> View {
     {
         meta = meta.child(
             view().w_full().mt(px(4.0)).child(
-                tc(format!("{ws_name} · {rl}"), 12.5, P::ink3())
-                    .line_height(px(18.0))
+                tc(format!("{ws_name} · {rl}"), T::CAPTION, P::ink3())
+                    .line_height(px(T::CAPTION_LINE_HEIGHT_PX))
                     .truncate(),
             ),
         );
@@ -1304,7 +1308,7 @@ fn account_section(store: ClientStore) -> View {
         None => (
             tide_icon(I::Smile, 16.0, P::ink3()),
             view().flex_1().min_w(px(0.0)).child(
-                tc(store.t("settingsAccountStatusEmptyPrompt"), 13.5, P::ink3())
+                tc(store.t("settingsAccountStatusEmptyPrompt"), 13.0, P::ink3())
                     .line_height(px(18.0))
                     .truncate(),
             ),
@@ -1317,7 +1321,7 @@ fn account_section(store: ClientStore) -> View {
             };
             let content = if tx.is_empty() {
                 view().flex_1().min_w(px(0.0)).child(
-                    tc(store.t("settingsAccountStatusAddTextHint"), 13.5, P::ink3())
+                    tc(store.t("settingsAccountStatusAddTextHint"), 13.0, P::ink3())
                         .line_height(px(18.0))
                         .truncate(),
                 )
@@ -1330,7 +1334,7 @@ fn account_section(store: ClientStore) -> View {
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(tm(tx, 13.5, P::ink()).line_height(px(18.0)).truncate())
+                    .child(tm(tx, 13.0, P::ink()).line_height(px(18.0)).truncate())
                     .child(
                         tc(format!("· {clr_lbl}"), T::CAPTION, P::ink3())
                             .flex_shrink_0()
@@ -1340,7 +1344,7 @@ fn account_section(store: ClientStore) -> View {
                 view()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(tm(tx, 13.5, P::ink()).line_height(px(18.0)).truncate())
+                    .child(tm(tx, 13.0, P::ink()).line_height(px(18.0)).truncate())
             };
             (ic, content)
         }
@@ -1450,7 +1454,7 @@ fn account_section(store: ClientStore) -> View {
     let em_txt = view()
         .max_w(px(max_email_w))
         .overflow_hidden()
-        .child(tc(email.clone(), 13.5, P::ink2()).truncate());
+        .child(tc(email.clone(), 13.0, P::ink2()).truncate());
     let mut em_r = ui_row(4.0).flex_shrink_0().child(em_txt);
     if !email.is_empty() {
         let cp_sz = if touch { 44.0 } else { 28.0 };
@@ -1575,7 +1579,7 @@ fn account_section(store: ClientStore) -> View {
                 view()
                     .max_w(px(max_title_w))
                     .overflow_hidden()
-                    .child(tc(ttl_disp, 13.5, P::ink3()).truncate()),
+                    .child(tc(ttl_disp, 13.0, P::ink3()).truncate()),
             )
             .child(tide_icon(I::ChevronRight, 16.0, P::ink4())),
     );
@@ -1593,7 +1597,7 @@ fn account_section(store: ClientStore) -> View {
             row_title_sz,
             P::ink(),
         ))
-        .child(tc(role_display, 13.5, P::ink3()));
+        .child(tc(role_display, 13.0, P::ink3()));
 
     let build_group = |title: &str, rows: Vec<View>| {
         let card = rows.into_iter().enumerate().fold(
@@ -1958,7 +1962,7 @@ fn appearance_section(store: ClientStore) -> View {
         ("scale-130", 130, 1.3),
     ];
     let mut scale_hdr = ui_row(12.0).w_full().justify_between().child(
-        tc(store.t("settingsAppearanceTextScaleBody"), 13.5, P::ink3())
+        tc(store.t("settingsAppearanceTextScaleBody"), 13.0, P::ink3())
             .flex_1()
             .min_w(px(0.0))
             .line_height(px(20.0)),
@@ -2025,7 +2029,7 @@ fn appearance_section(store: ClientStore) -> View {
             };
             let pill = center_v(pill_btn).child(ui_txt(
                 lbl,
-                if touch { 13.5 } else { 12.5 },
+                if touch { 13.0 } else { 12.0 },
                 if sel {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2072,7 +2076,7 @@ fn appearance_section(store: ClientStore) -> View {
         store.t("settingsAppearanceDensityDesktopOnly")
     };
     let mut density_body = ui_col(12.0).w_full().p(px(16.0)).child(
-        tc(density_desc, 13.5, P::ink3())
+        tc(density_desc, 13.0, P::ink3())
             .test_id("appearance-density-description")
             .line_height(px(20.0)),
     );
@@ -2347,7 +2351,7 @@ fn render_quiet_hour_dropdown(
                     .child(
                         ui_txt(
                             QuietHours::format_minutes(m),
-                            12.5,
+                            12.0,
                             if sel {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -2427,7 +2431,7 @@ fn render_quiet_hours_editor(
         }
         pill = pill.child(ui_txt(
             lbl,
-            12.5,
+            12.0,
             if sel {
                 FontWeight::SEMIBOLD
             } else {
@@ -3065,7 +3069,7 @@ fn notifications_section(store: ClientStore) -> View {
             .px(px(16.0))
             .py(px(7.0))
             .bg(P::sheet_bg())
-            .child(tsb(title, 11.5, P::ink3()).line_height(px(16.0)))
+            .child(tsb(title, 11.0, P::ink3()).line_height(px(16.0)))
     };
     let exc_rows = if reg_overrides.is_empty() && dm_overrides.is_empty() {
         vec![
@@ -3301,7 +3305,7 @@ pub(crate) fn overlay_quiet_hour_picker(
                 .child(
                     ui_txt(
                         QuietHours::format_minutes(m),
-                        if vp.width < 360.0 { 12.5 } else { 13.5 },
+                        if vp.width < 360.0 { 12.0 } else { 13.0 },
                         if sel {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3779,11 +3783,11 @@ fn privacy_section(store: ClientStore) -> View {
 
 fn format_export_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{} MB", (bytes / (1024 * 1024)).max(1))
+        format!("{}\u{00A0}MB", (bytes / (1024 * 1024)).max(1))
     } else if bytes >= 1024 {
-        format!("{} KB", (bytes / 1024).max(1))
+        format!("{}\u{00A0}KB", (bytes / 1024).max(1))
     } else if bytes > 0 {
-        format!("{bytes} B")
+        format!("{bytes}\u{00A0}B")
     } else {
         String::new()
     }
@@ -5616,15 +5620,15 @@ fn format_local_cache_bytes(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     if bytes == 0 {
-        "0 B".to_string()
+        "0\u{00A0}B".to_string()
     } else if bytes < 1024 {
-        format!("{bytes} B")
+        format!("{bytes}\u{00A0}B")
     } else if (bytes as f64) < MB {
-        format!("{:.1} KB", (bytes as f64) / KB)
+        format!("{:.1}\u{00A0}KB", (bytes as f64) / KB)
     } else if (bytes as f64) < GB {
-        format!("{:.1} MB", (bytes as f64) / MB)
+        format!("{:.1}\u{00A0}MB", (bytes as f64) / MB)
     } else {
-        format!("{:.2} GB", (bytes as f64) / GB)
+        format!("{:.2}\u{00A0}GB", (bytes as f64) / GB)
     }
 }
 
@@ -5997,7 +6001,7 @@ fn workspace_section(store: ClientStore) -> View {
                     .truncate(),
             )
             .child(
-                tc(hero_summary, 12.5, P::ink3())
+                tc(hero_summary, 12.0, P::ink3())
                     .line_height(px(18.0))
                     .truncate(),
             );
@@ -6109,7 +6113,7 @@ fn workspace_section(store: ClientStore) -> View {
             .justify_center()
             .gap(px(5.0))
             .child(tide_icon(I::Copy, 13.5, P::ink2()))
-            .child(tm(store.tr("copyShortLabel"), 12.5, P::ink()));
+            .child(tm(store.tr("copyShortLabel"), 12.0, P::ink()));
             slug_strip = slug_strip.child(cp_btn);
         }
 
@@ -6136,7 +6140,7 @@ fn workspace_section(store: ClientStore) -> View {
                 view()
                     .max_w(px(max_value_w))
                     .overflow_hidden()
-                    .child(tm(val, 13.5, P::ink2()).tabular_nums().truncate()),
+                    .child(tm(val, 13.0, P::ink2()).tabular_nums().truncate()),
             );
             if chevron {
                 r = r.child(tide_icon(I::ChevronRight, 15.0, P::ink3()));
@@ -6443,7 +6447,7 @@ fn workspace_integrations_gallery_card(
             P::ink3(),
         ))
         .child(
-            tc(store.t("settingsIntegrationsSectionSub"), 11.5, P::ink3())
+            tc(store.t("settingsIntegrationsSectionSub"), 11.0, P::ink3())
                 .flex_1()
                 .min_w(px(0.0))
                 .text_right()
@@ -6512,7 +6516,7 @@ pub(crate) fn overlay_rename_workspace(store: ClientStore, vp: ViewportProfile) 
                     .truncate(),
             )
             .child(
-                tc(preview_slug.clone(), 11.5, P::ink3())
+                tc(preview_slug.clone(), 11.0, P::ink3())
                     .font_family(F::MONO)
                     .line_height(px(16.0))
                     .truncate(),
@@ -6696,7 +6700,7 @@ pub(crate) fn overlay_rename_workspace(store: ClientStore, vp: ViewportProfile) 
     };
 
     let sub =
-        tc(store.tr("settingsWorkspaceRenameSubtitle"), 12.5, P::ink3()).line_height(px(18.0));
+        tc(store.tr("settingsWorkspaceRenameSubtitle"), 12.0, P::ink3()).line_height(px(18.0));
     oarchat_rich_dialog(
         "dialog-workspace-rename",
         Some((I::Edit, ITone::Neutral)),

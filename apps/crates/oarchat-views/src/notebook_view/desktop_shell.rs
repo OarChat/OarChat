@@ -1072,7 +1072,7 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                 .bg(P::transparent())
                 .value(move || nb.search_query.get())
                 .placeholder(store.tr("notebookSearchPlaceholder"))
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .text_color(P::ink())
                 .on_change(move |next: &str| {
                     notebook_api::flush_markdown_source_if_active(store, None);
@@ -1309,7 +1309,7 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                         .child(
                             ui_txt(
                                 seg.payload.name.clone(),
-                                12.5,
+                                12.0,
                                 FontWeight::SEMIBOLD,
                                 P::ink(),
                             )
@@ -1420,7 +1420,7 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                         .gap(px(4.0))
                         .child(tide_icon(I::Folder, 11.0, sf_col))
                         .child(
-                            tm(sf.payload.name, 11.5, P::ink2())
+                            tm(sf.payload.name, 11.0, P::ink2())
                                 .max_w(px(110.0))
                                 .truncate(),
                         ),
@@ -2042,7 +2042,7 @@ pub(super) fn render_notebook_empty_canvas(store: ClientStore, is_mobile: bool) 
             .child(
                 ui_txt(
                     store.tr(spec.title_key),
-                    15.5,
+                    15.0,
                     FontWeight::SEMIBOLD,
                     P::ink(),
                 )
@@ -2509,7 +2509,7 @@ pub(super) fn render_desktop_editor_for_note(
                     .child(
                         ui_txt(
                             store.t("notebookScopeLocked"),
-                            11.5,
+                            11.0,
                             FontWeight::SEMIBOLD,
                             P::amber_text(),
                         )
@@ -2556,7 +2556,7 @@ pub(super) fn render_desktop_editor_for_note(
                 move || {
                     let mut lbl_row = ui_row(4.0).items_center().child(tm(
                         store.t("notebookShareBtn"),
-                        12.5,
+                        12.0,
                         P::ink(),
                     ));
                     if let Some(cnt) = share_member_cnt {

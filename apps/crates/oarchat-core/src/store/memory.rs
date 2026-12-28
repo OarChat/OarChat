@@ -264,6 +264,18 @@ impl LocalStore for MemoryLocalStore {
         Ok(out)
     }
 
+    fn list_all_channel_messages(&self, ch: Uuid) -> CoreResult<Vec<MessageDto>> {
+        let mut out: Vec<_> = self
+            .r()?
+            .messages
+            .values()
+            .filter(|m| m.channel_id == ch)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.seq);
+        Ok(out)
+    }
+
     fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> {
         let mut out: Vec<_> = self
             .r()?

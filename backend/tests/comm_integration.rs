@@ -1403,9 +1403,13 @@ async fn comm_06_ws_rate_limiting_and_malformed_frame_resilience() {
     )
     .await;
 
-    // 2. Burst 31 messages (per-user limit is 30/min) -> 31st triggers `rate_limited` carrying `client_msg_id`!
-    for i in 0..30 {
+    // 2. Burst 38 messages (per-user limit is 30/min = 0.5 tokens/sec) -> even if CI CPU load
+    //    refills 1..=3 tokens during serial dispatch, the burst exhausts the bucket and triggers
+    //    `rate_limited` carrying the rejected message's `client_msg_id`!
+    let mut sent_cids = std::collections::HashSet::with_capacity(38);
+    for i in 0..38 {
         let cid = Uuid::new_v4();
+        sent_cids.insert(cid);
         ws.send_json(&json!({
             "type": "message.send",
             "client_msg_id": cid,
@@ -1414,18 +1418,10 @@ async fn comm_06_ws_rate_limiting_and_malformed_frame_resilience() {
         }))
         .await;
     }
-    let over_limit_cid = Uuid::new_v4();
-    ws.send_json(&json!({
-        "type": "message.send",
-        "client_msg_id": over_limit_cid,
-        "channel_id": ch,
-        "body": { "text": "msg 31 over limit" }
-    }))
-    .await;
 
     ws.expect_event("rate_limited error with client_msg_id", |ev| {
         matches!(ev, WsServerEvent::Error { code, client_msg_id: Some(cid), .. }
-            if code == "rate_limited" && *cid == over_limit_cid)
+            if code == "rate_limited" && sent_cids.contains(cid))
     })
     .await;
 
@@ -3063,21 +3059,58 @@ async fn comm_15_file_instant_reuse_dedup_refcount_gc_and_isolation() {
         queued_after_last >= 1,
         "deleting the last files row referencing a shared object must enqueue physical storage deletion"
     );
+    let storage = node.state.active_storage();
+    let thumb_key = oarchat_server::files::thumbnail_object_key(&shared_object_key);
     let _ = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
         .await
         .unwrap();
-    let storage = node.state.active_storage();
+    // `DELETE /v1/messages/{alice_msg_id}` also spawns a background flusher that may claim the
+    // immediate `deleted_storage_objects` row (`not_before = now() + 5m`) before the synchronous
+    // flush above runs; meanwhile a second post-expiry row (`not_before = presign_expires_at + 30s`)
+    // remains intentionally uncompleted for ~15.5m. Wait until at least one immediate cleanup row
+    // has completed and both backing objects are physically gone.
+    let flush_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1 AND completed_at IS NOT NULL",
+        )
+        .bind(&shared_object_key)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+        let blob_gone = !storage.exists(&shared_object_key).await.unwrap();
+        let thumb_gone = !storage.exists(&thumb_key).await.unwrap();
+        if completed >= 1 && blob_gone && thumb_gone {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < flush_deadline,
+            "timed out waiting for immediate deleted_storage_objects flush to complete for {shared_object_key} (completed={completed}, blob_gone={blob_gone}, thumb_gone={thumb_gone})"
+        );
+        let ready_to_flush: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1 AND completed_at IS NULL AND not_before <= now()",
+        )
+        .bind(&shared_object_key)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+        if ready_to_flush > 0 {
+            let flushed = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
+                .await
+                .unwrap();
+            if flushed == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
     assert!(
         !storage.exists(&shared_object_key).await.unwrap(),
         "backing blob must be physically removed once the last reference is deleted"
     );
     assert!(
-        !storage
-            .exists(&oarchat_server::files::thumbnail_object_key(
-                &shared_object_key
-            ))
-            .await
-            .unwrap(),
+        !storage.exists(&thumb_key).await.unwrap(),
         "shared thumbnail must also be physically removed once the last reference is deleted"
     );
 }

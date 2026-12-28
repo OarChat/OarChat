@@ -21,6 +21,7 @@ struct Config {
     token: String,
     interval_secs: u64,
     include_docker: bool,
+    host_root: Option<PathBuf>,
     once: bool,
     print_sample: bool,
     warn_cli_token: bool,
@@ -40,6 +41,7 @@ struct RawConfigInput {
     env_token_file: Option<String>,
     env_interval: Option<String>,
     env_docker: Option<String>,
+    env_host_root: Option<String>,
     env_allow_insecure_http: Option<String>,
 }
 
@@ -136,6 +138,12 @@ fn parse_config_from(input: RawConfigInput) -> Result<ParseOutcome> {
         .as_deref()
         .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
         .unwrap_or(true);
+    let mut host_root = input
+        .env_host_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "/")
+        .map(PathBuf::from);
     let mut allow_insecure_http = env_truthy(input.env_allow_insecure_http.as_deref());
     let mut once = false;
     let mut print_sample = false;
@@ -159,6 +167,11 @@ fn parse_config_from(input: RawConfigInput) -> Result<ParseOutcome> {
                     .context("missing value for --interval")?
                     .parse()
                     .context("invalid --interval integer")?;
+            }
+            "--host-root" => {
+                let raw_root = args.next().context("missing value for --host-root")?;
+                let trimmed = raw_root.trim();
+                host_root = (!trimmed.is_empty() && trimmed != "/").then(|| PathBuf::from(trimmed));
             }
             "--allow-insecure-http" => allow_insecure_http = true,
             "--no-docker" => include_docker = false,
@@ -200,6 +213,7 @@ fn parse_config_from(input: RawConfigInput) -> Result<ParseOutcome> {
         token,
         interval_secs: interval_secs.clamp(5, 300),
         include_docker,
+        host_root,
         once,
         print_sample,
         warn_cli_token,
@@ -214,8 +228,21 @@ fn parse_config() -> Result<ParseOutcome> {
         env_token_file: std::env::var("OARCHAT_AGENT_TOKEN_FILE").ok(),
         env_interval: std::env::var("OARCHAT_INTERVAL").ok(),
         env_docker: std::env::var("OARCHAT_DOCKER").ok(),
+        env_host_root: std::env::var("OARCHAT_HOST_ROOT").ok(),
         env_allow_insecure_http: std::env::var("OARCHAT_ALLOW_INSECURE_HTTP").ok(),
     })
+}
+
+fn resolve_effective_interval_secs(
+    current_interval_secs: u64,
+    ack: Option<&MonitorAgentIngestResponse>,
+) -> u64 {
+    match ack {
+        Some(resp) if resp.next_interval_secs > 0 => {
+            u64::from(resp.next_interval_secs).clamp(5, 300)
+        }
+        _ => current_interval_secs.clamp(5, 300),
+    }
 }
 
 fn print_usage() {
@@ -234,6 +261,7 @@ Options:
   --server <URL>             Beacon server base URL (or OARCHAT_SERVER; HTTPS required for non-loopback)
   --allow-insecure-http      Allow http:// to non-loopback hosts (or OARCHAT_ALLOW_INSECURE_HTTP=1)
   --interval <SECS>          Reporting interval in seconds, 5..=300 (or OARCHAT_INTERVAL, default: 10)
+  --host-root <PATH>         Host root mount inside container (or OARCHAT_HOST_ROOT, auto-detects /host)
   --no-docker                Disable Docker container telemetry (or OARCHAT_DOCKER=0)
   --once                     Collect and send one telemetry sample, then exit
   --print-sample             Print one collected telemetry sample as JSON and exit
@@ -381,10 +409,11 @@ impl ShutdownSignal {
 async fn collect_and_send(
     client: &reqwest::Client,
     cfg: &Config,
+    active_interval_secs: u64,
     collector: &mut HostCollector,
 ) -> Result<Option<MonitorAgentIngestResponse>> {
     let payload = collector
-        .collect(cfg.include_docker, cfg.interval_secs as u32)
+        .collect(cfg.include_docker, active_interval_secs as u32)
         .await;
     let resp = client
         .post(&cfg.endpoint)
@@ -420,10 +449,10 @@ async fn main() -> Result<()> {
         );
     }
 
-    let mut collector = HostCollector::new();
+    let mut collector = HostCollector::with_host_root(cfg.host_root.clone());
 
     if cfg.print_sample {
-        collector.warmup().await;
+        collector.warmup(cfg.include_docker).await;
         let sample = collector
             .collect(cfg.include_docker, cfg.interval_secs as u32)
             .await;
@@ -447,10 +476,10 @@ async fn main() -> Result<()> {
             eprintln!("oarchat-agent shutting down cleanly");
             return Ok(());
         }
-        _ = collector.warmup() => {}
+        _ = collector.warmup(cfg.include_docker) => {}
     }
 
-    let base_interval = Duration::from_secs(cfg.interval_secs);
+    let mut active_interval_secs = cfg.interval_secs;
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -461,12 +490,14 @@ async fn main() -> Result<()> {
                 eprintln!("oarchat-agent shutting down cleanly");
                 break;
             }
-            res = collect_and_send(&client, &cfg, &mut collector) => res,
+            res = collect_and_send(&client, &cfg, active_interval_secs, &mut collector) => res,
         };
 
         let next_delay = match outcome {
             Ok(ack) => {
                 consecutive_failures = 0;
+                active_interval_secs =
+                    resolve_effective_interval_secs(active_interval_secs, ack.as_ref());
                 if cfg.once {
                     if let Some(ack) = ack {
                         println!(
@@ -476,7 +507,7 @@ async fn main() -> Result<()> {
                     }
                     break;
                 }
-                base_interval.saturating_sub(cycle_started.elapsed())
+                Duration::from_secs(active_interval_secs).saturating_sub(cycle_started.elapsed())
             }
             Err(err) => {
                 if cfg.once {
@@ -484,7 +515,7 @@ async fn main() -> Result<()> {
                 }
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 let delay = compute_backoff_delay(
-                    cfg.interval_secs,
+                    active_interval_secs,
                     consecutive_failures,
                     jitter_unit_f64(),
                 );
@@ -681,5 +712,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn honors_server_next_interval_and_host_root_flag() {
+        let ack: MonitorAgentIngestResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "node_id": "node-1",
+            "server_time": "2026-12-28T00:00:00Z",
+            "next_interval_secs": 30
+        }))
+        .unwrap();
+        assert_eq!(resolve_effective_interval_secs(10, Some(&ack)), 30);
+
+        let high_ack = MonitorAgentIngestResponse {
+            next_interval_secs: 9999,
+            ..ack.clone()
+        };
+        assert_eq!(resolve_effective_interval_secs(10, Some(&high_ack)), 300);
+
+        let low_ack = MonitorAgentIngestResponse {
+            next_interval_secs: 1,
+            ..ack
+        };
+        assert_eq!(resolve_effective_interval_secs(10, Some(&low_ack)), 5);
+        assert_eq!(resolve_effective_interval_secs(15, None), 15);
+
+        let res = parse_config_from(RawConfigInput {
+            args: vec![
+                "--server".into(),
+                "https://beacon.example.com".into(),
+                "--host-root".into(),
+                "/host".into(),
+            ],
+            env_token: Some("ocm_live_abc123".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let ParseOutcome::Run(cfg) = res else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.host_root, Some(PathBuf::from("/host")));
     }
 }

@@ -29,7 +29,7 @@ pub(crate) fn check_wasm_sync_fallback_bounds(bytes: &[u8]) -> Option<(u32, u32)
 }
 
 macro_rules! media_fns {
-    ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
+    ($($(#[$m:meta])* $vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($(#[$m])* $vis fn $n($($a)*) -> $r { $b })* };
 }
 
 media_fns! {
@@ -244,7 +244,123 @@ media_fns! {
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return decode_webp_rgba(bytes);
         }
-        decode_png_rgba(bytes).or_else(|| decode_jpeg_rgba(bytes)).or_else(|| decode_webp_rgba(bytes))
+        if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+            return decode_bmp_rgba(bytes);
+        }
+        decode_png_rgba(bytes)
+            .or_else(|| decode_jpeg_rgba(bytes))
+            .or_else(|| decode_webp_rgba(bytes))
+            .or_else(|| decode_bmp_rgba(bytes))
+    };
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    pub(crate) fn is_decodable_bmp_header(bytes: &[u8]) -> bool => {
+        if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+            return false;
+        }
+        let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        if dib_size < 40 || 14usize.saturating_add(dib_size) > pixel_offset {
+            return false;
+        }
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
+        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+        if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN || planes != 1 || compression != 0 {
+            return false;
+        }
+        if bpp != 24 && bpp != 32 {
+            return false;
+        }
+        let (w, h) = (raw_w as u32, raw_h.unsigned_abs());
+        if check_bounds(w, h).is_none() {
+            return false;
+        }
+        let bpp_bytes = (bpp / 8) as usize;
+        let Some(row_bytes) = (w as usize).checked_mul(bpp_bytes) else {
+            return false;
+        };
+        let Some(stride) = row_bytes.checked_add(3).map(|n| n & !3) else {
+            return false;
+        };
+        let Some(total) = stride.checked_mul(h as usize).and_then(|n| pixel_offset.checked_add(n)) else {
+            return false;
+        };
+        total <= bytes.len()
+    };
+    fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+            return None;
+        }
+        let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        if dib_size < 40 || 14usize.checked_add(dib_size)? > pixel_offset {
+            return None;
+        }
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
+        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+        if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN || planes != 1 || compression != 0 {
+            return None;
+        }
+        if bpp != 24 && bpp != 32 {
+            return None;
+        }
+        let w = raw_w as u32;
+        let h = raw_h.unsigned_abs();
+        let top_down = raw_h < 0;
+        let px_n = check_bounds(w, h)?;
+        let bpp_bytes = (bpp / 8) as usize;
+        let row_bytes = (w as usize).checked_mul(bpp_bytes)?;
+        let stride = row_bytes.checked_add(3)? & !3;
+        let data_end = pixel_offset.checked_add(stride.checked_mul(h as usize)?)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let mut rgba = vec![255u8; px_n.checked_mul(4)?];
+        let mut any_nonzero_alpha = false;
+        let uw = w as usize;
+        let uh = h as usize;
+        for y in 0..uh {
+            let src_y = if top_down { y } else { uh - 1 - y };
+            let src_row_off = pixel_offset + src_y * stride;
+            let dst_row_off = y * uw * 4;
+            if bpp == 24 {
+                for x in 0..uw {
+                    let s = src_row_off + x * 3;
+                    let d = dst_row_off + x * 4;
+                    rgba[d] = bytes[s + 2];
+                    rgba[d + 1] = bytes[s + 1];
+                    rgba[d + 2] = bytes[s];
+                    rgba[d + 3] = 255;
+                }
+            } else {
+                for x in 0..uw {
+                    let s = src_row_off + x * 4;
+                    let d = dst_row_off + x * 4;
+                    let a = bytes[s + 3];
+                    if a != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    rgba[d] = bytes[s + 2];
+                    rgba[d + 1] = bytes[s + 1];
+                    rgba[d + 2] = bytes[s];
+                    rgba[d + 3] = a;
+                }
+            }
+        }
+        if bpp == 32 && !any_nonzero_alpha {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        Some((w, h, rgba))
     };
     fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
         let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -350,7 +466,8 @@ media_fns! {
     pub fn rasterize_svg_to_png(svg_markup: &str, size: u32) -> Option<Vec<u8>> => {
         let dim = size.clamp(64, 512);
         let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt, &resolvers).ok()?;
         let sz = tree.size();
         if sz.width() <= 0.0 || sz.height() <= 0.0 {
             return None;
@@ -964,6 +1081,404 @@ pub fn make_thumbnail_data_uri(mime: &str, bytes: &[u8], max_dim: u32) -> Option
     }
     let out = downscale_rgba_area(&rgba, w, h, tw, th);
     rgba_to_png_data_uri(tw, th, &out)
+}
+
+/// Self-contained Pure Rust Baseline DCT JPEG encoder (4:4:4 YCbCr, ISO/IEC 10918-1 Annex K).
+/// Used as a single-pass compact JPEG fallback on Windows, Linux, and Web so Standard-mode
+/// compression and rotated JPEGs never bloat into multi-megabyte PNGs.
+pub(crate) fn encode_jpeg_baseline(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    quality_f32: f32,
+) -> Option<Vec<u8>> {
+    let (uw, uh) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    if uw == 0 || uh == 0 || uw > 65535 || uh > 65535 {
+        return None;
+    }
+    if rgba.len() < uw.checked_mul(uh)?.checked_mul(4)? {
+        return None;
+    }
+    let q = (quality_f32.clamp(0.45, 0.96) * 100.0).round() as i32;
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 };
+
+    #[rustfmt::skip]
+    const BASE_QY: [u8; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+        14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68,109,103, 77, 24, 35, 55, 64, 81,104,113, 92,
+        49, 64, 78, 87,103,121,120,101, 72, 92, 95, 98,112,100,103, 99,
+    ];
+    #[rustfmt::skip]
+    const BASE_QC: [u8; 64] = [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+        24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    ];
+    #[rustfmt::skip]
+    const ZIGZAG: [usize; 64] = [
+         0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    const STD_DC_Y_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+    const STD_DC_Y_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const STD_DC_C_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    const STD_DC_C_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const STD_AC_Y_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+    #[rustfmt::skip]
+    const STD_AC_Y_VALS: [u8; 162] = [
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa,
+    ];
+    const STD_AC_C_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
+    #[rustfmt::skip]
+    const STD_AC_C_VALS: [u8; 162] = [
+        0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+        0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+        0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+        0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+        0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+        0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+        0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+        0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+        0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+        0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa,
+    ];
+
+    fn build_huff(bits: &[u8; 16], vals: &[u8]) -> [(u16, u8); 256] {
+        let mut tbl = [(0u16, 0u8); 256];
+        let mut code: u16 = 0;
+        let mut idx = 0usize;
+        for len in 1..=16u8 {
+            for _ in 0..bits[(len - 1) as usize] {
+                if idx < vals.len() {
+                    tbl[vals[idx] as usize] = (code, len);
+                    idx += 1;
+                }
+                code = code.wrapping_add(1);
+            }
+            code <<= 1;
+        }
+        tbl
+    }
+
+    let mut qy = [1u8; 64];
+    let mut qc = [1u8; 64];
+    for i in 0..64 {
+        qy[i] = ((i32::from(BASE_QY[i]) * scale + 50) / 100).clamp(1, 255) as u8;
+        qc[i] = ((i32::from(BASE_QC[i]) * scale + 50) / 100).clamp(1, 255) as u8;
+    }
+    let dc_y = build_huff(&STD_DC_Y_BITS, &STD_DC_Y_VALS);
+    let dc_c = build_huff(&STD_DC_C_BITS, &STD_DC_C_VALS);
+    let ac_y = build_huff(&STD_AC_Y_BITS, &STD_AC_Y_VALS);
+    let ac_c = build_huff(&STD_AC_C_BITS, &STD_AC_C_VALS);
+
+    // Precompute cosine table for exact 2D separable 8x8 FDCT
+    let mut cos_tbl = [[0.0_f32; 8]; 8];
+    for (u, row) in cos_tbl.iter_mut().enumerate() {
+        let alpha = if u == 0 {
+            std::f32::consts::FRAC_1_SQRT_2 * 0.5
+        } else {
+            0.5
+        };
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = alpha * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+        }
+    }
+
+    struct BitWriter {
+        buf: Vec<u8>,
+        acc: u32,
+        bits: u8,
+    }
+    impl BitWriter {
+        #[inline]
+        fn put_bits(&mut self, code: u16, len: u8) {
+            self.acc = (self.acc << len) | u32::from(code);
+            self.bits += len;
+            while self.bits >= 8 {
+                self.bits -= 8;
+                let b = ((self.acc >> self.bits) & 0xFF) as u8;
+                self.buf.push(b);
+                if b == 0xFF {
+                    self.buf.push(0x00);
+                }
+            }
+        }
+        #[inline]
+        fn flush(&mut self) {
+            if self.bits > 0 {
+                let pad = 8 - self.bits;
+                self.put_bits((1u16 << pad) - 1, pad);
+            }
+        }
+    }
+
+    let mut bw = BitWriter {
+        buf: Vec::with_capacity((uw * uh / 4).max(4096)),
+        acc: 0,
+        bits: 0,
+    };
+    // SOI + APP0 (JFIF 1.1)
+    bw.buf.extend_from_slice(&[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00,
+    ]);
+    // DQT (Y=0, C=1)
+    for (tid, qt) in [(0u8, &qy), (1u8, &qc)] {
+        bw.buf.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, tid]);
+        for &z in &ZIGZAG {
+            bw.buf.push(qt[z]);
+        }
+    }
+    // SOF0 (Baseline DCT, 3 components, 4:4:4 sampling)
+    bw.buf.extend_from_slice(&[
+        0xFF,
+        0xC0,
+        0x00,
+        17,
+        8,
+        (uh >> 8) as u8,
+        uh as u8,
+        (uw >> 8) as u8,
+        uw as u8,
+        3,
+        1,
+        0x11,
+        0,
+        2,
+        0x11,
+        1,
+        3,
+        0x11,
+        1,
+    ]);
+    // DHT (DC Y, AC Y, DC C, AC C)
+    let write_dht = |buf: &mut Vec<u8>, tc_th: u8, bits: &[u8; 16], vals: &[u8]| {
+        let len = (2 + 1 + 16 + vals.len()) as u16;
+        buf.extend_from_slice(&[0xFF, 0xC4, (len >> 8) as u8, len as u8, tc_th]);
+        buf.extend_from_slice(bits);
+        buf.extend_from_slice(vals);
+    };
+    write_dht(&mut bw.buf, 0x00, &STD_DC_Y_BITS, &STD_DC_Y_VALS);
+    write_dht(&mut bw.buf, 0x10, &STD_AC_Y_BITS, &STD_AC_Y_VALS);
+    write_dht(&mut bw.buf, 0x01, &STD_DC_C_BITS, &STD_DC_C_VALS);
+    write_dht(&mut bw.buf, 0x11, &STD_AC_C_BITS, &STD_AC_C_VALS);
+    // SOS
+    bw.buf.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00,
+    ]);
+
+    #[inline]
+    fn vli(val: i32) -> (u8, u16) {
+        if val == 0 {
+            return (0, 0);
+        }
+        let abs = val.unsigned_abs();
+        let cat = (32 - abs.leading_zeros()) as u8;
+        let bits = if val > 0 {
+            val as u16
+        } else {
+            ((val - 1) & ((1 << cat) - 1)) as u16
+        };
+        (cat, bits)
+    }
+
+    let encode_block = |bw: &mut BitWriter,
+                        block: &[f32; 64],
+                        qt: &[u8; 64],
+                        dc_tbl: &[(u16, u8); 256],
+                        ac_tbl: &[(u16, u8); 256],
+                        prev_dc: &mut i32| {
+        let mut tmp = [0.0_f32; 64];
+        for r in 0..8 {
+            let row = r * 8;
+            for u in 0..8 {
+                let mut sum = 0.0_f32;
+                for x in 0..8 {
+                    sum += block[row + x] * cos_tbl[u][x];
+                }
+                tmp[row + u] = sum;
+            }
+        }
+        let mut zz = [0i32; 64];
+        for (zi, &pos) in ZIGZAG.iter().enumerate() {
+            let v = pos / 8;
+            let u = pos % 8;
+            let mut sum = 0.0_f32;
+            for y in 0..8 {
+                sum += tmp[y * 8 + u] * cos_tbl[v][y];
+            }
+            let qv = f32::from(qt[pos]);
+            zz[zi] = (sum / qv).round() as i32;
+        }
+        let diff = zz[0] - *prev_dc;
+        *prev_dc = zz[0];
+        let (dc_cat, dc_bits) = vli(diff);
+        let (hc, hl) = dc_tbl[dc_cat as usize];
+        bw.put_bits(hc, hl);
+        if dc_cat > 0 {
+            bw.put_bits(dc_bits, dc_cat);
+        }
+        let mut last_nz = 63usize;
+        while last_nz > 0 && zz[last_nz] == 0 {
+            last_nz -= 1;
+        }
+        if last_nz == 0 {
+            let (eob_c, eob_l) = ac_tbl[0x00];
+            bw.put_bits(eob_c, eob_l);
+            return;
+        }
+        let mut zeros = 0u8;
+        for &val in &zz[1..=last_nz] {
+            if val == 0 {
+                zeros += 1;
+                if zeros == 16 {
+                    let (zrl_c, zrl_l) = ac_tbl[0xF0];
+                    bw.put_bits(zrl_c, zrl_l);
+                    zeros = 0;
+                }
+            } else {
+                let (cat, bits) = vli(val);
+                let sym = ((zeros << 4) | cat) as usize;
+                let (hc, hl) = ac_tbl[sym];
+                bw.put_bits(hc, hl);
+                bw.put_bits(bits, cat);
+                zeros = 0;
+            }
+        }
+        if last_nz < 63 {
+            let (eob_c, eob_l) = ac_tbl[0x00];
+            bw.put_bits(eob_c, eob_l);
+        }
+    };
+
+    let (mut prev_y, mut prev_cb, mut prev_cr) = (0i32, 0i32, 0i32);
+    let (mut by, mut bcb, mut bcr) = ([0.0_f32; 64], [0.0_f32; 64], [0.0_f32; 64]);
+
+    let mcu_rows = uh.div_ceil(8);
+    let mcu_cols = uw.div_ceil(8);
+    for my in 0..mcu_rows {
+        for mx in 0..mcu_cols {
+            for dy in 0..8 {
+                let sy = (my * 8 + dy).min(uh - 1);
+                let row_off = sy * uw;
+                for dx in 0..8 {
+                    let sx = (mx * 8 + dx).min(uw - 1);
+                    let pi = (row_off + sx) * 4;
+                    let a = f32::from(rgba[pi + 3]) / 255.0;
+                    let inv = 255.0 * (1.0 - a);
+                    let r = f32::from(rgba[pi]) * a + inv;
+                    let g = f32::from(rgba[pi + 1]) * a + inv;
+                    let b = f32::from(rgba[pi + 2]) * a + inv;
+                    let bi = dy * 8 + dx;
+                    by[bi] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
+                    bcb[bi] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                    bcr[bi] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                }
+            }
+            encode_block(&mut bw, &by, &qy, &dc_y, &ac_y, &mut prev_y);
+            encode_block(&mut bw, &bcb, &qc, &dc_c, &ac_c, &mut prev_cb);
+            encode_block(&mut bw, &bcr, &qc, &dc_c, &ac_c, &mut prev_cr);
+        }
+    }
+
+    bw.flush();
+    bw.buf.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    Some(bw.buf)
+}
+
+/// Applies optional clockwise 90° quarter-turns (`0..=3`), optional area downscaling, and
+/// single-pass JPEG (`jpeg_quality = Some(...)`) or lossless PNG (`None`) encoding in Pure Rust
+/// (PNG/JPEG/WebP, honoring source JPEG EXIF orientation).
+///
+/// - Skips animated GIFs so animation frames remain intact.
+/// - When `quarter_turns_cw % 4 == 0` and no size savings are achieved, returns `None` so
+///   callers keep the original encoded file untouched.
+pub fn transform_staged_image_bytes(
+    bytes: &[u8],
+    name: &str,
+    mime: &str,
+    max_dim: Option<u32>,
+    quarter_turns_cw: u8,
+    jpeg_quality: Option<f32>,
+) -> Option<(String, String, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let low_name = name.trim().to_ascii_lowercase();
+    if m == "image/gif" || low_name.ends_with(".gif") {
+        return None;
+    }
+    let turns = quarter_turns_cw % 4;
+    if turns == 0 && max_dim.is_none() && jpeg_quality.is_none() {
+        return None;
+    }
+    let (mut w, mut h, mut rgba) = decode_avatar_rgba(bytes)?;
+    if turns != 0 {
+        // EXIF orientations: 6 = 90° CW, 3 = 180°, 8 = 270° CW
+        let orient = match turns {
+            1 => 6,
+            2 => 3,
+            3 => 8,
+            _ => 1,
+        };
+        let (rw, rh, rot_rgba) = apply_exif_orientation(w, h, &rgba, orient);
+        w = rw;
+        h = rh;
+        rgba = rot_rgba;
+    }
+    let mut resized = false;
+    if let Some(limit) = max_dim {
+        let (tw, th) = compute_retina_thumbnail_dims(w, h, limit.clamp(640, 4096));
+        if tw < w || th < h {
+            rgba = downscale_rgba_area(&rgba, w, h, tw, th);
+            w = tw;
+            h = th;
+            resized = true;
+        }
+    }
+    if turns == 0 && !resized && jpeg_quality.is_none() {
+        return None;
+    }
+    let (stem, _) = crate::attachments::split_filename_and_extension(name);
+    let base_stem = if stem.is_empty() { "image" } else { stem };
+    if let Some(jq) = jpeg_quality {
+        let encoded = encode_jpeg_baseline(w, h, &rgba, jq)?;
+        if turns == 0 && encoded.len() >= bytes.len() {
+            return None;
+        }
+        return Some((
+            format!("{base_stem}.jpg"),
+            "image/jpeg".to_string(),
+            encoded,
+        ));
+    }
+    let cap = (w as usize).saturating_mul(h as usize).saturating_mul(2) + 256;
+    let encoded = encode_png(w, h, &rgba, cap)?;
+    if turns == 0 && encoded.len() >= bytes.len() {
+        return None;
+    }
+    Some((format!("{base_stem}.png"), "image/png".to_string(), encoded))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1928,7 +2443,8 @@ mod web_avatar {
         let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
         let dim = size.clamp(64, 512);
         let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt, &resolvers).ok()?;
         let sz = tree.size();
         if sz.width() <= 0.0 || sz.height() <= 0.0 {
             return None;
@@ -2141,6 +2657,258 @@ mod web_avatar {
         };
         Some((orig_png, ow, oh, thumb_png, actual_tw, actual_th))
     }
+
+    pub(super) async fn make_thumbnail_web_canvas(
+        bytes: &[u8],
+        mime: &str,
+        max_dim: u32,
+    ) -> Result<Option<(String, Vec<u8>)>, ()> {
+        let win = web_sys::window().ok_or(())?;
+        let doc = win.document().ok_or(())?;
+        let eff_mime = detect_mime_from_magic_bytes(bytes).unwrap_or(mime);
+        let blob = make_blob(bytes, eff_mime).ok_or(())?;
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).map_err(|_| ())?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .map_err(|_| ())?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(|_| ())?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih).ok_or(())?;
+        let (tw, th) = compute_retina_thumbnail_dims(iw, ih, max_dim);
+        if tw >= iw && th >= ih {
+            return Ok(None);
+        }
+        let canvas = doc
+            .create_element("canvas")
+            .map_err(|_| ())?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| ())?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| ())?
+            .ok_or(())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| ())?;
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(
+            &bitmap.0,
+            0.0,
+            0.0,
+            f64::from(tw),
+            f64::from(th),
+        )
+        .map_err(|_| ())?;
+        if eff_mime == "image/png" || eff_mime == "image/webp" {
+            let png = canvas_to_png_bytes(&canvas).await.ok_or(())?;
+            Ok(Some(("image/png".to_string(), png)))
+        } else {
+            let jpg = canvas_to_jpeg_bytes(&canvas, 0.82).await.ok_or(())?;
+            Ok(Some(("image/jpeg".to_string(), jpg)))
+        }
+    }
+
+    pub(super) async fn make_thumbnail_cooperative(
+        mime: &str,
+        bytes: &[u8],
+        max_dim: u32,
+    ) -> Option<String> {
+        let perf = web_sys::window().and_then(|w| w.performance());
+        nsh_core::prelude::next_frame().await;
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
+        } else {
+            check_wasm_sync_fallback_bounds(bytes)?;
+            let (dw, dh, drgba) = decode_avatar_rgba(bytes)?;
+            if dw > WASM_SYNC_FALLBACK_MAX_DIM
+                || dh > WASM_SYNC_FALLBACK_MAX_DIM
+                || (dw as usize).saturating_mul(dh as usize) > WASM_SYNC_FALLBACK_MAX_PX
+            {
+                return None;
+            }
+            (dw, dh, drgba)
+        };
+        yield_if_over_budget(&perf, &mut t0).await;
+        let (tw, th) = compute_retina_thumbnail_dims(w, h, max_dim);
+        if tw >= w && th >= h {
+            return Some(bytes_to_data_uri_budgeted_wasm(mime, bytes).await);
+        }
+        let png = downscale_and_encode_png_cooperative(&raw, w, h, tw, th, &perf, &mut t0).await?;
+        Some(bytes_to_data_uri_budgeted_wasm("image/png", &png).await)
+    }
+
+    pub(super) async fn transform_staged_image_web_canvas(
+        bytes: &[u8],
+        name: &str,
+        mime: &str,
+        max_dim: Option<u32>,
+        quarter_turns_cw: u8,
+        jpeg_quality: Option<f32>,
+    ) -> Result<Option<(String, String, Vec<u8>)>, ()> {
+        let win = web_sys::window().ok_or(())?;
+        let doc = win.document().ok_or(())?;
+        let eff_mime = detect_mime_from_magic_bytes(bytes).unwrap_or(mime);
+        let blob = make_blob(bytes, eff_mime).ok_or(())?;
+        // Browser `createImageBitmap` decodes & applies EXIF orientation off the main thread.
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).map_err(|_| ())?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .map_err(|_| ())?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(|_| ())?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih).ok_or(())?;
+        let turns = quarter_turns_cw % 4;
+        let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+        let (tw, th, resized) = if let Some(limit) = max_dim {
+            let (cw, ch) = compute_retina_thumbnail_dims(rw, rh, limit.clamp(640, 4096));
+            (cw, ch, cw < rw || ch < rh)
+        } else {
+            (rw, rh, false)
+        };
+        if turns == 0 && !resized && jpeg_quality.is_none() {
+            return Ok(None);
+        }
+        let canvas = doc
+            .create_element("canvas")
+            .map_err(|_| ())?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| ())?;
+        canvas.set_width(tw);
+        canvas.set_height(th);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| ())?
+            .ok_or(())?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| ())?;
+        if jpeg_quality.is_some() {
+            // Matte semi-transparent pixels over opaque white before JPEG encoding.
+            ctx.set_fill_style_str("white");
+            ctx.fill_rect(0.0, 0.0, f64::from(tw), f64::from(th));
+        }
+        ctx.save();
+        let _ = ctx.translate(f64::from(tw) * 0.5, f64::from(th) * 0.5);
+        if turns != 0 {
+            let _ = ctx.rotate(f64::from(turns) * std::f64::consts::FRAC_PI_2);
+        }
+        let (dw, dh) = if turns % 2 == 1 {
+            (f64::from(th), f64::from(tw))
+        } else {
+            (f64::from(tw), f64::from(th))
+        };
+        ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap.0, -dw * 0.5, -dh * 0.5, dw, dh)
+            .map_err(|_| ())?;
+        ctx.restore();
+
+        let (stem, _) = crate::attachments::split_filename_and_extension(name);
+        let base_stem = if stem.is_empty() { "image" } else { stem };
+        if let Some(jq) = jpeg_quality {
+            let encoded = canvas_to_jpeg_bytes(&canvas, f64::from(jq.clamp(0.45, 0.96)))
+                .await
+                .ok_or(())?;
+            if turns == 0 && encoded.len() >= bytes.len() {
+                return Ok(None);
+            }
+            Ok(Some((
+                format!("{base_stem}.jpg"),
+                "image/jpeg".to_string(),
+                encoded,
+            )))
+        } else {
+            let encoded = canvas_to_png_bytes(&canvas).await.ok_or(())?;
+            if turns == 0 && encoded.len() >= bytes.len() {
+                return Ok(None);
+            }
+            Ok(Some((
+                format!("{base_stem}.png"),
+                "image/png".to_string(),
+                encoded,
+            )))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn make_thumbnail_data_uri_wasm_async(
+    mime: &str,
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<String> {
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        m.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+    ) || bytes.is_empty()
+    {
+        return None;
+    }
+    nsh_core::prelude::next_frame().await;
+    if bytes.len() <= 1_536 * 1024 {
+        return Some(bytes_to_data_uri_budgeted_wasm(&m, bytes).await);
+    }
+    match web_avatar::make_thumbnail_web_canvas(bytes, &m, max_dim).await {
+        Ok(Some((out_mime, out_bytes))) => {
+            return Some(bytes_to_data_uri_budgeted_wasm(&out_mime, &out_bytes).await);
+        }
+        Ok(None) => {
+            // Browser Canvas succeeded and confirmed no downscale is needed; keep original bytes.
+            return Some(bytes_to_data_uri_budgeted_wasm(&m, bytes).await);
+        }
+        Err(()) => {}
+    }
+    web_avatar::make_thumbnail_cooperative(&m, bytes, max_dim).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn transform_staged_image_bytes_wasm_async(
+    bytes: &[u8],
+    name: &str,
+    mime: &str,
+    max_dim: Option<u32>,
+    quarter_turns_cw: u8,
+    jpeg_quality: Option<f32>,
+) -> Option<(String, String, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let low_name = name.trim().to_ascii_lowercase();
+    if m == "image/gif" || low_name.ends_with(".gif") {
+        return None;
+    }
+    let turns = quarter_turns_cw % 4;
+    if turns == 0 && max_dim.is_none() && jpeg_quality.is_none() {
+        return None;
+    }
+    if let Ok(res) =
+        web_avatar::transform_staged_image_web_canvas(bytes, name, &m, max_dim, turns, jpeg_quality)
+            .await
+    {
+        // `Ok(Some(..))` = encoded via Canvas; `Ok(None)` = Canvas confirmed original bytes are
+        // already optimal (do NOT fall through to synchronous software re-encode!).
+        return res;
+    }
+    // Software fallback strictly bounded by `check_wasm_sync_fallback_bounds` + frame yield.
+    nsh_core::prelude::next_frame().await;
+    check_wasm_sync_fallback_bounds(bytes)?;
+    transform_staged_image_bytes(bytes, name, &m, max_dim, turns, jpeg_quality)
 }
 
 #[derive(Debug, Clone)]
@@ -2555,7 +3323,12 @@ mod tests {
         let svg = oarchat_theme::PRESET_AVATARS[0].svg_markup();
         let full_png = rasterize_svg_to_png(svg, 128).expect("full svg render");
         let (_, _, full_rgba) = decode_png_rgba(&full_png).expect("decode full svg png");
-        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+        let tree = resvg::usvg::Tree::from_str(
+            svg,
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .unwrap();
         let sz = tree.size();
         let tf = tiny_skia::Transform::from_scale(128.0 / sz.width(), 128.0 / sz.height());
         let mut pm = tiny_skia::Pixmap::new(128, 128).unwrap();

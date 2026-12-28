@@ -171,6 +171,8 @@ dto! {
         ai_lang: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adguard_timeout_ms: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_retain_days: Option<i32>,
     }
 
     struct AnalyticsSiteSettingsDto [PartialEq] {
@@ -216,6 +218,26 @@ dto! {
         sessions: i64,
         risk_pv: i64,
         partial: bool,
+        #[serde(default)]
+        prev_pv: i64,
+        #[serde(default)]
+        prev_clean_pv: i64,
+        #[serde(default)]
+        prev_uv: i64,
+        #[serde(default)]
+        prev_sessions: i64,
+        #[serde(default)]
+        prev_risk_pv: i64,
+    }
+
+    struct AnalyticsOverviewPrevDto [PartialEq] {
+        uv: i64,
+        sessions: i64,
+        pv: i64,
+        clean_pv: i64,
+        clean_ratio: f64,
+        bounce_engaged_ratio: f64,
+        avg_engaged_ms: i64,
     }
 
     struct AnalyticsOverviewResponse [PartialEq] {
@@ -225,6 +247,12 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sample_rate_pct: Option<i32>,
         uv: i64,
+        #[serde(default)]
+        suspect_uv: i64,
+        #[serde(default)]
+        bot_uv: i64,
+        #[serde(default)]
+        crawler_uv: i64,
         sessions: i64,
         pv: i64,
         clean_pv: i64,
@@ -249,6 +277,8 @@ dto! {
         rt_pv_30m: i64,
         rt_spark: Vec<i64>,
         series: Vec<AnalyticsSeriesPointDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev: Option<AnalyticsOverviewPrevDto>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         geoip_attribution: Option<String>,
     }
@@ -412,6 +442,8 @@ dto! {
         ip_subnet_hash: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fp_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subnet_kind: Option<String>,
         flags: Vec<String>,
         blocklisted: bool,
         can_blocklist: bool,
@@ -526,6 +558,8 @@ dto! {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         period: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
     }
 }
 

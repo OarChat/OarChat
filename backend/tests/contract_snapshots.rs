@@ -24,7 +24,8 @@ use oarchat_protocol::support::{
     SupportSessionStatus, SupportSessionsResponse, SupportWidgetPosition,
 };
 use oarchat_protocol::{
-    AnalyticsCardDto, AnalyticsOverviewResponse, AnalyticsSeriesPointDto, AnalyticsSiteDto,
+    AnalyticsCardDto, AnalyticsOverviewPrevDto, AnalyticsOverviewResponse, AnalyticsSeriesPointDto,
+    AnalyticsSiteDto,
 };
 use oarchat_server::billing::{
     BillingOfferDto, BillingPortalResponse, BillingSubscriptionDto, BillingUsageDto,
@@ -1181,6 +1182,9 @@ fn http_rest_dto_contracts_match_snapshot() {
             sampled: false,
             sample_rate_pct: None,
             uv: 4_120,
+            suspect_uv: 310,
+            bot_uv: 280,
+            crawler_uv: 210,
             sessions: 5_100,
             pv: 14_680,
             clean_pv: 12_200,
@@ -1212,7 +1216,21 @@ fn http_rest_dto_contracts_match_snapshot() {
                 sessions: 5_100,
                 risk_pv: 1_900,
                 partial: false,
+                prev_pv: 13_200,
+                prev_clean_pv: 10_800,
+                prev_uv: 3_680,
+                prev_sessions: 4_540,
+                prev_risk_pv: 1_650,
             }],
+            prev: Some(AnalyticsOverviewPrevDto {
+                uv: 3_680,
+                sessions: 4_540,
+                pv: 13_200,
+                clean_pv: 10_800,
+                clean_ratio: 10_800.0 / 13_200.0,
+                bounce_engaged_ratio: 0.37,
+                avg_engaged_ms: 76_000,
+            }),
             geoip_attribution: None,
         },
         "auth_response": auth_response,

@@ -131,7 +131,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     .bg(P::brand_surface())
                     .items_center()
                     .justify_center()
-                    .child(ui_txt(lbl, 13.5, FontWeight::SEMIBOLD, P::on_brand()))
+                    .child(ui_txt(lbl, 13.0, FontWeight::SEMIBOLD, P::on_brand()))
             } else {
                 view()
                     .h(px(32.0))
@@ -139,7 +139,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     .rounded(px(R::FULL))
                     .items_center()
                     .justify_center()
-                    .child(ui_txt(lbl, 14.5, FontWeight::SEMIBOLD, P::accent()))
+                    .child(ui_txt(lbl, 14.0, FontWeight::SEMIBOLD, P::accent()))
             };
             ui_pressable("nb-rnb-edit-toggle", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -944,7 +944,7 @@ pub(super) fn render_notebook_card_view(
                         .border_color(P::green_border())
                         .items_center()
                         .child(tide_icon(I::Lock, 9.5, P::green()))
-                        .child(tm(store.t("notebookE2eePill"), 10.0, P::green()))
+                        .child(tm(store.t("notebookE2eePill"), 11.0, P::green()))
                 },
             )),
     );
@@ -953,7 +953,7 @@ pub(super) fn render_notebook_card_view(
         content_col = content_col.child(
             tc(
                 snippet_text,
-                if touch { 13.5 } else { T::CAPTION },
+                if touch { 13.0 } else { T::CAPTION },
                 P::ink2(),
             )
             .line_height(px(if touch { 19.0 } else { 18.0 }))

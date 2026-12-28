@@ -895,6 +895,17 @@ async fn offboard_scim_user_with_token(
     .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
 
     sqlx::query(
+        "UPDATE analytics_api_tokens
+         SET revoked_at = COALESCE(revoked_at, now())
+         WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    sqlx::query(
         "UPDATE guest_magic_links
          SET revoked_at = COALESCE(revoked_at, now())
          WHERE workspace_id = $1

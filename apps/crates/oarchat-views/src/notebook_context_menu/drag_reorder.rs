@@ -38,7 +38,7 @@ pub(crate) fn block_drag_preview(store: ClientStore, block: &NoteBlock) -> View 
         .child(tide_icon(I::GripVertical, 12.0, P::ink3()))
         .child(tide_icon(block_kind_icon(block), 13.5, P::accent()))
         .child(
-            ui_txt(label, 12.5, FontWeight::SEMIBOLD, P::ink())
+            ui_txt(label, 12.0, FontWeight::SEMIBOLD, P::ink())
                 .max_w(px(210.0))
                 .line_height(px(16.0))
                 .truncate(),
@@ -474,7 +474,7 @@ pub(crate) fn render_mobile_reorder_canvas(
             view().w_full().px(px(2.0)).pb(px(4.0)).child(
                 ui_txt(
                     store.tr("notebookReorderHint"),
-                    12.5,
+                    12.0,
                     FontWeight::NORMAL,
                     P::ink3(),
                 )

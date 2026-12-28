@@ -104,14 +104,20 @@ pub struct EmojiMemoryRecord {
     pub last_used_ms: i64,
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedEmojiMemory {
+pub(crate) struct PersistedEmojiMemory {
     #[serde(default)]
-    v: u8,
+    pub(crate) v: u8,
     #[serde(default)]
-    skin_tone: String,
+    pub(crate) skin_tone: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub(crate) skin_tone_updated_ms: i64,
     #[serde(default)]
-    items: Vec<EmojiMemoryRecord>,
+    pub(crate) items: Vec<EmojiMemoryRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1973,6 +1979,7 @@ define_client_store! {
         desktop_update_last_checked_at: Option<DateTime<Utc>>,
         session_restore_retry_actions_visible: bool,
         media_staging: Option<crate::media_staging::MediaStagingState>,
+        stashed_media_staging: Option<crate::media_staging::MediaStagingState>,
         media_staging_caption: String,
         pending_media_auto_send: Option<crate::media_staging::PendingMediaAutoSend>,
         internal_only_msg_ids: HashSet<Uuid>,
@@ -2100,6 +2107,11 @@ define_client_store! {
         pub unfurl_image_queue: VecDeque<(String, String, LinkPreviewItem, u64, u64, u64)>,
         pub emoji_memory_records: Vec<EmojiMemoryRecord>,
         pub emoji_memory_loaded_user: Option<Uuid>,
+        pub emoji_skin_tone_dirty: bool,
+        pub emoji_skin_tone_updated_ms: i64,
+        pub emoji_sync_gen: u64,
+        pub emoji_sync_inflight: Option<u64>,
+        pub emoji_sync_pending: bool,
         pub bot_form_avatar_upload_seq: u64,
         online_watchers: WatcherMap<Uuid, bool>,
     }
@@ -3127,6 +3139,10 @@ impl_store_inlines! {
         if canonical.is_empty() {
             return;
         }
+        // Always ensure persisted emoji memory for the active user is hydrated before
+        // mutating and persisting, so an early reaction/pick can never overwrite existing
+        // on-disk history with a single-item vector.
+        self.hydrate_emoji_memory_for_user(self.current_user_id.get_untracked());
         let now_ms = Utc::now().timestamp_millis();
         let ranked = self.emoji_memory_records.with(|records| {
             let max_prev = records.iter().map(|r| r.last_used_ms).max().unwrap_or(0);
@@ -3153,12 +3169,22 @@ impl_store_inlines! {
         });
         self.recent_emojis.set(ranked);
         self.persist_emoji_memory();
+        if self.is_live_connected_untracked() && self.current_user_id.get_untracked().is_some() {
+            crate::live_api_ext::sync_emoji_memory(self);
+        }
     }
     pub fn set_emoji_skin_tone(self, tone: String) {
+        self.hydrate_emoji_memory_for_user(self.current_user_id.get_untracked());
         let valid = oarchat_i18n::emoji_catalog::SKIN_TONES.contains(&tone.as_str());
         let normalized = if valid { tone } else { String::new() };
+        let now_ms = Utc::now().timestamp_millis();
+        self.emoji_skin_tone_updated_ms.replace(now_ms);
+        self.emoji_skin_tone_dirty.replace(true);
         self.emoji_skin_tone.set(normalized);
         self.persist_emoji_memory();
+        if self.is_live_connected_untracked() && self.current_user_id.get_untracked().is_some() {
+            crate::live_api_ext::sync_emoji_memory(self);
+        }
     }
     pub fn quick_reaction_emojis(self, max_count: usize) -> Vec<String> {
         if max_count == 0 {
@@ -3215,14 +3241,103 @@ impl_store_inlines! {
             return;
         };
         let skin_tone = self.emoji_skin_tone.get_untracked();
+        let skin_tone_updated_ms = self.emoji_skin_tone_updated_ms.with(|t| *t);
         let items = self.emoji_memory_records.with(|v| v.clone());
         let payload = PersistedEmojiMemory {
             v: 1,
             skin_tone,
+            skin_tone_updated_ms,
             items,
         };
         if let Ok(json) = serde_json::to_string(&payload) {
             let _ = nsh_core::storage::Storage::set_item(&key, &json);
+        }
+    }
+    pub(crate) fn snapshot_persisted_emoji_memory(self) -> Option<PersistedEmojiMemory> {
+        let uid = self.current_user_id.get_untracked()?;
+        if uid.is_nil() {
+            return None;
+        }
+        self.hydrate_emoji_memory_for_user(Some(uid));
+        let skin_tone = self.emoji_skin_tone.get_untracked();
+        let skin_tone_updated_ms = self.emoji_skin_tone_updated_ms.with(|t| *t);
+        let items = self.emoji_memory_records.with(|v| v.clone());
+        let dirty = self.emoji_skin_tone_dirty.with(|d| *d);
+        if items.is_empty() && skin_tone.is_empty() && !dirty && skin_tone_updated_ms == 0 {
+            return None;
+        }
+        Some(PersistedEmojiMemory {
+            v: 1,
+            skin_tone,
+            skin_tone_updated_ms,
+            items,
+        })
+    }
+    // Idempotently merges server/cached `emoji_memory` preferences with local per-user
+    // memory (keeping `max(count)` and `max(last_used_ms)` per canonical glyph) and
+    // persists the merged result locally. Returns `true` when local history contains
+    // items or skin tone not yet present on the remote snapshot (so the caller can
+    // backfill `/v1/me/preferences` once).
+    pub(crate) fn merge_remote_emoji_memory(self, remote_val: Option<&serde_json::Value>) -> bool {
+        let Some(uid) = self.current_user_id.get_untracked().filter(|u| !u.is_nil()) else {
+            return false;
+        };
+        self.hydrate_emoji_memory_for_user(Some(uid));
+        let remote = remote_val.and_then(parse_persisted_emoji_memory_value);
+        let local_items = self.emoji_memory_records.with(|v| v.clone());
+        let local_tone = self.emoji_skin_tone.get_untracked();
+        let local_tone_ts = self.emoji_skin_tone_updated_ms.with(|t| *t);
+        let skin_dirty = self.emoji_skin_tone_dirty.with(|d| *d);
+        let now_ms = Utc::now().timestamp_millis();
+
+        let (merged_items, next_tone, next_tone_ts) = match remote.as_ref() {
+            Some(rem) => {
+                let merged = merge_emoji_memory_records(&local_items, &rem.items, now_ms);
+                // Respect unsynced local changes or strictly newer offline timestamps (including
+                // explicit resets to `""`). Otherwise accept the authoritative remote `skin_tone`
+                // even when empty (`""` = default yellow) so resets propagate instead of resurrecting.
+                let (tone, tone_ts) = if skin_dirty || local_tone_ts > rem.skin_tone_updated_ms {
+                    (local_tone.clone(), local_tone_ts)
+                } else {
+                    (rem.skin_tone.clone(), rem.skin_tone_updated_ms)
+                };
+                (merged, tone, tone_ts)
+            }
+            None => (local_items.clone(), local_tone.clone(), local_tone_ts),
+        };
+
+        let local_changed = merged_items != local_items
+            || next_tone != local_tone
+            || next_tone_ts != local_tone_ts;
+        if local_changed {
+            let ranked = rank_recent_emojis(&merged_items, now_ms);
+            self.emoji_memory_records.replace(merged_items.clone());
+            self.emoji_skin_tone_updated_ms.replace(next_tone_ts);
+            batch(|| {
+                self.emoji_skin_tone.set(next_tone.clone());
+                self.recent_emojis.set(ranked);
+            });
+            self.persist_emoji_memory();
+        }
+
+        if merged_items.is_empty() && next_tone.is_empty() && next_tone_ts == 0 {
+            return false;
+        }
+        match remote.as_ref() {
+            None => true,
+            Some(rem) => {
+                if next_tone != rem.skin_tone || next_tone_ts > rem.skin_tone_updated_ms {
+                    return true;
+                }
+                merged_items.iter().any(|loc| {
+                    rem.items
+                        .iter()
+                        .find(|r| r.emoji == loc.emoji)
+                        .is_none_or(|r| {
+                            loc.count > r.count || loc.last_used_ms > r.last_used_ms
+                        })
+                })
+            }
         }
     }
     pub(crate) fn hydrate_emoji_memory_for_user(self, user_id: Option<Uuid>) {
@@ -3242,6 +3357,8 @@ impl_store_inlines! {
             let tone = if valid_tone { mem.skin_tone } else { String::new() };
             let ranked = rank_recent_emojis(&mem.items, now_ms);
             self.emoji_memory_records.replace(mem.items);
+            self.emoji_skin_tone_updated_ms
+                .replace(mem.skin_tone_updated_ms);
             batch(|| {
                 self.emoji_skin_tone.set(tone);
                 self.recent_emojis.set(ranked);
@@ -3837,6 +3954,7 @@ impl_store_inlines! {
         for draft in removed {
             self.release_draft_previews_and_orphans(draft, true);
         }
+        crate::media_staging::discard_stashed_media_staging_for_channel(self, channel_id);
     }
     pub(crate) fn discard_stashed_thread_attachments_for_channel_or_roots(
         self,
@@ -3872,6 +3990,11 @@ impl_store_inlines! {
         for draft in removed {
             self.release_draft_previews_and_orphans(draft, true);
         }
+        crate::media_staging::discard_stashed_media_staging_for_channel_or_roots(
+            self,
+            channel_id,
+            root_ids,
+        );
     }
     pub(crate) fn discard_stashed_thread_attachments_for_roots(self, root_ids: &HashSet<Uuid>) {
         self.discard_stashed_thread_attachments_for_channel_or_roots(None, root_ids);
@@ -3891,6 +4014,8 @@ impl_store_inlines! {
         for draft in drafts {
             self.release_draft_previews_and_orphans(draft, cancel_remote_orphans);
         }
+        crate::media_staging::discard_all_stashed_media_staging(self);
+        self.pending_media_auto_send.set(None);
         let remaining_flags: Vec<_> = self.active_upload_cancels.with(|m| m.drain().map(|(_, f)| f).collect());
         for flag in remaining_flags {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4248,6 +4373,7 @@ impl_store_inlines! {
             }
         }
         self.release_upload_item_previews(scope, true);
+        crate::media_staging::discard_stashed_media_staging_for_scope(self, scope);
         batch(|| {
             self.pending_attachments_signal(scope).set(Vec::new());
             self.upload_items_signal(scope).set(Vec::new());
@@ -4343,10 +4469,12 @@ impl_store_inlines! {
     pub fn has_active_uploads(self, scope: ComposerScope) -> bool {
         let rich = self.upload_items_signal(scope).with(|list| list.iter().any(ComposerUploadItem::is_active));
         rich || (scope == ComposerScope::Main && self.uploading_files.with(|u| !u.is_empty()))
+            || crate::media_staging::is_stashed_media_sending_for_scope(self, scope)
     }
     pub fn has_active_uploads_untracked(self, scope: ComposerScope) -> bool {
         let rich = self.upload_items_signal(scope).with_untracked(|list| list.iter().any(ComposerUploadItem::is_active));
         rich || (scope == ComposerScope::Main && self.uploading_files.with_untracked(|u| !u.is_empty()))
+            || crate::media_staging::is_stashed_media_sending_for_scope_untracked(self, scope)
     }
     pub fn remaining_attachment_slots_untracked(self, scope: ComposerScope) -> usize {
         let staged = self.pending_attachments_signal(scope).with_untracked(Vec::len);
@@ -4362,7 +4490,8 @@ impl_store_inlines! {
         } else {
             0
         };
-        MAX_ATTACHMENTS_PER_MSG.saturating_sub(staged + active_rich + legacy)
+        let stashed = crate::media_staging::stashed_media_count_untracked(self, scope);
+        MAX_ATTACHMENTS_PER_MSG.saturating_sub(staged + active_rich + legacy + stashed)
     }
     pub fn show_uploading_wait_toast(self) {
         self.toast_info("composerSendWaitingUploadToast");
@@ -7747,6 +7876,7 @@ compact_items! {
             self.notebook.reset_for_logout();
             self.support.reset_for_workspace_switch();
             crate::media_staging::dismiss_media_staging_and_cleanup(self);
+            crate::media_staging::discard_all_stashed_media_staging(self);
             self.pending_media_auto_send.set(None);
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
@@ -7826,6 +7956,11 @@ compact_items! {
                 self.external_channel_unread_counts.set(HashMap::new());
                 self.emoji_memory_records.with(Vec::clear);
                 self.emoji_memory_loaded_user.replace(None);
+                self.emoji_skin_tone_dirty.replace(false);
+                self.emoji_skin_tone_updated_ms.replace(0);
+                self.emoji_sync_gen.replace(0);
+                self.emoji_sync_inflight.replace(None);
+                self.emoji_sync_pending.replace(false);
                 self.recent_emojis.set(default_recent_emojis());
                 self.density.set(MessageDensity::Cozy);
                 self.notify_scope.set("mentions".to_string());
@@ -9208,33 +9343,59 @@ compact_items! {
                     }
                 });
             }
-            if let Some(an_val) = message.body.get("analytics_card")
+            if found_ch
+                && let Some(an_val) = message.body.get("analytics_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
             {
+                let effective = if self.is_workspace_guest_untracked() {
+                    oarchat_protocol::AnalyticsCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
                 let mkey = msg.stable_key();
                 let mid = msg.id;
                 self.analytics_cards.update(|m| {
-                    m.insert(mkey, card.clone());
-                    m.insert(mid, card.clone());
+                    m.insert(mkey, effective.clone());
+                    m.insert(mid, effective.clone());
                     if !client_id.is_nil() {
-                        m.insert(client_id, card);
+                        m.insert(client_id, effective);
                     }
                 });
             }
-            if let Some(mon_val) = message.body.get("monitor_card")
+            if found_ch
+                && let Some(mon_val) = message.body.get("monitor_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone())
             {
+                let effective = if self.is_workspace_guest_untracked() {
+                    oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
                 let mkey = msg.stable_key();
                 let mid = msg.id;
+                let is_live_alert = !effective.redacted && effective.card_kind == "alert";
                 self.monitor_cards.update(|m| {
-                    m.insert(mkey, card.clone());
-                    m.insert(mid, card.clone());
+                    m.insert(mkey, effective.clone());
+                    m.insert(mid, effective.clone());
                     if !client_id.is_nil() {
-                        m.insert(client_id, card);
+                        m.insert(client_id, effective);
                     }
                 });
+                if is_live_alert {
+                    self.monitor.last_synced_ms.set(0);
+                    if self.live_mode.get_untracked()
+                        && !self.is_workspace_guest_untracked()
+                        && ((self.rail_view.get_untracked() == RailView::Apps
+                            && self.active_workspace_app.get_untracked()
+                                == Some(WorkspaceAppId::Beacon))
+                            || self.monitor.mobile_node_open.get_untracked())
+                        && !self.monitor.loading.get_untracked()
+                    {
+                        crate::monitor_api::hydrate_monitor(self, true);
+                    }
+                }
             }
             if let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
@@ -9563,10 +9724,14 @@ compact_items! {
             }
         }
         fn ws_on_msg_updated(self, locale: Locale, message: MessageDto) {
+            let mut found_ch = false;
             if self.channels.with_untracked(|chs| {
-                chs.iter().find(|c| c.id == message.channel_id).is_some_and(|ch| {
+                if let Some(ch) = chs.iter().find(|c| c.id == message.channel_id) {
+                    found_ch = true;
                     ch.cleared_before_seq > 0 && message.seq <= ch.cleared_before_seq
-                })
+                } else {
+                    false
+                }
             }) {
                 return;
             }
@@ -9634,38 +9799,53 @@ compact_items! {
                     }
                 }
             });
-            let parsed_analytics = message.body.get("analytics_card").and_then(|an_val| {
-                serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone()).ok()
-            });
-            self.analytics_cards.update(|m| {
-                if let Some(card) = parsed_analytics {
-                    m.insert(updated.id, card.clone());
-                    if let Some(ck) = updated.client_key {
-                        m.insert(ck, card);
+            if found_ch {
+                let is_guest = self.is_workspace_guest_untracked();
+                let parsed_analytics = message.body.get("analytics_card").and_then(|an_val| {
+                    serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
+                        .ok()
+                });
+                self.analytics_cards.update(|m| {
+                    if let Some(card) = parsed_analytics {
+                        let effective = if is_guest {
+                            oarchat_protocol::AnalyticsCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
                     }
-                } else {
-                    m.remove(&updated.id);
-                    if let Some(ck) = updated.client_key {
-                        m.remove(&ck);
+                });
+                let parsed_monitor = message.body.get("monitor_card").and_then(|mon_val| {
+                    serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone())
+                        .ok()
+                });
+                self.monitor_cards.update(|m| {
+                    if let Some(card) = parsed_monitor {
+                        let effective = if is_guest {
+                            oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
                     }
-                }
-            });
-            let parsed_monitor = message.body.get("monitor_card").and_then(|mon_val| {
-                serde_json::from_value::<oarchat_protocol::MonitorCardDto>(mon_val.clone()).ok()
-            });
-            self.monitor_cards.update(|m| {
-                if let Some(card) = parsed_monitor {
-                    m.insert(updated.id, card.clone());
-                    if let Some(ck) = updated.client_key {
-                        m.insert(ck, card);
-                    }
-                } else {
-                    m.remove(&updated.id);
-                    if let Some(ck) = updated.client_key {
-                        m.remove(&ck);
-                    }
-                }
-            });
+                });
+            }
             let parsed_em = message.body.get("email_meta").and_then(|v| {
                 serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(v.clone()).ok()
             });
@@ -11329,11 +11509,23 @@ compact_items! {
                 self.show_uploading_wait_toast();
                 return false;
             }
+            let has_stashed =
+                crate::media_staging::stashed_media_count_untracked(self, ComposerScope::Main) > 0;
             let attachments = self.pending_attachments.get();
-            if body.is_empty() && attachments.is_empty() { return false; }
+            if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
                 self.toast_warn("errOfflineCached");
                 return false;
+            }
+            if has_stashed {
+                if self.live_mode.get_untracked() && !self.is_live_connected_untracked() {
+                    self.show_toast(self.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+                    return false;
+                }
+                if crate::media_staging::try_commit_stashed_media_for_scope(self, ComposerScope::Main)
+                {
+                    return true;
+                }
             }
             if !body.is_empty() {
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -11503,11 +11695,26 @@ compact_items! {
                 self.show_uploading_wait_toast();
                 return false;
             }
+            let has_stashed =
+                crate::media_staging::stashed_media_count_untracked(self, ComposerScope::Thread)
+                    > 0;
             let attachments = self.thread_pending_attachments.get();
-            if body.is_empty() && attachments.is_empty() { return false; }
+            if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
                 self.toast_warn("errOfflineCached");
                 return false;
+            }
+            if has_stashed {
+                if self.live_mode.get_untracked() && !self.is_live_connected_untracked() {
+                    self.show_toast(self.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+                    return false;
+                }
+                if crate::media_staging::try_commit_stashed_media_for_scope(
+                    self,
+                    ComposerScope::Thread,
+                ) {
+                    return true;
+                }
             }
             if !body.is_empty() {
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -12982,8 +13189,8 @@ compact_items! {
                 self.monitor.mobile_node_open.set(false);
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
-                self.analytics.dismiss_active_modal();
-                self.analytics.more_menu_open.set(false);
+                self.analytics.close_modal();
+                self.analytics.dismiss_popovers();
                 self.apps_search_query.set(String::new());
                 self.apps_category_filter.set(WorkspaceAppCategory::All);
                 self.active_workspace_app.set(None);
@@ -13514,6 +13721,28 @@ compact_items! {
                 && self.analytics.modal.get_untracked()
                     != crate::analytics_state::AnalyticsModal::None
         }
+        /// Whether a Pulse Analytics popover or mobile bottom sheet (`site_menu_open`,
+        /// `more_menu_open`, `realtime_popover_open`) is currently mounted on the active surface.
+        pub fn has_mounted_pulse_popover(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && (self.rail_view.get() == RailView::Analytics
+                    || (self.rail_view.get() == RailView::Apps
+                        && self.active_workspace_app.get() == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest()
+                && self.analytics.has_open_popover()
+        }
+        /// Untracked equivalent of [`Self::has_mounted_pulse_popover`] for event/back handlers.
+        pub fn has_mounted_pulse_popover_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && (self.rail_view.get_untracked() == RailView::Analytics
+                    || (self.rail_view.get_untracked() == RailView::Apps
+                        && self.active_workspace_app.get_untracked()
+                            == Some(WorkspaceAppId::Pulse)))
+                && !self.is_workspace_guest_untracked()
+                && self.analytics.has_open_popover_untracked()
+        }
         /// Dismisses transient Beacon/Pulse modals and popovers across non-Rail navigation
         /// and route dismissal, optionally resetting Beacon's Level-4 `mobile_node_open`.
         pub fn dismiss_workspace_app_transient_overlays(self, reset_mobile_node: bool) {
@@ -13523,8 +13752,8 @@ compact_items! {
                 }
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
-                let _ = self.analytics.dismiss_active_modal();
-                self.analytics.more_menu_open.set(false);
+                self.analytics.close_modal();
+                self.analytics.dismiss_popovers();
             });
         }
         pub fn open_apps_hub(self) {
@@ -13571,8 +13800,49 @@ compact_items! {
             });
             match app {
                 WorkspaceAppId::Pulse => crate::analytics_api::hydrate_analytics(self, false),
-                WorkspaceAppId::Beacon => crate::monitor_api::hydrate_monitor(self, false),
+                WorkspaceAppId::Beacon => {
+                    crate::monitor_api::hydrate_monitor(self, false);
+                    crate::monitor_api::ensure_monitor_poller(self);
+                }
             }
+        }
+
+        /// Scrubs in-memory and locally cached `monitor_card` / `analytics_card` telemetry for
+        /// `workspace_id` and clears active Beacon / Pulse memory state when downgraded to Guest.
+        /// In-memory `monitor_cards` / `analytics_cards` belong strictly to the active workspace,
+        /// so scrubbing a background guest workspace only scrubs its persisted `local_cache` rows.
+        pub fn scrub_restricted_cards_for_guest_downgrade(self, workspace_id: Uuid) {
+            if workspace_id.is_nil() {
+                return;
+            }
+            let is_active_ws = self.active_workspace_id.get_untracked() == workspace_id;
+            if is_active_ws {
+                batch(|| {
+                    self.monitor.clear_for_guest_downgrade();
+                    self.analytics.clear_for_guest_downgrade();
+                    if self.has_any_monitor_cards_memo.get_untracked() {
+                        self.monitor_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if !card.redacted {
+                                    *card =
+                                        oarchat_protocol::MonitorCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
+                    if self.has_any_analytics_cards_memo.get_untracked() {
+                        self.analytics_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if !card.redacted {
+                                    *card =
+                                        oarchat_protocol::AnalyticsCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            crate::local_cache::scrub_restricted_cards_for_guest_workspace(workspace_id);
         }
         pub fn step_back_workspace_app(self) -> bool {
             if self.rail_view.get_untracked() == RailView::Apps
@@ -14130,12 +14400,9 @@ compact_items! {
                 "mod+shift+d",
                 "mod+shift+n",
             ];
-            if FIXED_APP_BINDINGS.iter().any(|fixed| {
+            !FIXED_APP_BINDINGS.iter().any(|fixed| {
                 nsh_core::keymap::Keystroke::parse_with(fixed, apple).ok() == Some(ks)
-            }) {
-                return false;
-            }
-            true
+            })
         }
         /// Returns the validated binding for `slot` (falling back to the slot's default if invalid/reserved),
         /// suitable for native desktop menu item `.shortcut(...)` display & interception.
@@ -14242,18 +14509,17 @@ compact_items! {
         out
     }
 
-    fn load_persisted_emoji_memory(user_id: Option<Uuid>) -> Option<PersistedEmojiMemory> {
-        let key = emoji_memory_storage_key(user_id)?;
-        let raw = nsh_core::storage::Storage::get_item(&key)?;
-        let mut mem: PersistedEmojiMemory = serde_json::from_str(&raw).ok()?;
-        let mut deduped: Vec<EmojiMemoryRecord> = Vec::with_capacity(mem.items.len().min(MAX_TRACKED_EMOJI_RECORDS));
+    fn normalize_persisted_emoji_memory(mut mem: PersistedEmojiMemory) -> PersistedEmojiMemory {
+        let mut deduped: Vec<EmojiMemoryRecord> =
+            Vec::with_capacity(mem.items.len().min(MAX_TRACKED_EMOJI_RECORDS));
         for mut rec in mem.items {
             rec.emoji = canonical_memory_emoji(&rec.emoji);
             if rec.emoji.is_empty() || rec.count == 0 {
                 continue;
             }
+            rec.count = rec.count.min(10_000);
             if let Some(ex) = deduped.iter_mut().find(|x| x.emoji == rec.emoji) {
-                ex.count = ex.count.saturating_add(rec.count).min(10_000);
+                ex.count = ex.count.max(rec.count).min(10_000);
                 ex.last_used_ms = ex.last_used_ms.max(rec.last_used_ms);
             } else {
                 deduped.push(rec);
@@ -14261,7 +14527,58 @@ compact_items! {
         }
         deduped.truncate(MAX_TRACKED_EMOJI_RECORDS);
         mem.items = deduped;
-        Some(mem)
+        if !oarchat_i18n::emoji_catalog::SKIN_TONES.contains(&mem.skin_tone.as_str()) {
+            mem.skin_tone.clear();
+        }
+        mem.v = mem.v.max(1);
+        mem
+    }
+
+    fn parse_persisted_emoji_memory_value(val: &serde_json::Value) -> Option<PersistedEmojiMemory> {
+        let mem: PersistedEmojiMemory = serde_json::from_value(val.clone()).ok()?;
+        Some(normalize_persisted_emoji_memory(mem))
+    }
+
+    fn merge_emoji_memory_records(
+        local: &[EmojiMemoryRecord],
+        remote: &[EmojiMemoryRecord],
+        now_ms: i64,
+    ) -> Vec<EmojiMemoryRecord> {
+        let mut merged: Vec<EmojiMemoryRecord> =
+            Vec::with_capacity((local.len() + remote.len()).min(MAX_TRACKED_EMOJI_RECORDS));
+        for rec in local.iter().chain(remote.iter()) {
+            let emoji = canonical_memory_emoji(&rec.emoji);
+            if emoji.is_empty() || rec.count == 0 {
+                continue;
+            }
+            let count = rec.count.min(10_000);
+            if let Some(ex) = merged.iter_mut().find(|x| x.emoji == emoji) {
+                ex.count = ex.count.max(count).min(10_000);
+                ex.last_used_ms = ex.last_used_ms.max(rec.last_used_ms);
+            } else {
+                merged.push(EmojiMemoryRecord {
+                    emoji,
+                    count,
+                    last_used_ms: rec.last_used_ms,
+                });
+            }
+        }
+        if merged.len() > MAX_TRACKED_EMOJI_RECORDS {
+            merged.sort_by(|a, b| {
+                emoji_frecency_score(b, now_ms)
+                    .total_cmp(&emoji_frecency_score(a, now_ms))
+                    .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
+            });
+            merged.truncate(MAX_TRACKED_EMOJI_RECORDS);
+        }
+        merged
+    }
+
+    fn load_persisted_emoji_memory(user_id: Option<Uuid>) -> Option<PersistedEmojiMemory> {
+        let key = emoji_memory_storage_key(user_id)?;
+        let raw = nsh_core::storage::Storage::get_item(&key)?;
+        let mem: PersistedEmojiMemory = serde_json::from_str(&raw).ok()?;
+        Some(normalize_persisted_emoji_memory(mem))
     }
 
     fn default_recent_emojis() -> Vec<String> {

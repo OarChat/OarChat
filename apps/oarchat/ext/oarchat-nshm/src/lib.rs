@@ -23,10 +23,11 @@ pub use fcm::{
 };
 pub use media_picker::{
     NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions, NativeMediaProgress,
-    NativePickedMedia, capture_native_camera, cleanup_staging_file, compress_staged_media_standard,
-    is_native_camera_supported, is_native_media_picker_supported,
+    NativePickedMedia, capture_native_camera, cleanup_staging_file, compress_image_bytes_standard,
+    compress_staged_media_standard, is_native_camera_supported, is_native_media_picker_supported,
     native_camera_requires_mode_choice, open_app_permission_settings, pick_native_media,
-    pick_native_media_with_progress, sweep_stale_staging_files,
+    pick_native_media_with_progress, rotate_image_bytes_original, rotate_staged_image_original,
+    sweep_stale_staging_files,
 };
 pub use notebook_context_menu::{
     NativeTextSelection, install_notebook_context_menu_bridge,
@@ -525,11 +526,324 @@ fn copy_regular_file_if_missing(src: &std::path::Path, dst: &std::path::Path) ->
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const SANDBOX_STORAGE_MERGED_MARKER_KEY: &str = "oarchat.sandbox_storage_merged.v1";
+
+/// Reads an NSH `FileStorage` directory (`storage.json` + optional incremental
+/// `storage.log` / `storage.json.log`), refusing symlinks and returning `None`
+/// if no regular storage file exists or the base JSON cannot be parsed.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_nsh_storage_map(
+    dir: &std::path::Path,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let json_path = dir.join("storage.json");
+    let mut entries = std::collections::BTreeMap::<String, String>::new();
+    let mut found_any = false;
+
+    match std::fs::symlink_metadata(&json_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            found_any = true;
+            let bytes = std::fs::read(&json_path).ok()?;
+            entries = serde_json::from_slice(&bytes).ok()?;
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    for log_name in ["storage.log", "storage.json.log"] {
+        let log_path = dir.join(log_name);
+        match std::fs::symlink_metadata(&log_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                found_any = true;
+                let Ok(bytes) = std::fs::read(&log_path) else {
+                    return None;
+                };
+                let mut pos = 0usize;
+                while let Some(end) = bytes[pos..].iter().position(|&b| b == b'\n') {
+                    let line = &bytes[pos..pos + end];
+                    let Ok(fields) = serde_json::from_slice::<Vec<String>>(line) else {
+                        break;
+                    };
+                    let mut it = fields.into_iter();
+                    match (it.next().as_deref(), it.next(), it.next(), it.next()) {
+                        (Some("set"), Some(k), Some(v), None) => {
+                            entries.insert(k, v);
+                        }
+                        (Some("remove"), Some(k), None, None) => {
+                            entries.remove(&k);
+                        }
+                        (Some("clear"), None, None, None) => {
+                            entries.clear();
+                        }
+                        _ => break,
+                    }
+                    pos += end + 1;
+                }
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+
+    found_any.then_some(entries)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SandboxEmojiRecord {
+    emoji: String,
+    count: u32,
+    last_used_ms: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const SANDBOX_STORAGE_MIGRATED_SIDECAR: &str = ".oarchat_sandbox_storage_migrated";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SandboxEmojiMemory {
+    #[serde(default)]
+    v: u8,
+    #[serde(default)]
+    skin_tone: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    skin_tone_updated_ms: i64,
+    #[serde(default)]
+    items: Vec<SandboxEmojiRecord>,
+}
+
+/// Idempotently merges a legacy sandbox `oarchat.pref.emoji_memory.*` JSON payload into
+/// an existing unsandboxed payload, keeping `max(count)` (capped at 10,000) and
+/// `max(last_used_ms)` per emoji while respecting `skin_tone_updated_ms` resets to `""`.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_sandbox_emoji_memory_json(dst_raw: &str, src_raw: &str) -> Option<String> {
+    let dst: SandboxEmojiMemory = serde_json::from_str(dst_raw).ok()?;
+    let src: SandboxEmojiMemory = serde_json::from_str(src_raw).ok()?;
+    let mut merged_items = dst.items.clone();
+    let mut changed = false;
+
+    for rec in src.items {
+        let glyph = rec.emoji.trim();
+        if glyph.is_empty() || rec.count == 0 {
+            continue;
+        }
+        let capped_count = rec.count.min(10_000);
+        if let Some(ex) = merged_items.iter_mut().find(|x| x.emoji == glyph) {
+            let next_count = ex.count.max(capped_count).min(10_000);
+            let next_ts = ex.last_used_ms.max(rec.last_used_ms);
+            if next_count != ex.count || next_ts != ex.last_used_ms {
+                ex.count = next_count;
+                ex.last_used_ms = next_ts;
+                changed = true;
+            }
+        } else {
+            merged_items.push(SandboxEmojiRecord {
+                emoji: glyph.to_string(),
+                count: capped_count,
+                last_used_ms: rec.last_used_ms,
+            });
+            changed = true;
+        }
+    }
+
+    let (next_skin_tone, next_skin_tone_updated_ms) = if (dst.skin_tone.is_empty()
+        && dst.skin_tone_updated_ms == 0
+        && !src.skin_tone.is_empty())
+        || src.skin_tone_updated_ms > dst.skin_tone_updated_ms
+    {
+        if src.skin_tone != dst.skin_tone || src.skin_tone_updated_ms != dst.skin_tone_updated_ms {
+            changed = true;
+        }
+        (src.skin_tone, src.skin_tone_updated_ms)
+    } else {
+        (dst.skin_tone, dst.skin_tone_updated_ms)
+    };
+
+    if !changed {
+        return None;
+    }
+
+    if merged_items.len() > 32 {
+        merged_items.sort_by(|a, b| {
+            b.last_used_ms
+                .cmp(&a.last_used_ms)
+                .then_with(|| b.count.cmp(&a.count))
+        });
+        merged_items.truncate(32);
+    }
+
+    let payload = SandboxEmojiMemory {
+        v: dst.v.max(src.v).max(1),
+        skin_tone: next_skin_tone,
+        skin_tone_updated_ms: next_skin_tone_updated_ms,
+        items: merged_items,
+    };
+    serde_json::to_string(&payload).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_sandbox_storage_migrated_sidecar(dst_dir: &std::path::Path) {
+    use std::io::Write;
+    let marker = dst_dir.join(SANDBOX_STORAGE_MIGRATED_SIDECAR);
+    if marker.symlink_metadata().is_ok() {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&marker) {
+        let _ = f.write_all(b"1\n");
+        let _ = f.sync_all();
+    }
+}
+
+/// Atomically writes compacted `entries` to `dst_dir/storage.json` (`0o600` + `sync_all` +
+/// `rename`), syncs the parent directory on Unix, and removes any replayed `storage.log` /
+/// `storage.json.log` sidecars once `storage.json` is durably in place.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_nsh_storage_map_atomic(
+    dst_dir: &std::path::Path,
+    entries: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    use std::io::Write;
+    static STORAGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let dst_json = dst_dir.join("storage.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&dst_json)
+        && !meta.file_type().is_file()
+    {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(entries) else {
+        return false;
+    };
+    let seq = STORAGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dst_dir.join(format!(
+        ".storage.json.merge.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let Ok(mut tmp_file) = open_opts.open(&tmp_path) else {
+        return false;
+    };
+    if tmp_file.write_all(&bytes).is_err()
+        || tmp_file.flush().is_err()
+        || tmp_file.sync_all().is_err()
+    {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(tmp_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp_path, &dst_json).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    #[cfg(unix)]
+    if let Ok(dir_fd) = std::fs::File::open(dst_dir) {
+        let _ = dir_fd.sync_all();
+    }
+    for log_name in ["storage.log", "storage.json.log"] {
+        let p = dst_dir.join(log_name);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    true
+}
+
+/// One-time, idempotent preference merge when `dst_dir` already has an NSH `FileStorage`
+/// (for example from an earlier unsandboxed/dev run or a pre-fix v1.0.7 launch) while the
+/// legacy macOS App Sandbox container still holds user preferences such as
+/// `oarchat.pref.emoji_memory.*`, `oarchat.pref.notebook_auto_lock_mins`, or custom shortcuts.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_sandbox_storage_prefs_if_needed(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+) -> usize {
+    if dst_dir
+        .join(SANDBOX_STORAGE_MIGRATED_SIDECAR)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return 0;
+    }
+    let Some(mut dst_map) = read_nsh_storage_map(dst_dir) else {
+        return 0;
+    };
+    if dst_map
+        .get(SANDBOX_STORAGE_MERGED_MARKER_KEY)
+        .is_some_and(|v| v == "1")
+    {
+        return 0;
+    }
+    let Some(src_map) = read_nsh_storage_map(src_dir) else {
+        return 0;
+    };
+
+    let mut merged = 0usize;
+    for (k, src_val) in src_map {
+        if k.starts_with("oarchat.pref.emoji_memory.") {
+            match dst_map.get(&k) {
+                None => {
+                    dst_map.insert(k, src_val);
+                    merged += 1;
+                }
+                Some(dst_val) => {
+                    if let Some(next_val) = merge_sandbox_emoji_memory_json(dst_val, &src_val) {
+                        dst_map.insert(k, next_val);
+                        merged += 1;
+                    }
+                }
+            }
+        } else if k.starts_with("oarchat.pref.") && !dst_map.contains_key(&k) {
+            dst_map.insert(k, src_val);
+            merged += 1;
+        }
+    }
+    // Always persist the one-time marker once `src_map` has been inspected — even when
+    // `merged == 0` — so subsequent cold starts don't re-read both directories forever and
+    // resetting a preference to default via `remove_item` never resurrects stale sandbox values.
+    dst_map.insert(
+        SANDBOX_STORAGE_MERGED_MARKER_KEY.to_string(),
+        "1".to_string(),
+    );
+    if write_nsh_storage_map_atomic(dst_dir, &dst_map) {
+        merged
+    } else {
+        0
+    }
+}
+
 /// Migrates local SQLite cache (`oarchat_nsh.sqlite` + WAL sidecar, omitting `-shm` so SQLite
 /// rebuilds it cleanly), NSH `FileStorage` (`storage.json` + `storage.log` / `storage.json.log`),
 /// and updater preferences (`updates/oarchat-updater.json`) from a prior macOS App Sandbox
 /// container (`src_dir`) into the unsandboxed application support directory (`dst_dir`) without
-/// overwriting existing destination files or deleting originals.
+/// overwriting existing destination files or deleting originals. When destination `FileStorage`
+/// already exists, performs a one-time idempotent merge of legacy `oarchat.pref.*` keys
+/// (including `oarchat.pref.emoji_memory.*`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn migrate_sandbox_data_files(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> usize {
     if src_dir == dst_dir {
@@ -565,17 +879,29 @@ pub fn migrate_sandbox_data_files(src_dir: &std::path::Path, dst_dir: &std::path
     }
     // Migrate NSH `FileStorage` (`storage.json` + incremental append logs `storage.log` /
     // `storage.json.log`) even when `storage.json` does not yet exist and only `storage.log`
-    // is present, as long as none of the destination storage files exist yet.
+    // is present, as long as none of the destination storage files exist yet. When destination
+    // storage already exists, merge missing `oarchat.pref.*` keys and union `emoji_memory`
+    // records once so prior sandboxed emoji history & preferences are never lost.
     const STORAGE_FILES: [&str; 3] = ["storage.json", "storage.log", "storage.json.log"];
     let any_dst_storage_exists = STORAGE_FILES
         .iter()
         .any(|name| dst_dir.join(name).symlink_metadata().is_ok());
     if !any_dst_storage_exists {
+        let mut copied_storage = 0usize;
         for name in STORAGE_FILES {
             if copy_regular_file_if_missing(&src_dir.join(name), &dst_dir.join(name)) {
-                migrated += 1;
+                copied_storage += 1;
             }
         }
+        migrated += copied_storage;
+        if copied_storage > 0 {
+            // Record a sidecar marker without rewriting the copied `storage.json`/`storage.log`
+            // bytes so Launch 2 never re-merges `src_dir` and resurrects keys removed or skin
+            // tones reset during Launch 1.
+            write_sandbox_storage_migrated_sidecar(dst_dir);
+        }
+    } else {
+        migrated += merge_sandbox_storage_prefs_if_needed(src_dir, dst_dir);
     }
     if copy_regular_file_if_missing(
         &src_dir.join("updates").join("oarchat-updater.json"),
@@ -3395,6 +3721,269 @@ mod tests {
             !manifest.contains("app_sandbox = true"),
             "oarchat-nshm/Cargo.toml must not set app_sandbox = true on Developer ID builds"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_sandbox_migration_merges_emoji_memory_and_missing_prefs_into_existing_storage() {
+        let root = std::env::temp_dir().join(format!(
+            "oarchat-nshm-sandbox-merge-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("sandbox");
+        let dst = root.join("unsandboxed");
+        std::fs::create_dir_all(&src).expect("create src");
+        std::fs::create_dir_all(&dst).expect("create dst");
+
+        let emoji_key = "oarchat.pref.emoji_memory.9350afbb-e4e8-491d-b8f9-86b6adbfd743";
+        let src_storage = serde_json::json!({
+            "nsh.window:main": "{\"mode\":\"normal\"}",
+            "oarchat.pref.theme": "dark",
+            "oarchat.pref.notebook_auto_lock_mins": "15",
+            emoji_key: r#"{"v":1,"skin_tone":"🏽","items":[{"emoji":"👌","count":25,"last_used_ms":1000},{"emoji":"🥱","count":1,"last_used_ms":900}]}"#,
+        });
+        let dst_storage = serde_json::json!({
+            "nsh.window:main": "{\"mode\":\"maximized\"}",
+            "oarchat.pref.theme": "light",
+            emoji_key: r#"{"v":1,"skin_tone":"","items":[{"emoji":"👌","count":3,"last_used_ms":2000}]}"#,
+        });
+        std::fs::write(
+            src.join("storage.json"),
+            serde_json::to_vec(&src_storage).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dst.join("storage.json"),
+            serde_json::to_vec(&dst_storage).unwrap(),
+        )
+        .unwrap();
+        // Simulate an uncompacted `storage.log` update in `dst` (`👌` bumped to count 4 at ts=3000).
+        let log_line = serde_json::to_string(&(
+            "set",
+            emoji_key,
+            r#"{"v":1,"skin_tone":"","items":[{"emoji":"👌","count":4,"last_used_ms":3000}]}"#,
+        ))
+        .unwrap();
+        std::fs::write(dst.join("storage.log"), format!("{log_line}\n")).unwrap();
+
+        let merged = migrate_sandbox_data_files(&src, &dst);
+        assert_eq!(
+            merged, 2,
+            "must merge emoji_memory + missing notebook_auto_lock_mins"
+        );
+        assert!(
+            !dst.join("storage.log").exists(),
+            "replayed dst storage.log must be removed after atomic compaction"
+        );
+
+        let result: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst.join("storage.json")).unwrap()).unwrap();
+        // Existing dst preferences & window bounds are preserved.
+        assert_eq!(
+            result.get("oarchat.pref.theme").map(String::as_str),
+            Some("light")
+        );
+        assert_eq!(
+            result.get("nsh.window:main").map(String::as_str),
+            Some("{\"mode\":\"maximized\"}")
+        );
+        // Missing sandbox pref is restored.
+        assert_eq!(
+            result
+                .get("oarchat.pref.notebook_auto_lock_mins")
+                .map(String::as_str),
+            Some("15")
+        );
+        assert_eq!(
+            result
+                .get(SANDBOX_STORAGE_MERGED_MARKER_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+        // Emoji memory keeps sandbox's 👌 count=25 + 🥱 + skin_tone AND dst's newer ts=3000.
+        let em: SandboxEmojiMemory =
+            serde_json::from_str(result.get(emoji_key).expect("merged emoji_memory")).unwrap();
+        assert_eq!(em.skin_tone, "🏽");
+        assert_eq!(em.items.len(), 2);
+        let ok = em.items.iter().find(|i| i.emoji == "👌").expect("👌 kept");
+        assert_eq!(ok.count, 25);
+        assert_eq!(ok.last_used_ms, 3000);
+        let yawn = em
+            .items
+            .iter()
+            .find(|i| i.emoji == "🥱")
+            .expect("🥱 restored");
+        assert_eq!(yawn.count, 1);
+        assert_eq!(yawn.last_used_ms, 900);
+
+        // Second run is a strict no-op (one-time marker prevents re-merging or resurrecting).
+        assert_eq!(migrate_sandbox_data_files(&src, &dst), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_sandbox_migration_persists_marker_when_zero_keys_merged_and_prevents_resurrection() {
+        let root = std::env::temp_dir().join(format!(
+            "oarchat-nshm-sandbox-zero-merge-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("sandbox");
+        let dst = root.join("unsandboxed");
+        std::fs::create_dir_all(&src).expect("create src");
+        std::fs::create_dir_all(&dst).expect("create dst");
+
+        // Destination already overrides the only preference present in the legacy sandbox.
+        let src_storage = serde_json::json!({
+            "oarchat.pref.theme": "dark",
+        });
+        let dst_storage = serde_json::json!({
+            "oarchat.pref.theme": "light",
+        });
+        std::fs::write(
+            src.join("storage.json"),
+            serde_json::to_vec(&src_storage).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dst.join("storage.json"),
+            serde_json::to_vec(&dst_storage).unwrap(),
+        )
+        .unwrap();
+
+        // First run merges 0 keys, but MUST still persist the one-time marker.
+        assert_eq!(migrate_sandbox_data_files(&src, &dst), 0);
+        let mut after_first: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst.join("storage.json")).unwrap()).unwrap();
+        assert_eq!(
+            after_first.get("oarchat.pref.theme").map(String::as_str),
+            Some("light")
+        );
+        assert_eq!(
+            after_first
+                .get(SANDBOX_STORAGE_MERGED_MARKER_KEY)
+                .map(String::as_str),
+            Some("1"),
+            "marker must be written even when 0 keys were merged"
+        );
+
+        // User later resets `oarchat.pref.theme` to default via `remove_item`: next cold start
+        // must NOT resurrect the stale sandbox value.
+        after_first.remove("oarchat.pref.theme");
+        std::fs::write(
+            dst.join("storage.json"),
+            serde_json::to_vec(&after_first).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrate_sandbox_data_files(&src, &dst), 0);
+        let after_reset: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst.join("storage.json")).unwrap()).unwrap();
+        assert!(
+            !after_reset.contains_key("oarchat.pref.theme"),
+            "stale sandbox pref must not be resurrected after user reset"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_sandbox_migration_preserves_skin_tone_reset_timestamp_and_raw_copy_sidecar() {
+        let root = std::env::temp_dir().join(format!(
+            "oarchat-nshm-sandbox-tone-reset-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("sandbox");
+        let dst_merge = root.join("unsandboxed_merge");
+        let dst_fresh = root.join("unsandboxed_fresh");
+        std::fs::create_dir_all(&src).expect("create src");
+        std::fs::create_dir_all(&dst_merge).expect("create dst_merge");
+        std::fs::create_dir_all(&dst_fresh).expect("create dst_fresh");
+
+        let emoji_key = "oarchat.pref.emoji_memory.11111111-2222-3333-4444-555555555555";
+        let src_storage = serde_json::json!({
+            "oarchat.pref.theme": "dark",
+            emoji_key: serde_json::json!({
+                "v": 1,
+                "skin_tone": "🏽",
+                "skin_tone_updated_ms": 1000,
+                "items": [{ "emoji": "🥱", "count": 2, "last_used_ms": 1000 }]
+            }).to_string(),
+        });
+        std::fs::write(
+            src.join("storage.json"),
+            serde_json::to_vec(&src_storage).unwrap(),
+        )
+        .unwrap();
+
+        // Case 1: dst explicitly reset skin_tone to "" at ts=5000 while merging new item 🥱 from src.
+        let dst_merge_storage = serde_json::json!({
+            emoji_key: serde_json::json!({
+                "v": 1,
+                "skin_tone": "",
+                "skin_tone_updated_ms": 5000,
+                "items": [{ "emoji": "👌", "count": 3, "last_used_ms": 4000 }]
+            }).to_string(),
+        });
+        std::fs::write(
+            dst_merge.join("storage.json"),
+            serde_json::to_vec(&dst_merge_storage).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrate_sandbox_data_files(&src, &dst_merge), 2);
+        let merged_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst_merge.join("storage.json")).unwrap())
+                .unwrap();
+        let em: SandboxEmojiMemory =
+            serde_json::from_str(merged_map.get(emoji_key).expect("merged emoji")).unwrap();
+        assert_eq!(
+            em.skin_tone, "",
+            "intentional reset to default yellow must win"
+        );
+        assert_eq!(
+            em.skin_tone_updated_ms, 5000,
+            "skin_tone_updated_ms must be preserved when items merge"
+        );
+        assert_eq!(em.items.len(), 2);
+
+        // Case 2: Launch 1 raw copy into fresh dir creates sidecar so Launch 2 never resurrects
+        // keys removed or skin tone reset during Launch 1.
+        assert_eq!(migrate_sandbox_data_files(&src, &dst_fresh), 1);
+        assert!(dst_fresh.join(SANDBOX_STORAGE_MIGRATED_SIDECAR).exists());
+        let mut launch1_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst_fresh.join("storage.json")).unwrap())
+                .unwrap();
+        launch1_map.remove("oarchat.pref.theme");
+        launch1_map.insert(
+            emoji_key.to_string(),
+            serde_json::json!({
+                "v": 1,
+                "skin_tone": "",
+                "skin_tone_updated_ms": 9000,
+                "items": [{ "emoji": "🥱", "count": 2, "last_used_ms": 1000 }]
+            })
+            .to_string(),
+        );
+        std::fs::write(
+            dst_fresh.join("storage.json"),
+            serde_json::to_vec(&launch1_map).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrate_sandbox_data_files(&src, &dst_fresh), 0);
+        let launch2_map: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dst_fresh.join("storage.json")).unwrap())
+                .unwrap();
+        assert!(!launch2_map.contains_key("oarchat.pref.theme"));
+        let em2: SandboxEmojiMemory =
+            serde_json::from_str(launch2_map.get(emoji_key).expect("emoji kept")).unwrap();
+        assert_eq!(em2.skin_tone, "");
+        assert_eq!(em2.skin_tone_updated_ms, 9000);
 
         let _ = std::fs::remove_dir_all(&root);
     }

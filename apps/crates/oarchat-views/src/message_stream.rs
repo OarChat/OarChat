@@ -279,7 +279,7 @@ impl StreamHoverGate {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn on_scroll_end(self) {
         let was_active = self
             .state
@@ -367,7 +367,7 @@ impl StreamHoverGate {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn enter_row(self, id: Uuid, sig: Signal<bool>) {
         self.enter_row_with_bar(id, sig, sig);
     }
@@ -390,7 +390,7 @@ impl StreamHoverGate {
         let _ = bar_sig.try_set(false);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn leave_row(self, id: Uuid, sig: Signal<bool>) {
         self.leave_row_with_bar(id, sig, sig);
     }
@@ -590,7 +590,7 @@ fn render_meeting_card_view(
         .min_w(px(0.0))
         .child(ui_row(8.0).items_center().child(badge))
         .child(
-            ui_txt(card.title.clone(), 14.5, FontWeight::SEMIBOLD, P::ink())
+            ui_txt(card.title.clone(), 14.0, FontWeight::SEMIBOLD, P::ink())
                 .line_height(px(21.0))
                 .truncate(),
         )
@@ -664,6 +664,8 @@ pub(crate) fn render_meeting_card_el(
 struct InlineStyle {
     font_size: f32,
     line_height: f32,
+    tracking_px: f32,
+    tabular_nums: bool,
     bold: bool,
     italic: bool,
     strike: bool,
@@ -1409,7 +1411,7 @@ pub(crate) fn render_scroll_to_bottom_fab(
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    ui_txt(count_txt, 10.5, FontWeight::BOLD, P::on_brand())
+                                    ui_txt(count_txt, 11.0, FontWeight::BOLD, P::on_brand())
                                         .line_height(px(12.0))
                                         .tabular_nums(),
                                 ),
@@ -2192,7 +2194,8 @@ ms_fns! {
                 )
             }
             None => {
-                if let Some(ref f) = trailing_suffix_fn {
+                let desktop_prose = !store.viewport_flags_memo.get_untracked().is_touch_or_compact;
+                let wrap = if let Some(ref f) = trailing_suffix_fn {
                     let mut r = text("")
                         .text_size(px(body_size))
                         .line_height(px(body_lh))
@@ -2205,8 +2208,9 @@ ms_fns! {
                     view().w_full().min_w(px(0.0)).child(r.child(t).child(f()))
                 } else {
                     let t = text(body.clone()).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink());
-                    view().child(if allow_select { t.select_text() } else { t.select_none() })
-                }
+                    view().w_full().min_w(px(0.0)).child(if allow_select { t.select_text() } else { t.select_none() })
+                };
+                if desktop_prose { wrap.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX)) } else { wrap }
             }
         }))
     };
@@ -2216,7 +2220,7 @@ ms_fns! {
         let tid = sender_id.map_or_else(|| "sender-title-badge".into(), |id| format!("sender-title-{id}"));
         view().test_id(&tid).max_w(px(140.0)).px(px(5.5)).py(px(1.5)).rounded(px(4.0)).bg(P::subtle())
             .tooltip(oarchat_tooltip(move || SharedString::from(tip.clone())))
-            .child(ui_txt(to, 10.5, FontWeight::MEDIUM, P::ink3()).truncate().line_height(px(13.0)))
+            .child(ui_txt(to, 11.0, FontWeight::MEDIUM, P::ink3()).truncate().line_height(px(13.0)))
     };
     pub(crate) fn render_sender_status_badge(sender_id: Option<Uuid>, emoji: &str, status_text: &str) -> View => {
         let (em, tx) = (emoji.trim(), status_text.trim());
@@ -2316,7 +2320,7 @@ ms_fns! {
             .child(ui_txt(s.t("nshUnreadDivider"), T::MICRO, FontWeight::SEMIBOLD, P::red()))
             .child(view().flex_1().h(px(1.0)).bg(P::red()))
     };
-    fn date_divider(lbl: &str) -> View => {
+    pub(crate) fn date_divider(lbl: &str) -> View => {
         ui_row(12.0).w_full().my(px(10.0))
             .child(view().flex_1().h(px(1.0)).bg(P::line()))
             .child(text(lbl.to_string()).text_size(px(T::MICRO)).tabular_nums().text_color(P::ink3()))
@@ -3744,7 +3748,7 @@ ms_fns! {
             .border_color(P::accent_border())
             .child(tide_icon(I::Edit, 10.0, P::accent()))
             .child(
-                ui_txt(store.t("inlineEditBadge"), 10.5, FontWeight::SEMIBOLD, P::accent())
+                ui_txt(store.t("inlineEditBadge"), 11.0, FontWeight::SEMIBOLD, P::accent())
                     .line_height(px(13.0)),
             )
     };
@@ -3810,7 +3814,7 @@ ms_fns! {
             .active(|st| st.opacity(0.84))
             .items_center()
             .justify_center()
-            .child(ui_txt(store.t("cancel"), 12.5, FontWeight::MEDIUM, P::ink2()).line_height(px(15.0)));
+            .child(ui_txt(store.t("cancel"), 12.0, FontWeight::MEDIUM, P::ink2()).line_height(px(15.0)));
         let save_btn = ui_pressable("inline-edit-save", move || {
             if !can_save.get_untracked() {
                 return;
@@ -3857,7 +3861,7 @@ ms_fns! {
         .items_center()
         .justify_center()
         .child(
-            ui_txt(store.t("save"), 12.5, FontWeight::SEMIBOLD, P::on_brand())
+            ui_txt(store.t("save"), 12.0, FontWeight::SEMIBOLD, P::on_brand())
                 .text_color(move || {
                     if !can_save.get() {
                         P::ink4()
@@ -3915,7 +3919,7 @@ ms_fns! {
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .child(text(t_str.clone()).text_size(px(10.0)).tabular_nums().text_color(P::ink4()))
+                .child(text(t_str.clone()).text_size(px(11.0)).tabular_nums().text_color(P::ink4()))
                 .into_element()
         } else if msg.is_webhook {
             view()
@@ -3975,8 +3979,13 @@ ms_fns! {
                 hrow = hrow.child(
                     ui_row(3.0).px(px(5.0)).py(px(1.5)).rounded(px(4.0))
                         .bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                        .child(tide_icon(I::Bot, 10.0, P::accent()))
-                        .child(ui_txt(store.t("nshBotBadge"), 9.5, FontWeight::BOLD, P::accent()).font_family(TideFontFamilies::MONO)),
+                        .child(tide_icon(I::Bot, 10.5, P::accent()))
+                        .child(
+                            ui_txt(store.t("nshBotBadge"), 10.5, FontWeight::BOLD, P::accent())
+                                .font_family(TideFontFamilies::MONO)
+                                .line_height(px(14.0))
+                                .letter_spacing(px(0.4)),
+                        ),
                 );
             }
             if let Some(ref ts) = r_title { hrow = hrow.child(render_sender_title_badge(m_uid, Some(ts.as_str()))); }
@@ -4034,7 +4043,7 @@ ms_fns! {
         .active(|st| st.scale(0.90).opacity(1.0).bg(icon_btn_press_wash()))
         .items_center()
         .justify_center()
-        .child(text(em).text_size(px(13.5)));
+        .child(text(em).text_size(px(13.0)));
         if let Some(lbl) = tip {
             btn = btn.tooltip(oarchat_tooltip(lbl));
         }
@@ -4086,7 +4095,7 @@ ms_fns! {
                         .bg([P::subtle(), P::accent_soft()][mine as usize])
                         .border_1().border_color([P::line(), P::accent_border()][mine as usize])
                         .flex_row().items_center().gap(px(4.5))
-                        .child(text(em).text_size(px(14.5)))
+                        .child(text(em).text_size(px(14.0)))
                         .child(ui_txt(cnt.to_string(), T::CAPTION, [FontWeight::MEDIUM, FontWeight::SEMIBOLD][mine as usize], [P::ink2(), P::accent()][mine as usize]).tabular_nums());
                     r.child(ui_pressable(&tid, on_click).min_w(px(44.0)).min_h(px(44.0)).items_center().justify_center().child(chip))
                 } else {
@@ -4095,7 +4104,7 @@ ms_fns! {
                         .border_1().border_color([P::line(), P::accent_border()][mine as usize])
                         .hover(move |st| st.bg([P::paper2(), P::accent_soft()][mine as usize]).border_color([P::line_strong(), P::accent()][mine as usize]))
                         .flex_row().items_center().gap(px(4.5))
-                        .child(text(em).text_size(px(14.5)))
+                        .child(text(em).text_size(px(14.0)))
                         .child(ui_txt(cnt.to_string(), T::CAPTION, [FontWeight::MEDIUM, FontWeight::SEMIBOLD][mine as usize], [P::ink2(), P::accent()][mine as usize]).tabular_nums()))
                 }
             });
@@ -4184,10 +4193,17 @@ ms_fns! {
             }
             let mut row = ui_row(6.0).w_full().flex_wrap().child(nbtn);
             if webhook {
-                row = row.child(ui_row(3.0).test_id(&format!("msg-bot-badge-{mid}")).px(px(5.0)).py(px(1.5)).rounded(px(4.0))
-                    .bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                    .child(tide_icon(I::Bot, 10.0, P::accent()))
-                    .child(ui_txt(s.t("nshBotBadge"), 9.5, FontWeight::BOLD, P::accent()).font_family(TideFontFamilies::MONO)));
+                row = row.child(
+                    ui_row(3.0).test_id(&format!("msg-bot-badge-{mid}")).px(px(5.0)).py(px(1.5)).rounded(px(4.0))
+                        .bg(P::accent_soft()).border_1().border_color(P::accent_border())
+                        .child(tide_icon(I::Bot, 10.5, P::accent()))
+                        .child(
+                            ui_txt(s.t("nshBotBadge"), 10.5, FontWeight::BOLD, P::accent())
+                                .font_family(TideFontFamilies::MONO)
+                                .line_height(px(14.0))
+                                .letter_spacing(px(0.4)),
+                        ),
+                );
             }
             row = row.child(crate::stream_cards::render_internal_note_badge_el(s, stable_key));
             if let Some(ref ts) = r_title { row = row.child(render_sender_title_badge(m_uid.or(sid), Some(ts.as_str()))); }
@@ -4741,7 +4757,7 @@ ms_fns! {
         let gutter: AnyElement = if collapsed_sender {
             view().w(px(asz)).h(px(22.0)).flex_shrink_0().items_center().justify_center()
                 .child(when(move || !p.is_touch && (hov.get() || ctx_open.get()), move || {
-                    text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(10.0)).tabular_nums().text_color(P::ink4())
+                    text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(11.0)).tabular_nums().text_color(P::ink4())
                 })).into_element()
         } else if msg.is_webhook {
             let emoji_opt = store.message_icon_emojis.with_untracked(|m| m.get(&stable_key).cloned());
@@ -5070,7 +5086,7 @@ ms_fns! {
                     .active(|s| s.scale(0.92))
                     .items_center()
                     .justify_center()
-                    .child(text(em).text_size(px(15.5)).line_height(px(19.0))),
+                    .child(text(em).text_size(px(15.0)).line_height(px(19.0))),
                 );
             }
             rx_row = rx_row.child(
@@ -5264,6 +5280,12 @@ ms_fns! {
     };
     fn apply_inline_style(mut span: Text, st: InlineStyle, is_link: bool) -> Text => {
         span = span.text_size(px(st.font_size)).line_height(px(st.line_height));
+        if st.tracking_px != 0.0 {
+            span = span.letter_spacing(px(st.tracking_px));
+        }
+        if st.tabular_nums {
+            span = span.tabular_nums();
+        }
         if st.bold { span = span.font_weight(FontWeight::BOLD); }
         if st.italic { span = span.italic(); }
         if is_link {
@@ -5286,7 +5308,7 @@ ms_fns! {
                 .hover(move |s| s.border_color(fg)).active(|s| s.opacity(0.82))
                 .on_press(move |_: &()| s.open_member_profile(mid, &mname));
         }
-        let mut lbl = ui_txt(mention, (st.font_size - 0.5).max(11.5), FontWeight::SEMIBOLD, fg);
+        let mut lbl = ui_txt(mention, (st.font_size - 0.5).max(11.0), FontWeight::SEMIBOLD, fg);
         if st.italic { lbl = lbl.italic(); }
         if st.strike { lbl = lbl.line_through(); }
         chip.child(lbl)
@@ -5342,7 +5364,12 @@ ms_fns! {
                 InlineNode::Emphasis(inlines) => p = push_inline_nodes(p, store, msg_id, inlines, InlineStyle { italic: true, ..st }, ctx, link_url, spoiler_counter, depth + 1),
                 InlineNode::Strikethrough(inlines) => p = push_inline_nodes(p, store, msg_id, inlines, InlineStyle { strike: true, ..st }, ctx, link_url, spoiler_counter, depth + 1),
                 InlineNode::Code(code) => {
-                    let mut ct = text(code.clone()).font_family(TideFontFamilies::MONO).text_size(px((st.font_size * 0.90).max(11.5))).text_color(P::accent());
+                    let csz = T::inline_code_size(st.font_size);
+                    let mut ct = text(code.clone())
+                        .font_family(TideFontFamilies::MONO)
+                        .text_size(px(csz))
+                        .line_height(px(T::default_line_height(csz)))
+                        .text_color(P::accent());
                     if st.bold { ct = ct.font_weight(FontWeight::BOLD); }
                     if st.italic { ct = ct.italic(); }
                     if st.strike { ct = ct.line_through(); }
@@ -5473,6 +5500,8 @@ ms_fns! {
         }
         let mut r = text("").text_size(px(st.font_size)).line_height(px(st.line_height))
             .text_color([P::ink(), P::ink2()][st.muted as usize]);
+        if st.tracking_px != 0.0 { r = r.letter_spacing(px(st.tracking_px)); }
+        if st.tabular_nums { r = r.tabular_nums(); }
         r = if st.selectable { r.select_text() } else { r.select_none() };
         if st.bold { r = r.font_weight(FontWeight::BOLD); }
         let mut built = push_inline_nodes(r, s, msg_id, nodes, st, ctx, None, spoiler_counter, 0);
@@ -5562,8 +5591,28 @@ ms_fns! {
     ) -> View => {
         let compact = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let cols = tbl.headers.len().max(tbl.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
-        let cst = InlineStyle { font_size: (bsz - 0.5).max(12.5), line_height: (blh - 2.0).max(18.0), bold: false, italic: false, strike: false, muted: false, selectable: allow_select };
-        let hst = InlineStyle { bold: true, ..cst };
+        let cell_sz = (bsz - 2.0).clamp(T::SUBHEAD, 18.0);
+        let cell_lh = (blh - 5.0).max(T::default_line_height(cell_sz));
+        let cst = InlineStyle {
+            font_size: cell_sz,
+            line_height: cell_lh,
+            tracking_px: 0.0,
+            tabular_nums: true,
+            bold: false,
+            italic: false,
+            strike: false,
+            muted: false,
+            selectable: allow_select,
+        };
+        let hst = InlineStyle {
+            font_size: T::MICRO,
+            line_height: T::MICRO_LINE_HEIGHT_PX,
+            tracking_px: T::TRACKING_EYEBROW_PX,
+            tabular_nums: true,
+            bold: true,
+            muted: true,
+            ..cst
+        };
         let mut mk_row = |cells: &[Vec<InlineNode>], hdr: bool, last: bool| {
             let mut rv = view().flex_row().items_stretch().bg([P::surface(), P::paper2()][hdr as usize]);
             if !last || hdr { rv = rv.border_b_1().border_color(P::line()); }
@@ -5593,13 +5642,13 @@ ms_fns! {
         }).min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
           .flex_row().items_center().gap(px(4.0))
           .child(tide_icon(I::Copy, 12.0, P::ink3()))
-          .child(ui_txt(s.t("tableCopyMarkdown"), [11.5, 12.0][compact as usize], FontWeight::MEDIUM, P::ink2()));
+          .child(ui_txt(s.t("tableCopyMarkdown"), T::CAPTION, FontWeight::MEDIUM, P::ink2()));
         let copy_csv_btn = ui_pressable("table-copy-csv", move || {
             copy_with_toast(s, oarchat_markdown::table_to_csv(&t_csv), s.tr("toastCopiedTableCsv"));
         }).min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
           .flex_row().items_center().gap(px(4.0))
           .child(tide_icon(I::FileSpreadsheet, 12.0, P::ink3()))
-          .child(ui_txt(s.t("tableCopyCsv"), [11.5, 12.0][compact as usize], FontWeight::MEDIUM, P::ink2()));
+          .child(ui_txt(s.t("tableCopyCsv"), T::CAPTION, FontWeight::MEDIUM, P::ink2()));
         let mut actions = ui_row(4.0).flex_wrap().child(copy_md_btn).child(copy_csv_btn);
         if allow_exp && (compact || cols >= 3) {
             let tm = tbl.clone();
@@ -5607,14 +5656,19 @@ ms_fns! {
                 .min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
                 .flex_row().items_center().gap(px(4.0))
                 .child(tide_icon(I::Maximize2, 12.5, P::accent()))
-                .child(ui_txt(s.t("tableExpandView"), [11.5, 12.5][compact as usize], FontWeight::SEMIBOLD, P::accent()));
+                .child(ui_txt(s.t("tableExpandView"), T::CAPTION, FontWeight::SEMIBOLD, P::accent()));
             actions = actions.child(exp);
         }
         let mut footer = ui_row(6.0).test_id("markdown-table-footer").w_full().min_h(px([30.0, 44.0][compact as usize]))
             .px(px([10.0, 12.0][compact as usize])).py(px([2.0, 0.0][compact as usize]))
             .bg(P::subtle()).border_t_1().border_color(P::line()).flex_wrap().justify_between().select_none();
         if compact && cols >= 3 {
-            footer = footer.child(text(s.tr_args("tableSwipeHint", &[("cols", &cols.to_string())])).text_size(px(11.5)).text_color(P::ink3()));
+            footer = footer.child(
+                text(s.tr_args("tableSwipeHint", &[("cols", &cols.to_string())]))
+                    .text_size(px(T::MICRO))
+                    .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                    .text_color(P::ink3()),
+            );
         }
         card = card.child(footer.child(actions));
         card
@@ -5663,26 +5717,43 @@ ms_fns! {
         trailing_suffix: Option<View>,
     ) -> View => {
         match blk {
-            MarkdownBlock::Paragraph(inl) => render_inline_para_with_suffix(
-                s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers, trailing_suffix,
-            ),
+            MarkdownBlock::Paragraph(inl) => {
+                let para = render_inline_para_with_suffix(
+                    s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, tracking_px: 0.0, tabular_nums: false, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers, trailing_suffix,
+                );
+                if nest_depth == 0 && !s.viewport_flags_memo.get_untracked().is_touch_or_compact {
+                    para.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    para
+                }
+            }
             MarkdownBlock::Heading { level, inlines } => {
-                let (sz, mult, pt, pb, hm) = match level {
-                    1 => (bsz + 5.5, 1.34, 6.0, 4.0, false),
-                    2 => (bsz + 3.5, 1.38, 5.0, 3.0, false),
-                    3 => (bsz + 2.0, 1.40, 4.0, 2.0, false),
-                    4 => (bsz + 0.5, 1.42, 3.0, 2.0, false),
-                    5 => (bsz, 1.45, 2.0, 0.0, false),
-                    _ => (bsz, 1.45, 2.0, 0.0, true),
+                let (sz, mult, pt, pb, hm, trk) = match level {
+                    1 => (bsz + 5.0, 1.26, 16.0, 4.0, false, T::TRACKING_TITLE_LG_PX),
+                    2 => (bsz + 3.0, 1.30, 14.0, 4.0, false, T::TRACKING_TITLE_PX),
+                    3 => (bsz + 1.0, 1.34, 10.0, 2.0, false, 0.0),
+                    4 => (bsz, 1.38, 8.0, 2.0, false, 0.0),
+                    5 => (bsz, 1.40, 6.0, 2.0, false, 0.0),
+                    _ => (bsz, 1.40, 6.0, 2.0, true, 0.0),
                 };
-                let st = InlineStyle { font_size: sz, line_height: (sz * mult).round(), bold: true, italic: false, strike: false, muted: muted || hm, selectable: ctrs.allow_select };
-                view().w_full().pt(px(pt)).pb(px(pb)).child(render_inline_para(s, mid, inlines, st, ctx, &mut ctrs.spoilers))
+                let st = InlineStyle { font_size: sz, line_height: (sz * mult).round(), tracking_px: trk, tabular_nums: false, bold: true, italic: false, strike: false, muted: muted || hm, selectable: ctrs.allow_select };
+                let v = view().w_full().pt(px(pt)).pb(px(pb)).child(render_inline_para(s, mid, inlines, st, ctx, &mut ctrs.spoilers));
+                if nest_depth == 0 && !s.viewport_flags_memo.get_untracked().is_touch_or_compact {
+                    v.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    v
+                }
             }
             MarkdownBlock::BlockQuote(inner) => {
-                view().w_full().rounded(px(8.0)).bg(P::subtle()).overflow_hidden().flex_row().items_stretch()
+                let v = view().w_full().rounded(px(8.0)).bg(P::subtle()).overflow_hidden().flex_row().items_stretch()
                     .child(view().w(px(2.5)).flex_shrink_0().bg(P::quote_accent_bar()))
                     .child(view().flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(7.0))
-                        .child(render_blocks_inner(s, mid, inner, bsz, blh, true, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate)))
+                        .child(render_blocks_inner(s, mid, inner, bsz, blh, true, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate)));
+                if nest_depth == 0 && !s.viewport_flags_memo.get_untracked().is_touch_or_compact {
+                    v.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    v
+                }
             }
             MarkdownBlock::Callout { kind, title, blocks: inner } => {
                 let (slug, bg, bdr, bar, fg, ic) = match kind {
@@ -5693,15 +5764,20 @@ ms_fns! {
                     CalloutKind::Caution => ("caution", P::red_soft(), P::danger_border(), P::red(), P::red(), I::AlertCircle),
                 };
                 let title_str = title.clone().unwrap_or_else(|| s.tr(kind.i18n_label_key()));
-                let hdr = ui_row(6.0).child(tide_icon(ic, 14.0, fg)).child(ui_txt(title_str, (bsz - 0.5).max(13.0), FontWeight::SEMIBOLD, fg));
+                let hdr = ui_row(6.0).child(tide_icon(ic, 14.0, fg)).child(ui_txt(title_str, T::BODY_DESKTOP.min(bsz), FontWeight::SEMIBOLD, fg));
                 let mut content = ui_col(4.0).flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(9.0)).child(hdr);
                 if !inner.is_empty() {
                     content = content.child(render_blocks_inner(s, mid, inner, bsz, blh, muted, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate));
                 }
-                view().test_id(&format!("md-callout-{slug}")).w_full().rounded(px(R::MD)).bg(bg)
+                let v = view().test_id(&format!("md-callout-{slug}")).w_full().rounded(px(R::MD)).bg(bg)
                     .border_1().border_color(bdr).overflow_hidden().flex_row().items_stretch()
                     .child(view().w(px(3.0)).flex_shrink_0().bg(bar))
-                    .child(content)
+                    .child(content);
+                if nest_depth == 0 && !s.viewport_flags_memo.get_untracked().is_touch_or_compact {
+                    v.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    v
+                }
             }
             MarkdownBlock::Details { summary, blocks: inner } => {
                 let det_idx = ctrs.details;
@@ -5733,7 +5809,7 @@ ms_fns! {
                           .ease_bezier(M::EASE_OUT_CUBIC[0], M::EASE_OUT_CUBIC[1], M::EASE_OUT_CUBIC[2], M::EASE_OUT_CUBIC[3])
                           .child(tide_icon(I::ChevronRight, 14.0, P::ink3())),
                   )
-                  .child(ui_txt(lbl, (bsz - 0.5).max(13.0), FontWeight::SEMIBOLD, P::ink()).flex_1().min_w(px(0.0)).truncate());
+                  .child(ui_txt(lbl, T::BODY_DESKTOP.min(bsz), FontWeight::SEMIBOLD, P::ink()).flex_1().min_w(px(0.0)).truncate());
                 let body_panel = when(move || expanded.get(), move || {
                     let mut c = inner_ctrs.clone();
                     let panel = view().w_full().p(px(12.0)).bg(P::surface()).border_t_1().border_color(P::line())
@@ -5743,9 +5819,14 @@ ms_fns! {
                         ));
                     enter_surface_fade(panel, rm)
                 });
-                view().test_id(&format!("md-details-{mid}-{det_idx}")).w_full().rounded(px(R::MD))
+                let v = view().test_id(&format!("md-details-{mid}-{det_idx}")).w_full().rounded(px(R::MD))
                     .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden().flex_col()
-                    .child(hdr).child(body_panel)
+                    .child(hdr).child(body_panel);
+                if nest_depth == 0 && !touch {
+                    v.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    v
+                }
             }
             MarkdownBlock::MathBlock(tex) => {
                 let m_idx = ctrs.math;
@@ -5801,7 +5882,11 @@ ms_fns! {
                     lc = lc.child(view().w_full().flex_row().items_start().gap(px(6.0)).child(lead)
                         .child(view().flex_1().min_w(px(0.0)).child(render_blocks_inner(s, mid, &item.blocks, bsz, blh, item_muted, list_depth + 1, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate))));
                 }
-                lc
+                if nest_depth == 0 && !touch {
+                    lc.max_w(px(T::CHAT_PROSE_MAX_WIDTH_PX))
+                } else {
+                    lc
+                }
             }
             MarkdownBlock::Table(td) => render_table_inner(s, mid, td, bsz, blh, true, ctx, &mut ctrs.spoilers, ctrs.allow_select),
             MarkdownBlock::ThematicBreak => ui_divider(),
@@ -5938,7 +6023,7 @@ ms_fns! {
                 );
             }
             let mut code_txt = text(if line.is_empty() { " ".to_string() } else { line.to_string() })
-                .font_family(TideFontFamilies::MONO).text_size(px(12.5)).line_height(px(19.5))
+                .font_family(TideFontFamilies::MONO).text_size(px(12.0)).line_height(px(19.5))
                 .font_weight(fw).text_color(fg);
             code_txt = if allow_select { code_txt.select_text() } else { code_txt.select_none() };
             let text_wrap = if wrap {
@@ -6003,7 +6088,7 @@ ms_fns! {
                 }
                 let gut = view().w(px([36.0, 44.0][(lc >= 100) as usize])).flex_shrink_0().py(px(9.0)).pl(px(10.0)).pr(px(8.0))
                     .bg(P::paper2()).border_r_1().border_color(P::line()).items_end()
-                    .child(text(lns).font_family(TideFontFamilies::MONO).text_size(px(12.5)).line_height(px(19.5)).tabular_nums().select_none().text_color(P::ink4()));
+                    .child(text(lns).font_family(TideFontFamilies::MONO).text_size(px(12.0)).line_height(px(19.5)).tabular_nums().select_none().text_color(P::ink4()));
                 view().key("code-gutter").w_full().flex_row().items_start().child(gut).child(tv)
             } else {
                 view().key("code-plain").w_full().child(tv)
@@ -6048,7 +6133,12 @@ ms_fns! {
         let hdr = ui_row(0.0).w_full().h(px(hh)).px(px(11.0)).bg(P::paper2()).border_b_1().border_color(P::line()).justify_between().select_none()
             .child(ui_row(6.0)
                 .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg([P::ink4(), P::accent()][has_lang as usize]))
-                .child(ui_txt(lang_disp, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(TideFontFamilies::MONO)))
+                .child(
+                    ui_txt(lang_disp, T::MICRO, FontWeight::SEMIBOLD, P::ink2())
+                        .font_family(TideFontFamilies::MONO)
+                        .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                        .letter_spacing(px(T::TRACKING_EYEBROW_PX)),
+                ))
             .child(ui_row(6.0).transition()
                 .opacity(move || if tc || hov.get() || wrapped.get() || copied.get() { 1.0_f32 } else { 0.0_f32 })
                 .pointer_events(move || {
@@ -6134,8 +6224,8 @@ ms_fns! {
                 let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
                 TextViewStyles {
                     root: ps(StyleRefinement::default().w_full()),
-                    code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(11.5)).line_height(px(17.0))),
-                    code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(11.5)).line_height(px(17.0)).text_color(P::ink()).px(px(10.0)).py(px(7.0))),
+                    code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(11.0)).line_height(px(17.0))),
+                    code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(11.0)).line_height(px(17.0)).text_color(P::ink()).px(px(10.0)).py(px(7.0))),
                     ..TextViewStyles::default()
                 }
             };
@@ -6193,9 +6283,11 @@ ms_fns! {
                 InlineNode::Emphasis(inlines) => p = push_pinned_inline_nodes(p, inlines, InlineStyle { italic: true, ..st }, ctx, is_link, depth + 1),
                 InlineNode::Strikethrough(inlines) => p = push_pinned_inline_nodes(p, inlines, InlineStyle { strike: true, ..st }, ctx, is_link, depth + 1),
                 InlineNode::Code(code) => {
+                    let csz = T::inline_code_size(st.font_size);
                     let mut ct = text(code.clone())
                         .font_family(TideFontFamilies::MONO)
-                        .text_size(px((st.font_size * 0.87).max(11.0)))
+                        .text_size(px(csz))
+                        .line_height(px(T::default_line_height(csz)))
                         .text_color(P::ink());
                     if st.bold { ct = ct.font_weight(FontWeight::BOLD); }
                     if st.italic { ct = ct.italic(); }
@@ -6284,9 +6376,19 @@ ms_fns! {
             .child(
                 ui_row(5.0)
                     .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg([P::ink4(), P::accent()][has_lang as usize]))
-                    .child(ui_txt(lang_disp, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(TideFontFamilies::MONO).line_height(px(14.0))),
+                    .child(
+                        ui_txt(lang_disp, T::MICRO, FontWeight::SEMIBOLD, P::ink2())
+                            .font_family(TideFontFamilies::MONO)
+                            .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                            .letter_spacing(px(T::TRACKING_EYEBROW_PX)),
+                    ),
             )
-            .child(text(s.tr("pinnedCodeSnippetBadge")).text_size(px(10.5)).line_height(px(14.0)).text_color(P::ink3()));
+            .child(
+                text(s.tr("pinnedCodeSnippetBadge"))
+                    .text_size(px(T::MICRO))
+                    .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                    .text_color(P::ink3()),
+            );
         let code_view = view()
             .w_full()
             .pointer_events(nsh_core::PointerEvents::None)
@@ -6326,7 +6428,7 @@ ms_fns! {
         view().w_full().min_w(px(0.0)).child(dynamic(move || {
             let parsed_opt = store.parsed_markdown_cache.watch(content_key);
             let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
-            let base_st = InlineStyle { font_size: body_size, line_height: body_lh, bold: false, italic: false, strike: false, muted: false, selectable: false };
+            let base_st = InlineStyle { font_size: body_size, line_height: body_lh, tracking_px: 0.0, tabular_nums: false, bold: false, italic: false, strike: false, muted: false, selectable: false };
             let Some(entry) = parsed_opt else {
                 let stripped = crate::mentions_view::strip_markdown_fast(&body);
                 if stripped.is_empty() {
@@ -6409,7 +6511,7 @@ ms_fns! {
                     MarkdownBlock::Callout { kind, title, blocks: inner } => {
                         let lbl = title.clone().unwrap_or_else(|| store.tr(kind.i18n_label_key()));
                         let mut c_col = ui_col(2.0).flex_1().min_w(px(0.0))
-                            .child(ui_txt(lbl, (body_size - 0.5).max(11.5), FontWeight::SEMIBOLD, P::accent()));
+                            .child(ui_txt(lbl, (body_size - 0.5).max(11.0), FontWeight::SEMIBOLD, P::accent()));
                         if let Some(MarkdownBlock::Paragraph(inlines)) = inner.first() {
                             c_col = c_col.child(render_pinned_inline_para(inlines, InlineStyle { muted: true, ..base_st }, &ctx, 2.0));
                         }
@@ -6441,7 +6543,7 @@ ms_fns! {
                             ui_row(5.0).w_full().px(px(8.0)).py(px(5.0)).rounded(px(6.0))
                                 .bg(P::subtle()).border_1().border_color(P::line())
                                 .child(tide_icon(I::ChevronRight, 12.0, P::ink3()))
-                                .child(ui_txt(lbl, (body_size - 0.5).max(11.5), FontWeight::MEDIUM, P::ink2()).truncate()),
+                                .child(ui_txt(lbl, (body_size - 0.5).max(11.0), FontWeight::MEDIUM, P::ink2()).truncate()),
                         );
                         rendered_blocks += 1;
                     }
@@ -6456,7 +6558,7 @@ ms_fns! {
                                 ui_row(5.0).w_full().px(px(8.0)).py(px(5.0)).rounded(px(6.0))
                                     .bg(P::subtle()).border_1().border_color(P::line())
                                     .child(tide_icon(I::FileSpreadsheet, 12.0, P::ink3()))
-                                    .child(text(summary).text_size(px((body_size - 0.5).max(11.5))).text_color(P::ink2()).truncate()),
+                                    .child(text(summary).text_size(px((body_size - 0.5).max(11.0))).text_color(P::ink2()).truncate()),
                             );
                             rendered_blocks += 1;
                         }

@@ -539,7 +539,7 @@ async fn beacon_full_lifecycle_rbac_ingest_alerts_and_guest_redaction() {
     assert_eq!(alerts_resp.status(), StatusCode::OK);
     let alerts: MonitorAlertsResponse = alerts_resp.json().await.unwrap();
     assert_eq!(alerts.incidents.len(), 1);
-    assert_eq!(alerts.rules.len(), 6);
+    assert_eq!(alerts.rules.len(), 7);
     let inc_id = alerts.incidents[0].id.clone();
 
     let ack_resp = http
@@ -692,11 +692,11 @@ async fn beacon_hardening_regressions_h1_h3_h4_h6_m1_m2_m3_m6_m7() {
         .unwrap();
     assert_eq!(
         alerts_init.rules.len(),
-        6,
-        "concurrent seeding must yield exactly 6 default rules"
+        7,
+        "concurrent seeding must yield exactly 7 default rules"
     );
 
-    // Delete all 6 rules and verify they stay deleted
+    // Delete all 7 rules and verify they stay deleted
     for rule in &alerts_init.rules {
         let del = http
             .delete(format!("{base}/v1/monitor/rules/{}", rule.id))
@@ -2716,6 +2716,417 @@ async fn beacon_security_ingest_sanitization_quotas_frozen_and_incident_integrit
     assert!(
         hit_429,
         "per-node ingest rate limit must return 429 on excessive bursts"
+    );
+
+    let _ = h.shutdown_tx.send(true);
+    h.server_handle.abort();
+}
+
+#[tokio::test]
+async fn beacon_audit_fixes_probe_down_ssl_flap_df_timeout_rule_lifecycle_and_threshold_bounds() {
+    let tdb = TestDb::new().await;
+    let h = spawn_beacon_server(tdb.pool.clone()).await;
+    let http = reqwest::Client::new();
+    let base = &h.base_url;
+
+    let owner = register_user(&http, &tdb.pool, base, "owner-audit@acme.dev", "Owner").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let ws_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+
+    let ops_ch: Value = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/channels"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "name": "beacon-audit-ops", "kind": "public" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ops_ch_id = Uuid::parse_str(ops_ch["id"].as_str().unwrap()).unwrap();
+
+    let created: CreateMonitorNodeResponse = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/monitor/nodes"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateMonitorNodeRequest {
+            name: "prod-audit-01".into(),
+            region: "Tokyo".into(),
+            group_key: "prod".into(),
+            alert_channel_id: Some(ops_ch_id),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node_id = created.node.id.clone();
+
+    // 1. Threshold validation rejects > 100% on percentage rules and supports <= 5.0% hysteresis
+    let over_100 = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/monitor/rules"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateMonitorAlertRuleRequest {
+            name: "Invalid 150% CPU".into(),
+            metric_kind: "cpu".into(),
+            threshold: 150.0,
+            duration_secs: 0,
+            severity: "warn".into(),
+            channel_id: None,
+            enabled: Some(true),
+            cooldown_secs: Some(0),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_100.status(), StatusCode::BAD_REQUEST);
+
+    let low_cpu_rule: MonitorAlertRuleDto = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/monitor/rules"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateMonitorAlertRuleRequest {
+            name: "Low Threshold CPU 4%".into(),
+            metric_kind: "cpu".into(),
+            threshold: 4.0,
+            duration_secs: 0,
+            severity: "info".into(),
+            channel_id: Some(ops_ch_id),
+            enabled: Some(true),
+            cooldown_secs: Some(0),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Trigger low-threshold info rule + disk 90% alert
+    let now = Utc::now();
+    for secs_ago in [70, 50, 30, 10] {
+        sqlx::query(
+            "INSERT INTO monitor_samples
+             (node_id, workspace_id, granularity, recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
+              disk_pct, net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps)
+             VALUES ($1, $2, 'raw', $3, 10.0, 1.0, 30.0, 0.0, 90.0, 10.0, 10.0, 1.0, 1.0)",
+        )
+        .bind(&node_id)
+        .bind(ws_id)
+        .bind(now - Duration::seconds(secs_ago))
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    }
+    let _ = http
+        .post(format!("{base}/v1/monitor/ingest"))
+        .bearer_auth(&created.agent_token)
+        .json(&sample_ingest(10.0, 30.0, 90.0, Some(10), vec![]))
+        .send()
+        .await
+        .unwrap();
+
+    let alerts_after_breach: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        alerts_after_breach
+            .incidents
+            .iter()
+            .any(|i| i.rule_id.as_deref() == Some(low_cpu_rule.id.as_str()) && i.severity == "info"),
+        "info-severity low-threshold CPU rule must fire"
+    );
+    assert!(
+        alerts_after_breach
+            .incidents
+            .iter()
+            .any(|i| i.title.contains("Disk")),
+        "disk 90% alert must fire"
+    );
+
+    // 2. Simulate `df -kP` timeout (disk_total_gb = Some(0.0), disk_pct = 0.0, partitions = [])
+    //    AND CPU dropping to 1.0% (< 4.0 * 0.8 = 3.2%):
+    //    - Low-threshold CPU incident MUST auto-resolve!
+    //    - Disk incident MUST NOT falsely auto-resolve, and disk_total_gb MUST remain 1000 GB!
+    let mut df_timeout_payload = sample_ingest(1.0, 30.0, 0.0, Some(10), vec![]);
+    df_timeout_payload.disk_total_gb = Some(0.0);
+    df_timeout_payload.disk_used_gb = 0.0;
+    df_timeout_payload.partitions.clear();
+    let _ = http
+        .post(format!("{base}/v1/monitor/ingest"))
+        .bearer_auth(&created.agent_token)
+        .json(&df_timeout_payload)
+        .send()
+        .await
+        .unwrap();
+
+    let alerts_after_df_timeout: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !alerts_after_df_timeout
+            .incidents
+            .iter()
+            .any(|i| i.rule_id.as_deref() == Some(low_cpu_rule.id.as_str())),
+        "threshold <= 5.0 rule must auto-resolve when metric drops below 80% of threshold"
+    );
+    assert!(
+        alerts_after_df_timeout
+            .incidents
+            .iter()
+            .any(|i| i.title.contains("Disk")),
+        "df timeout reporting 0% with empty partitions must NOT falsely resolve active disk alert"
+    );
+    let ov_after_df_timeout: MonitorFleetOverviewResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/overview"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_after_df_timeout.nodes[0].disk_total_gb, 1000.0);
+    assert_eq!(ov_after_df_timeout.nodes[0].disk_pct, 90.0);
+
+    // 3. Disabling the disk rule auto-resolves its active incident (no deadlocked alerts)
+    let disk_rule_id = alerts_after_df_timeout
+        .rules
+        .iter()
+        .find(|r| r.metric_kind == "disk")
+        .unwrap()
+        .id
+        .clone();
+    let disable_resp = http
+        .patch(format!("{base}/v1/monitor/rules/{disk_rule_id}"))
+        .bearer_auth(&owner_tok)
+        .json(&UpdateMonitorAlertRuleRequest {
+            name: None,
+            threshold: None,
+            duration_secs: None,
+            severity: None,
+            channel_id: None,
+            enabled: Some(false),
+            cooldown_secs: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+
+    let alerts_after_disable: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !alerts_after_disable
+            .incidents
+            .iter()
+            .any(|i| i.rule_id.as_deref() == Some(disk_rule_id.as_str())),
+        "disabling an alert rule must auto-resolve its active incident"
+    );
+
+    // 4. Probe outage triggers `probe_down` alert + marks node `warn`; SSL expiry survives
+    //    transient probe timeout without false resolve; deleting broken probe resolves incident!
+    sqlx::query("UPDATE monitor_alert_rules SET enabled = TRUE WHERE workspace_id = $1 AND metric_kind = 'ssl_expiry'")
+        .bind(ws_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    // Keep CPU below `low_cpu_rule` (4%) so Step 4 only evaluates probe_down + ssl_expiry incidents.
+    let _ = http
+        .post(format!("{base}/v1/monitor/ingest"))
+        .bearer_auth(&created.agent_token)
+        .json(&sample_ingest(2.0, 25.0, 30.0, Some(10), vec![]))
+        .send()
+        .await
+        .unwrap();
+
+    // Closed TCP port probe -> `run_probes_once` marks it `down` -> fires `probe_down` incident + node `warn`
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let tcp_probe: MonitorProbeDto = http
+        .post(format!("{base}/v1/monitor/nodes/{node_id}/probes"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateMonitorProbeRequest {
+            name: "Dead Service Port".into(),
+            target: format!("127.0.0.1:{closed_port}"),
+            probe_kind: "tcp".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // HTTPS probe with ssl_days_left = 5 that then hits a transient network timeout
+    let https_probe: MonitorProbeDto = http
+        .post(format!("{base}/v1/monitor/nodes/{node_id}/probes"))
+        .bearer_auth(&owner_tok)
+        .json(&CreateMonitorProbeRequest {
+            name: "Expiring HTTPS".into(),
+            target: format!("https://127.0.0.1:{closed_port}/healthz"),
+            probe_kind: "https".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    sqlx::query("UPDATE monitor_probes SET ssl_days_left = 5 WHERE id = $1")
+        .bind(&https_probe.id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    jobs::evaluate_probe_rules_for_node(&h.state, ws_id, &node_id)
+        .await
+        .unwrap();
+
+    // Now run live probes: both probes fail to connect (`outcome.ssl_days_left == None`).
+    // `https_probe` MUST preserve `ssl_days_left = 5` and keep SSL incident open, while `probe_down` fires!
+    jobs::run_probes_once(&h.state).await.unwrap();
+
+    let ov_probe_down: MonitorFleetOverviewResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/overview"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_probe_down.nodes[0].status, "warn",
+        "node with a down probe must surface warn status even when CPU/RAM/Disk are low"
+    );
+
+    let alerts_probe_down: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        alerts_probe_down
+            .incidents
+            .iter()
+            .any(|i| i.title.contains("probe")),
+        "probe_down rule must trigger when active probe fails: {:?}",
+        alerts_probe_down.incidents
+    );
+    assert!(
+        alerts_probe_down
+            .incidents
+            .iter()
+            .any(|i| i.title.contains("SSL")),
+        "transient probe connection failure must NOT falsely resolve active SSL expiry incident"
+    );
+
+    // Delete both failing probes -> both probe_down and ssl_expiry incidents auto-resolve!
+    for pid in [&tcp_probe.id, &https_probe.id] {
+        let del_p = http
+            .delete(format!("{base}/v1/monitor/probes/{pid}"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_p.status(), StatusCode::NO_CONTENT);
+    }
+    let alerts_after_probe_del: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        alerts_after_probe_del.incidents.is_empty(),
+        "deleting failing probes must auto-resolve associated probe/SSL incidents: {:?}",
+        alerts_after_probe_del.incidents
+    );
+
+    // 5. Pre-0088 workspace backfill: simulate a workspace seeded before `probe_down` existed
+    //    (`probe_down_rule_seeded_at IS NULL` + 6 original rules). Next `GET /alerts` backfills
+    //    `Endpoint Probe Down` once, and deleting it afterward never resurrects it!
+    let probe_down_rule_id = format!("mrule-def-{}-probe_down", ws_id.simple());
+    sqlx::query("DELETE FROM monitor_alert_rules WHERE id = $1")
+        .bind(&probe_down_rule_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE monitor_workspace_state SET probe_down_rule_seeded_at = NULL WHERE workspace_id = $1",
+    )
+    .bind(ws_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let backfilled_alerts: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        backfilled_alerts
+            .rules
+            .iter()
+            .any(|r| r.id == probe_down_rule_id && r.metric_kind == "probe_down"),
+        "pre-0088 workspace must get one-time backfill of default probe_down rule"
+    );
+
+    let del_backfilled = http
+        .delete(format!("{base}/v1/monitor/rules/{probe_down_rule_id}"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_backfilled.status(), StatusCode::NO_CONTENT);
+
+    let after_del_backfilled: MonitorAlertsResponse = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/monitor/alerts"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !after_del_backfilled
+            .rules
+            .iter()
+            .any(|r| r.metric_kind == "probe_down"),
+        "deleting backfilled probe_down rule must never resurrect it on subsequent GETs"
     );
 
     let _ = h.shutdown_tx.send(true);

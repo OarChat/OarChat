@@ -115,14 +115,16 @@ pub fn oarchat_dialog_esc_hint(close_label: impl IntoReactive<SharedString>) -> 
         .border_1()
         .border_color(P::line_strong())
         .child(
-            ui_txt("ESC", 10.0, FontWeight::SEMIBOLD, P::ink2())
-                .line_height(px(12.0))
+            ui_txt("ESC", 10.5, FontWeight::SEMIBOLD, P::ink2())
+                .font_family(oarchat_theme::TideFontFamilies::MONO)
+                .line_height(px(13.0))
+                .letter_spacing(px(0.4))
                 .tabular_nums(),
         );
     ui_row(6.0).test_id("dialog-esc-hint").child(keycap).child(
         text(close_label)
             .text_size(px(T::MICRO))
-            .line_height(px(14.0))
+            .line_height(px(T::MICRO_LINE_HEIGHT_PX))
             .text_color(P::ink3()),
     )
 }
@@ -176,17 +178,21 @@ pub fn oarchat_rich_dialog_reactive(
     let has_sub = sub.is_some();
     let ttl_base = ui_txt(
         title,
-        T::scaled(if touch { 16.0 } else { 15.5 }, p.text_scale),
+        T::scaled(T::TITLE, p.text_scale),
         FontWeight::SEMIBOLD,
         P::ink(),
     )
-    .line_height(px(T::scaled_line_height(21.0, p.text_scale)));
+    .line_height(px(T::scaled_line_height(
+        T::TITLE_LINE_HEIGHT_PX,
+        p.text_scale,
+    )))
+    .letter_spacing(px(T::TRACKING_TITLE_PX));
     let ttl = if compact {
         ttl_base
     } else {
         ttl_base.truncate()
     };
-    let mut title_col = ui_col(2.0).flex_1().min_w(px(0.0)).child(ttl);
+    let mut title_col = ui_col(4.0).flex_1().min_w(px(0.0)).child(ttl);
     if let Some(sub_el) = sub {
         title_col = title_col.child(sub_el);
     }
@@ -497,10 +503,20 @@ fn oarchat_dialog_inner(
         T::scaled(T::TITLE, p.text_scale),
         FontWeight::SEMIBOLD,
         P::ink(),
-    );
+    )
+    .line_height(px(T::scaled_line_height(
+        T::TITLE_LINE_HEIGHT_PX,
+        p.text_scale,
+    )))
+    .letter_spacing(px(T::TRACKING_TITLE_PX));
     let mut title_col = ui_col(4.0).flex_1().min_w(px(0.0)).child(ttl);
     if let Some(s) = sub {
-        let st = text(s.to_string()).text_size(px(T::scaled(T::CAPTION, p.text_scale)));
+        let st = text(s.to_string())
+            .text_size(px(T::scaled(T::CAPTION, p.text_scale)))
+            .line_height(px(T::scaled_line_height(
+                T::CAPTION_LINE_HEIGHT_PX,
+                p.text_scale,
+            )));
         title_col = title_col.child(st.text_color(P::ink3()));
     }
     let hdr = if let Some((ref can_close, ref on_close)) = close_cfg {
@@ -703,6 +719,13 @@ pub fn oarchat_confirm_dialog(
 ) -> View {
     let body = text(msg.to_string())
         .text_size(px(p.ui_body_size()))
+        .line_height(px(T::scaled_line_height(
+            [
+                T::BODY_DESKTOP_LINE_HEIGHT_PX,
+                T::BODY_MOBILE_LINE_HEIGHT_PX,
+            ][p.is_touch as usize],
+            p.text_scale,
+        )))
         .text_color(P::ink2());
     let (cid, oid) = (format!("{id}-cancel"), format!("{id}-confirm"));
     let cancel_rc: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_cancel);

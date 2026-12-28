@@ -235,7 +235,9 @@ async fn check_offline_nodes_locked(state: &AppState) -> anyhow::Result<()> {
             let inserted_id: Option<String> = sqlx::query_scalar(
                 "INSERT INTO monitor_incidents
                  (id, workspace_id, node_id, rule_id, dedup_key, severity, status, title, detail, channel_id, last_notified_at, triggered_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $10)
+                 SELECT $1, $2, n.id, $4, $5, $6, 'open', $7, $8, $9, $10, $10
+                 FROM monitor_nodes n
+                 WHERE n.id = $3 AND n.deleted_at IS NULL
                  ON CONFLICT (node_id, dedup_key) WHERE status <> 'resolved' DO NOTHING
                  RETURNING id",
             )
@@ -338,17 +340,18 @@ async fn run_probes_once_locked(state: &AppState) -> anyhow::Result<usize> {
 
     let results = stream::iter(jobs)
         .map(|(id, ws_id, node_id, kind, target, prev_bars)| async move {
+            let is_https = target.trim().to_ascii_lowercase().starts_with("https://");
             let outcome = execute_probe(&kind, &target, allow_loopback).await;
-            (id, ws_id, node_id, prev_bars, outcome)
+            (id, ws_id, node_id, is_https, prev_bars, outcome)
         })
-        .buffer_unordered(8)
+        .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
 
     let checked_count = results.len();
     let mut touched_nodes: HashSet<(Uuid, String)> = HashSet::new();
 
-    for (probe_id, ws_id, node_id, mut bars, outcome) in results {
+    for (probe_id, ws_id, node_id, is_https, mut bars, outcome) in results {
         bars.push(outcome.bar);
         if bars.len() > 24 {
             let excess = bars.len() - 24;
@@ -362,11 +365,17 @@ async fn run_probes_once_locked(state: &AppState) -> anyhow::Result<usize> {
         };
         let bars_json = serde_json::to_value(&bars).unwrap_or_else(|_| serde_json::json!([]));
 
+        // Preserve last measured `ssl_days_left` on HTTPS probes across transient network
+        // timeouts (`outcome.ssl_days_left == None`) so active SSL expiry alerts are never
+        // falsely auto-resolved and re-fired on momentary packet loss.
         let _ = sqlx::query(
             "UPDATE monitor_probes
              SET latency_ms = $2,
                  uptime_pct = $3,
-                 ssl_days_left = $4,
+                 ssl_days_left = CASE
+                     WHEN $8 THEN COALESCE($4, ssl_days_left)
+                     ELSE NULL
+                 END,
                  status = $5,
                  bars_json = $6,
                  last_checked_at = $7
@@ -379,6 +388,7 @@ async fn run_probes_once_locked(state: &AppState) -> anyhow::Result<usize> {
         .bind(outcome.status)
         .bind(&bars_json)
         .bind(now)
+        .bind(is_https)
         .execute(&state.db)
         .await;
 
@@ -386,14 +396,24 @@ async fn run_probes_once_locked(state: &AppState) -> anyhow::Result<usize> {
     }
 
     for (ws_id, node_id) in touched_nodes {
-        let _ = evaluate_ssl_expiry_rules_for_node(state, ws_id, &node_id).await;
+        let _ = evaluate_probe_rules_for_node(state, ws_id, &node_id).await;
     }
 
     Ok(checked_count)
 }
 
-/// Evaluates all enabled `ssl_expiry` rules for a node based on its current probe SSL measurements.
-pub async fn evaluate_ssl_expiry_rules_for_node(
+fn trailing_down_bars(status: &str, bars: &[u8]) -> usize {
+    if status != "down" {
+        return 0;
+    }
+    let trailing = bars.iter().rev().take_while(|&&b| b == 0).count();
+    trailing.max(1)
+}
+
+/// Evaluates all enabled `probe_down` and `ssl_expiry` rules for a node based on its current probes.
+/// When `allow_trigger_when_unmuted` is `false` (e.g. after `delete_probe` on a muted node),
+/// still resolves incidents whose failing/expiring probe was removed without firing new alerts.
+pub async fn evaluate_probe_rules_for_node(
     state: &AppState,
     workspace_id: Uuid,
     node_id: &str,
@@ -418,17 +438,17 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
         return Ok(());
     };
     let muted_until: Option<DateTime<Utc>> = node_row.get("muted_until");
-    if muted_until.is_some_and(|m| m > now) {
-        return Ok(());
-    }
+    let is_node_muted = muted_until.is_some_and(|m| m > now);
     let node_name: String = node_row.get("name");
     let region: String = node_row.get("region");
     let node_ch: Option<Uuid> = node_row.get("alert_channel_id");
 
     let rules = sqlx::query(
-        "SELECT id, threshold, severity, channel_id, cooldown_secs
+        "SELECT id, metric_kind, threshold, severity, channel_id, cooldown_secs
          FROM monitor_alert_rules
-         WHERE workspace_id = $1 AND metric_kind = 'ssl_expiry' AND enabled = TRUE",
+         WHERE workspace_id = $1
+           AND metric_kind IN ('probe_down', 'ssl_expiry')
+           AND enabled = TRUE",
     )
     .bind(workspace_id)
     .fetch_all(&state.db)
@@ -437,32 +457,182 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
         return Ok(());
     }
 
-    let probes: Vec<(String, String, Option<i32>)> = sqlx::query_as(
-        "SELECT name, target, ssl_days_left
+    let probe_rows = sqlx::query(
+        "SELECT name, target, probe_kind, status, ssl_days_left, bars_json
          FROM monitor_probes
-         WHERE node_id = $1 AND ssl_days_left IS NOT NULL",
+         WHERE node_id = $1",
     )
     .bind(node_id)
     .fetch_all(&state.db)
     .await?;
 
+    struct ProbeSnap {
+        name: String,
+        target: String,
+        is_https: bool,
+        status: String,
+        ssl_days_left: Option<i32>,
+        consecutive_down: usize,
+    }
+
+    let probes: Vec<ProbeSnap> = probe_rows
+        .into_iter()
+        .map(|r| {
+            let target: String = r.get("target");
+            let kind: String = r.get("probe_kind");
+            let status: String = r.get("status");
+            let bars: Vec<u8> = serde_json::from_value(r.get("bars_json")).unwrap_or_default();
+            let is_https = kind == "https" && target.to_ascii_lowercase().starts_with("https://");
+            let consecutive_down = trailing_down_bars(&status, &bars);
+            ProbeSnap {
+                name: r.get("name"),
+                target,
+                is_https,
+                status,
+                ssl_days_left: r.get("ssl_days_left"),
+                consecutive_down,
+            }
+        })
+        .collect();
+
+    let any_probe_down = probes.iter().any(|p| p.status == "down");
+    // Only block SSL auto-resolution when an HTTPS probe actually failed (`status == 'down'`)
+    // without a cached `ssl_days_left` measurement; freshly created `pending` probes must not
+    // block another renewed probe from resolving an existing SSL incident.
+    let any_https_down_unknown_ssl = probes
+        .iter()
+        .any(|p| p.is_https && p.ssl_days_left.is_none() && p.status == "down");
+
     for rule in rules {
         let rule_id: String = rule.get("id");
-        let threshold_days: f64 = rule.get("threshold");
+        let kind: String = rule.get("metric_kind");
+        let threshold: f64 = rule.get("threshold");
         let severity: String = rule.get("severity");
         let rule_ch: Option<Uuid> = rule.get("channel_id");
         let cooldown_secs: i32 = rule.get("cooldown_secs");
         let dedup_key = rule_dedup_key(&rule_id);
 
+        if kind == "probe_down" {
+            let required_downs = (threshold.round() as usize).max(1);
+            let failing: Vec<&ProbeSnap> = probes
+                .iter()
+                .filter(|p| p.consecutive_down >= required_downs)
+                .collect();
+
+            if !failing.is_empty() {
+                if is_node_muted {
+                    continue;
+                }
+                let existing: Option<(String,)> = sqlx::query_as(
+                    "SELECT id FROM monitor_incidents
+                     WHERE node_id = $1 AND dedup_key = $2 AND status <> 'resolved'
+                     LIMIT 1",
+                )
+                .bind(node_id)
+                .bind(&dedup_key)
+                .fetch_optional(&state.db)
+                .await?;
+                if existing.is_some() {
+                    continue;
+                }
+                if is_rule_in_cooldown(&state.db, node_id, &dedup_key, cooldown_secs, now).await {
+                    continue;
+                }
+
+                let target_ch = rule_ch.or(node_ch);
+                let inc_id = generate_prefixed_id("inc", "probe");
+                let first = failing[0];
+                let title = if failing.len() == 1 {
+                    format!("Endpoint probe down: {} ({})", first.name, first.target)
+                } else {
+                    format!(
+                        "{} endpoint probes unreachable on {}",
+                        failing.len(),
+                        node_name
+                    )
+                };
+                let summary_items: Vec<String> = failing
+                    .iter()
+                    .take(4)
+                    .map(|p| format!("{} ({})", p.name, p.target))
+                    .collect();
+                let detail = format!(
+                    "Node {node_name}: {} unreachable.",
+                    summary_items.join("; ")
+                );
+
+                let inserted_id: Option<String> = sqlx::query_scalar(
+                    "INSERT INTO monitor_incidents
+                     (id, workspace_id, node_id, rule_id, dedup_key, severity, status, title, detail, channel_id, last_notified_at, triggered_at)
+                     SELECT $1, $2, n.id, $4, $5, $6, 'open', $7, $8, $9, $10, $10
+                     FROM monitor_nodes n
+                     WHERE n.id = $3 AND n.deleted_at IS NULL
+                     ON CONFLICT (node_id, dedup_key) WHERE status <> 'resolved' DO NOTHING
+                     RETURNING id",
+                )
+                .bind(&inc_id)
+                .bind(workspace_id)
+                .bind(node_id)
+                .bind(&rule_id)
+                .bind(&dedup_key)
+                .bind(&severity)
+                .bind(&title)
+                .bind(&detail)
+                .bind(target_ch)
+                .bind(now)
+                .fetch_optional(&state.db)
+                .await?;
+
+                if let (Some(created_inc_id), Some(ch_id)) = (inserted_id, target_ch) {
+                    let card = MonitorCardDto {
+                        redacted: false,
+                        node_id: Some(node_id.to_string()),
+                        node_name: Some(node_name.clone()),
+                        region: (!region.is_empty()).then_some(region.clone()),
+                        card_kind: "alert".to_string(),
+                        severity: severity.clone(),
+                        title,
+                        badge: Some("PROBE".to_string()),
+                        summary: detail,
+                        cpu_pct: None,
+                        ram_pct: None,
+                        disk_pct: None,
+                        net_in_mbps: None,
+                        incident_id: Some(created_inc_id),
+                        target_tab: Some("alerts".to_string()),
+                        generated_at: Some(now),
+                    };
+                    let _ = post_system_monitor_card_to_channel(state, workspace_id, ch_id, &card)
+                        .await;
+                }
+            } else if !any_probe_down {
+                sqlx::query(
+                    "UPDATE monitor_incidents
+                     SET status = 'resolved', resolved_at = $3
+                     WHERE node_id = $1 AND dedup_key = $2 AND status <> 'resolved'",
+                )
+                .bind(node_id)
+                .bind(&dedup_key)
+                .bind(now)
+                .execute(&state.db)
+                .await?;
+            }
+            continue;
+        }
+
+        // `ssl_expiry`
         let expiring: Vec<(&str, &str, i32)> = probes
             .iter()
-            .filter_map(|(name, target, days_opt)| {
-                let d = (*days_opt)?;
-                ((d as f64) <= threshold_days).then_some((name.as_str(), target.as_str(), d))
+            .filter_map(|p| {
+                let d = p.ssl_days_left?;
+                ((d as f64) <= threshold).then_some((p.name.as_str(), p.target.as_str(), d))
             })
             .collect();
 
         if let Some((_, _, min_days)) = expiring.iter().min_by_key(|(_, _, d)| *d).copied() {
+            if is_node_muted {
+                continue;
+            }
             let existing: Option<(String,)> = sqlx::query_as(
                 "SELECT id FROM monitor_incidents
                  WHERE node_id = $1 AND dedup_key = $2 AND status <> 'resolved'
@@ -486,7 +656,7 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
             } else {
                 format!(
                     "SSL certificate expiring in {min_days}d (threshold {:.0}d)",
-                    threshold_days
+                    threshold
                 )
             };
             let summary_items: Vec<String> = expiring
@@ -499,7 +669,9 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
             let inserted_id: Option<String> = sqlx::query_scalar(
                 "INSERT INTO monitor_incidents
                  (id, workspace_id, node_id, rule_id, dedup_key, severity, status, title, detail, channel_id, last_notified_at, triggered_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $10)
+                 SELECT $1, $2, n.id, $4, $5, $6, 'open', $7, $8, $9, $10, $10
+                 FROM monitor_nodes n
+                 WHERE n.id = $3 AND n.deleted_at IS NULL
                  ON CONFLICT (node_id, dedup_key) WHERE status <> 'resolved' DO NOTHING
                  RETURNING id",
             )
@@ -538,8 +710,9 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
                 let _ =
                     post_system_monitor_card_to_channel(state, workspace_id, ch_id, &card).await;
             }
-        } else {
-            // Auto-resolve once all measured certificates on this node are cleanly above threshold.
+        } else if !any_https_down_unknown_ssl {
+            // Auto-resolve once all measured certificates on this node are cleanly above threshold
+            // (or all HTTPS probes were removed), without false-resolving on transient probe failure.
             sqlx::query(
                 "UPDATE monitor_incidents
                  SET status = 'resolved', resolved_at = $3
@@ -555,21 +728,31 @@ pub async fn evaluate_ssl_expiry_rules_for_node(
     Ok(())
 }
 
+/// Evaluates all enabled `ssl_expiry` (and `probe_down`) rules for a node.
+pub async fn evaluate_ssl_expiry_rules_for_node(
+    state: &AppState,
+    workspace_id: Uuid,
+    node_id: &str,
+) -> anyhow::Result<()> {
+    evaluate_probe_rules_for_node(state, workspace_id, node_id).await
+}
+
 /// Idempotently rolls up recent completed raw samples into `1m` buckets and `1m` buckets into
 /// `15m` buckets (used by 7d/30d charts), then prunes expired samples beyond retention windows.
-/// Uses a transaction-scoped advisory lock (`pg_try_advisory_xact_lock`) for multi-replica safety.
+/// Uses a session-scoped `DetachedAdvisoryLock` so multi-replica exclusion spans both the rollup
+/// transaction and all subsequent batched retention `DELETE`s without holding a transaction open.
 pub async fn run_sample_rollup_and_retention(state: &AppState) -> anyhow::Result<()> {
+    let Some(lock) = DetachedAdvisoryLock::try_acquire(&state.db, LOCK_SAMPLE_ROLLUP).await? else {
+        return Ok(());
+    };
+    let result = run_sample_rollup_and_retention_locked(state).await;
+    lock.release().await;
+    result
+}
+
+async fn run_sample_rollup_and_retention_locked(state: &AppState) -> anyhow::Result<()> {
     let now = Utc::now();
     let mut tx = state.db.begin().await?;
-    let got_lock: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtext(COALESCE(current_schema(), '')), $1)",
-    )
-    .bind(LOCK_SAMPLE_ROLLUP)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !got_lock {
-        return Ok(());
-    }
 
     // 1. Roll up recent completed raw minute buckets -> `1m` (bounded lookback uses
     //    `idx_monitor_samples_gran_ts` instead of rescanning all 25h of raw rows every 5m).
@@ -633,25 +816,43 @@ pub async fn run_sample_rollup_and_retention(state: &AppState) -> anyhow::Result
     .execute(&mut *tx)
     .await?;
 
-    // 3. Prune expired raw (25h, leaving 1h headroom for 24h alerts), 1m (14d), and 15m (90d) rows.
-    sqlx::query(
-        "DELETE FROM monitor_samples WHERE granularity = 'raw' AND recorded_at < now() - interval '25 hours'",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "DELETE FROM monitor_samples WHERE granularity = '1m' AND recorded_at < now() - interval '14 days'",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "DELETE FROM monitor_samples WHERE granularity = '15m' AND recorded_at < now() - interval '90 days'",
-    )
-    .execute(&mut *tx)
-    .await?;
-
     tx.commit().await?;
+
+    // 3. Prune expired raw (25h, leaving 1h headroom for 24h alerts), 1m (14d), 15m (90d)
+    //    samples AND historical resolved incidents (> 90d) in bounded batches so post-outage
+    //    catch-up never holds a multi-million-row table lock in a single giant transaction.
+    for (gran, age_sql) in [("raw", "25 hours"), ("1m", "14 days"), ("15m", "90 days")] {
+        let batch_sql = format!(
+            "DELETE FROM monitor_samples
+             WHERE id IN (
+                 SELECT id FROM monitor_samples
+                 WHERE granularity = $1 AND recorded_at < now() - interval '{age_sql}'
+                 LIMIT 10000
+             )"
+        );
+        for _ in 0..10 {
+            let deleted = sqlx::query(sqlx::AssertSqlSafe(batch_sql.clone()))
+                .bind(gran)
+                .execute(&state.db)
+                .await?
+                .rows_affected();
+            if deleted < 10_000 {
+                break;
+            }
+        }
+    }
+
+    sqlx::query(
+        "DELETE FROM monitor_incidents
+         WHERE id IN (
+             SELECT id FROM monitor_incidents
+             WHERE status = 'resolved'
+               AND COALESCE(resolved_at, triggered_at) < now() - interval '90 days'
+             LIMIT 5000
+         )",
+    )
+    .execute(&state.db)
+    .await?;
+
     Ok(())
 }

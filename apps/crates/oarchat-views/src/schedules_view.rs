@@ -91,7 +91,7 @@ fn render_schedule_row(store: ClientStore, item: ScheduledMessageDto, p: Viewpor
                 .child(tide_icon(I::EyeOff, 10.0, P::ink3()))
                 .child(ui_txt(
                     store.t("schedulesTargetSelf"),
-                    10.5,
+                    11.0,
                     FontWeight::MEDIUM,
                     P::ink3(),
                 )),
@@ -108,7 +108,7 @@ fn render_schedule_row(store: ClientStore, item: ScheduledMessageDto, p: Viewpor
                 .border_color(P::amber_border())
                 .child(ui_txt(
                     store.t("schedulesPausedBadge"),
-                    10.5,
+                    11.0,
                     FontWeight::SEMIBOLD,
                     P::amber_text(),
                 )),
@@ -124,7 +124,7 @@ fn render_schedule_row(store: ClientStore, item: ScheduledMessageDto, p: Viewpor
                 .border_color(P::red())
                 .child(ui_txt(
                     store.t("schedulesFailedBadge"),
-                    10.5,
+                    11.0,
                     FontWeight::SEMIBOLD,
                     P::red(),
                 )),
@@ -185,7 +185,7 @@ fn render_schedule_row(store: ClientStore, item: ScheduledMessageDto, p: Viewpor
         .child(meta)
         .child(
             text(item.text)
-                .text_size(px(13.5))
+                .text_size(px(13.0))
                 .line_height(px(20.0))
                 .text_color(P::ink()),
         )
@@ -232,7 +232,7 @@ pub(crate) fn overlay_scheduled_messages(store: ClientStore, p: ViewportProfile)
         if !once.is_empty() {
             col = col.child(ui_txt(
                 store.t("schedulesSectionOnce"),
-                11.5,
+                11.0,
                 FontWeight::SEMIBOLD,
                 P::ink3(),
             ));
@@ -243,7 +243,7 @@ pub(crate) fn overlay_scheduled_messages(store: ClientStore, p: ViewportProfile)
         if !rec.is_empty() {
             col = col.child(ui_txt(
                 store.t("schedulesSectionRecurring"),
-                11.5,
+                11.0,
                 FontWeight::SEMIBOLD,
                 P::ink3(),
             ));
@@ -358,7 +358,7 @@ pub(crate) fn overlay_schedule_composer(
         })
         .items_center()
         .justify_center()
-        .child(ui_txt(store.t(key), 12.5, FontWeight::MEDIUM, P::ink()));
+        .child(ui_txt(store.t(key), 12.0, FontWeight::MEDIUM, P::ink()));
         rec_chips = rec_chips.child(chip);
     }
 

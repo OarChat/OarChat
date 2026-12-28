@@ -540,7 +540,7 @@ fn enum_row(
         .w_full()
         .justify_between()
         .child(txt_m(label.to_string(), T::CAPTION, P::ink()))
-        .child(mono(key_hint.to_string(), 10.5, P::ink3()));
+        .child(mono(key_hint.to_string(), T::MICRO, P::ink3()));
     ui_col(6.0)
         .w_full()
         .child(hdr)
@@ -1760,7 +1760,7 @@ pub fn render_config(state: OpsConsoleState) -> View {
                             ui_col(0.0)
                                 .min_w(px(0.0))
                                 .child(txt_m(m.title.to_string(), T::CAPTION, title_col))
-                                .child(mono(k.to_string(), 10.5, P::ink3())),
+                                .child(mono(k.to_string(), T::MICRO, P::ink3())),
                         );
                     // Local isolated reactive node per domain so keystrokes in one domain NEVER
                     // recompute diffs for the other 10 domains or rebuild the rail.

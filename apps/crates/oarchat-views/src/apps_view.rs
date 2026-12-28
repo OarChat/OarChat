@@ -23,6 +23,7 @@ use oarchat_ui::{
 fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c)
 }
@@ -30,12 +31,16 @@ fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<Adaptiv
 fn tm(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
     text(s)
         .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(c)
 }
 
 fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
-    text(s).text_size(px(sz)).text_color(c)
+    text(s)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .text_color(c)
 }
 
 fn matches_app_filter(
@@ -118,6 +123,7 @@ fn render_apps_sidebar_inner(store: ClientStore, docked_on_canvas: bool, top_ins
         let row_h = if touch { 44.0 } else { 34.0 };
 
         let all_row = ui_pressable("apps-sidebar-all", move || {
+            store.dismiss_workspace_app_transient_overlays(false);
             store.active_workspace_app.set(None);
         })
         .w_full()

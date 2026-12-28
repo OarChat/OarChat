@@ -22,7 +22,12 @@ fn cap_btn(
     let v = v
         .active(move |s| s.opacity(op))
         .on_press(move |_: &()| cb());
-    v.child(text(sym).text_size(px(sz)).text_color(fg))
+    v.child(
+        text(sym)
+            .text_size(px(sz))
+            .line_height(px(sz))
+            .text_color(fg),
+    )
 }
 
 pub fn windows_caption_buttons(

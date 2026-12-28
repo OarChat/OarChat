@@ -1529,15 +1529,15 @@ pub fn oarchat_context_menu_card(
                     .child(tide_icon(ic, 14.0, ifg)),
             );
         }
-        let mut meta = ui_col(1.0).flex_1().min_w(px(0.0)).child(
-            ui_txt(hdr.title, 12.5, FontWeight::SEMIBOLD, title_fg)
-                .line_height(px(16.0))
+        let mut meta = ui_col(2.0).flex_1().min_w(px(0.0)).child(
+            ui_txt(hdr.title, T::SUBHEAD, FontWeight::SEMIBOLD, title_fg)
+                .line_height(px(T::SUBHEAD_LINE_HEIGHT_PX))
                 .truncate(),
         );
         if let Some(sub) = hdr.subtitle.filter(|s| !s.is_empty()) {
             meta = meta.child(
-                ui_txt(sub, 11.0, FontWeight::NORMAL, sub_fg)
-                    .line_height(px(14.5))
+                ui_txt(sub, T::MICRO, FontWeight::NORMAL, sub_fg)
+                    .line_height(px(T::MICRO_LINE_HEIGHT_PX))
                     .tabular_nums()
                     .truncate(),
             );
@@ -1586,8 +1586,8 @@ pub fn oarchat_context_menu_card(
                     .gap(px(3.0))
                     .child(tide_icon(qb.icon, 14.5, qfg))
                     .child(
-                        ui_txt(qb.label, 10.5, FontWeight::MEDIUM, qfg)
-                            .line_height(px(13.0))
+                        ui_txt(qb.label, T::MICRO, FontWeight::MEDIUM, qfg)
+                            .line_height(px(14.0))
                             .truncate(),
                     ),
             );
@@ -1607,9 +1607,10 @@ pub fn oarchat_context_menu_card(
         }
         if let Some(heading) = group.heading.filter(|s| !s.is_empty()) {
             col = col.child(
-                view().w_full().px(px(9.0)).pt(px(3.0)).pb(px(2.0)).child(
-                    ui_txt(heading, 10.5, FontWeight::SEMIBOLD, sub_fg)
-                        .line_height(px(14.0))
+                view().w_full().px(px(9.0)).pt(px(4.0)).pb(px(2.0)).child(
+                    ui_txt(heading, T::MICRO, FontWeight::SEMIBOLD, sub_fg)
+                        .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+                        .letter_spacing(px(T::TRACKING_EYEBROW_PX))
                         .truncate(),
                 ),
             );
@@ -1749,7 +1750,7 @@ pub fn oarchat_context_menu_card(
 
             if let Some(tr) = row.trailing {
                 btn = btn.child(
-                    ui_txt(tr, 11.5, FontWeight::NORMAL, sub_fg)
+                    ui_txt(tr, T::MICRO, FontWeight::NORMAL, sub_fg)
                         .flex_shrink_0()
                         .tabular_nums()
                         .truncate(),
@@ -1776,9 +1777,10 @@ pub fn oarchat_context_menu_card(
                     .border_1()
                     .border_color(kbd_border)
                     .child(
-                        ui_txt(display_kbd, 10.0, FontWeight::MEDIUM, kbd_fg)
+                        ui_txt(display_kbd, 10.5, FontWeight::MEDIUM, kbd_fg)
                             .font_family(F::MONO)
-                            .line_height(px(12.0)),
+                            .line_height(px(13.0))
+                            .letter_spacing(px(0.3)),
                     );
                 btn = btn.child(cap);
             }

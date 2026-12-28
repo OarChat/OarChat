@@ -3,9 +3,11 @@
 //! Per-Site Rate Limiting + Bounded `mpsc` Batch Writer with Graceful Drain (P0-5),
 //! and Redis ZSET / In-Memory `/realtime` Tracking.
 
-use crate::analytics::crawler_ip::{normalize_referrer_host, parse_user_agent};
+use crate::analytics::crawler_ip::{
+    normalize_referrer_host_for_domains, normalize_source_label, parse_user_agent,
+};
 use crate::analytics::geoip::{
-    canonicalize_ip, hash_visitor_ip, ip_subnet_key, pseudonymize_value,
+    canonicalize_ip, hash_visitor_ip, ip_subnet_key, pseudonymize_fp_hash, pseudonymize_value,
 };
 use crate::analytics::scoring::{
     ClientSignalWire, RequestContext, ScoringPolicy, TrafficVerdict, adguard_allow_for_score,
@@ -68,6 +70,8 @@ pub struct WireEvent {
     pub sw: Option<i32>,
     #[serde(default)]
     pub sh: Option<i32>,
+    #[serde(default)]
+    pub utm_s: Option<String>,
     #[serde(default)]
     pub utm_c: Option<String>,
     #[serde(default)]
@@ -272,6 +276,38 @@ async fn cors_preflight(headers: HeaderMap) -> Response {
     attach_credential_free_cors(StatusCode::NO_CONTENT.into_response(), origin)
 }
 
+pub fn resolve_outer_caller_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    let peer_is_trusted_proxy = state.trust_proxy_headers
+        && peer_ip.is_some_and(|ip| {
+            state.trusted_proxy_cidrs.is_empty()
+                || crate::dynamic_config::ip_matches_any_cidr(
+                    &ip.to_string(),
+                    &state.trusted_proxy_cidrs,
+                )
+        });
+    if peer_is_trusted_proxy {
+        crate::audit::resolve_trusted_client_ip(headers, &state.trusted_proxy_cidrs)
+            .map(canonicalize_ip)
+            .or_else(|| peer_ip.map(canonicalize_ip))
+    } else {
+        peer_ip.map(canonicalize_ip)
+    }
+}
+
+pub fn resolve_caller_miss_subnet(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> String {
+    resolve_outer_caller_ip(state, headers, peer_ip)
+        .map(ip_subnet_key)
+        .unwrap_or_else(|| "local".to_string())
+}
+
 /// Resolves client IP, HTTP protocol version, and `is_proxied`.
 ///
 /// Security invariants (P0-2 & P1-7):
@@ -279,7 +315,10 @@ async fn cors_preflight(headers: HeaderMap) -> Response {
 /// 2. Customer first-party Caddy `X-Oar-Client-IP` / `X-Oar-Client-HTTP-Version` are ONLY trusted
 ///    when `X-Oar-Proxy-Token` matches THIS specific `site`'s `proxy_secret` in constant time!
 ///    Tenant A's proxy secret can NEVER forge IPs for Tenant B's `site_id`!
-/// 3. Any proxied traffic sets `is_proxied = true` so `HTTP1_MODERN_BROWSER` and `tls_fp` are skipped.
+/// 3. Uses `.rsplit(',').next()` (rightmost entry appended by the authenticated edge proxy) so a
+///    misconfigured Nginx `$proxy_add_x_forwarded_for` cannot let an attacker spoof a leftmost IP,
+///    and falls back to `resolve_outer_caller_ip` when `X-Oar-Client-IP` is omitted.
+/// 4. Any proxied traffic sets `is_proxied = true` so `HTTP1_MODERN_BROWSER` and `tls_fp` are skipped.
 pub fn resolve_ingest_client_network(
     state: &AppState,
     site: &SiteRuntimeMeta,
@@ -296,6 +335,8 @@ pub fn resolve_ingest_client_network(
     }
     .to_string();
 
+    let outer_ip = resolve_outer_caller_ip(state, headers, peer_ip);
+
     if let Some(got_token) = headers
         .get("x-oar-proxy-token")
         .and_then(|v| v.to_str().ok())
@@ -307,11 +348,13 @@ pub fn resolve_ingest_client_network(
         let client_ip = headers
             .get("x-oar-client-ip")
             .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').next())
-            .map(str::trim)
-            .and_then(|s| s.parse::<IpAddr>().ok())
+            .and_then(|raw| {
+                raw.rsplit(',')
+                    .map(str::trim)
+                    .find_map(|part| part.parse::<IpAddr>().ok())
+            })
             .map(canonicalize_ip)
-            .or_else(|| peer_ip.map(canonicalize_ip))
+            .or(outer_ip)
             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let proto = headers
             .get("x-oar-client-http-version")
@@ -332,11 +375,7 @@ pub fn resolve_ingest_client_network(
                 )
         });
     if peer_is_trusted_proxy {
-        let resolved = crate::audit::resolve_trusted_client_ip(headers, &state.trusted_proxy_cidrs)
-            .map(canonicalize_ip);
-        let ip = resolved
-            .or_else(|| peer_ip.map(canonicalize_ip))
-            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let ip = outer_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         return (ip, default_proto, true);
     }
 
@@ -471,11 +510,15 @@ async fn handle_ingest(
         );
     }
 
+    let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let caller_miss_subnet = resolve_caller_miss_subnet(&state, &headers, peer_ip);
+
     let site = match state
         .analytics
         .get_site_meta_public(
             &site_id,
             &state.config_crypto,
+            &caller_miss_subnet,
             "__unknown__",
             60,
             batch_cost,
@@ -491,6 +534,12 @@ async fn handle_ingest(
         }
         crate::analytics::PublicSiteLookup::NotFound => {
             return attach_credential_free_cors(StatusCode::NOT_FOUND.into_response(), origin);
+        }
+        crate::analytics::PublicSiteLookup::Unavailable => {
+            return attach_credential_free_cors(
+                (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable").into_response(),
+                origin,
+            );
         }
     };
 
@@ -514,9 +563,11 @@ async fn handle_ingest(
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), None);
     }
 
-    let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
     let (client_ip, http_proto, is_proxied) =
         resolve_ingest_client_network(&state, &site, &headers, peer_ip, version);
+    if crate::api::check_ip_blacklist(&state, &client_ip.to_string()).is_err() {
+        return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), origin);
+    }
     let ua = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -547,7 +598,9 @@ async fn handle_ingest(
     let total_events = wire_events.len();
     let mut accepted = 0usize;
     let mut rt_redis_visitors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rt_redis_pv_count: i64 = 0;
     let now_ts = Utc::now().timestamp();
+    let skind_str = subnet_kind_for_ip(client_ip);
 
     for (idx, ev) in wire_events.into_iter().enumerate() {
         // Server-configured `site.consent_free` is the sole authoritative switch for anti-cheat,
@@ -555,6 +608,9 @@ async fn handle_ingest(
         // downgrade server-side risk controls.
         let consent_free = site.consent_free;
         let (ip_hash, ip_subnet_hash) = hash_visitor_ip(&site.site_pepper, client_ip, consent_free);
+        let subnet_kind = (!consent_free).then(|| skind_str.to_string());
+        // Always HMAC-pseudonymize `fp_hash` with `site_pepper` so stored identifiers are
+        // site-isolated and cryptographically shreddable on site deletion!
         let fp_hash = if consent_free {
             None
         } else {
@@ -562,6 +618,7 @@ async fn handle_ingest(
                 .as_deref()
                 .map(|s| truncate_clean_text(s, 64))
                 .filter(|s| !s.is_empty() && s != "—" && s != "-" && s != "*")
+                .map(|raw_fp| pseudonymize_fp_hash(&site.site_pepper, &raw_fp))
         };
         let matched_blocklist = state.analytics.is_composite_blocklisted(
             &site.id,
@@ -569,10 +626,18 @@ async fn handle_ingest(
             fp_hash.as_deref(),
         );
         let burst_key = ip_subnet_hash.as_deref().unwrap_or(ip_hash.as_str());
-        let burst_count = state
-            .analytics
-            .burst_tracker
-            .record_and_count(&site.id, burst_key);
+        let burst_count = if idx == 0 {
+            state
+                .analytics
+                .burst_tracker
+                .record_and_count(&site.id, burst_key)
+        } else {
+            state
+                .analytics
+                .burst_tracker
+                .peek_count(&site.id, burst_key)
+                .max(1)
+        };
 
         let sig = ev.x.clone().unwrap_or_default();
         let req_ctx = RequestContext {
@@ -632,13 +697,46 @@ async fn handle_ingest(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| headers.get(REFERER).and_then(|v| v.to_str().ok()));
-        let (ref_host, is_ai_ref) = normalize_referrer_host(raw_ref, site.primary_domain());
-        let utm_medium = ev.utm_medium_clean().filter(|s| !s.is_empty());
-        let click_id = ev
-            .cid
+        let (mut ref_host, mut is_ai_ref) = normalize_referrer_host_for_domains(
+            raw_ref,
+            &site.allowed_domains,
+            site.primary_domain(),
+        );
+        let utm_source = ev
+            .utm_s
             .as_deref()
-            .map(|s| truncate_clean_text(s, 64))
+            .and_then(|raw_s| {
+                normalize_source_label(raw_s, &site.allowed_domains, site.primary_domain())
+            })
+            .map(|(label, is_ai)| {
+                if ref_host == "Direct" {
+                    ref_host = label.clone();
+                    is_ai_ref = is_ai;
+                }
+                truncate_clean_text(&label, 96)
+            })
             .filter(|s| !s.is_empty());
+        let utm_medium = ev.utm_medium_clean().filter(|s| !s.is_empty());
+        // Pseudonymize raw ad-click token (`gclid`/`fbclid`) with `site_pepper` (or omit under consent_free)
+        // so plaintext click tokens never persist after GDPR crypto-shredding!
+        let click_id = if consent_free {
+            ev.cid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| "paid_click".to_string())
+        } else {
+            ev.cid
+                .as_deref()
+                .map(|s| truncate_clean_text(s, 64))
+                .filter(|s| !s.is_empty())
+                .map(|raw_cid| {
+                    format!(
+                        "cid_{}",
+                        pseudonymize_value(&site.site_pepper, "cid", &raw_cid, false)
+                    )
+                })
+        };
         let channel_group = classify_channel_group(
             &ref_host,
             is_ai_ref,
@@ -651,13 +749,21 @@ async fn handle_ingest(
             None
         } else {
             ev.ft.as_ref().and_then(|f| {
-                f.s.as_deref()
-                    .or(f.r.as_deref())
-                    .map(|raw| {
-                        let (h, _) = normalize_referrer_host(Some(raw), site.primary_domain());
-                        truncate_clean_text(&h, 96)
-                    })
-                    .filter(|s| !s.is_empty())
+                if let Some(raw_s) = f.s.as_deref().filter(|s| !s.trim().is_empty()) {
+                    normalize_source_label(raw_s, &site.allowed_domains, site.primary_domain())
+                        .map(|(h, _)| truncate_clean_text(&h, 96))
+                        .filter(|s| !s.is_empty())
+                } else if let Some(raw_r) = f.r.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let (h, _) = normalize_referrer_host_for_domains(
+                        Some(raw_r),
+                        &site.allowed_domains,
+                        site.primary_domain(),
+                    );
+                    let clean = truncate_clean_text(&h, 96);
+                    (!clean.is_empty()).then_some(clean)
+                } else {
+                    None
+                }
             })
         };
 
@@ -669,43 +775,58 @@ async fn handle_ingest(
                 true,
             )
         } else {
-            ev.vid
+            let raw_vid = ev
+                .vid
                 .as_deref()
                 .map(|s| truncate_clean_text(s, 64))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ip_hash.clone())
+                .unwrap_or_else(|| ip_hash.clone());
+            pseudonymize_value(&site.site_pepper, "vid", &raw_vid, false)
         };
         let session_id = if consent_free {
-            // Under consent_free, never persist raw client session IDs (Item #51-ingest).
-            let raw_sid = ev.sid.as_deref().unwrap_or("s");
+            // Under consent_free, group multi-page (MPA & SPA) human visits within a 30-minute
+            // sliding window into a daily-salted session pseudonym with ZERO client cookies or storage!
+            // Bots/crawlers use stateless `now_ts / 1800` so floods never touch in-memory maps.
+            let epoch = if matches!(
+                outcome.verdict,
+                TrafficVerdict::Bot | TrafficVerdict::Crawler
+            ) {
+                now_ts / 1800
+            } else {
+                state
+                    .analytics
+                    .realtime_mem
+                    .resolve_consent_free_session_epoch(&site.id, &visitor_id, now_ts)
+            };
             pseudonymize_value(
                 &site.site_pepper,
                 "cf_sid",
-                &format!("{visitor_id}:{raw_sid}"),
+                &format!("{visitor_id}:{epoch}"),
                 true,
             )
         } else {
-            ev.sid
+            let raw_sid = ev
+                .sid
                 .as_deref()
                 .map(|s| truncate_clean_text(s, 64))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{visitor_id}:s"))
+                .unwrap_or_else(|| format!("{visitor_id}:s"));
+            pseudonymize_value(&site.site_pepper, "sid", &raw_sid, false)
         };
 
-        // Update realtime online presence (in-memory + deduplicated bounded Redis pipeline below)
-        if matches!(
-            outcome.verdict,
-            TrafficVerdict::Clean | TrafficVerdict::Suspect
-        ) {
-            state.analytics.realtime_mem.touch(
-                &site.id,
-                &visitor_id,
-                &path,
-                now_ts,
-                kind == "pageview",
-            );
+        // Update realtime online presence for clean human traffic (and suspect only when not bot/crawler;
+        // restrict online count & 30m sparkline to `Clean` so bots/scrapers don't inflate online visitors!)
+        if outcome.verdict == TrafficVerdict::Clean {
+            let is_pv = kind == "pageview";
+            state
+                .analytics
+                .realtime_mem
+                .touch(&site.id, &visitor_id, &path, now_ts, is_pv);
             if state.redis.is_some() {
                 rt_redis_visitors.insert(visitor_id.clone());
+                if is_pv {
+                    rt_redis_pv_count += 1;
+                }
             }
         }
 
@@ -731,6 +852,7 @@ async fn handle_ingest(
             os: parsed_ua.os.clone(),
             device: parsed_ua.device.clone(),
             screen_size,
+            utm_source,
             utm_campaign: ev
                 .utm_c
                 .as_deref()
@@ -765,7 +887,12 @@ async fn handle_ingest(
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 120_000.0),
             ip_subnet_hash,
             fp_hash,
-            user_agent: truncate_clean_text(&ua, 240),
+            subnet_kind,
+            user_agent: if consent_free {
+                String::new()
+            } else {
+                truncate_clean_text(&ua, 240)
+            },
             verdict: outcome.verdict.as_str().to_string(),
             crawler_category: outcome.crawler_category,
             crawler_verified: outcome.crawler_verified,
@@ -807,6 +934,8 @@ async fn handle_ingest(
             .try_acquire_owned()
     {
         let key = format!("pulse:rt:{}", site.id);
+        let pv_key = format!("pulse:rt_pv:{}", site.id);
+        let minute_bucket = now_ts / 60;
         let cutoff = now_ts - 300;
         let members: Vec<String> = rt_redis_visitors.into_iter().collect();
         tokio::spawn(async move {
@@ -824,6 +953,35 @@ async fn handle_ingest(
                 .arg(&key)
                 .arg(600)
                 .ignore();
+            if rt_redis_pv_count > 0 {
+                // Atomically increment the current minute bucket, refresh the 40m TTL, and prune
+                // expired minute fields whenever `HLEN > 45` so `pulse:rt_pv:{site_id}` stays O(1)
+                // bounded even on high-traffic sites whose dashboard is never opened.
+                const RT_PV_HINCRBY_PRUNE_LUA: &str = "\
+                    redis.call('HINCRBY', KEYS[1], ARGV[1], ARGV[2]) \
+                    redis.call('EXPIRE', KEYS[1], 2400) \
+                    if redis.call('HLEN', KEYS[1]) > 45 then \
+                        local cutoff = tonumber(ARGV[1]) - 35 \
+                        local stale = {} \
+                        for _, f in ipairs(redis.call('HKEYS', KEYS[1])) do \
+                            local n = tonumber(f) \
+                            if not n or n < cutoff then \
+                                stale[#stale + 1] = f \
+                            end \
+                        end \
+                        for i = 1, #stale, 1000 do \
+                            redis.call('HDEL', KEYS[1], unpack(stale, i, math.min(i + 999, #stale))) \
+                        end \
+                    end \
+                    return 1";
+                pipe.cmd("EVAL")
+                    .arg(RT_PV_HINCRBY_PRUNE_LUA)
+                    .arg(1)
+                    .arg(&pv_key)
+                    .arg(minute_bucket)
+                    .arg(rt_redis_pv_count)
+                    .ignore();
+            }
             let _: Result<(), _> = pipe.query_async(&mut redis).await;
         });
     }
@@ -968,9 +1126,19 @@ async fn handle_verify(
         );
     }
 
+    let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let caller_miss_subnet = resolve_caller_miss_subnet(&state, &headers, peer_ip);
+
     let site = match state
         .analytics
-        .get_site_meta_public(&site_id, &state.config_crypto, "__unknown__", 60, 1)
+        .get_site_meta_public(
+            &site_id,
+            &state.config_crypto,
+            &caller_miss_subnet,
+            "__unknown__",
+            60,
+            1,
+        )
         .await
     {
         crate::analytics::PublicSiteLookup::Found(s) => *s,
@@ -989,6 +1157,16 @@ async fn handle_verify(
                 (
                     StatusCode::NOT_FOUND,
                     axum::Json(json!({ "ok": true, "reason": "site_not_found" })),
+                )
+                    .into_response(),
+                origin,
+            );
+        }
+        crate::analytics::PublicSiteLookup::Unavailable => {
+            return attach_credential_free_cors(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({ "ok": true, "reason": "db_unavailable" })),
                 )
                     .into_response(),
                 origin,
@@ -1018,9 +1196,11 @@ async fn handle_verify(
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), None);
     }
 
-    let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
     let (client_ip, http_proto, is_proxied) =
         resolve_ingest_client_network(&state, &site, &headers, peer_ip, version);
+    if crate::api::check_ip_blacklist(&state, &client_ip.to_string()).is_err() {
+        return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), origin);
+    }
     let ua = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -1029,8 +1209,9 @@ async fn handle_verify(
     let parsed_ua = parse_user_agent(&ua);
     let geo = state.analytics.geoip.lookup(client_ip);
     let crawler = state.analytics.crawlers.match_crawler(client_ip, &ua);
+    let is_prefetch = is_prefetch_request(&headers);
     let net_binding = ip_subnet_key(client_ip);
-    let (_ip_hash, ip_subnet_hash) =
+    let (ip_hash, ip_subnet_hash) =
         hash_visitor_ip(&site.site_pepper, client_ip, site.consent_free);
     let fp_hash = if site.consent_free {
         None
@@ -1040,6 +1221,7 @@ async fn handle_verify(
             .as_deref()
             .map(|s| truncate_clean_text(s, 64))
             .filter(|s| !s.is_empty() && s != "—" && s != "-" && s != "*")
+            .map(|raw_fp| pseudonymize_fp_hash(&site.site_pepper, &raw_fp))
     };
     let blocked = state.analytics.is_composite_blocklisted(
         &site.id,
@@ -1047,32 +1229,68 @@ async fn handle_verify(
         fp_hash.as_deref(),
     );
 
+    let burst_key = ip_subnet_hash.as_deref().unwrap_or(ip_hash.as_str());
+    let verify_burst = state
+        .analytics
+        .burst_tracker
+        .record_and_count(&site.id, &format!("v:{burst_key}"));
+    let ingest_burst = state
+        .analytics
+        .burst_tracker
+        .peek_count(&site.id, burst_key);
+    let burst_count = verify_burst.max(ingest_burst);
+
+    let sig = payload.x.unwrap_or_default();
+    let has_active_automation_tell = parsed_ua.is_automation_ua
+        || sig.x1 > 0
+        || sig.x2 > 0
+        || sig.x10 == Some(1)
+        || (site.honeypot_enabled && sig.x8 > 0 && !is_prefetch)
+        || burst_count >= 15;
+
     let shadow_active = site.is_shadow_active();
 
     // Fast path: verify bound anti-replay `_pv_v` state token (P0-4), re-evaluating
     // `verified.sc` against the site's CURRENT `adguard_mode` and `shadow_active` (Item #37).
-    // Crawlers NEVER take the fast path so they cannot bypass AdGuard on request #2 (Round-2 High #1).
+    // Crawlers, active automation tells (`x1`/`x2`/`x8`/`x10`), and burst subnets NEVER take fast-path!
     if !blocked
         && !site.consent_free
         && crawler.is_none()
+        && !has_active_automation_tell
         && let Some(ref state_tok) = payload.state
         && !state_tok.is_empty()
         && let Some(verified) =
             verify_pv_v_token(&site.site_pepper, state_tok, &site.id, &net_binding, &ua)
         && !verified.cr
     {
+        let has_hi = payload.hi.unwrap_or(0) > 0;
         let allow_now = adguard_allow_for_score(
             site.adguard_mode,
             verified.sc,
             shadow_active,
             geo.is_datacenter,
-            payload.hi.unwrap_or(0) > 0,
+            has_hi,
         );
         if !allow_now {
             state
                 .analytics
                 .counters
                 .verify_blocked
+                .fetch_add(1, Ordering::Relaxed);
+        } else if shadow_active
+            && site.adguard_mode != crate::analytics::scoring::AdGuardMode::Off
+            && !adguard_allow_for_score(
+                site.adguard_mode,
+                verified.sc,
+                false,
+                geo.is_datacenter,
+                has_hi,
+            )
+        {
+            state
+                .analytics
+                .counters
+                .verify_shadow_flagged
                 .fetch_add(1, Ordering::Relaxed);
         }
         return attach_credential_free_cors(
@@ -1091,7 +1309,6 @@ async fn handle_verify(
         );
     }
 
-    let sig = payload.x.unwrap_or_default();
     let req_ctx = RequestContext {
         ua: ua.clone(),
         parsed_ua,
@@ -1101,11 +1318,11 @@ async fn handle_verify(
             || headers.contains_key("sec-fetch-mode"),
         http_version: http_proto,
         is_proxied,
-        is_prefetch: is_prefetch_request(&headers),
+        is_prefetch,
         geo,
         crawler,
         matched_composite_blocklist: blocked,
-        recent_subnet_burst_count: 1,
+        recent_subnet_burst_count: burst_count,
         has_interaction: payload.hi.unwrap_or(0) > 0,
         engaged_ms: 0,
         scroll_pct: 0,
@@ -1128,7 +1345,10 @@ async fn handle_verify(
             .counters
             .verify_blocked
             .fetch_add(1, Ordering::Relaxed);
-    } else if outcome.ad_shadow && outcome.ad_reason != "clean" {
+    } else if outcome.ad_shadow
+        && outcome.ad_reason != "clean"
+        && outcome.ad_reason != "adguard_off"
+    {
         state
             .analytics
             .counters
@@ -1179,6 +1399,7 @@ async fn handle_verify(
 async fn edge_ingest_handler(
     State(state): State<AppState>,
     Path(site_id): Path<String>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     axum::Json(batch): axum::Json<EdgeIngestBatch>,
 ) -> Response {
@@ -1204,9 +1425,18 @@ async fn edge_ingest_handler(
         }
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let caller_miss_subnet = resolve_caller_miss_subnet(&state, &headers, peer_ip);
     let site = match state
         .analytics
-        .get_site_meta_public(&site_id, &state.config_crypto, "edge:__unknown__", 30, 1)
+        .get_site_meta_public(
+            &site_id,
+            &state.config_crypto,
+            &caller_miss_subnet,
+            "edge:__unknown__",
+            30,
+            1,
+        )
         .await
     {
         crate::analytics::PublicSiteLookup::Found(s) => *s,
@@ -1215,6 +1445,9 @@ async fn edge_ingest_handler(
         }
         crate::analytics::PublicSiteLookup::NotFound => {
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+        crate::analytics::PublicSiteLookup::Unavailable => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
     if !ct_eq(got_token.as_bytes(), site.proxy_secret.as_bytes()) {
@@ -1491,6 +1724,7 @@ async fn flush_batch(
              SELECT t.s, t.h, clock_timestamp()
              FROM UNNEST($1::text[], $2::timestamptz[]) AS t(s, h)
              JOIN analytics_sites st ON st.id = t.s AND st.deleted_at IS NULL
+             JOIN workspaces w ON w.id = st.workspace_id AND w.suspended_at IS NULL
              ON CONFLICT (site_id, bucket_hour) DO UPDATE
              SET marked_at = GREATEST(analytics_rollup_dirty.marked_at + interval '1 microsecond', clock_timestamp())",
         )
@@ -1503,12 +1737,17 @@ async fn flush_batch(
         }
     }
 
-    // Batch mark `has_data = true` in ONE query for active non-deleted sites only.
+    // Batch mark `has_data = true` in ONE query for active non-deleted, non-suspended sites only.
     if !active_sites.is_empty() {
         let site_vec: Vec<String> = active_sites.into_iter().collect();
         if let Err(err) = sqlx::query(
-            "UPDATE analytics_sites SET has_data = true, updated_at = now()
-             WHERE id = ANY($1) AND has_data = false AND deleted_at IS NULL",
+            "UPDATE analytics_sites st SET has_data = true, updated_at = now()
+             FROM workspaces w
+             WHERE st.id = ANY($1)
+               AND st.workspace_id = w.id
+               AND w.suspended_at IS NULL
+               AND st.has_data = false
+               AND st.deleted_at IS NULL",
         )
         .bind(&site_vec)
         .execute(&runtime.ingest_pool)
@@ -1541,6 +1780,7 @@ async fn flush_batch(
                  SELECT t.s, t.sk, t.sub, t.fp, 'honeypot_auto', now(), now() + interval '24 hours'
                  FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[]) AS t(s, sk, sub, fp)
                  JOIN analytics_sites st ON st.id = t.s AND st.deleted_at IS NULL
+                 JOIN workspaces w ON w.id = st.workspace_id AND w.suspended_at IS NULL
                  ON CONFLICT (site_id, ip_subnet_hash, fp_hash)
                  DO UPDATE SET updated_at = now(),
                                expires_at = GREATEST(analytics_blocklist.expires_at, now() + interval '24 hours'),
@@ -1579,6 +1819,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
     let mut oss = Vec::with_capacity(n);
     let mut devices = Vec::with_capacity(n);
     let mut screen_sizes = Vec::with_capacity(n);
+    let mut utm_sources = Vec::with_capacity(n);
     let mut utm_campaigns = Vec::with_capacity(n);
     let mut utm_mediums = Vec::with_capacity(n);
     let mut ft_sources = Vec::with_capacity(n);
@@ -1597,6 +1838,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
     let mut ttfb_mss = Vec::with_capacity(n);
     let mut ip_subnet_hashes = Vec::with_capacity(n);
     let mut fp_hashes = Vec::with_capacity(n);
+    let mut subnet_kinds = Vec::with_capacity(n);
     let mut user_agents = Vec::with_capacity(n);
     let mut verdicts = Vec::with_capacity(n);
     let mut crawler_categories = Vec::with_capacity(n);
@@ -1622,6 +1864,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
         oss.push(ev.os.as_str());
         devices.push(ev.device.as_str());
         screen_sizes.push(ev.screen_size.as_str());
+        utm_sources.push(ev.utm_source.as_deref());
         utm_campaigns.push(ev.utm_campaign.as_deref());
         utm_mediums.push(ev.utm_medium.as_deref());
         ft_sources.push(ev.ft_source.as_deref());
@@ -1640,6 +1883,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
         ttfb_mss.push(ev.ttfb_ms);
         ip_subnet_hashes.push(ev.ip_subnet_hash.as_deref());
         fp_hashes.push(ev.fp_hash.as_deref());
+        subnet_kinds.push(ev.subnet_kind.as_deref());
         user_agents.push(ev.user_agent.as_str());
         verdicts.push(ev.verdict.as_str());
         crawler_categories.push(ev.crawler_category.as_deref());
@@ -1654,35 +1898,48 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
             site_id, received_at, kind, visitor_id, session_id, path,
             referrer_host, channel_group, country, region, city, asn_label,
             browser, os, device, screen_size,
-            utm_campaign, utm_medium, ft_source, click_id,
+            utm_source, utm_campaign, utm_medium, ft_source, click_id,
             event_name, revenue_cents, engaged_ms, scroll_pct,
             rage_clicks, dead_clicks, js_errors,
             lcp_ms, inp_ms, cls_score, fcp_ms, ttfb_ms,
-            ip_subnet_hash, fp_hash, user_agent,
+            ip_subnet_hash, fp_hash, subnet_kind, user_agent,
             verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
         )
-        SELECT t.* FROM UNNEST(
+        SELECT
+            t.site_id, t.received_at, t.kind, t.visitor_id, t.session_id, t.path,
+            t.referrer_host, t.channel_group, t.country, t.region, t.city, t.asn_label,
+            t.browser, t.os, t.device, t.screen_size,
+            t.utm_source, t.utm_campaign, t.utm_medium, t.ft_source, t.click_id,
+            t.event_name, t.revenue_cents, t.engaged_ms, t.scroll_pct,
+            t.rage_clicks, t.dead_clicks, t.js_errors,
+            t.lcp_ms, t.inp_ms, t.cls_score, t.fcp_ms, t.ttfb_ms,
+            t.ip_subnet_hash, t.fp_hash, t.subnet_kind, t.user_agent,
+            t.verdict, t.crawler_category, t.crawler_verified, t.bot_score, t.bot_flags, t.proxied
+        FROM UNNEST(
             $1::text[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::text[],
             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[],
             $13::text[], $14::text[], $15::text[], $16::text[],
-            $17::text[], $18::text[], $19::text[], $20::text[],
-            $21::text[], $22::bigint[], $23::integer[], $24::smallint[],
-            $25::smallint[], $26::smallint[], $27::smallint[],
-            $28::double precision[], $29::double precision[], $30::double precision[], $31::double precision[], $32::double precision[],
-            $33::text[], $34::text[], $35::text[],
-            $36::text[], $37::text[], $38::boolean[], $39::smallint[], $40::integer[], $41::boolean[]
-        ) AS t(
+            $17::text[], $18::text[], $19::text[], $20::text[], $21::text[],
+            $22::text[], $23::bigint[], $24::integer[], $25::smallint[],
+            $26::smallint[], $27::smallint[], $28::smallint[],
+            $29::double precision[], $30::double precision[], $31::double precision[], $32::double precision[], $33::double precision[],
+            $34::text[], $35::text[], $36::text[], $37::text[],
+            $38::text[], $39::text[], $40::boolean[], $41::smallint[], $42::integer[], $43::boolean[]
+        ) WITH ORDINALITY AS t(
             site_id, received_at, kind, visitor_id, session_id, path,
             referrer_host, channel_group, country, region, city, asn_label,
             browser, os, device, screen_size,
-            utm_campaign, utm_medium, ft_source, click_id,
+            utm_source, utm_campaign, utm_medium, ft_source, click_id,
             event_name, revenue_cents, engaged_ms, scroll_pct,
             rage_clicks, dead_clicks, js_errors,
             lcp_ms, inp_ms, cls_score, fcp_ms, ttfb_ms,
-            ip_subnet_hash, fp_hash, user_agent,
-            verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
+            ip_subnet_hash, fp_hash, subnet_kind, user_agent,
+            verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied,
+            ord
         )
-        JOIN analytics_sites st ON st.id = t.site_id AND st.deleted_at IS NULL",
+        JOIN analytics_sites st ON st.id = t.site_id AND st.deleted_at IS NULL
+        JOIN workspaces w ON w.id = st.workspace_id AND w.suspended_at IS NULL
+        ORDER BY t.ord ASC",
     )
     .bind(&site_ids)
     .bind(&received_ats)
@@ -1700,6 +1957,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
     .bind(&oss)
     .bind(&devices)
     .bind(&screen_sizes)
+    .bind(&utm_sources)
     .bind(&utm_campaigns)
     .bind(&utm_mediums)
     .bind(&ft_sources)
@@ -1718,6 +1976,7 @@ async fn insert_batch_events_tx(pool: &PgPool, batch: &[QueuedAnalyticsEvent]) -
     .bind(&ttfb_mss)
     .bind(&ip_subnet_hashes)
     .bind(&fp_hashes)
+    .bind(&subnet_kinds)
     .bind(&user_agents)
     .bind(&verdicts)
     .bind(&crawler_categories)
@@ -1743,24 +2002,25 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> Result
             site_id, received_at, kind, visitor_id, session_id, path,
             referrer_host, channel_group, country, region, city, asn_label,
             browser, os, device, screen_size,
-            utm_campaign, utm_medium, ft_source, click_id,
+            utm_source, utm_campaign, utm_medium, ft_source, click_id,
             event_name, revenue_cents, engaged_ms, scroll_pct,
             rage_clicks, dead_clicks, js_errors,
             lcp_ms, inp_ms, cls_score, fcp_ms, ttfb_ms,
-            ip_subnet_hash, fp_hash, user_agent,
+            ip_subnet_hash, fp_hash, subnet_kind, user_agent,
             verdict, crawler_category, crawler_verified, bot_score, bot_flags, proxied
         )
         SELECT
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11, $12,
             $13, $14, $15, $16,
-            $17, $18, $19, $20,
-            $21, $22, $23, $24,
-            $25, $26, $27,
-            $28, $29, $30, $31, $32,
-            $33, $34, $35,
-            $36, $37, $38, $39, $40, $41
+            $17, $18, $19, $20, $21,
+            $22, $23, $24, $25,
+            $26, $27, $28,
+            $29, $30, $31, $32, $33,
+            $34, $35, $36, $37,
+            $38, $39, $40, $41, $42, $43
         FROM analytics_sites st
+        JOIN workspaces w ON w.id = st.workspace_id AND w.suspended_at IS NULL
         WHERE st.id = $1 AND st.deleted_at IS NULL",
     )
     .bind(&ev.site_id)
@@ -1779,6 +2039,7 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> Result
     .bind(&ev.os)
     .bind(&ev.device)
     .bind(&ev.screen_size)
+    .bind(&ev.utm_source)
     .bind(&ev.utm_campaign)
     .bind(&ev.utm_medium)
     .bind(&ev.ft_source)
@@ -1797,6 +2058,7 @@ async fn insert_single_event(pool: &PgPool, ev: &QueuedAnalyticsEvent) -> Result
     .bind(ev.ttfb_ms)
     .bind(&ev.ip_subnet_hash)
     .bind(&ev.fp_hash)
+    .bind(&ev.subnet_kind)
     .bind(&ev.user_agent)
     .bind(&ev.verdict)
     .bind(&ev.crawler_category)
@@ -1860,6 +2122,7 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             name: id.to_string(),
             allowed_domains: vec!["example.com".to_string()],
+            timezone: "UTC".to_string(),
             proxy_secret: proxy_secret.to_string(),
             site_pepper: vec![0x42; 32],
             adguard_mode: AdGuardMode::Balanced,
@@ -1931,6 +2194,46 @@ mod tests {
     }
 
     #[test]
+    fn x_oar_client_ip_uses_rightmost_entry_and_falls_back_to_trusted_proxy_ip() {
+        let state = test_state(true, vec!["10.0.0.0/8".to_string()]);
+        let site_a = site_meta("site-a", "prx_tenant_a_secret_32bytes_strong_token");
+
+        // Misconfigured upstream `$proxy_add_x_forwarded_for` (`attacker_spoof, real_visitor`):
+        // MUST extract rightmost `198.51.100.88`, NEVER attacker-prepended `66.249.66.1`!
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-oar-proxy-token",
+            HeaderValue::from_static("prx_tenant_a_secret_32bytes_strong_token"),
+        );
+        headers.insert(
+            "x-oar-client-ip",
+            HeaderValue::from_static("66.249.66.1, 198.51.100.88"),
+        );
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let (ip, _, proxied) =
+            resolve_ingest_client_network(&state, &site_a, &headers, Some(peer), Version::HTTP_11);
+        assert_eq!(ip, "198.51.100.88".parse::<IpAddr>().unwrap());
+        assert!(proxied);
+
+        // Missing `X-Oar-Client-IP` behind trusted outer reverse proxy falls back to `X-Forwarded-For`
+        // client IP (`203.0.113.99`) rather than `10.0.0.5` / `127.0.0.1`.
+        let mut headers_no_oar_ip = HeaderMap::new();
+        headers_no_oar_ip.insert(
+            "x-oar-proxy-token",
+            HeaderValue::from_static("prx_tenant_a_secret_32bytes_strong_token"),
+        );
+        headers_no_oar_ip.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
+        let (fallback_ip, _, _) = resolve_ingest_client_network(
+            &state,
+            &site_a,
+            &headers_no_oar_ip,
+            Some(peer),
+            Version::HTTP_11,
+        );
+        assert_eq!(fallback_ip, "203.0.113.99".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
     fn per_site_rate_limiter_isolates_noisy_neighbor_from_healthy_site() {
         let buckets = PerSiteTokenBuckets::default();
         // Exhaust site-flood burst (30 tokens at rps=10)
@@ -1962,10 +2265,11 @@ mod tests {
         let peer_ip: IpAddr = "198.51.100.42".parse().unwrap();
         let (_, expected_subnet_hash) = hash_visitor_ip(&site.site_pepper, peer_ip, false);
         let expected_subnet_hash = expected_subnet_hash.expect("non-cf subnet hash");
+        let expected_fp_hash = pseudonymize_fp_hash(&site.site_pepper, "fp_attacker");
         analytics.cache_blocklist_entry(
             &site.id,
             expected_subnet_hash.clone(),
-            "fp_attacker".to_string(),
+            expected_fp_hash.clone(),
             Utc::now() + chrono::Duration::hours(2),
         );
         analytics.insert_site_meta_for_test(site.clone());
@@ -2033,7 +2337,7 @@ mod tests {
         );
         assert_eq!(
             ev.fp_hash.as_deref(),
-            Some("fp_attacker"),
+            Some(expected_fp_hash.as_str()),
             "client cf=1 MUST NOT strip fp_hash on non-consent_free site"
         );
         assert_ne!(ev.bot_flags & FLAG_COMPOSITE_BLOCKLIST, 0);

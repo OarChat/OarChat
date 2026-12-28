@@ -489,7 +489,7 @@ pub fn desktop_mention_popover_surface(
                 .min_w(px(0.0))
                 .child(ui_txt(
                     move || store.t("mentionMember"),
-                    12.5,
+                    12.0,
                     FontWeight::SEMIBOLD,
                     P::ink2(),
                 ))
@@ -654,7 +654,7 @@ pub fn desktop_mention_popover_surface(
                 ))
                 .child(
                     text(move || store.t("mentionPickerEmptySub"))
-                        .text_size(px(11.5))
+                        .text_size(px(11.0))
                         .text_color(P::ink3())
                         .text_center(),
                 )
@@ -696,13 +696,13 @@ pub fn desktop_mention_popover_surface(
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
-                            ui_txt(format!("@{label}"), 13.5, FontWeight::SEMIBOLD, P::accent())
+                            ui_txt(format!("@{label}"), 13.0, FontWeight::SEMIBOLD, P::accent())
                                 .truncate(),
                         )
                         .child(
                             text(subtitle.clone())
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(P::ink3()),
                         );
                     (broadcast_icon_tile(30.0, R::SM, 15.0), mid, view())
@@ -723,7 +723,7 @@ pub fn desktop_mention_popover_surface(
                         Some(*id),
                     ));
                     let mut top_row = ui_row(5.0).w_full().child(
-                        ui_txt(display_name.clone(), 13.5, FontWeight::SEMIBOLD, P::ink())
+                        ui_txt(display_name.clone(), 13.0, FontWeight::SEMIBOLD, P::ink())
                             .truncate(),
                     );
                     if !title.trim().is_empty() {
@@ -738,7 +738,7 @@ pub fn desktop_mention_popover_surface(
                                 .border_1()
                                 .border_color(P::line())
                                 .child(
-                                    ui_txt(title.clone(), 10.5, FontWeight::MEDIUM, P::ink3())
+                                    ui_txt(title.clone(), 11.0, FontWeight::MEDIUM, P::ink3())
                                         .truncate(),
                                 ),
                         );
@@ -759,7 +759,7 @@ pub fn desktop_mention_popover_surface(
                         mid = mid.child(
                             text(sub)
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(P::ink3()),
                         );
                     }
@@ -772,14 +772,14 @@ pub fn desktop_mention_popover_surface(
                             .bg(P::well())
                             .child(ui_txt(
                                 move || store.t("mentionPickerOutsideBadge"),
-                                10.5,
+                                11.0,
                                 FontWeight::MEDIUM,
                                 P::ink3(),
                             ))
                     } else if entry.is_me {
                         view().flex_shrink_0().child(ui_txt(
                             move || store.t("mentionSelfTag"),
-                            11.5,
+                            11.0,
                             FontWeight::MEDIUM,
                             P::ink3(),
                         ))
@@ -934,7 +934,7 @@ pub fn mobile_inline_mention_strip(
             .child(tide_icon(I::Search, 11.5, P::accent()))
             .child(ui_txt(
                 move || store.t("mentionPickerExpandSearch"),
-                11.5,
+                11.0,
                 FontWeight::SEMIBOLD,
                 P::accent(),
             ));
@@ -968,7 +968,7 @@ pub fn mobile_inline_mention_strip(
             .justify_between()
             .overflow_hidden()
             .child(
-                ui_txt(status_txt, 11.5, FontWeight::MEDIUM, P::ink3())
+                ui_txt(status_txt, 11.0, FontWeight::MEDIUM, P::ink3())
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate(),
@@ -991,7 +991,7 @@ pub fn mobile_inline_mention_strip(
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
-                            ui_txt(format!("@{label}"), 13.5, FontWeight::SEMIBOLD, P::accent())
+                            ui_txt(format!("@{label}"), 13.0, FontWeight::SEMIBOLD, P::accent())
                                 .truncate(),
                         )
                         .child(
@@ -1017,7 +1017,7 @@ pub fn mobile_inline_mention_strip(
                         Some(*id),
                     ));
                     let mut top = ui_row(5.0).child(
-                        ui_txt(display_name.clone(), 13.5, FontWeight::SEMIBOLD, P::ink())
+                        ui_txt(display_name.clone(), 13.0, FontWeight::SEMIBOLD, P::ink())
                             .truncate(),
                     );
                     if !title.trim().is_empty() {
@@ -1030,7 +1030,7 @@ pub fn mobile_inline_mention_strip(
                                 .rounded(px(4.0))
                                 .bg(P::subtle())
                                 .child(
-                                    ui_txt(title.clone(), 10.0, FontWeight::MEDIUM, P::ink3())
+                                    ui_txt(title.clone(), 11.0, FontWeight::MEDIUM, P::ink3())
                                         .truncate(),
                                 ),
                         );
@@ -1137,7 +1137,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                         "mentionPickerMultiSelect"
                     })
                 },
-                12.5,
+                12.0,
                 FontWeight::SEMIBOLD,
                 P::ink2(),
             )
@@ -1343,7 +1343,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                                 .gap(px(5.0))
                                 .child(ui_txt(
                                     format!("@{lbl}"),
-                                    12.5,
+                                    12.0,
                                     FontWeight::SEMIBOLD,
                                     P::accent(),
                                 ))
@@ -1395,7 +1395,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 .justify_center()
                 .child(ui_txt(
                     move || store.t("mentionSearchClear"),
-                    13.5,
+                    13.0,
                     FontWeight::MEDIUM,
                     P::ink2(),
                 ));
@@ -1409,13 +1409,13 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     .child(tide_icon(I::Search, 20.0, P::ink3()))
                     .child(ui_txt(
                         move || store.t("mentionSearchEmpty"),
-                        14.5,
+                        14.0,
                         FontWeight::SEMIBOLD,
                         P::ink(),
                     ))
                     .child(
                         text(move || store.t("mentionPickerEmptySub"))
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .text_color(P::ink3())
                             .text_center(),
                     )
@@ -1470,7 +1470,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 } else if entry.is_me {
                     view().flex_shrink_0().child(ui_txt(
                         move || store.t("mentionSelfTag"),
-                        12.5,
+                        12.0,
                         FontWeight::MEDIUM,
                         P::ink3(),
                     ))
@@ -1531,7 +1531,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                                     .border_1()
                                     .border_color(P::line())
                                     .child(
-                                        ui_txt(title.clone(), 10.5, FontWeight::MEDIUM, P::ink3())
+                                        ui_txt(title.clone(), 11.0, FontWeight::MEDIUM, P::ink3())
                                             .truncate(),
                                     ),
                             );

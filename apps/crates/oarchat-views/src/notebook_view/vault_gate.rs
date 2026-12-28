@@ -531,7 +531,7 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
                         .text_center(),
                 )
                 .child(
-                    tc(store.t("notebookVaultSetupSub"), 13.5, P::ink3())
+                    tc(store.t("notebookVaultSetupSub"), 13.0, P::ink3())
                         .mt(px(5.0))
                         .text_center()
                         .line_height(px(20.0)),
@@ -654,7 +654,7 @@ pub(super) fn render_optional_recovery_card(store: ClientStore) -> View {
                         .text_center(),
                 )
                 .child(
-                    tc(store.t("notebookRecoverySub"), 13.5, P::ink3())
+                    tc(store.t("notebookRecoverySub"), 13.0, P::ink3())
                         .mt(px(5.0))
                         .text_center()
                         .line_height(px(20.0)),
@@ -672,7 +672,7 @@ pub(super) fn render_optional_recovery_card(store: ClientStore) -> View {
                     .border_color(P::line_strong()),
             )
             .child(
-                tb(code_str, 13.5, P::ink())
+                tb(code_str, 13.0, P::ink())
                     .font_family(oarchat_theme::TideFontFamilies::MONO)
                     .select_text(),
             ),
@@ -721,7 +721,7 @@ pub(super) fn render_unlock_vault_card(store: ClientStore, biometric_ready: bool
         .w_full()
         .items_center()
         .justify_between()
-        .child(tm(store.t("notebookPasswordLabel"), 12.5, P::ink2()))
+        .child(tm(store.t("notebookPasswordLabel"), 12.0, P::ink2()))
         .child(forgot_link);
 
     let pw_field = ui_col(6.0)
@@ -830,7 +830,7 @@ pub(super) fn render_unlock_vault_card(store: ClientStore, biometric_ready: bool
                 } else {
                     store.t("notebookUnlockNewDeviceSub")
                 },
-                13.5,
+                13.0,
                 P::ink3(),
             )
             .mt(px(5.0))

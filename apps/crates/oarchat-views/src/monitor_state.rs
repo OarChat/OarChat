@@ -29,6 +29,7 @@ pub enum MonitorGroupFilter {
     Prod,
     Db,
     Edge,
+    General,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,10 +59,34 @@ pub enum MonitorInstallPlatform {
 pub enum MonitorModal {
     None,
     AddNode,
-    ShareChannel { node_id: Option<String> },
-    AddProbe { node_id: String },
-    ConfirmDeleteNode { node_id: String, node_name: String },
-    MobileNodeSheet { node_id: String },
+    EditNode {
+        node_id: String,
+    },
+    ShareChannel {
+        node_id: Option<String>,
+    },
+    AddProbe {
+        node_id: String,
+    },
+    ConfirmDeleteProbe {
+        node_id: String,
+        probe_id: String,
+        probe_name: String,
+    },
+    EditRule {
+        rule_id: Option<String>,
+    },
+    ConfirmDeleteRule {
+        rule_id: String,
+        rule_name: String,
+    },
+    ConfirmDeleteNode {
+        node_id: String,
+        node_name: String,
+    },
+    MobileNodeSheet {
+        node_id: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -92,15 +117,18 @@ pub struct MonitorClientState {
     pub more_menu_open: Signal<bool>,
     pub host_menu_open: Signal<bool>,
     pub modal: Signal<MonitorModal>,
-    // Monotonic async generation guards
+    // Monotonic async generation guards & live sync state
     pub hydrated_workspace_id: Signal<Option<Uuid>>,
+    pub last_synced_ms: Signal<i64>,
+    pub poller_seq: Signal<u64>,
+    pub poller_active_seq: Signal<Option<u64>>,
     pub hydrate_seq: Signal<u64>,
     pub detail_seq: Signal<u64>,
     pub alerts_seq: Signal<u64>,
     pub rotate_token_seq: Signal<u64>,
     pub create_node_seq: Signal<u64>,
     pub(crate) busy_seq: Signal<u64>,
-    guest_scrubbed_seqs: Signal<[u64; 6]>,
+    guest_scrubbed_seqs: Signal<[u64; 7]>,
     // Add-node modal form signals
     pub add_name: Signal<String>,
     pub add_region: Signal<String>,
@@ -108,6 +136,11 @@ pub struct MonitorClientState {
     pub add_alert_channel_id: Signal<Option<Uuid>>,
     pub add_platform: Signal<MonitorInstallPlatform>,
     pub created_token_once: Signal<Option<(String, String, String)>>, // (node_name, token, base_url)
+    // Edit-node modal form signals
+    pub edit_name: Signal<String>,
+    pub edit_region: Signal<String>,
+    pub edit_group_key: Signal<String>,
+    pub edit_alert_channel_id: Signal<Option<Uuid>>,
     // Share-card modal signals
     pub share_channel_id: Signal<Option<Uuid>>,
     pub share_note: Signal<String>,
@@ -115,6 +148,14 @@ pub struct MonitorClientState {
     pub probe_name: Signal<String>,
     pub probe_target: Signal<String>,
     pub probe_kind: Signal<String>,
+    // Add/Edit alert rule modal signals
+    pub rule_name: Signal<String>,
+    pub rule_metric_kind: Signal<String>,
+    pub rule_threshold: Signal<String>,
+    pub rule_duration_secs: Signal<String>,
+    pub rule_cooldown_secs: Signal<String>,
+    pub rule_severity: Signal<String>,
+    pub rule_channel_id: Signal<Option<Uuid>>,
 }
 
 impl Default for MonitorClientState {
@@ -152,28 +193,42 @@ impl MonitorClientState {
             host_menu_open: signal(false),
             modal: signal(MonitorModal::None),
             hydrated_workspace_id: signal(None),
+            last_synced_ms: signal(0),
+            poller_seq: signal(0),
+            poller_active_seq: signal(None),
             hydrate_seq: signal(0),
             detail_seq: signal(0),
             alerts_seq: signal(0),
             rotate_token_seq: signal(0),
             create_node_seq: signal(0),
             busy_seq: signal(0),
-            guest_scrubbed_seqs: signal([0; 6]),
+            guest_scrubbed_seqs: signal([0; 7]),
             add_name: signal(String::new()),
             add_region: signal(String::new()),
             add_group_key: signal("prod".to_string()),
             add_alert_channel_id: signal(None),
             add_platform: signal(MonitorInstallPlatform::Linux),
             created_token_once: signal(None),
+            edit_name: signal(String::new()),
+            edit_region: signal(String::new()),
+            edit_group_key: signal("prod".to_string()),
+            edit_alert_channel_id: signal(None),
             share_channel_id: signal(None),
             share_note: signal(String::new()),
             probe_name: signal(String::new()),
             probe_target: signal(String::new()),
             probe_kind: signal("https".to_string()),
+            rule_name: signal(String::new()),
+            rule_metric_kind: signal("cpu".to_string()),
+            rule_threshold: signal("85".to_string()),
+            rule_duration_secs: signal("300".to_string()),
+            rule_cooldown_secs: signal("900".to_string()),
+            rule_severity: signal("warn".to_string()),
+            rule_channel_id: signal(None),
         }
     }
 
-    fn seq_snapshot_untracked(self) -> [u64; 6] {
+    fn seq_snapshot_untracked(self) -> [u64; 7] {
         [
             self.hydrate_seq.get_untracked(),
             self.detail_seq.get_untracked(),
@@ -181,6 +236,7 @@ impl MonitorClientState {
             self.rotate_token_seq.get_untracked(),
             self.create_node_seq.get_untracked(),
             self.busy_seq.get_untracked(),
+            self.poller_seq.get_untracked(),
         ]
     }
 
@@ -211,14 +267,84 @@ impl MonitorClientState {
         });
     }
 
-    /// Closes open modals/popovers/mobile Level-4 screen, clears loading/busy flags,
-    /// invalidates in-flight requests via sequence bumps, and scrubs one-time agent token
-    /// when the current user is downgraded to an external Guest (idempotent; converges without loops).
+    pub fn open_edit_node_modal(self, node: &MonitorNodeSummaryDto) {
+        let nid = node.id.clone();
+        let name = node.name.clone();
+        let region = node.region.clone();
+        let group_key = if matches!(node.group_key.as_str(), "prod" | "db" | "edge" | "other") {
+            node.group_key.clone()
+        } else {
+            "other".to_string()
+        };
+        let alert_ch = node.alert_channel_id;
+        batch(|| {
+            self.dismiss_popovers();
+            self.edit_name.set(name);
+            self.edit_region.set(region);
+            self.edit_group_key.set(group_key);
+            self.edit_alert_channel_id.set(alert_ch);
+            self.modal.set(MonitorModal::EditNode { node_id: nid });
+        });
+    }
+
+    pub fn open_add_rule_modal(self) {
+        batch(|| {
+            self.dismiss_popovers();
+            self.rule_name.set(String::new());
+            self.rule_metric_kind.set("cpu".to_string());
+            self.rule_threshold.set("85".to_string());
+            self.rule_duration_secs.set("300".to_string());
+            self.rule_cooldown_secs.set("900".to_string());
+            self.rule_severity.set("warn".to_string());
+            self.rule_channel_id.set(None);
+            self.modal.set(MonitorModal::EditRule { rule_id: None });
+        });
+    }
+
+    pub fn open_edit_rule_modal(self, rule: &MonitorAlertRuleDto) {
+        let rid = rule.id.clone();
+        let name = rule.name.clone();
+        let kind = rule.metric_kind.clone();
+        let th = rule.threshold.to_string();
+        let dur = rule.duration_secs.to_string();
+        let cd = rule.cooldown_secs.to_string();
+        let sev = rule.severity.clone();
+        let ch = rule.channel_id;
+        batch(|| {
+            self.dismiss_popovers();
+            self.rule_name.set(name);
+            self.rule_metric_kind.set(kind);
+            self.rule_threshold.set(th);
+            self.rule_duration_secs.set(dur);
+            self.rule_cooldown_secs.set(cd);
+            self.rule_severity.set(sev);
+            self.rule_channel_id.set(ch);
+            self.modal
+                .set(MonitorModal::EditRule { rule_id: Some(rid) });
+        });
+    }
+
+    /// Closes open modals/popovers/mobile Level-4 screen, clears cached host/process/alert
+    /// telemetry and hydration markers, clears loading/busy flags, invalidates in-flight requests
+    /// via sequence bumps, and scrubs one-time agent tokens when the current user is downgraded
+    /// to an external Guest (idempotent; converges without loops).
     pub fn clear_for_guest_downgrade(self) {
         let cur_seqs = self.seq_snapshot_untracked();
         let has_unscrubbed_seqs = cur_seqs != self.guest_scrubbed_seqs.get_untracked();
         let needs_clear = self.modal.get_untracked() != MonitorModal::None
             || self.created_token_once.get_untracked().is_some()
+            || self.overview.with_untracked(Option::is_some)
+            || self.node_detail.with_untracked(Option::is_some)
+            || self.incidents.with_untracked(|v| !v.is_empty())
+            || self.rules.with_untracked(|v| !v.is_empty())
+            || self.active_node_id.get_untracked().is_some()
+            || self.hydrated_workspace_id.get_untracked().is_some()
+            || self.last_synced_ms.get_untracked() != 0
+            || self.poller_active_seq.get_untracked().is_some()
+            || self.alerts_loaded.get_untracked()
+            || self.error_msg.get_untracked().is_some()
+            || self.detail_error.get_untracked().is_some()
+            || self.alerts_error.get_untracked().is_some()
             || self.mobile_node_open.get_untracked()
             || self.more_menu_open.get_untracked()
             || self.host_menu_open.get_untracked()
@@ -226,6 +352,11 @@ impl MonitorClientState {
             || self.loading.get_untracked()
             || self.detail_loading.get_untracked()
             || self.alerts_loading.get_untracked()
+            || !self.add_name.get_untracked().is_empty()
+            || !self.edit_name.get_untracked().is_empty()
+            || !self.probe_target.get_untracked().is_empty()
+            || !self.rule_name.get_untracked().is_empty()
+            || !self.share_note.get_untracked().is_empty()
             || has_unscrubbed_seqs;
         if !needs_clear {
             return;
@@ -236,6 +367,42 @@ impl MonitorClientState {
             }
             if self.created_token_once.get_untracked().is_some() {
                 self.created_token_once.set(None);
+            }
+            if self.overview.with_untracked(Option::is_some) {
+                self.overview.set(None);
+            }
+            if self.node_detail.with_untracked(Option::is_some) {
+                self.node_detail.set(None);
+            }
+            if self.incidents.with_untracked(|v| !v.is_empty()) {
+                self.incidents.set(Vec::new());
+            }
+            if self.rules.with_untracked(|v| !v.is_empty()) {
+                self.rules.set(Vec::new());
+            }
+            if self.active_node_id.get_untracked().is_some() {
+                self.active_node_id.set(None);
+            }
+            if self.hydrated_workspace_id.get_untracked().is_some() {
+                self.hydrated_workspace_id.set(None);
+            }
+            if self.last_synced_ms.get_untracked() != 0 {
+                self.last_synced_ms.set(0);
+            }
+            if self.poller_active_seq.get_untracked().is_some() {
+                self.poller_active_seq.set(None);
+            }
+            if self.alerts_loaded.get_untracked() {
+                self.alerts_loaded.set(false);
+            }
+            if self.error_msg.get_untracked().is_some() {
+                self.error_msg.set(None);
+            }
+            if self.detail_error.get_untracked().is_some() {
+                self.detail_error.set(None);
+            }
+            if self.alerts_error.get_untracked().is_some() {
+                self.alerts_error.set(None);
             }
             if self.mobile_node_open.get_untracked() {
                 self.mobile_node_open.set(false);
@@ -258,12 +425,37 @@ impl MonitorClientState {
             if self.alerts_loading.get_untracked() {
                 self.alerts_loading.set(false);
             }
+            if !self.add_name.get_untracked().is_empty() {
+                self.add_name.set(String::new());
+            }
+            if !self.add_region.get_untracked().is_empty() {
+                self.add_region.set(String::new());
+            }
+            if !self.edit_name.get_untracked().is_empty() {
+                self.edit_name.set(String::new());
+            }
+            if !self.edit_region.get_untracked().is_empty() {
+                self.edit_region.set(String::new());
+            }
+            if !self.probe_name.get_untracked().is_empty() {
+                self.probe_name.set(String::new());
+            }
+            if !self.probe_target.get_untracked().is_empty() {
+                self.probe_target.set(String::new());
+            }
+            if !self.rule_name.get_untracked().is_empty() {
+                self.rule_name.set(String::new());
+            }
+            if !self.share_note.get_untracked().is_empty() {
+                self.share_note.set(String::new());
+            }
             self.hydrate_seq.update(|n| *n = n.wrapping_add(1));
             self.detail_seq.update(|n| *n = n.wrapping_add(1));
             self.alerts_seq.update(|n| *n = n.wrapping_add(1));
             self.rotate_token_seq.update(|n| *n = n.wrapping_add(1));
             self.create_node_seq.update(|n| *n = n.wrapping_add(1));
             self.busy_seq.update(|n| *n = n.wrapping_add(1));
+            self.poller_seq.update(|n| *n = n.wrapping_add(1));
             self.guest_scrubbed_seqs.set(self.seq_snapshot_untracked());
         });
     }
@@ -295,23 +487,37 @@ impl MonitorClientState {
             self.host_menu_open.set(false);
             self.modal.set(MonitorModal::None);
             self.hydrated_workspace_id.set(None);
+            self.last_synced_ms.set(0);
+            self.poller_active_seq.set(None);
             self.add_name.set(String::new());
             self.add_region.set(String::new());
             self.add_group_key.set("prod".to_string());
             self.add_alert_channel_id.set(None);
             self.add_platform.set(MonitorInstallPlatform::Linux);
             self.created_token_once.set(None);
+            self.edit_name.set(String::new());
+            self.edit_region.set(String::new());
+            self.edit_group_key.set("prod".to_string());
+            self.edit_alert_channel_id.set(None);
             self.share_channel_id.set(None);
             self.share_note.set(String::new());
             self.probe_name.set(String::new());
             self.probe_target.set(String::new());
             self.probe_kind.set("https".to_string());
+            self.rule_name.set(String::new());
+            self.rule_metric_kind.set("cpu".to_string());
+            self.rule_threshold.set("85".to_string());
+            self.rule_duration_secs.set("300".to_string());
+            self.rule_cooldown_secs.set("900".to_string());
+            self.rule_severity.set("warn".to_string());
+            self.rule_channel_id.set(None);
             self.hydrate_seq.update(|n| *n = n.wrapping_add(1));
             self.detail_seq.update(|n| *n = n.wrapping_add(1));
             self.alerts_seq.update(|n| *n = n.wrapping_add(1));
             self.rotate_token_seq.update(|n| *n = n.wrapping_add(1));
             self.create_node_seq.update(|n| *n = n.wrapping_add(1));
             self.busy_seq.update(|n| *n = n.wrapping_add(1));
+            self.poller_seq.update(|n| *n = n.wrapping_add(1));
             self.guest_scrubbed_seqs.set(self.seq_snapshot_untracked());
         });
     }
@@ -648,6 +854,7 @@ impl MonitorClientState {
             self.active_node_id.set(Some(default_node.id));
             self.node_detail.set(Some(detail));
             self.hydrated_workspace_id.set(Some(workspace_id));
+            self.last_synced_ms.set(now.timestamp_millis());
             self.loading.set(false);
             self.detail_loading.set(false);
             self.detail_error.set(None);
@@ -668,6 +875,7 @@ pub fn build_demo_node_detail(
         "6h" => 30,
         "24h" => 120,
         "7d" => 14 * 60,
+        "30d" => 60 * 60,
         _ => 5,
     };
     let series: Vec<MonitorMetricPointDto> = (0..12)
@@ -676,9 +884,13 @@ pub fn build_demo_node_detail(
             let base = node.spark_cpu.get(i).copied().unwrap_or(node.cpu_pct);
             let ram = (node.ram_pct - 4.0 + (i as f64 * 0.35)).clamp(0.0, 100.0);
             let scale = 0.8 + (i as f64 * 0.02);
+            let label = match period {
+                "7d" | "30d" => ts.format("%m-%d %H:%M").to_string(),
+                _ => ts.format("%H:%M").to_string(),
+            };
             MonitorMetricPointDto {
                 ts,
-                label: ts.format("%H:%M").to_string(),
+                label,
                 cpu_pct: base,
                 load_1: (node.load_1 * (0.75 + i as f64 * 0.025) * 100.0).round() / 100.0,
                 ram_pct: (ram * 10.0).round() / 10.0,

@@ -27,7 +27,7 @@ pub use color::{TideAdaptivePalette, adaptive, to_nsh_color};
 pub use controls::{
     OarChatButtonVariant, TextSignal, oarchat_action_button, oarchat_badge, oarchat_button,
     oarchat_filter_chip, oarchat_input, oarchat_switch, oarchat_switch_visual, oarchat_tooltip,
-    ui_card, ui_col, ui_divider, ui_icon_btn, ui_pressable, ui_row, ui_txt,
+    ui_card, ui_col, ui_divider, ui_eyebrow, ui_heading, ui_icon_btn, ui_pressable, ui_row, ui_txt,
 };
 pub use dialog::{
     ContextMenuAction, OarChatDialogBannerTone, OarChatDialogIconTone, oarchat_confirm_dialog,
@@ -68,4 +68,6 @@ pub use viewport_profile::{
     K_MOBILE_TOP_BAR_HEIGHT, K_PHONE_LANDSCAPE_MAX_HEIGHT, K_THREE_PANE_BREAKPOINT, ShellSizeClass,
     VerticalBarSide, ViewportProfile, WindowChromeInsets, WindowControlsSide,
 };
-pub use zoomable_viewport::ZoomViewportState;
+pub use zoomable_viewport::{
+    GALLERY_SLIDE_GAP, GallerySwipeAxis, GallerySwipeRelease, GallerySwipeState, ZoomViewportState,
+};

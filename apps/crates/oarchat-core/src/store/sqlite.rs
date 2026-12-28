@@ -332,6 +332,7 @@ impl LocalStore for SqliteLocalStore {
         };
         fn list_channels(&self, ws: Uuid) -> CoreResult<Vec<ChannelDto>> => self.q_json(S_LS_CH, params![ws.to_string()]);
         fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), usize_to_i64(lim)]);
+        fn list_all_channel_messages(&self, ch: Uuid) -> CoreResult<Vec<MessageDto>> => self.q_json("SELECT payload_json FROM messages WHERE channel_id=?1 ORDER BY seq ASC", params![ch.to_string()]);
         fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_REPLIES, params![parent_id.to_string(), usize_to_i64(lim)]);
         fn checkpoint_wal(&self, truncate: bool) -> CoreResult<()> => {
             let c = self.lock()?;

@@ -63,9 +63,6 @@ static DATACENTER_ASNS: LazyLock<HashMap<i32, &'static str>> = LazyLock::new(|| 
         (36352, "ColoCrossing"),
         (46606, "Unified Layer"),
         (26496, "GoDaddy"),
-        (13335, "Cloudflare"),
-        (54113, "Fastly"),
-        (20940, "Akamai"),
         (136907, "Huawei Cloud"),
     ])
 });
@@ -152,13 +149,20 @@ pub fn is_datacenter_asn(asn: Option<i32>, org: Option<&str>) -> bool {
         "datacamp",
         "colocrossing",
         "huawei cloud",
-        "cloudflare",
-        "fastly",
         "hosting",
         "datacenter",
         "data center",
         "vps",
     ];
+    // Consumer privacy relays (Apple iCloud Private Relay / Cloudflare WARP / Fastly / Akamai Edge)
+    // carry real end-user Safari & mobile traffic and MUST NOT be blanket-classified as VPS hosting.
+    if o.contains("icloud")
+        || o.contains("private relay")
+        || o.contains("cloudflare")
+        || o.contains("fastly")
+    {
+        return false;
+    }
     DC_KEYWORDS.iter().any(|kw| o.contains(kw))
 }
 
@@ -207,6 +211,15 @@ pub fn pseudonymize_value(
     mac.update(value.as_bytes());
     let digest = mac.finalize().into_bytes();
     hex::encode(&digest[..8])
+}
+
+/// Keyed HMAC-SHA256 pseudonymization for client Canvas fingerprint hashes (`fp_...`),
+/// ensuring stored `fp_hash` values are site-isolated and cryptographically shreddable.
+pub fn pseudonymize_fp_hash(site_pepper: &[u8], raw_fp: &str) -> String {
+    format!(
+        "fp_{}",
+        pseudonymize_value(site_pepper, "fp", raw_fp.trim(), false)
+    )
 }
 
 /// Computes `(ip_hash, ip_subnet_hash)` for a visitor IP.
@@ -771,6 +784,21 @@ mod tests {
         let r = resolver.lookup("54.72.10.20".parse().unwrap());
         assert!(r.is_datacenter);
         assert_eq!(r.asn, Some(16509));
+    }
+
+    #[test]
+    fn consumer_privacy_relays_are_not_penalized_as_hosting_datacenters() {
+        assert!(!is_datacenter_asn(Some(13335), Some("Cloudflare, Inc.")));
+        assert!(!is_datacenter_asn(Some(54113), Some("Fastly, Inc.")));
+        assert!(!is_datacenter_asn(
+            Some(20940),
+            Some("Akamai International B.V.")
+        ));
+        assert!(is_datacenter_asn(
+            Some(63949),
+            Some("Akamai Connected Cloud / Linode")
+        ));
+        assert!(is_datacenter_asn(Some(16509), Some("Amazon.com, Inc.")));
     }
 
     #[test]

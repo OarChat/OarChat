@@ -2329,7 +2329,7 @@ compact_items! {
             .unwrap_or_else(|e| e.into_inner())
             .take();
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_synced_apns_registration_cache() -> bool {
         LAST_SYNCED_APNS_REGISTRATION
             .lock()
@@ -3033,6 +3033,7 @@ compact_items! {
             };
             store.apply_locale_preference_local(pref);
         }
+        let _ = store.merge_remote_emoji_memory(d.get("emoji_memory"));
         store.persist_boot_snapshot();
     }
     pub(crate) fn fetch_background_workspace_notify_prefs(store: ClientStore, workspace_ids: Vec<Uuid>) {
@@ -3098,11 +3099,14 @@ compact_items! {
                 ch_prefs_fut,
             ).await;
             if current_session_generation() != sgen || store.current_user_id.get_untracked() != me_id { return; }
+            let mut backfill_emoji = false;
             batch(|| {
                 if let Ok(resp) = pref_res {
                     store.preferences_authoritative.replace(true);
                     crate::local_cache::cache_user_preferences_json(resp.data.clone());
                     apply_fetched_prefs(store, &resp.data);
+                    backfill_emoji =
+                        store.merge_remote_emoji_memory(resp.data.get("emoji_memory"));
                 }
                 if let Some(prefs) = ch_prefs_opt
                     && store.active_workspace_id.get_untracked() == ws_id
@@ -3145,6 +3149,9 @@ compact_items! {
                     }
                 }
             });
+            if backfill_emoji {
+                sync_emoji_memory(store);
+            }
         });
     }
     pub(crate) fn build_preferences_payload(store: ClientStore) -> Value {
@@ -3191,7 +3198,7 @@ compact_items! {
         let enter_to_send = store.enter_to_send.get_untracked();
         let send_key_tag = if enter_to_send { "enter" } else { "modEnter" };
         let locale_mode_tag = store.locale_preference.get_untracked().sync_mode_tag();
-        json!({
+        let mut payload = json!({
             "notifications_enabled": notif_on,
             "desktop_notifications": notif_on,
             "notify_level": store.notify_scope.get_untracked(),
@@ -3228,7 +3235,14 @@ compact_items! {
                 "start_minute": qh.start_minute,
                 "end_minute": qh.end_minute,
             },
-        })
+        });
+        if let Some(emoji_mem) = store.snapshot_persisted_emoji_memory()
+            && let Ok(val) = serde_json::to_value(&emoji_mem)
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("emoji_memory".to_string(), val);
+        }
+        payload
     }
     pub fn save_custom_status(
         store: ClientStore,
@@ -3509,6 +3523,81 @@ compact_items! {
                 timer(Duration::from_millis(250)).await;
             }
             store.pref_sync_inflight.with(|slot| {
+                if *slot == Some(sgen) {
+                    *slot = None;
+                }
+            });
+        });
+    }
+
+    /// Targeted, debounced sync of `emoji_memory` (`PATCH /v1/me/preferences` with only
+    /// `{ "emoji_memory": ... }`) so recent emoji history & skin tone survive app updates,
+    /// reinstalls, and multi-device usage without touching unrelated preferences or flipping
+    /// `preferences_authoritative`.
+    pub fn sync_emoji_memory(store: ClientStore) {
+        if !store.is_live_connected_untracked() || store.current_user_id.get_untracked().is_none() {
+            return;
+        }
+        let sgen = current_session_generation();
+        let sync_gen = store.emoji_sync_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        if store.emoji_sync_inflight.with(|slot| *slot == Some(sgen)) {
+            store.emoji_sync_pending.replace(true);
+            return;
+        }
+        spawn_app(async move {
+            timer(Duration::from_millis(800)).await;
+            if current_session_generation() != sgen
+                || store.emoji_sync_gen.with(|g| *g != sync_gen)
+            {
+                return;
+            }
+            let acquired = store.emoji_sync_inflight.with(|slot| {
+                if *slot == Some(sgen) {
+                    store.emoji_sync_pending.replace(true);
+                    false
+                } else {
+                    *slot = Some(sgen);
+                    true
+                }
+            });
+            if !acquired {
+                return;
+            }
+            loop {
+                store.emoji_sync_pending.replace(false);
+                if current_session_generation() != sgen || !store.is_live_connected_untracked() {
+                    break;
+                }
+                let Some(emoji_mem) = store.snapshot_persisted_emoji_memory() else {
+                    break;
+                };
+                let sent_sync_gen = store.emoji_sync_gen.with(|g| *g);
+                if let Ok(val) = serde_json::to_value(&emoji_mem)
+                    && let Ok(resp) = authed_request_typed::<UserPreferencesResponse>(
+                        store,
+                        "PATCH",
+                        "/v1/me/preferences",
+                        Some(json!({ "emoji_memory": val })),
+                    )
+                    .await
+                    && current_session_generation() == sgen
+                {
+                    crate::local_cache::cache_user_preferences_json(resp.data);
+                    if store.emoji_sync_gen.with(|g| *g) == sent_sync_gen {
+                        store.emoji_skin_tone_dirty.replace(false);
+                    }
+                }
+                if current_session_generation() != sgen
+                    || !store.emoji_sync_pending.with(|p| *p)
+                {
+                    break;
+                }
+                timer(Duration::from_millis(400)).await;
+            }
+            store.emoji_sync_inflight.with(|slot| {
                 if *slot == Some(sgen) {
                     *slot = None;
                 }
@@ -3949,7 +4038,7 @@ compact_items! {
         spawn_authed_ok(store, "PATCH", format!("/v1/channels/{channel_id}"), to_val(&req), move |_| apply_channel_patch_local(store, channel_id, name, topic, kind));
     }
     const PINNED_LIST_SERVER_LIMIT: usize = 100;
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn apply_pinned_dtos(
         store: ClientStore,
         channel_id: Uuid,
@@ -5857,7 +5946,7 @@ compact_items! {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn apply_unfurl_outcome_for_test(
         store: ClientStore,
         raw_url: &str,
@@ -6482,10 +6571,10 @@ compact_items! {
         const GB: u64 = 1024 * 1024 * 1024;
         const MB: u64 = 1024 * 1024;
         if bytes >= GB && bytes.is_multiple_of(GB) {
-            format!("{} GB", bytes / GB)
+            format!("{}\u{00A0}GB", bytes / GB)
         } else {
             let mb = ((bytes as f64 / MB as f64).round() as u64).clamp(1, 100_000);
-            format!("{mb} MB")
+            format!("{mb}\u{00A0}MB")
         }
     }
 
@@ -12861,7 +12950,12 @@ compact_items! {
                     .get_untracked(&(id, MediaVariant::Original))
             })
             .filter(|u| u.starts_with("data:image/"))
-            .or_else(|| fallback_url.filter(|u| u.starts_with("data:image/")));
+            .or_else(|| {
+                fallback_url
+                    .as_ref()
+                    .filter(|u| u.starts_with("data:image/"))
+                    .cloned()
+            });
         if let Some(ref uri) = ram_uri
             && exceeds_clipboard_data_uri_limit(uri.as_str())
         {
@@ -12897,7 +12991,11 @@ compact_items! {
         #[cfg(target_arch = "wasm32")]
         {
             let live_connected = store.is_live_connected_untracked();
-            if !live_connected && ram_uri.is_none() && file_id.is_none() {
+            let blob_fallback = fallback_url
+                .as_ref()
+                .filter(|u| u.starts_with("blob:"))
+                .cloned();
+            if !live_connected && ram_uri.is_none() && file_id.is_none() && blob_fallback.is_none() {
                 store.toast_ok("mediaImageCopiedToast");
                 return;
             }
@@ -12919,10 +13017,38 @@ compact_items! {
                         });
                     }
                 };
-                // Tier 0/1: RAM WebP or persistent Web Cache Storage hit (zero network).
+                // Tier 0/1: RAM WebP, local `blob:` URL (e.g. Live Support attachments),
+                // or persistent Web Cache Storage hit (zero network).
                 let mut resolved_bytes: Option<(Vec<u8>, String)> = ram_uri
                     .as_ref()
                     .and_then(|u| crate::media::decode_image_data_uri(u.as_str()));
+                if resolved_bytes.is_none()
+                    && let Some(ref blob_u) = blob_fallback
+                    && let Some(win) = web_sys::window()
+                {
+                    use wasm_bindgen::JsCast as _;
+                    if let Ok(resp_val) =
+                        crate::media::await_js_promise(win.fetch_with_str(blob_u.as_str())).await
+                        && let Ok(resp) = resp_val.dyn_into::<web_sys::Response>()
+                        && resp.ok()
+                        && let Ok(ab_prom) = resp.array_buffer()
+                        && let Ok(ab) = crate::media::await_js_promise(ab_prom).await
+                    {
+                        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                        if (bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
+                            clear_dl();
+                            if !store.live_mode.get_untracked()
+                                || is_same_live_session(store, sgen, expected_uid)
+                            {
+                                store.toast_err("mediaCopyImageTooLargeToast");
+                            }
+                            return;
+                        }
+                        if let Some(safe_mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) {
+                            resolved_bytes = Some((bytes, safe_mime.to_string()));
+                        }
+                    }
+                }
                 if resolved_bytes.is_none()
                     && let (Some(fid), Some(uid)) = (file_id, expected_uid)
                     && !norm_origin.is_empty()

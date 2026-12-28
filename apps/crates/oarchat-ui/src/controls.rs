@@ -35,8 +35,34 @@ pub fn ui_txt(
 ) -> Text {
     text(content)
         .text_size(px(size))
+        .line_height(px(T::default_line_height(size)))
         .font_weight(weight)
         .text_color(color)
+}
+
+/// Section eyebrow / micro label (`11pt / 15px`, semibold, `+0.7px` optical tracking).
+pub fn ui_eyebrow(content: impl IntoReactive<SharedString>, color: AdaptiveColor) -> Text {
+    ui_txt(content, T::MICRO, FontWeight::SEMIBOLD, color)
+        .line_height(px(T::MICRO_LINE_HEIGHT_PX))
+        .letter_spacing(px(T::TRACKING_EYEBROW_PX))
+}
+
+/// Heading text with scale-calibrated negative optical tracking (`DISPLAY`/`TITLE_LG`/`TITLE`).
+pub fn ui_heading(
+    content: impl IntoReactive<SharedString>,
+    size: f32,
+    color: AdaptiveColor,
+) -> Text {
+    let t = ui_txt(content, size, FontWeight::SEMIBOLD, color);
+    if size >= T::DISPLAY {
+        t.letter_spacing(px(T::TRACKING_DISPLAY_PX))
+    } else if size >= T::TITLE_LG {
+        t.letter_spacing(px(T::TRACKING_TITLE_LG_PX))
+    } else if size >= T::TITLE {
+        t.letter_spacing(px(T::TRACKING_TITLE_PX))
+    } else {
+        t
+    }
 }
 
 pub fn ui_pressable(id: &str, on_press: impl Fn() + 'static) -> View {
@@ -242,7 +268,10 @@ pub fn oarchat_filter_chip(
         let s = s.bg(move || [P::well(), P::selection_card_bg()][sel.get() as usize]);
         s.border_color(move || [P::line_strong(), P::selection_border()][sel.get() as usize])
     });
-    let t = text(lbl).text_size(px(sz)).font_weight(FontWeight::MEDIUM);
+    let t = text(lbl)
+        .text_size(px(sz))
+        .line_height(px(T::default_line_height(sz)))
+        .font_weight(FontWeight::MEDIUM);
     v.child(t.text_color(move || [P::ink2(), P::accent()][sel.get() as usize]))
 }
 

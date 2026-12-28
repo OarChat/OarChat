@@ -217,7 +217,16 @@ const copy = isZh
         for (var i = 0; i < cookies.length; i++) {
           var eq = cookies[i].indexOf('=');
           var name = (eq > -1 ? cookies[i].slice(0, eq) : cookies[i]).trim();
-          if (name === '_ga' || name.indexOf('_ga_') === 0 || name === '_gid' || name === '_gat') {
+          if (
+            name === '_ga' ||
+            name.indexOf('_ga_') === 0 ||
+            name === '_gid' ||
+            name === '_gat' ||
+            name === '_pv_id' ||
+            name === '_pv_sid' ||
+            name === '_pv_ft' ||
+            name === '_pv_v'
+          ) {
             document.cookie = name + '=; Max-Age=0; path=/; SameSite=Lax; Secure';
             for (var d = 0; d < domains.length; d++) {
               document.cookie =
@@ -225,6 +234,12 @@ const copy = isZh
             }
           }
         }
+        try {
+          localStorage.removeItem('_pv_id');
+          localStorage.removeItem('_pv_sid');
+          localStorage.removeItem('_pv_ft');
+          localStorage.removeItem('_pv_v');
+        } catch (_) {}
       } catch (_) {}
     }
 
@@ -329,9 +344,8 @@ const copy = isZh
     }
 
     function commitChoice(analytics) {
-      var wasGranted = effectiveAnalytics() || gaLoaded;
       writeSavedConsent(analytics);
-      applyConsent(analytics, wasGranted && !analytics);
+      applyConsent(analytics, !analytics);
       hideBanner();
       if (modal) {
         modal.classList.remove('is-open');

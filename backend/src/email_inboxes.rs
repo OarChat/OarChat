@@ -836,12 +836,8 @@ fn detect_auto_reply_loop(obj: &serde_json::Map<String, Value>) -> bool {
             return true;
         }
     }
-    if header_from_json(obj, "x-autoreply").is_some()
+    header_from_json(obj, "x-autoreply").is_some()
         || header_from_json(obj, "x-autorespond").is_some()
-    {
-        return true;
-    }
-    false
 }
 
 fn header_from_json<'a>(obj: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a str> {
