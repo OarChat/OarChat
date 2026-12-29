@@ -299,6 +299,20 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
                     "{rel}: auth handoff page must have noindex, nofollow"
                 ));
             }
+            for (bad_marker, label) in [
+                ("googletagmanager.com", "GA4 script"),
+                (r#"id="oarchat-consent-banner""#, "cookie consent banner"),
+                ("data-consent-mode=", "consent mode attribute"),
+                ("/_pulse/f.js", "Pulse analytics script"),
+                ("data-consent-free=", "Pulse tracker tag"),
+                ("data-oarchat-key=", "Live Support widget script"),
+            ] {
+                if html.contains(bad_marker) {
+                    errors.push(format!(
+                        "{rel}: noindex auth handoff route must not embed {label} ({bad_marker})"
+                    ));
+                }
+            }
             continue;
         }
         public_count += 1;
@@ -451,38 +465,75 @@ pub fn compute_ssim_and_delta(
     }
 }
 
+const REQUIRED_GOLDEN_SCENARIOS: &[&str] = &[
+    "auth_login.png",
+    "density_comparison.png",
+    "interaction_codeblock_hover.png",
+    "interaction_command_palette.png",
+    "interaction_hover_channel.png",
+    "interaction_hover_idle.png",
+    "interaction_hover_message.png",
+    "interaction_message_menu.png",
+    "mobile_chat_dark.png",
+    "mobile_hub_light.png",
+    "pane_mentions.png",
+    "panel_members.png",
+    "panel_thread.png",
+    "settings_account.png",
+    "settings_appearance.png",
+    "settings_appearance_130.png",
+    "settings_audit.png",
+    "settings_audit_narrow.png",
+    "settings_dark.png",
+    "settings_invites.png",
+    "settings_members.png",
+    "settings_messages.png",
+    "settings_narrow.png",
+    "settings_notifications.png",
+    "settings_notifications_exceptions.png",
+    "settings_shell_account.png",
+    "settings_workspace.png",
+    "workspace_channel_menu.png",
+    "workspace_compact.png",
+    "workspace_cozy.png",
+    "workspace_dark.png",
+    "workspace_empty.png",
+    "workspace_light.png",
+    "workspace_light_130.png",
+    "workspace_long_channel.png",
+    "workspace_narrow.png",
+    "workspace_narrow_320.png",
+    "workspace_wide.png",
+];
+
 fn run_visual_check(compare_dir: Option<&Path>, skip_tests: bool) -> Result<()> {
     let root = repo_root();
-    let (b_dir, nsh_dir, inv) = (
+    let (b_dir, nsh_dir) = (
         root.join("tests/visual_baselines/flutter_goldens"),
         root.join("tests/visual_baselines/nsh"),
-        root.join("tests/visual_baselines/BASELINE_INVENTORY.md"),
-    );
-    ensure!(
-        inv.exists(),
-        "Missing visual baseline inventory: {}",
-        inv.display()
     );
     let mut png_count = 0usize;
-    if b_dir.exists() {
-        for entry in fs::read_dir(&b_dir)? {
-            let p = entry?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("png") {
-                let (w, h) = image::open(&p)
-                    .with_context(|| format!("failed to decode golden {}", p.display()))?
-                    .dimensions();
-                ensure!(
-                    w >= 100 && h >= 100,
-                    "Corrupt golden PNG dimensions {w}x{h}: {}",
-                    p.display()
-                );
-                png_count += 1;
-            }
-        }
+    for &golden_name in REQUIRED_GOLDEN_SCENARIOS {
+        let p = b_dir.join(golden_name);
+        ensure!(
+            p.is_file(),
+            "Missing required golden scenario PNG: {}",
+            p.display()
+        );
+        let (w, h) = image::open(&p)
+            .with_context(|| format!("failed to decode golden {}", p.display()))?
+            .dimensions();
+        ensure!(
+            w >= 100 && h >= 100,
+            "Corrupt golden PNG dimensions {w}x{h}: {}",
+            p.display()
+        );
+        png_count += 1;
     }
     ensure!(
-        png_count >= 38,
-        "Expected >= 38 archived visual baseline PNGs in {}, found {png_count}",
+        png_count >= REQUIRED_GOLDEN_SCENARIOS.len(),
+        "Expected >= {} archived visual baseline PNGs in {}, found {png_count}",
+        REQUIRED_GOLDEN_SCENARIOS.len(),
         b_dir.display()
     );
 
@@ -1049,7 +1100,7 @@ mod tests {
             )
             .expect("write html");
         }
-        for auth_dir in ["verify", "reset", "invite", "oauth"] {
+        for auth_dir in ["verify", "reset", "invite", "oauth", "magic-link", "sso"] {
             let d = tmp.join(auth_dir);
             fs::create_dir_all(&d).expect("mkdir auth");
             fs::write(
@@ -1060,6 +1111,20 @@ mod tests {
         }
 
         verify_seo(&tmp).expect("verify-seo should pass all 27+ English pages and rich endpoints");
+        fs::write(
+            tmp.join("sso/index.html"),
+            r#"<!doctype html><html><head><meta name="robots" content="noindex, nofollow"></head><body><script src="/_pulse/f.js"></script></body></html>"#,
+        )
+        .expect("write tracker on auth page");
+        assert!(
+            verify_seo(&tmp).is_err(),
+            "verify_seo must reject analytics/tracker scripts on noindex auth handoff pages"
+        );
+        fs::write(
+            tmp.join("sso/index.html"),
+            r#"<!doctype html><html><head><meta name="robots" content="noindex, nofollow"><title>Auth</title></head><body><h1>Auth</h1></body></html>"#,
+        )
+        .expect("restore clean auth html");
         fs::write(tmp.join("index.html.br"), b"stale-unhydrated-shell").expect("write stale br");
         assert!(
             verify_seo(&tmp).is_err(),

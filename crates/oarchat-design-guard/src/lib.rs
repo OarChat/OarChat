@@ -1367,6 +1367,637 @@ fn collect_cargo_tomls(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+const LOCKED_MIGRATION_COUNT: usize = 88;
+const LOCKED_MIGRATIONS_FNV1A64: u64 = 0xfbf2_ece4_ebbc_a612;
+
+fn fnv1a64_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub fn check_protocol_wasm_and_server_isolation(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let manifest_path = repo_root.join("crates/oarchat-protocol/Cargo.toml");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return vec!["crates/oarchat-protocol/Cargo.toml: missing manifest".into()];
+    };
+    let (_, deps) = parse_manifest_package_and_deps(&raw);
+    for forbidden in [
+        "axum",
+        "tokio",
+        "sqlx",
+        "hyper",
+        "tower",
+        "tower-http",
+        "reqwest",
+        "rusqlite",
+        "nsh",
+        "nsh-core",
+        "nsh-base",
+    ] {
+        if deps.contains(forbidden) {
+            violations.push(format!(
+                "crates/oarchat-protocol/Cargo.toml: forbidden server/runtime dependency `{forbidden}` (must stay wasm32-clean DTO crate)"
+            ));
+        }
+    }
+    let compact: String = raw
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !compact.contains("target_arch = \"wasm32\"")
+        || !compact.contains("\"wasmbind\"")
+        || !compact.contains("\"js\"")
+    {
+        violations.push(
+            "crates/oarchat-protocol/Cargo.toml: must preserve wasm32 `chrono/wasmbind` and `uuid/js` target dependencies".into(),
+        );
+    }
+    violations
+}
+
+pub fn check_sql_migrations_dir(
+    mig_dir: &Path,
+    locked_count: usize,
+    expected_locked_fnv: u64,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Ok(entries) = fs::read_dir(mig_dir) else {
+        return vec![format!(
+            "{}: missing migrations directory",
+            mig_dir.display()
+        )];
+    };
+    let mut sql_files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sql"))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_string();
+            Some((name, p))
+        })
+        .collect();
+    sql_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if sql_files.len() < locked_count {
+        violations.push(format!(
+            "backend/migrations: expected at least {locked_count} committed SQL migrations, found {}",
+            sql_files.len()
+        ));
+    }
+
+    let mut agg = 0xcbf2_9ce4_8422_2325u64;
+    for (idx, (name, path)) in sql_files.iter().enumerate() {
+        let expected_num = idx + 1;
+        let expected_prefix = format!("{expected_num:04}_");
+        if !name.starts_with(&expected_prefix) {
+            violations.push(format!(
+                "backend/migrations/{name}: expected sequential prefix {:04}_ (never delete, reorder, or duplicate migration numbers)",
+                expected_num
+            ));
+        }
+        if expected_num <= locked_count
+            && let Ok(bytes) = fs::read(path)
+        {
+            let mut norm = Vec::with_capacity(bytes.len());
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    norm.push(b'\n');
+                    i += 2;
+                } else {
+                    norm.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            let mut fh = 0xcbf2_9ce4_8422_2325u64;
+            fh = fnv1a64_step(fh, name.as_bytes());
+            fh = fnv1a64_step(fh, &[0u8]);
+            fh = fnv1a64_step(fh, &norm);
+            agg = fnv1a64_step(agg, &fh.to_le_bytes());
+        }
+    }
+
+    if locked_count > 0 && sql_files.len() >= locked_count && agg != expected_locked_fnv {
+        violations.push(format!(
+            "backend/migrations: committed SQL migration checksum mismatch (expected 0x{expected_locked_fnv:016x}, got 0x{agg:016x}) — never edit committed migrations; append a new sequential migration instead"
+        ));
+    }
+    violations
+}
+
+pub fn check_immutable_sql_migrations(repo_root: &Path) -> Vec<String> {
+    check_sql_migrations_dir(
+        &repo_root.join("backend/migrations"),
+        LOCKED_MIGRATION_COUNT,
+        LOCKED_MIGRATIONS_FNV1A64,
+    )
+}
+
+fn is_strict_snake_case(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b[0].is_ascii_lowercase()
+        && !s.contains("__")
+        && !s.ends_with('_')
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn find_backend_prod_code_violations(rel: &str, code: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in code.lines().enumerate() {
+        let ln = idx + 1;
+        if line.contains("reqwest::Client::new(") || line.contains("reqwest::get(") {
+            violations.push(format!(
+                "{rel}:{ln}: raw `reqwest::Client::new()` / `reqwest::get()` forbidden in production backend code (use `reqwest::Client::builder()` with redirect/SSRF guard via `backend/src/net_guard.rs`)"
+            ));
+        }
+        for ctor in [
+            "ApiError::bad_request(",
+            "ApiError::conflict(",
+            "ApiError::forbidden(",
+            "ApiError::unauthorized(",
+            "ApiError::gone(",
+            "ApiError::service_unavailable(",
+        ] {
+            let mut rest = line;
+            while let Some(pos) = rest.find(ctor) {
+                let after = rest[pos + ctor.len()..].trim_start();
+                if let Some(stripped) = after.strip_prefix('"')
+                    && let Some((code_lit, _)) = stripped.split_once('"')
+                    && !is_strict_snake_case(code_lit)
+                {
+                    violations.push(format!(
+                        "{rel}:{ln}: ApiError code `{code_lit}` must be strict snake_case"
+                    ));
+                }
+                rest = &rest[pos + ctor.len()..];
+            }
+        }
+    }
+    violations
+}
+
+pub fn check_backend_security_and_error_hygiene(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (rel, code) in scan_prod_sources(repo_root, ["backend/src"]) {
+        if rel == "backend/src/integration_tests.rs" {
+            continue;
+        }
+        violations.extend(find_backend_prod_code_violations(&rel, &code));
+    }
+
+    // Verify every `/ops/v1/*` route in `backend/src/ops_web.rs` enforces `require_operator`
+    // (except the 3 pre-auth bootstrap/login endpoints).
+    let ops_path = repo_root.join("backend/src/ops_web.rs");
+    if let Ok(ops_raw) = fs::read_to_string(&ops_path) {
+        let ops_prod = strip_cfg_test_items(&strip_rust_comments(&ops_raw));
+        let public_ops_routes = [
+            "/ops/v1/auth/bootstrap-status",
+            "/ops/v1/auth/setup-dev",
+            "/ops/v1/auth/login",
+        ];
+        let mut search = ops_prod.as_str();
+        while let Some(q_pos) = search.find("\"/ops/v1/") {
+            let after_q = &search[q_pos + 1..];
+            if let Some(end_q) = after_q.find('"') {
+                let route_path = &after_q[..end_q];
+                let tail = after_q[end_q + 1..].trim_start();
+                if let Some(arrow_rest) = tail.strip_prefix("=>") {
+                    let arrow_rest = arrow_rest.trim_start();
+                    for verb in ["get(", "post(", "put(", "patch(", "delete("] {
+                        if let Some(inner) = arrow_rest.strip_prefix(verb)
+                            && let Some(close_p) = inner.find(')')
+                        {
+                            let handler = inner[..close_p].trim();
+                            if !public_ops_routes.contains(&route_path) {
+                                let guarded_by_macro =
+                                    ["ops_ep!", "ops_auth_ep!"].iter().any(|m| {
+                                        let mut s = ops_prod.as_str();
+                                        while let Some(mp) = s.find(m) {
+                                            let body = s[mp + m.len()..].trim_start();
+                                            let body = body
+                                                .strip_prefix('{')
+                                                .or_else(|| body.strip_prefix('('))
+                                                .unwrap_or("")
+                                                .trim_start();
+                                            if body.starts_with(handler)
+                                                && body.as_bytes().get(handler.len()).is_some_and(
+                                                    |b| b.is_ascii_whitespace() || *b == b'(',
+                                                )
+                                            {
+                                                return true;
+                                            }
+                                            s = &s[mp + m.len()..];
+                                        }
+                                        false
+                                    });
+                                let guarded_by_fn = !guarded_by_macro && {
+                                    let needle = format!("async fn {handler}");
+                                    ops_prod.find(&needle).is_some_and(|fp| {
+                                        let snippet_end = (fp + 480).min(ops_prod.len());
+                                        ops_prod[fp..snippet_end].contains("require_operator(")
+                                    })
+                                };
+                                if !guarded_by_macro && !guarded_by_fn {
+                                    violations.push(format!(
+                                        "backend/src/ops_web.rs: route `{route_path}` -> `{handler}` missing `require_operator` guard"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            search = &search[q_pos + 9..];
+        }
+    }
+
+    // Verify Zero-Peek opt-in `export_dm_consent` defaults strictly to false / `'true'::jsonb`.
+    if let Ok(exports_src) = fs::read_to_string(repo_root.join("backend/src/exports.rs"))
+        && !exports_src.contains("export_dm_consent') = 'true'::jsonb")
+    {
+        violations.push(
+            "backend/src/exports.rs: missing strict opt-in `export_dm_consent = 'true'::jsonb` SQL guard".into(),
+        );
+    }
+    if let Ok(prefs_src) = fs::read_to_string(repo_root.join("backend/src/preferences.rs"))
+        && !prefs_src.contains("pub fn export_dm_consent(")
+    {
+        violations
+            .push("backend/src/preferences.rs: missing `export_dm_consent` opt-in accessor".into());
+    }
+
+    violations
+}
+
+fn find_oarchat_ui_primitive_hygiene_violations(rel: &str, code: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_controls = rel == "apps/crates/oarchat-ui/src/controls.rs";
+    let is_dialog = rel == "apps/crates/oarchat-ui/src/dialog.rs";
+
+    if !is_controls {
+        for (idx, line) in code.lines().enumerate() {
+            let ln = idx + 1;
+            if line.contains("ui_divider(") {
+                violations.push(format!(
+                    "{rel}:{ln}: `ui_divider()` forbidden inside `oarchat-ui` primitives outside `controls.rs` (build section hierarchy via `4px` inner / `16-24px` outer proximity spacing)"
+                ));
+            }
+            if line.contains("DangerSoft =>") {
+                violations.push(format!(
+                    "{rel}:{ln}: custom `OarChatButtonVariant` palette match forbidden outside `controls.rs` (reuse `oarchat_button` or `oarchat_action_button`)"
+                ));
+            }
+        }
+    }
+
+    if !is_dialog {
+        let mounts_modal = [
+            "oarchat_confirm_dialog(",
+            "oarchat_dialog(",
+            "oarchat_dialog_dismissible(",
+            "oarchat_rich_dialog(",
+            "oarchat_rich_dialog_reactive(",
+        ]
+        .iter()
+        .any(|m| code.contains(m));
+        if mounts_modal && !code.contains("overlay(") {
+            violations.push(format!(
+                "{rel}: `oarchat-ui` component invokes a centered modal dialog without `overlay()` portal (inline mounting clips the `.inset_0()` backdrop scrim)"
+            ));
+        }
+    }
+
+    violations
+}
+
+pub fn check_ui_list_and_typography_hygiene(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let roots = CLIENT_SCAN_ROOTS
+        .iter()
+        .copied()
+        .chain(["apps/ops_console/src"]);
+    for (rel, code) in scan_prod_sources(repo_root, roots) {
+        if rel.starts_with("apps/crates/oarchat-ui/src/") {
+            violations.extend(find_oarchat_ui_primitive_hygiene_violations(&rel, &code));
+        }
+        for (idx, line) in code.lines().enumerate() {
+            if line.contains(".inverted(true)") || line.contains("inverted: true") {
+                violations.push(format!(
+                    "{rel}:{}: `inverted: true` / `.inverted(true)` forbidden on NSH lists (use forward virtualized `list` + `.follow_end(...)`)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    // Enforce NBSP (`\u{00A0}`) in `format_bytes` so units never orphan across line wraps.
+    let fmt_path = repo_root.join("apps/crates/oarchat-i18n/src/formatters.rs");
+    if let Ok(fmt_src) = fs::read_to_string(&fmt_path) {
+        let prod = strip_cfg_test_items(&strip_rust_comments(&fmt_src));
+        for bad_unit in ["} B\"", "} KB\"", "} MB\"", "} GB\"", "} TB\""] {
+            if prod.contains(bad_unit) {
+                violations.push(format!(
+                    "apps/crates/oarchat-i18n/src/formatters.rs: ASCII space before byte unit `{bad_unit}` forbidden (use `\\u{{00A0}}` NBSP)"
+                ));
+            }
+        }
+        if !prod.contains("\\u{00A0}MB") {
+            violations.push(
+                "apps/crates/oarchat-i18n/src/formatters.rs: `format_bytes` must join values and units with `\\u{00A0}`".into(),
+            );
+        }
+    }
+
+    // Enforce Zero-Framework Astro SSG (`astro` sole dependency) & web typography invariants.
+    let site_pkg_path = repo_root.join("apps/site/package.json");
+    if let Ok(pkg_raw) = fs::read_to_string(&site_pkg_path) {
+        for forbidden_fw in [
+            "\"react\"",
+            "\"react-dom\"",
+            "\"vue\"",
+            "\"svelte\"",
+            "\"solid-js\"",
+            "\"preact\"",
+            "\"@astrojs/react\"",
+            "\"@astrojs/vue\"",
+            "\"@astrojs/svelte\"",
+        ] {
+            if pkg_raw.contains(forbidden_fw) {
+                violations.push(format!(
+                    "apps/site/package.json: forbidden UI framework {forbidden_fw} (keep `astro` as the sole zero-framework SSG dependency)"
+                ));
+            }
+        }
+        if !pkg_raw.contains("\"astro\"") {
+            violations.push("apps/site/package.json: missing `astro` dependency".into());
+        }
+    }
+
+    let site_src_dir = repo_root.join("apps/site/src");
+    if site_src_dir.is_dir() {
+        let mut site_files = Vec::new();
+        walk_repo_text_files(&site_src_dir, &mut site_files);
+        for f in site_files {
+            if let Ok(txt) = fs::read_to_string(&f) {
+                let rel = rel_slash(&f, repo_root);
+                for (idx, line) in txt.lines().enumerate() {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("text-align: justify") || lower.contains("text-align:justify")
+                    {
+                        violations.push(format!(
+                            "{rel}:{}: `text-align: justify` forbidden in responsive web prose",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let css_path = repo_root.join("apps/site/src/styles/quiet-precision.css");
+    if let Ok(css) = fs::read_to_string(&css_path) {
+        for token in [
+            "'Inter Fallback'",
+            "size-adjust:",
+            "ascent-override:",
+            "descent-override:",
+            "--measure-prose: 65ch",
+            "--measure-cjk: 40ic",
+            "text-autospace: normal",
+            "text-wrap: balance",
+            "text-wrap: pretty",
+            "0.88em",
+        ] {
+            if !css.contains(token) {
+                violations.push(format!(
+                    "apps/site/src/styles/quiet-precision.css: missing required typography token/rule `{token}`"
+                ));
+            }
+        }
+    }
+
+    for kind in ["verify", "reset", "invite", "oauth", "magic-link", "sso"] {
+        let page = repo_root.join(format!("apps/site/src/pages/{kind}.astro"));
+        match fs::read_to_string(&page) {
+            Ok(src) if src.contains("<AuthHandoffView") => {}
+            _ => violations.push(format!(
+                "apps/site/src/pages/{kind}.astro: must delegate exclusively to `<AuthHandoffView` (noindex, tracker-free)"
+            )),
+        }
+    }
+
+    violations
+}
+
+fn decode_base64_standard_len(s: &str) -> Option<usize> {
+    let bytes = s.trim().as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut pad = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            if idx < bytes.len() - 2 || (idx == bytes.len() - 2 && bytes[bytes.len() - 1] != b'=') {
+                return None;
+            }
+            pad += 1;
+        } else if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+            return None;
+        }
+    }
+    Some((bytes.len() / 4) * 3 - pad)
+}
+
+fn read_png_ihdr_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let b = fs::read(path).ok()?;
+    if b.len() < 24 || &b[0..8] != b"\x89PNG\r\n\x1a\n" || &b[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+    let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+    Some((w, h))
+}
+
+fn extract_json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after = json[pos + needle.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let inner = after.strip_prefix('"')?;
+    Some(inner.split_once('"')?.0)
+}
+
+pub fn check_release_packaging_and_artwork_invariants(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    // 1. `apps/oarchat/nsh.json` version, app ID, 32-byte Ed25519 updater key, minSize >= 520x520, zero app-sandbox.
+    let nsh_json_path = repo_root.join("apps/oarchat/nsh.json");
+    let mut current_version = None;
+    if let Ok(nsh_raw) = fs::read_to_string(&nsh_json_path) {
+        if extract_json_string_field(&nsh_raw, "id") != Some("com.omachat.omachatApp") {
+            violations
+                .push("apps/oarchat/nsh.json: `id` must remain `com.omachat.omachatApp`".into());
+        }
+        current_version = extract_json_string_field(&nsh_raw, "version").map(str::to_string);
+        match extract_json_string_field(&nsh_raw, "publicKey").and_then(decode_base64_standard_len)
+        {
+            Some(32) => {}
+            other => violations.push(format!(
+                "apps/oarchat/nsh.json: `updater.publicKey` must decode to 32-byte Ed25519 key (got {other:?})"
+            )),
+        }
+        if !nsh_raw.contains("\"minSize\": { \"width\": 520, \"height\": 520 }") {
+            violations.push(
+                "apps/oarchat/nsh.json: `window.minSize` must remain `{ \"width\": 520, \"height\": 520 }`".into(),
+            );
+        }
+        if nsh_raw.contains("com.apple.security.app-sandbox") {
+            violations.push(
+                "apps/oarchat/nsh.json: macOS Developer ID builds must never enable `com.apple.security.app-sandbox`".into(),
+            );
+        }
+    } else {
+        violations.push("apps/oarchat/nsh.json: missing manifest".into());
+    }
+
+    // 2. Bilingual release notes (`docs/releases/vX.Y.Z.md` <-> `docs/releases/vX.Y.Z.zh-CN.md`).
+    let rel_dir = repo_root.join("docs/releases");
+    if let Ok(entries) = fs::read_dir(&rel_dir) {
+        let mut en_tags = BTreeSet::new();
+        let mut zh_tags = BTreeSet::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(tag) = name.strip_suffix(".zh-CN.md") {
+                if fs::metadata(&p).map_or(0, |m| m.len()) < 40 {
+                    violations.push(format!(
+                        "docs/releases/{name}: release note is empty/too thin"
+                    ));
+                }
+                zh_tags.insert(tag.to_string());
+            } else if let Some(tag) = name.strip_suffix(".md") {
+                if fs::metadata(&p).map_or(0, |m| m.len()) < 40 {
+                    violations.push(format!(
+                        "docs/releases/{name}: release note is empty/too thin"
+                    ));
+                }
+                en_tags.insert(tag.to_string());
+            }
+        }
+        for tag in en_tags.difference(&zh_tags) {
+            violations.push(format!(
+                "docs/releases/{tag}.md: missing paired Simplified Chinese `docs/releases/{tag}.zh-CN.md`"
+            ));
+        }
+        for tag in zh_tags.difference(&en_tags) {
+            violations.push(format!(
+                "docs/releases/{tag}.zh-CN.md: missing paired English `docs/releases/{tag}.md`"
+            ));
+        }
+        if let Some(ver) = current_version {
+            let vtag = format!("v{ver}");
+            if !en_tags.contains(&vtag) || !zh_tags.contains(&vtag) {
+                violations.push(format!(
+                    "apps/oarchat/nsh.json version `{ver}` missing bilingual release notes `docs/releases/{vtag}.md` + `.zh-CN.md`"
+                ));
+            }
+        }
+    }
+
+    // 3. Platform IDs, Play AAB `REQUEST_INSTALL_PACKAGES` stripping, and CI macOS non-sandbox check.
+    if let Ok(mk) = fs::read_to_string(repo_root.join("Makefile"))
+        && (!mk.contains("--id com.oarchat.app") || !mk.contains("--id com.omachat.omachat_app"))
+    {
+        violations.push(
+            "Makefile: must preserve iOS `com.oarchat.app` and Android `com.omachat.omachat_app` package IDs".into(),
+        );
+    }
+    if let Ok(android_sh) = fs::read_to_string(repo_root.join("scripts/android/package_android.sh"))
+        && (!android_sh.contains("fmt == \"aab\"")
+            || !android_sh.contains("android.permission.REQUEST_INSTALL_PACKAGES"))
+    {
+        violations.push(
+            "scripts/android/package_android.sh: must strip `android.permission.REQUEST_INSTALL_PACKAGES` for `--format aab`".into(),
+        );
+    }
+    if let Ok(rel_wf) = fs::read_to_string(repo_root.join(".github/workflows/release-desktop.yml"))
+        && !rel_wf.contains("com.apple.security.app-sandbox")
+    {
+        violations.push(
+            ".github/workflows/release-desktop.yml: must retain `com.apple.security.app-sandbox` rejection check".into(),
+        );
+    }
+
+    // 4. Installer Retina PNG dimensions & site dual-theme illustration symmetry.
+    for (rel, exp_wh) in [
+        (
+            "apps/oarchat/assets/installer/macos/dmg-background.png",
+            (660, 440),
+        ),
+        (
+            "apps/oarchat/assets/installer/macos/dmg-background@2x.png",
+            (1320, 880),
+        ),
+        (
+            "apps/oarchat/assets/installer/windows/wizard-side-light.png",
+            (328, 628),
+        ),
+        (
+            "apps/oarchat/assets/installer/windows/wizard-side-dark.png",
+            (328, 628),
+        ),
+        (
+            "apps/oarchat/assets/installer/windows/wizard-small-light.png",
+            (110, 110),
+        ),
+        (
+            "apps/oarchat/assets/installer/windows/wizard-small-dark.png",
+            (110, 110),
+        ),
+    ] {
+        match read_png_ihdr_dimensions(&repo_root.join(rel)) {
+            Some(wh) if wh == exp_wh => {}
+            other => violations.push(format!(
+                "{rel}: expected PNG dimensions {}x{}, got {other:?}",
+                exp_wh.0, exp_wh.1
+            )),
+        }
+    }
+
+    let illus_dir = repo_root.join("apps/site/public/illustrations");
+    if let Ok(entries) = fs::read_dir(&illus_dir) {
+        let mut light = BTreeSet::new();
+        let mut dark = BTreeSet::new();
+        for e in entries.flatten() {
+            if let Some(name) = e.file_name().to_str() {
+                if let Some(stem) = name.strip_suffix("-light.webp") {
+                    light.insert(stem.to_string());
+                } else if let Some(stem) = name.strip_suffix("-dark.webp") {
+                    dark.insert(stem.to_string());
+                }
+            }
+        }
+        if light.is_empty() || light != dark {
+            violations.push(format!(
+                "apps/site/public/illustrations: every editorial illustration must have symmetrical `*-light.webp` and `*-dark.webp` assets (light={light:?}, dark={dark:?})"
+            ));
+        }
+    }
+
+    violations
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,5 +2239,109 @@ fn multi_stmt(items: Arc<Vec<usize>>) {
         let bad = find_non_synthetic_host_paths("demo.rs", &bad_sample);
         assert_eq!(bad.len(), 1);
         assert!(bad[0].contains("non-synthetic host user path"));
+    }
+
+    #[test]
+    fn enforces_protocol_wasm_cleanliness_and_server_isolation() {
+        let violations = check_protocol_wasm_and_server_isolation(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "oarchat-protocol isolation violations:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn enforces_immutable_sequential_sql_migrations() {
+        let violations = check_immutable_sql_migrations(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "SQL migration immutability/sequence violations:\n{}",
+            violations.join("\n")
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("oarchat_guard_mig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        for (n, body) in [
+            ("0001_init.sql", "CREATE TABLE t1 (id INT);\n"),
+            ("0003_gap.sql", "CREATE TABLE t3 (id INT);\n"),
+        ] {
+            fs::write(tmp.join(n), body).unwrap();
+        }
+        let gap_v = check_sql_migrations_dir(&tmp, 0, 0);
+        assert!(
+            gap_v
+                .iter()
+                .any(|v| v.contains("expected sequential prefix 0002")),
+            "expected gap violation, got {gap_v:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_backend_ssrf_client_snake_case_errors_ops_auth_and_dm_consent() {
+        let violations = check_backend_security_and_error_hygiene(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "Backend security & error-code hygiene violations:\n{}",
+            violations.join("\n")
+        );
+        assert!(
+            !find_backend_prod_code_violations(
+                "backend/src/demo.rs",
+                r#"let c = reqwest::Client::new(); let e = ApiError::bad_request("BadCode", "msg");"#
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            find_backend_prod_code_violations(
+                "backend/src/demo.rs",
+                r#"let c = reqwest::Client::new(); let e = ApiError::bad_request("BadCode", "msg");"#
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn enforces_ui_list_nbsp_zero_framework_site_and_typography_hygiene() {
+        let violations = check_ui_list_and_typography_hygiene(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "UI list, NBSP, zero-framework site & typography violations:\n{}",
+            violations.join("\n")
+        );
+
+        let ui_sample = r#"
+fn bad_inspector() -> View {
+    let sep = ui_divider();
+    let _palette = match var {
+        OarChatButtonVariant::DangerSoft => 1,
+        _ => 0,
+    };
+    view().child(sep).child(oarchat_confirm_dialog("dlg", "t", "b", "c", "ok", true, p, || {}, || {}))
+}
+"#;
+        let ui_v = find_oarchat_ui_primitive_hygiene_violations(
+            "apps/crates/oarchat-ui/src/settings_row.rs",
+            ui_sample,
+        );
+        assert_eq!(
+            ui_v.len(),
+            3,
+            "expected divider, button-variant duplication, and unportaled confirm-dialog violations: {ui_v:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_release_packaging_bilingual_notes_and_artwork_invariants() {
+        let violations = check_release_packaging_and_artwork_invariants(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "Release packaging & artwork violations:\n{}",
+            violations.join("\n")
+        );
     }
 }

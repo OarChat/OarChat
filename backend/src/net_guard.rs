@@ -1,7 +1,7 @@
 //! Shared SSRF & IP classification guard for link previews, remote imports,
 //! storage health probes, and dynamic endpoint validation.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -181,6 +181,64 @@ fn hostname_allowed_by_policy(
     (allow_loopback && is_local_name) || (allow_private_lan && !is_local_name)
 }
 
+fn validate_raw_url_host_against_policy(
+    raw_host: &str,
+    allow_loopback: bool,
+    allow_private_lan: bool,
+) -> std::result::Result<(), String> {
+    let raw = raw_host.trim();
+    if raw.is_empty() {
+        return Err("target URL is missing a host".to_string());
+    }
+    if raw.starts_with('[') || raw.ends_with(']') {
+        let inner = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("blocked malformed bracketed host `{raw}` by SSRF policy"))?;
+        let ip = inner
+            .parse::<IpAddr>()
+            .map_err(|_| format!("blocked malformed IPv6 literal `{raw}` by SSRF policy"))?;
+        if !ip_allowed_by_policy(ip, allow_loopback, allow_private_lan) {
+            return Err(format!(
+                "blocked non-public IP literal `{ip}` by SSRF policy"
+            ));
+        }
+        return Ok(());
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        if !ip_allowed_by_policy(ip, allow_loopback, allow_private_lan) {
+            return Err(format!(
+                "blocked non-public IP literal `{ip}` by SSRF policy"
+            ));
+        }
+        return Ok(());
+    }
+    let host_norm = normalize_host(raw);
+    if raw.starts_with('.')
+        || raw.ends_with("..")
+        || host_norm.is_empty()
+        || host_norm.split('.').any(str::is_empty)
+    {
+        return Err(format!("blocked malformed hostname `{raw}` by SSRF policy"));
+    }
+    if host_norm.parse::<IpAddr>().is_ok()
+        || host_norm
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "blocked trailing-dot or numeric-TLD IP literal `{raw}` by SSRF policy"
+        ));
+    }
+    if !hostname_allowed_by_policy(&host_norm, allow_loopback, allow_private_lan) {
+        return Err(format!(
+            "blocked internal hostname `{host_norm}` by SSRF policy"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a target URL against SSRF policy BEFORE `reqwest` opens a connection.
 ///
 /// Important: `reqwest` / `hyper-util` skips custom `reqwest::dns::Resolve` implementations
@@ -209,20 +267,7 @@ pub fn ensure_ssrf_safe_url_with_private_lan(
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "target URL is missing a host".to_string())?;
-    let host_norm = normalize_host(raw_host);
-    let trimmed = raw_host.trim_matches(['[', ']']);
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if !ip_allowed_by_policy(ip, allow_loopback, allow_private_lan) {
-            return Err(format!(
-                "blocked non-public IP literal `{ip}` by SSRF policy"
-            ));
-        }
-    } else if !hostname_allowed_by_policy(&host_norm, allow_loopback, allow_private_lan) {
-        return Err(format!(
-            "blocked internal hostname `{host_norm}` by SSRF policy"
-        ));
-    }
-    Ok(())
+    validate_raw_url_host_against_policy(raw_host, allow_loopback, allow_private_lan)
 }
 
 /// Resolves `url` via DNS and enforces SSRF IP rules on EVERY returned address.
@@ -250,15 +295,8 @@ pub async fn resolve_ssrf_safe_addrs_with_private_lan(
         .ok_or_else(|| anyhow::anyhow!("target URL is missing a host"))?;
     let host_norm = normalize_host(raw_host);
     let trimmed_host = raw_host.trim_matches(['[', ']']);
-
-    if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
-        ensure!(
-            ip_allowed_by_policy(ip, allow_loopback, allow_private_lan),
-            "target IP `{ip}` is blocked by SSRF policy"
-        );
-    } else if !hostname_allowed_by_policy(&host_norm, allow_loopback, allow_private_lan) {
-        bail!("target host `{host_norm}` is blocked by SSRF policy");
-    }
+    validate_raw_url_host_against_policy(raw_host, allow_loopback, allow_private_lan)
+        .map_err(|msg| anyhow::anyhow!(msg))?;
 
     let port = url.port_or_known_default().unwrap_or(443);
     let resolved = tokio::time::timeout(
@@ -876,5 +914,52 @@ mod tests {
                 "cloud metadata `{always_blocked}` must NEVER be permitted"
             );
         }
+    }
+
+    #[test]
+    fn ensure_ssrf_safe_url_blocks_trailing_dot_double_dot_and_numeric_tld_ip_bypasses() {
+        for prod_blocked in [
+            "https://169.254.169.254./latest/meta-data/",
+            "https://169.254.169.254../latest/meta-data/",
+            "https://127.0.0.1./hook",
+            "https://127.0.0.1../hook",
+            "https://10.0.0.1./hook",
+            "https://10.0.0.1../hook",
+            "https://100.64.0.5./hook",
+            "https://100.64.0.5../hook",
+            "https://2130706433../hook",
+            "https://example..com/hook",
+            "https://hooks.example.com../hook",
+            "https://.localhost/hook",
+        ] {
+            let url = reqwest::Url::parse(prod_blocked).unwrap();
+            assert!(
+                ensure_ssrf_safe_url(&url, false).is_err(),
+                "prod URL check must reject `{prod_blocked}`"
+            );
+        }
+
+        // Even with loopback + private-LAN opt-in, double-dot IP literals, empty labels,
+        // numeric-TLD domain forms, and cloud metadata remain strictly rejected.
+        for always_invalid in [
+            "https://169.254.169.254./latest/meta-data/",
+            "https://169.254.169.254../latest/meta-data/",
+            "https://127.0.0.1../hook",
+            "https://10.0.0.1../hook",
+            "https://2130706433../hook",
+            "https://example..com/hook",
+            "https://hooks.example.com../hook",
+            "https://.localhost/hook",
+        ] {
+            let url = reqwest::Url::parse(always_invalid).unwrap();
+            assert!(
+                ensure_ssrf_safe_url_with_private_lan(&url, true, true).is_err(),
+                "double-dot / empty-label / metadata bypass `{always_invalid}` must be rejected"
+            );
+        }
+
+        // Valid single-trailing-dot public FQDN (`hooks.example.com.`) remains permitted.
+        let valid_fqdn = reqwest::Url::parse("https://hooks.example.com./services/hook").unwrap();
+        assert!(ensure_ssrf_safe_url(&valid_fqdn, false).is_ok());
     }
 }
