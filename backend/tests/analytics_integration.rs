@@ -1494,7 +1494,17 @@ async fn pulse_round2_regressions_crawler_pv_v_wildcard_fp_ratelimit_guest_unlin
     let guest = register_user(&http, &tdb.pool, base, "r2-guest@example.com", "R2 Guest").await;
     let guest_id = Uuid::parse_str(guest["user"]["id"].as_str().unwrap()).unwrap();
 
-    // Seed a guest membership in workspace (not yet in general_ch_id)
+    // Seed a guest membership in workspace (not yet in general_ch_id) and entitle
+    // the workspace to `team` so single-channel guest membership checks pass (H2-2).
+    sqlx::query(
+        "INSERT INTO workspace_quotas (workspace_id, plan_tier)
+         VALUES ($1, 'team')
+         ON CONFLICT (workspace_id) DO UPDATE SET plan_tier = 'team'",
+    )
+    .bind(ws_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO memberships (workspace_id, user_id, role, guest_kind)
          VALUES ($1, $2, 'guest', 'single_channel')

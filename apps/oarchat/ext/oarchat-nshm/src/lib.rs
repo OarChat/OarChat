@@ -1026,22 +1026,29 @@ impl PlatformCredentialStore {
         Self::default()
     }
     fn os_keychain_enabled() -> bool {
-        if crate::is_in_memory_credential_test_mode() {
-            return false;
-        }
+        let enabled = !crate::is_in_memory_credential_test_mode();
         #[cfg(all(target_os = "macos", debug_assertions))]
-        return std::env::var("OARCHAT_FORCE_OS_KEYCHAIN")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        {
+            enabled
+                && std::env::var("OARCHAT_FORCE_OS_KEYCHAIN")
+                    .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        }
         #[cfg(target_os = "linux")]
-        return linux_libsecret::is_available();
+        {
+            enabled && linux_libsecret::is_available()
+        }
         #[cfg(target_os = "android")]
-        return android_keystore::is_available();
+        {
+            enabled && android_keystore::is_available()
+        }
         #[cfg(not(any(
             all(target_os = "macos", debug_assertions),
             target_os = "linux",
             target_os = "android"
         )))]
-        true
+        {
+            enabled
+        }
     }
     fn normalize_legacy_api_base_url(raw: Option<&str>) -> String {
         let c = raw.map(|s| s.trim().trim_end_matches('/')).unwrap_or("");

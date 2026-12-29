@@ -4647,6 +4647,7 @@ async fn run_personal_export_job(
                            JOIN channels c_any ON c_any.id = m_any.channel_id
                            WHERE c_any.workspace_id = f.workspace_id
                              AND m_any.deleted_at IS NULL
+                             AND (m_any.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_any WHERE pm_any.id = m_any.parent_id AND pm_any.deleted_at IS NULL))
                              AND (m_any.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
                        )
                    )
@@ -6344,19 +6345,26 @@ pub async fn import_workspace_archive_with_options(
                 actual_size
             );
             let actual_sha = sha256_hex(blob);
-            let f_sha = f.checksum.trim();
             if verify_checksum {
+                let manifest_sha = manifest
+                    .file_checksums
+                    .get(rel)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
                 ensure!(
-                    f_sha.len() == 64 && f_sha.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "restored file `{}` is missing a valid 64-char SHA-256 checksum",
+                    manifest_sha.len() == 64 && manifest_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "restored file `{}` (`{rel}`) is missing a valid 64-char SHA-256 checksum in manifest.file_checksums",
                     f.id
                 );
                 ensure!(
-                    actual_sha.eq_ignore_ascii_case(f_sha),
-                    "restored file `{}` SHA-256 mismatch",
+                    manifest_sha.eq_ignore_ascii_case(&actual_sha),
+                    "restored file `{}` (`{rel}`) manifest SHA-256 mismatch",
                     f.id
                 );
-            } else if f_sha.len() == 64 && f_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            }
+            let f_sha = f.checksum.trim();
+            if f_sha.len() == 64 && f_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 ensure!(
                     actual_sha.eq_ignore_ascii_case(f_sha),
                     "restored file `{}` SHA-256 mismatch",

@@ -1174,6 +1174,7 @@ async fn resolve_attachments(
                         JOIN channels c_any ON c_any.id = m_any.channel_id
                         WHERE c_any.workspace_id = f.workspace_id
                           AND m_any.deleted_at IS NULL
+                          AND (m_any.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm_any WHERE pm_any.id = m_any.parent_id AND pm_any.deleted_at IS NULL))
                           AND (m_any.body -> 'attachments')
                               @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
                     ))

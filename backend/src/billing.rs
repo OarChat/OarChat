@@ -562,9 +562,7 @@ fn_defs! {
             }
             return false;
         }
-        status == "active"
-            && last_event_at.is_some_and(|prev| event_at == prev)
-            && matches!(event_type, "subscription.past_due" | "subscription.canceling")
+        false
     }
 }
 
@@ -2959,20 +2957,29 @@ mod tests {
             "subscription.uncanceled"
         ));
 
-        // Same-timestamp `past_due`/`canceling` cannot overwrite `active`.
-        assert!(is_stale_sub_state(
+        // Sequential same-second webhooks after `active` (e.g. `subscription.canceling`
+        // or `subscription.past_due` with `event_at == prev`) are accepted, while older
+        // out-of-order events (`event_at < prev`) are rejected.
+        assert!(!is_stale_sub_state(
             "active",
             Some(t0),
             false,
             t0,
             "subscription.past_due"
         ));
-        assert!(is_stale_sub_state(
+        assert!(!is_stale_sub_state(
             "active",
             Some(t0),
             false,
             t0,
             "subscription.canceling"
+        ));
+        assert!(is_stale_sub_state(
+            "active",
+            Some(t0),
+            false,
+            t_old,
+            "subscription.past_due"
         ));
         assert!(!is_stale_sub_state(
             "active",
