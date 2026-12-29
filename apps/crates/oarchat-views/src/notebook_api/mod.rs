@@ -478,42 +478,47 @@ pub(super) fn build_locked_placeholder_note(dto: &NotebookNoteDto) -> DecryptedN
     }
 }
 
-pub(super) fn decrypt_single_note_dto(
+pub(super) fn decrypt_single_note_dto_with_status(
     dto: &NotebookNoteDto,
     secrets: &VaultSecrets,
     current_uid: Uuid,
     unlocked_in_session: bool,
-) -> Option<DecryptedNotebookNote> {
+) -> Option<(DecryptedNotebookNote, bool)> {
     if dto.is_locked && !unlocked_in_session {
         // Keep single-locked notes cryptographically undecrypted in RAM until
         // the user authenticates specifically for that note.
-        return Some(build_locked_placeholder_note(dto));
+        let needs_rot = dto.scope == "private" && dto.archived_channel_id.is_some();
+        return Some((build_locked_placeholder_note(dto), needs_rot));
     }
-    let (payload, dek) = notebook_crypto::decrypt_note_payload(dto, secrets, current_uid).ok()?;
-    Some(DecryptedNotebookNote {
-        id: dto.id,
-        workspace_id: dto.workspace_id,
-        owner_id: dto.owner_id,
-        scope: dto.scope.clone(),
-        channel_id: dto.channel_id,
-        archived_channel_id: dto.archived_channel_id,
-        folder_id: dto.folder_id,
-        is_pinned: dto.is_pinned,
-        is_starred: dto.is_starred,
-        is_locked: dto.is_locked,
-        // Only record `unlocked_in_session` for notes that are actually locked;
-        // ordinary unlocked notes must stay `false` so enabling single-note lock
-        // on another device always prompts for re-authentication here (M1).
-        unlocked_in_session: dto.is_locked && unlocked_in_session,
-        key_epoch: dto.key_epoch,
-        version: dto.version,
-        trashed_at: dto.trashed_at,
-        created_at: dto.created_at,
-        updated_at: dto.updated_at,
-        member_count: dto.member_count,
-        payload,
-        dek: Some(dek),
-    })
+    let out = notebook_crypto::decrypt_note_payload_checked(dto, secrets, current_uid).ok()?;
+    let needs_rot = out.needs_dek_rotation;
+    Some((
+        DecryptedNotebookNote {
+            id: dto.id,
+            workspace_id: dto.workspace_id,
+            owner_id: dto.owner_id,
+            scope: dto.scope.clone(),
+            channel_id: dto.channel_id,
+            archived_channel_id: dto.archived_channel_id,
+            folder_id: dto.folder_id,
+            is_pinned: dto.is_pinned,
+            is_starred: dto.is_starred,
+            is_locked: dto.is_locked,
+            // Only record `unlocked_in_session` for notes that are actually locked;
+            // ordinary unlocked notes must stay `false` so enabling single-note lock
+            // on another device always prompts for re-authentication here (M1).
+            unlocked_in_session: dto.is_locked && unlocked_in_session,
+            key_epoch: dto.key_epoch,
+            version: dto.version,
+            trashed_at: dto.trashed_at,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
+            member_count: dto.member_count,
+            payload: out.payload.clone(),
+            dek: Some(out.dek),
+        },
+        needs_rot,
+    ))
 }
 
 /// Offloads full decryption & FTS5 reindexing of notes and folders off the
@@ -586,7 +591,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let raw_folders_c = raw_folders.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (decrypted, decrypted_folders, indexed_ok) = {
+        let (decrypted, decrypted_folders, indexed_ok, rotation_needed_ids) = {
             let idx_c = idx.clone();
             run_cpu_task(move || {
                 let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
@@ -617,9 +622,15 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 
                 let mut dec_notes = Vec::with_capacity(raw_notes_c.len());
                 let mut index_items = Vec::with_capacity(raw_notes_c.len());
+                let mut rot_ids = std::collections::HashSet::new();
                 for dto in &raw_notes_c {
                     let unlocked = !dto.is_locked || prev_unlocked.contains(&dto.id);
-                    if let Some(n) = decrypt_single_note_dto(dto, &secrets, current_uid, unlocked) {
+                    if let Some((n, needs_rot)) =
+                        decrypt_single_note_dto_with_status(dto, &secrets, current_uid, unlocked)
+                    {
+                        if needs_rot {
+                            rot_ids.insert(n.id);
+                        }
                         if !n.is_trashed() && !n.is_locked_hidden() {
                             let fname = n.folder_id.and_then(|fid| fnames.get(&fid).cloned());
                             index_items.push((n.id, n.payload.clone(), fname));
@@ -634,13 +645,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                         .cmp(&a.is_pinned)
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                 });
-                (dec_notes, dec_folders, indexed_ok)
+                (dec_notes, dec_folders, indexed_ok, rot_ids)
             })
             .await
         };
 
         #[cfg(target_arch = "wasm32")]
-        let (decrypted, decrypted_folders, indexed_ok) = {
+        let (decrypted, decrypted_folders, indexed_ok, rotation_needed_ids) = {
             let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
             let mut slice_start = js_sys::Date::now();
             for fdto in &raw_folders_c {
@@ -681,6 +692,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 
             let mut dec_notes = Vec::with_capacity(raw_notes_c.len());
             let mut index_items = Vec::with_capacity(raw_notes_c.len());
+            let mut rot_ids = std::collections::HashSet::new();
             for dto in &raw_notes_c {
                 if js_sys::Date::now() - slice_start >= 3.5 {
                     nsh_core::prelude::next_frame().await;
@@ -694,7 +706,12 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     slice_start = js_sys::Date::now();
                 }
                 let unlocked = dto.is_locked && prev_unlocked.contains(&dto.id);
-                if let Some(n) = decrypt_single_note_dto(dto, &secrets, current_uid, unlocked) {
+                if let Some((n, needs_rot)) =
+                    decrypt_single_note_dto_with_status(dto, &secrets, current_uid, unlocked)
+                {
+                    if needs_rot {
+                        rot_ids.insert(n.id);
+                    }
                     if !n.is_trashed() && !n.is_locked_hidden() {
                         let fname = n.folder_id.and_then(|fid| fnames.get(&fid).cloned());
                         index_items.push((n.id, n.payload.clone(), fname));
@@ -741,7 +758,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     .cmp(&a.is_pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
-            (dec_notes, dec_folders, indexed_ok)
+            (dec_notes, dec_folders, indexed_ok, rot_ids)
         };
 
         if store.session_generation.get_untracked() != sgen || nb.secrets.with(|s| s.is_none()) {
@@ -888,51 +905,58 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 let mut out = Vec::with_capacity(redecrypt_newer_raws.len());
                 for dto in redecrypt_newer_raws {
                     if dto.is_locked {
-                        out.push(DecryptedNotebookNote {
-                            id: dto.id,
-                            workspace_id: dto.workspace_id,
-                            owner_id: dto.owner_id,
-                            scope: dto.scope,
-                            channel_id: dto.channel_id,
-                            archived_channel_id: dto.archived_channel_id,
-                            folder_id: dto.folder_id,
-                            is_pinned: dto.is_pinned,
-                            is_starred: dto.is_starred,
-                            is_locked: true,
-                            unlocked_in_session: false,
-                            key_epoch: dto.key_epoch,
-                            version: dto.version,
-                            trashed_at: dto.trashed_at,
-                            created_at: dto.created_at,
-                            updated_at: dto.updated_at,
-                            member_count: dto.member_count,
-                            payload: NotePlaintextPayload::default(),
-                            dek: None,
-                        });
-                    } else if let Ok((payload, dek)) =
-                        notebook_crypto::decrypt_note_payload(&dto, &sec_now, current_uid)
+                        let needs_rot = dto.scope == "private" && dto.archived_channel_id.is_some();
+                        out.push((
+                            DecryptedNotebookNote {
+                                id: dto.id,
+                                workspace_id: dto.workspace_id,
+                                owner_id: dto.owner_id,
+                                scope: dto.scope,
+                                channel_id: dto.channel_id,
+                                archived_channel_id: dto.archived_channel_id,
+                                folder_id: dto.folder_id,
+                                is_pinned: dto.is_pinned,
+                                is_starred: dto.is_starred,
+                                is_locked: true,
+                                unlocked_in_session: false,
+                                key_epoch: dto.key_epoch,
+                                version: dto.version,
+                                trashed_at: dto.trashed_at,
+                                created_at: dto.created_at,
+                                updated_at: dto.updated_at,
+                                member_count: dto.member_count,
+                                payload: NotePlaintextPayload::default(),
+                                dek: None,
+                            },
+                            needs_rot,
+                        ));
+                    } else if let Ok(dec_out) =
+                        notebook_crypto::decrypt_note_payload_checked(&dto, &sec_now, current_uid)
                     {
-                        out.push(DecryptedNotebookNote {
-                            id: dto.id,
-                            workspace_id: dto.workspace_id,
-                            owner_id: dto.owner_id,
-                            scope: dto.scope,
-                            channel_id: dto.channel_id,
-                            archived_channel_id: dto.archived_channel_id,
-                            folder_id: dto.folder_id,
-                            is_pinned: dto.is_pinned,
-                            is_starred: dto.is_starred,
-                            is_locked: false,
-                            unlocked_in_session: false,
-                            key_epoch: dto.key_epoch,
-                            version: dto.version,
-                            trashed_at: dto.trashed_at,
-                            created_at: dto.created_at,
-                            updated_at: dto.updated_at,
-                            member_count: dto.member_count,
-                            payload,
-                            dek: Some(dek),
-                        });
+                        out.push((
+                            DecryptedNotebookNote {
+                                id: dto.id,
+                                workspace_id: dto.workspace_id,
+                                owner_id: dto.owner_id,
+                                scope: dto.scope,
+                                channel_id: dto.channel_id,
+                                archived_channel_id: dto.archived_channel_id,
+                                folder_id: dto.folder_id,
+                                is_pinned: dto.is_pinned,
+                                is_starred: dto.is_starred,
+                                is_locked: false,
+                                unlocked_in_session: false,
+                                key_epoch: dto.key_epoch,
+                                version: dto.version,
+                                trashed_at: dto.trashed_at,
+                                created_at: dto.created_at,
+                                updated_at: dto.updated_at,
+                                member_count: dto.member_count,
+                                payload: dec_out.payload.clone(),
+                                dek: Some(dec_out.dek),
+                            },
+                            dec_out.needs_dek_rotation,
+                        ));
                     }
                 }
                 out
@@ -945,7 +969,17 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             {
                 return;
             }
-            for n in redec {
+            nb.notes_needing_dek_rotation.with(|s| {
+                s.extend(rotation_needed_ids.iter().copied());
+            });
+            for (n, needs_rot) in redec {
+                nb.notes_needing_dek_rotation.with(|s| {
+                    if needs_rot {
+                        s.insert(n.id);
+                    } else {
+                        s.remove(&n.id);
+                    }
+                });
                 nb.index_decrypted_note_async(&n);
                 if let Some(slot) = decrypted.iter_mut().find(|x| x.id == n.id) {
                     *slot = n;
@@ -953,6 +987,10 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     decrypted.push(n);
                 }
             }
+        } else {
+            nb.notes_needing_dek_rotation.with(|s| {
+                s.extend(rotation_needed_ids.iter().copied());
+            });
         }
         if !deleting_notes.is_empty() {
             decrypted.retain(|n| !deleting_notes.contains(&n.id));

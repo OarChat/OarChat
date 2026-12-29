@@ -10835,6 +10835,7 @@ compact_items! {
                         self.toast_warn("toastSessionExpired");
                     }
                 }
+                WsServerEvent::Unknown => {}
             }
         }
         pub(crate) fn channel_attachment_kind(atts: &[AttachmentItem]) -> Option<String> {

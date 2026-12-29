@@ -37,10 +37,19 @@ const DEFAULT_NOTEBOOK_LIST_PAGE_LIMIT: i64 = 100;
 const MAX_NOTEBOOK_LIST_RESPONSE_CIPHERTEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENVELOPES_PER_NOTE: usize = 500;
 const ALLOWED_KDF_ALG: &str = "argon2id-v1";
-const ALLOWED_CIPHER_ALG: &str = "xchacha20poly1305-v1";
+const ALLOWED_CIPHER_ALG_V1: &str = "xchacha20poly1305-v1";
+const ALLOWED_CIPHER_ALG_V2: &str = "xchacha20poly1305-v2";
+const MIN_PROD_KDF_MEM_KIB: u32 = 16_384;
+const MAX_KDF_MEM_KIB: u32 = 262_144;
+const MIN_PROD_KDF_ITERS: u32 = 2;
+const MAX_KDF_ITERS: u32 = 10;
 const XCHACHA20_NONCE_BYTES: usize = 24;
 const X25519_KEY_BYTES: usize = 32;
 const WRAPPED_KEY32_BYTES: usize = 32 + 16; // 32-byte secret + 16-byte Poly1305 tag
+
+fn is_allowed_cipher_alg(alg: &str) -> bool {
+    matches!(alg, ALLOWED_CIPHER_ALG_V1 | ALLOWED_CIPHER_ALG_V2)
+}
 
 /// Canonical Curve25519 low-order u-coordinates (modulo 2^255 - 19).
 /// Multiplying any of these points by a clamped scalar produces an all-zero
@@ -276,12 +285,12 @@ fn validate_kdf_params(alg: &str, salt: &str, mem: u32, iters: u32, par: u32) ->
     )?;
     validate_b64_bytes(salt, 128, 16, 64, "invalid_kdf_salt")?;
     req(
-        (4096..=262_144).contains(&mem),
+        (MIN_PROD_KDF_MEM_KIB..=MAX_KDF_MEM_KIB).contains(&mem),
         "invalid_kdf_params",
         "Argon2id 内存参数超出允许范围",
     )?;
     req(
-        (1..=10).contains(&iters),
+        (MIN_PROD_KDF_ITERS..=MAX_KDF_ITERS).contains(&iters),
         "invalid_kdf_params",
         "Argon2id 迭代次数超出允许范围",
     )?;
@@ -1339,7 +1348,7 @@ pub async fn create_folder(
     body: &CreateNotebookFolderRequest,
 ) -> ApiResult<NotebookFolderDto> {
     req(
-        body.cipher_alg == ALLOWED_CIPHER_ALG,
+        is_allowed_cipher_alg(&body.cipher_alg),
         "unsupported_cipher",
         "不支持的文件夹加密算法",
     )?;
@@ -1797,7 +1806,7 @@ pub async fn create_note(
     body: &CreateNotebookNoteRequest,
 ) -> ApiResult<NotebookNoteDto> {
     req(
-        body.cipher_alg == ALLOWED_CIPHER_ALG,
+        is_allowed_cipher_alg(&body.cipher_alg),
         "unsupported_cipher",
         "不支持的笔记加密算法",
     )?;
@@ -2171,10 +2180,26 @@ pub async fn update_note(
         ));
     }
 
+    if let Some(ref alg) = body.cipher_alg {
+        req(
+            is_allowed_cipher_alg(alg),
+            "unsupported_cipher",
+            "不支持的笔记加密算法",
+        )?;
+        req(
+            body.ciphertext_b64.is_some() && body.envelopes.is_some(),
+            "invalid_key_epoch",
+            "更新加密算法时必须同步更新密文与全部信封",
+        )?;
+    }
+
     // Security invariant (P0 #6): Non-owner collaborators MUST NEVER be allowed
-    // to alter DEK envelopes, key_epoch, or single-note lock state.
+    // to alter DEK envelopes, key_epoch, cipher_alg, or single-note lock state.
     if user_id != owner_id
-        && (body.envelopes.is_some() || body.key_epoch.is_some() || body.is_locked.is_some())
+        && (body.envelopes.is_some()
+            || body.key_epoch.is_some()
+            || body.is_locked.is_some()
+            || body.cipher_alg.is_some())
     {
         return Err(ApiError::forbidden(
             "notebook_owner_only",
@@ -2229,12 +2254,16 @@ pub async fn update_note(
             )
             .await?;
         }
+        let clear_archived_ch =
+            scope == "private" && next_epoch > current_epoch && body.envelopes.is_some();
         sqlx::query(
             r#"UPDATE notebook_notes
                SET ciphertext_b64 = $2,
                    ciphertext_nonce_b64 = $3,
                    content_size_bytes = $4,
-                   key_epoch = $5
+                   key_epoch = $5,
+                   cipher_alg = COALESCE($6, cipher_alg),
+                   archived_channel_id = CASE WHEN $7 THEN NULL ELSE archived_channel_id END
                WHERE id = $1"#,
         )
         .bind(note_id)
@@ -2242,6 +2271,8 @@ pub async fn update_note(
         .bind(nonce_trimmed)
         .bind(size_bytes)
         .bind(next_epoch)
+        .bind(body.cipher_alg.as_deref())
+        .bind(clear_archived_ch)
         .execute(&mut *tx)
         .await?;
     }
@@ -2302,6 +2333,13 @@ pub async fn share_note(
     )?;
     validate_nonce_b64(&body.ciphertext_nonce_b64, "invalid_nonce")?;
     req(body.key_epoch >= 1, "invalid_key_epoch", "密钥纪元无效")?;
+    if let Some(ref alg) = body.cipher_alg {
+        req(
+            is_allowed_cipher_alg(alg),
+            "unsupported_cipher",
+            "不支持的笔记加密算法",
+        )?;
+    }
 
     let peek_ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM notebook_notes WHERE id = $1")
         .bind(note_id)
@@ -2384,6 +2422,7 @@ pub async fn share_note(
                channel_id = $3,
                archived_channel_id = NULL,
                key_epoch = $4,
+               cipher_alg = COALESCE($9, cipher_alg),
                ciphertext_b64 = $5,
                ciphertext_nonce_b64 = $6,
                content_size_bytes = $7,
@@ -2400,6 +2439,7 @@ pub async fn share_note(
     .bind(body.ciphertext_nonce_b64.trim())
     .bind(size_bytes)
     .bind(sync_seq)
+    .bind(body.cipher_alg.as_deref())
     .execute(&mut *tx)
     .await?;
 
@@ -3445,5 +3485,24 @@ mod tests {
         assert!(validate_folder_parent_assignment(&parents, Some(f1), Some(f2)).is_err());
         assert!(validate_folder_parent_assignment(&parents, Some(f2), Some(f4)).is_ok());
         assert!(validate_folder_parent_assignment(&parents, Some(f1), Some(f4)).is_err());
+    }
+
+    #[test]
+    fn kdf_params_enforce_production_floor_and_cipher_alg_allows_v1_and_v2() {
+        let salt = B64.encode([0x11u8; 16]);
+        // Production floor rejects TEST_FAST (4096 KiB / 1 iter) (S4-4)
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 4_096, 1, 1).is_err());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 16_384, 1, 1).is_err());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 8_192, 2, 1).is_err());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 262_145, 2, 1).is_err());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 16_384, 2, 1).is_ok());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 65_536, 3, 1).is_ok());
+        assert!(validate_kdf_params(ALLOWED_KDF_ALG, &salt, 262_144, 3, 1).is_ok());
+
+        // Cipher allowlist accepts v1 (legacy) and v2 (scope-bound envelope AAD) (S4-1/S4-2)
+        assert!(is_allowed_cipher_alg("xchacha20poly1305-v1"));
+        assert!(is_allowed_cipher_alg("xchacha20poly1305-v2"));
+        assert!(!is_allowed_cipher_alg("xchacha20poly1305-v3"));
+        assert!(!is_allowed_cipher_alg("aes-256-gcm"));
     }
 }

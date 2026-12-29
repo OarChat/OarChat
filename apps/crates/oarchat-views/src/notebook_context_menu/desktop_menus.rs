@@ -1153,8 +1153,10 @@ pub(crate) fn build_desktop_context_spec(
             }
 
             // Scenario 1: Block Right-Click Menu (including empty paragraph fix)
-            let convertible =
-                !matches!(block, NoteBlock::Images { .. } | NoteBlock::Divider { .. });
+            let convertible = !matches!(
+                block,
+                NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_)
+            );
             let active_kind = notebook_api::block_kind_tag(&block);
             let mut top = ui_col(0.0).w_full();
             if editable && convertible {

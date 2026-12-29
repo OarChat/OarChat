@@ -3067,6 +3067,10 @@ pub(super) fn render_note_block_inner(
             }
             attach_block_row_context(row, store, note_id, id, is_mobile)
         }
+        NoteBlock::Unknown(raw) => {
+            let unknown_id = raw.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+            view().test_id(&format!("nb-row-unknown-{unknown_id}"))
+        }
     }
 }
 

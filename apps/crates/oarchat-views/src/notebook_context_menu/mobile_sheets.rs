@@ -786,8 +786,10 @@ pub(super) fn render_mobile_context_sheet(
                 nsh_core::element::after_answer(move || nb.close_context_menu());
                 return view();
             }
-            let convertible =
-                !matches!(block, NoteBlock::Images { .. } | NoteBlock::Divider { .. });
+            let convertible = !matches!(
+                block,
+                NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_)
+            );
             let active_kind = notebook_api::block_kind_tag(&block);
             let title = block_display_title(store, &block);
             let subtitle =

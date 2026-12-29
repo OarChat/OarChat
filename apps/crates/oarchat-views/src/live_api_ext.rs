@@ -9612,6 +9612,12 @@ compact_items! {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let is_ooxml_office = matches!(
+            m.as_str(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
         let forbidden_mime = matches!(
             m.as_str(),
             "text/html"
@@ -9619,9 +9625,13 @@ compact_items! {
                 | "image/svg+xml"
                 | "text/xml"
                 | "application/xml"
+                | "text/xsl"
+                | "application/xslt+xml"
                 | "text/javascript"
                 | "application/javascript"
                 | "application/x-javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
                 | "application/x-sh"
                 | "application/x-shellscript"
                 | "application/x-msdownload"
@@ -9632,13 +9642,20 @@ compact_items! {
                 | "application/x-ms-shortcut"
                 | "application/java-archive"
                 | "application/vnd.microsoft.portable-executable"
-        ) || m.contains("macroenabled");
+        ) || m.ends_with("+xml")
+            || m.contains("xhtml")
+            || m.contains("html")
+            || (!is_ooxml_office && m.contains("xml"))
+            || m.contains("svg")
+            || m.contains("javascript")
+            || m.contains("ecmascript")
+            || m.contains("macroenabled");
         if forbidden_mime {
             return false;
         }
         let generic_mime = m.is_empty() || m == "application/octet-stream";
         match ext.as_str() {
-            // Safe raster images (never SVG)
+            // Safe raster images (never SVG/XML)
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "avif"
             | "tif" | "tiff" => generic_mime || (m.starts_with("image/") && !m.contains("svg")),
             // Audio / video
@@ -9679,7 +9696,8 @@ compact_items! {
         }
     }
 
-    /// Subset of [`is_safe_system_open_file`] that modern browsers render cleanly in a new tab.
+    /// Subset of [`is_safe_system_open_file`] that modern browsers render cleanly in a new tab
+    /// once verified against magic-byte binary signatures (S5C-1).
     pub(crate) fn is_web_tab_previewable(name: &str, mime: &str) -> bool {
         if !is_safe_system_open_file(name, mime) {
             return false;
@@ -9691,15 +9709,51 @@ compact_items! {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if m.ends_with("+xml")
+            || m.contains("xhtml")
+            || m.contains("html")
+            || m.contains("xml")
+            || m.contains("svg")
+        {
+            return false;
+        }
         matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "mp4" | "m4v" | "webm"
-                | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "pdf" | "txt"
-        ) || (m.starts_with("image/") && !m.contains("svg"))
-            || m.starts_with("video/")
-            || m.starts_with("audio/")
-            || m == "application/pdf"
-            || m == "text/plain"
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "m4v" | "webm" | "mp3" | "ogg"
+                | "wav" | "pdf"
+        ) || matches!(
+            m.as_str(),
+            "image/png"
+                | "image/jpeg"
+                | "image/gif"
+                | "image/webp"
+                | "video/mp4"
+                | "video/webm"
+                | "audio/mpeg"
+                | "audio/ogg"
+                | "audio/wav"
+                | "application/pdf"
+        )
+    }
+
+    /// Strictly sniffs binary magic bytes and returns ONLY a static, non-executable
+    /// preview MIME safe for top-level same-origin `blob:` tab navigation on `wasm32`
+    /// (S5C-1). Never trusts caller- or server-declared MIME metadata.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sniffed_safe_web_preview_mime(bytes: &[u8]) -> Option<&'static str> {
+        match crate::media::detect_mime_from_magic_bytes(bytes)? {
+            m @ ("image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "application/pdf"
+            | "video/mp4"
+            | "video/webm"
+            | "audio/mpeg"
+            | "audio/ogg"
+            | "audio/wav") => Some(m),
+            _ => None,
+        }
     }
 
     /// Returns whether the currently active live session still matches the
@@ -11947,7 +12001,7 @@ compact_items! {
         }
         let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
             .map(str::to_string)
-            .unwrap_or(known_mime);
+            .unwrap_or_else(|| crate::live_api::sanitize_blob_object_mime(&known_mime));
         let eff_name = ensure_filename_extension(&known_name, file_id, &eff_mime, &bytes);
         Ok((eff_name, eff_mime, bytes))
     }
@@ -12744,7 +12798,7 @@ compact_items! {
                         let _ = t.close();
                     }
                 };
-                let (eff_name, eff_mime, bytes) = match fetch_original_file_bytes_wasm(
+                let (eff_name, _eff_mime, bytes) = match fetch_original_file_bytes_wasm(
                     store,
                     file_id,
                     Some(known_name.clone()),
@@ -12796,8 +12850,13 @@ compact_items! {
                     clear_dl();
                     return;
                 }
-                if is_web_tab_previewable(&eff_name, &eff_mime)
-                    && let Some(obj_url) = bytes_to_blob_object_url(&eff_mime, &bytes)
+                // Security (S5C-1): NEVER navigate a top-level same-origin `blob:` tab using
+                // unverified server/metadata MIME. Require positive magic-byte match against a
+                // static safe binary preview MIME; fall back strictly to `<a download>` with
+                // `"application/octet-stream"` for everything else.
+                if let Some(static_mime) = sniffed_safe_web_preview_mime(&bytes)
+                    && is_web_tab_previewable(&eff_name, static_mime)
+                    && let Some(obj_url) = bytes_to_blob_object_url(static_mime, &bytes)
                 {
                     let navigated = if let Some(tab) = preopened_tab {
                         if tab.location().set_href(&obj_url).is_ok() {
@@ -12819,7 +12878,7 @@ compact_items! {
                             store,
                             eff_name.clone(),
                             file_id,
-                            &eff_mime,
+                            "application/octet-stream",
                             bytes,
                         )
                         .await;
@@ -12834,7 +12893,7 @@ compact_items! {
                         store,
                         eff_name.clone(),
                         file_id,
-                        &eff_mime,
+                        "application/octet-stream",
                         bytes,
                     )
                     .await;

@@ -6329,6 +6329,8 @@ pub async fn import_workspace_archive_with_options(
             tokio::fs::write(&dest_path, blob).await?;
             written_paths.push(dest_path);
 
+            let safe_mime = crate::files::normalize_mime(&f.mime, &f.name)
+                .unwrap_or_else(|_| "application/octet-stream".to_string());
             let fres = sqlx::query(
                 "INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, storage_backend, created_at, uploaded_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'local', $9, now())
@@ -6339,7 +6341,7 @@ pub async fn import_workspace_archive_with_options(
             .bind(remap_uid(f.uploader_id))
             .bind(&okey)
             .bind(&f.name)
-            .bind(&f.mime)
+            .bind(&safe_mime)
             .bind(actual_size)
             .bind(&actual_sha)
             .bind(f.created_at)

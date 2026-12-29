@@ -171,13 +171,61 @@ compact_items! {
         }
         Join2 { a: Some(a), b: Some(b), out_a: None, out_b: None }.await
     }
+    /// Strips MIME parameters, validates printable ASCII `type/subtype`, and
+    /// coerces any empty, malformed, or active web content type (`html`, `xhtml`,
+    /// `svg`, `+xml`, `xml`, `javascript`, `ecmascript`, etc.) to
+    /// `"application/octet-stream"` so W3C `Blob` construction can never silently
+    /// normalize a tainted MIME to `""` or execute active content in a same-origin
+    /// `blob:` context (S5C-1).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sanitize_blob_object_mime(mime: &str) -> String {
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let valid_token = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+        };
+        let is_valid = base.len() <= 128
+            && base
+                .split_once('/')
+                .is_some_and(|(t, s)| !s.contains('/') && valid_token(t) && valid_token(s));
+        let is_active = base.is_empty()
+            || base.ends_with("+xml")
+            || base.contains("html")
+            || base.contains("xhtml")
+            || base.contains("svg")
+            || base.contains("xml")
+            || base.contains("javascript")
+            || base.contains("ecmascript")
+            || matches!(
+                base.as_str(),
+                "text/xsl"
+                    | "text/cache-manifest"
+                    | "application/x-shockwave-flash"
+                    | "message/rfc822"
+                    | "multipart/related"
+            );
+        if is_valid && !is_active {
+            base
+        } else {
+            "application/octet-stream".to_string()
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn bytes_to_blob_object_url(mime: &str, bytes: &[u8]) -> Option<String> {
+        let safe_mime = sanitize_blob_object_mime(mime);
         let arr = js_sys::Uint8Array::from(bytes);
         let parts = js_sys::Array::new();
         parts.push(&arr.buffer());
         let bag = web_sys::BlobPropertyBag::new();
-        bag.set_type(mime);
+        bag.set_type(&safe_mime);
         let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()?;
         web_sys::Url::create_object_url_with_blob(&blob).ok()
     }

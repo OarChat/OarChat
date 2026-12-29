@@ -9,13 +9,14 @@ pub const NOTEBOOK_FOLDER_MAX_DEPTH: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotebookFolderColor {
-    #[default]
-    Neutral,
     Tide,
     Emerald,
     Amber,
     Violet,
     Terracotta,
+    #[default]
+    #[serde(other)]
+    Neutral,
 }
 
 impl NotebookFolderColor {
@@ -62,9 +63,58 @@ impl Default for NotePlaintextPayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteBlock {
+    Heading {
+        id: String,
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        id: String,
+        text: String,
+    },
+    Todo {
+        id: String,
+        done: bool,
+        text: String,
+    },
+    Callout {
+        id: String,
+        tone: String,
+        title: String,
+        text: String,
+    },
+    Code {
+        id: String,
+        lang: String,
+        code: String,
+    },
+    Quote {
+        id: String,
+        author: String,
+        channel_name: String,
+        channel_id: Option<Uuid>,
+        message_id: Option<Uuid>,
+        time_label: String,
+        text: String,
+    },
+    Images {
+        id: String,
+        layout: String,
+        items: Vec<NoteImageItem>,
+    },
+    Divider {
+        id: String,
+    },
+    /// Forward-compatible fallback preserving unrecognized future block types
+    /// verbatim across decrypt/re-encrypt cycles (S4-6).
+    Unknown(serde_json::Value),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownNoteBlockWire {
     Heading {
         id: String,
         #[serde(default = "default_h2_level")]
@@ -114,6 +164,136 @@ pub enum NoteBlock {
     Divider {
         id: String,
     },
+}
+
+impl Serialize for NoteBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unknown(raw) => raw.serialize(serializer),
+            Self::Heading { id, level, text } => KnownNoteBlockWire::Heading {
+                id: id.clone(),
+                level: *level,
+                text: text.clone(),
+            }
+            .serialize(serializer),
+            Self::Paragraph { id, text } => KnownNoteBlockWire::Paragraph {
+                id: id.clone(),
+                text: text.clone(),
+            }
+            .serialize(serializer),
+            Self::Todo { id, done, text } => KnownNoteBlockWire::Todo {
+                id: id.clone(),
+                done: *done,
+                text: text.clone(),
+            }
+            .serialize(serializer),
+            Self::Callout {
+                id,
+                tone,
+                title,
+                text,
+            } => KnownNoteBlockWire::Callout {
+                id: id.clone(),
+                tone: tone.clone(),
+                title: title.clone(),
+                text: text.clone(),
+            }
+            .serialize(serializer),
+            Self::Code { id, lang, code } => KnownNoteBlockWire::Code {
+                id: id.clone(),
+                lang: lang.clone(),
+                code: code.clone(),
+            }
+            .serialize(serializer),
+            Self::Quote {
+                id,
+                author,
+                channel_name,
+                channel_id,
+                message_id,
+                time_label,
+                text,
+            } => KnownNoteBlockWire::Quote {
+                id: id.clone(),
+                author: author.clone(),
+                channel_name: channel_name.clone(),
+                channel_id: *channel_id,
+                message_id: *message_id,
+                time_label: time_label.clone(),
+                text: text.clone(),
+            }
+            .serialize(serializer),
+            Self::Images { id, layout, items } => KnownNoteBlockWire::Images {
+                id: id.clone(),
+                layout: layout.clone(),
+                items: items.clone(),
+            }
+            .serialize(serializer),
+            Self::Divider { id } => {
+                KnownNoteBlockWire::Divider { id: id.clone() }.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NoteBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let is_known = matches!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some(
+                "heading"
+                    | "paragraph"
+                    | "todo"
+                    | "callout"
+                    | "code"
+                    | "quote"
+                    | "images"
+                    | "divider"
+            )
+        );
+        if !is_known {
+            return Ok(Self::Unknown(value));
+        }
+        let wire: KnownNoteBlockWire =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            KnownNoteBlockWire::Heading { id, level, text } => Self::Heading { id, level, text },
+            KnownNoteBlockWire::Paragraph { id, text } => Self::Paragraph { id, text },
+            KnownNoteBlockWire::Todo { id, done, text } => Self::Todo { id, done, text },
+            KnownNoteBlockWire::Callout {
+                id,
+                tone,
+                title,
+                text,
+            } => Self::Callout {
+                id,
+                tone,
+                title,
+                text,
+            },
+            KnownNoteBlockWire::Code { id, lang, code } => Self::Code { id, lang, code },
+            KnownNoteBlockWire::Quote {
+                id,
+                author,
+                channel_name,
+                channel_id,
+                message_id,
+                time_label,
+                text,
+            } => Self::Quote {
+                id,
+                author,
+                channel_name,
+                channel_id,
+                message_id,
+                time_label,
+                text,
+            },
+            KnownNoteBlockWire::Images { id, layout, items } => Self::Images { id, layout, items },
+            KnownNoteBlockWire::Divider { id } => Self::Divider { id },
+        })
+    }
 }
 
 fn default_h2_level() -> u8 {
@@ -203,6 +383,7 @@ impl NoteBlock {
             | Self::Quote { id, .. }
             | Self::Images { id, .. }
             | Self::Divider { id } => id,
+            Self::Unknown(raw) => raw.get("id").and_then(|v| v.as_str()).unwrap_or(""),
         }
     }
 }
@@ -247,7 +428,7 @@ impl NotePlaintextPayload {
                 NoteBlock::Images { items, .. } => {
                     items.iter().map(|i| count_display_units(&i.caption)).sum()
                 }
-                NoteBlock::Divider { .. } => 0,
+                NoteBlock::Divider { .. } | NoteBlock::Unknown(_) => 0,
             };
         }
         total
@@ -324,7 +505,7 @@ impl NotePlaintextPayload {
                         }
                     }
                 }
-                NoteBlock::Divider { .. } => {}
+                NoteBlock::Divider { .. } | NoteBlock::Unknown(_) => {}
             }
         }
         parts.join("\n")
@@ -452,6 +633,7 @@ impl NotePlaintextPayload {
                 NoteBlock::Divider { .. } => {
                     out.push_str("---\n\n");
                 }
+                NoteBlock::Unknown(_) => {}
             }
         }
         out.trim_end().to_string()
@@ -1599,5 +1781,42 @@ mod tests {
         let snip = note.snippet();
         assert_eq!(snip.chars().count(), 96);
         assert!(snip.chars().all(|c| c == '['));
+    }
+
+    #[test]
+    fn s4_6_folder_color_and_note_block_preserve_forward_compatibility() {
+        // Unknown folder color falls back to Neutral while Neutral still serializes as "neutral".
+        let folder: FolderPlaintextPayload =
+            serde_json::from_str(r#"{"name":"Future","color":"ultraviolet_v9"}"#)
+                .expect("unknown folder color must deserialize safely");
+        assert_eq!(folder.color, NotebookFolderColor::Neutral);
+        assert_eq!(
+            serde_json::to_string(&NotebookFolderColor::Neutral).unwrap(),
+            "\"neutral\""
+        );
+
+        // Unknown future NoteBlock roundtrips verbatim without data loss alongside known blocks.
+        let raw_future = serde_json::json!({
+            "type": "table_v2",
+            "id": "tbl_42",
+            "columns": ["Metric", "Value"],
+            "rows": [["Latency", 4]]
+        });
+        let raw_note = serde_json::json!({
+            "title": "Forward Compat",
+            "tags": ["#v2"],
+            "blocks": [
+                {"type": "paragraph", "id": "p1", "text": "Hello"},
+                raw_future
+            ]
+        });
+        let parsed: NotePlaintextPayload =
+            serde_json::from_value(raw_note.clone()).expect("deserialize with unknown block");
+        assert_eq!(parsed.blocks.len(), 2);
+        assert_eq!(parsed.blocks[1].id(), "tbl_42");
+        assert!(matches!(parsed.blocks[1], NoteBlock::Unknown(_)));
+
+        let reencoded = serde_json::to_value(&parsed).expect("re-serialize payload");
+        assert_eq!(reencoded["blocks"][1], raw_future);
     }
 }

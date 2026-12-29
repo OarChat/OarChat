@@ -1344,6 +1344,7 @@ mod cases {
                                     NoteBlock::Quote { text, .. } => format!("Q({text})"),
                                     NoteBlock::Divider { .. } => "D".to_string(),
                                     NoteBlock::Images { .. } => "I".to_string(),
+                                    NoteBlock::Unknown(_) => "U".to_string(),
                                 })
                                 .collect();
                             format!(

@@ -117,6 +117,7 @@ impl LocalStore for MemoryLocalStore {
         };
         fn has_any_user_data(&self) -> CoreResult<bool> => {
             let s = self.r()?;
+            let user_mig_prefix = format!("{}.", crate::LEGACY_MIGRATION_PREF_KEY);
             Ok(!s.messages.is_empty()
                 || !s.drafts.is_empty()
                 || !s.outbox.is_empty()
@@ -126,6 +127,7 @@ impl LocalStore for MemoryLocalStore {
                 || !s.notebook_folders.is_empty()
                 || s.prefs.iter().any(|(k, v)| {
                     k != crate::LEGACY_MIGRATION_PREF_KEY
+                        && !k.starts_with(&user_mig_prefix)
                         && k != crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY
                         && !v.is_empty()
                 }))
@@ -137,7 +139,18 @@ impl LocalStore for MemoryLocalStore {
         fn delete_draft(&self, id: Uuid) -> CoreResult<()> => { self.w()?.drafts.remove(&id); Ok(()) };
         fn set_preference(&self, k: &str, v: &str) -> CoreResult<()> => { self.w()?.prefs.insert(k.into(), v.into()); Ok(()) };
         fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => Ok(self.r()?.prefs.get(k).cloned());
-        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => { self.w()?.notebook_vaults.insert(uid, v.clone()); Ok(()) };
+        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            // Security (S4-2): Never overwrite cached vault with a lower vault_version for the same key_fingerprint.
+            if let Some(prev) = s.notebook_vaults.get(&uid)
+                && prev.key_fingerprint == v.key_fingerprint
+                && v.vault_version < prev.vault_version
+            {
+                return Ok(());
+            }
+            s.notebook_vaults.insert(uid, v.clone());
+            Ok(())
+        };
         fn load_notebook_vault(&self, uid: Uuid) -> CoreResult<Option<NotebookVaultDto>> => Ok(self.r()?.notebook_vaults.get(&uid).cloned());
         fn upsert_notebook_notes(&self, notes: &[NotebookNoteDto]) -> CoreResult<()> => {
             let mut s = self.w()?;
@@ -291,13 +304,26 @@ impl LocalStore for MemoryLocalStore {
         Ok(out)
     }
 
-    fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> {
+    fn search_local_messages(
+        &self,
+        workspace_id: Option<Uuid>,
+        q: &str,
+        lim: usize,
+    ) -> CoreResult<Vec<MessageDto>> {
         let q = q.trim().to_lowercase();
         if q.is_empty() || lim == 0 {
             return Ok(Vec::new());
         }
         let s = self.r()?;
         let hit = |m: &&MessageDto| {
+            if let Some(ws) = workspace_id
+                && !s
+                    .channels
+                    .get(&m.channel_id)
+                    .is_some_and(|c| c.workspace_id == ws)
+            {
+                return false;
+            }
             m.body
                 .get("search_text")
                 .and_then(|v| v.as_str())
@@ -317,10 +343,18 @@ impl LocalStore for MemoryLocalStore {
 
     fn clear_all(&self) -> CoreResult<()> {
         let mut st = self.w()?;
-        let mig = st.prefs.get(crate::LEGACY_MIGRATION_PREF_KEY).cloned();
+        let user_mig_prefix = format!("{}.", crate::LEGACY_MIGRATION_PREF_KEY);
+        let preserved_migs: Vec<(String, String)> = st
+            .prefs
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() == crate::LEGACY_MIGRATION_PREF_KEY || k.starts_with(&user_mig_prefix)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         *st = State::default();
-        if let Some(v) = mig {
-            st.prefs.insert(crate::LEGACY_MIGRATION_PREF_KEY.into(), v);
+        for (k, v) in preserved_migs {
+            st.prefs.insert(k, v);
         }
         Ok(())
     }
@@ -332,10 +366,18 @@ impl LocalStore for MemoryLocalStore {
         adopted_pref_key: &str,
     ) -> CoreResult<()> {
         let mut st = self.w()?;
-        let mig = st.prefs.get(crate::LEGACY_MIGRATION_PREF_KEY).cloned();
+        let user_mig_prefix = format!("{}.", crate::LEGACY_MIGRATION_PREF_KEY);
+        let preserved_migs: Vec<(String, String)> = st
+            .prefs
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() == crate::LEGACY_MIGRATION_PREF_KEY || k.starts_with(&user_mig_prefix)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         *st = State::default();
-        if let Some(v) = mig {
-            st.prefs.insert(crate::LEGACY_MIGRATION_PREF_KEY.into(), v);
+        for (k, v) in preserved_migs {
+            st.prefs.insert(k, v);
         }
         st.prefs.insert(adopted_pref_key.into(), "1".into());
         st.prefs.insert(owner_pref_key.into(), owner_value.into());
@@ -412,15 +454,20 @@ mod tests {
             ])
             .unwrap();
 
-        assert!(store.search_local_messages("alpha", 0).unwrap().is_empty());
         assert!(
             store
-                .search_local_messages("raw_hidden", 10)
+                .search_local_messages(None, "alpha", 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_local_messages(None, "raw_hidden", 10)
                 .unwrap()
                 .is_empty(),
             "when search_text is present, search should index search_text (matching sqlite)"
         );
-        let hits = store.search_local_messages("ALPHA", 10).unwrap();
+        let hits = store.search_local_messages(None, "ALPHA", 10).unwrap();
         let ids: Vec<Uuid> = hits.into_iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
@@ -513,5 +560,63 @@ mod tests {
         assert!(store.has_any_user_data().unwrap());
         store.clear_all().unwrap();
         assert!(!store.has_any_user_data().unwrap());
+    }
+
+    #[test]
+    fn s4_7_memory_store_search_local_messages_filters_by_workspace_id() {
+        let store = MemoryLocalStore::default();
+        let (ws_a, ws_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (ch_a, ch_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mk_ch = |ws: Uuid, id: Uuid| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: "general".into(),
+            topic: String::new(),
+            kind: "public".into(),
+            created_by: None,
+            can_manage: true,
+            is_default: false,
+            last_seq: 1,
+            last_read_seq: 0,
+            unread_count: 0,
+            unread_mention_count: 0,
+            pinned_count: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        store
+            .upsert_channels(&[mk_ch(ws_a, ch_a), mk_ch(ws_b, ch_b)])
+            .unwrap();
+        let now = Utc::now();
+        let m_a = mk_msg(
+            ch_a,
+            None,
+            1,
+            now,
+            serde_json::json!({"text": "ws_scope_hit"}),
+        );
+        let m_b = mk_msg(
+            ch_b,
+            None,
+            2,
+            now,
+            serde_json::json!({"text": "ws_scope_hit"}),
+        );
+        store.upsert_messages(&[m_a.clone(), m_b.clone()]).unwrap();
+
+        let hits_a = store
+            .search_local_messages(Some(ws_a), "ws_scope_hit", 10)
+            .unwrap();
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].id, m_a.id);
+
+        let hits_b = store
+            .search_local_messages(Some(ws_b), "ws_scope_hit", 10)
+            .unwrap();
+        assert_eq!(hits_b.len(), 1);
+        assert_eq!(hits_b[0].id, m_b.id);
     }
 }

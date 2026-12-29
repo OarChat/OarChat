@@ -792,18 +792,23 @@ pub fn ensure_support_attachment_image_uri(store: ClientStore, att: SupportAttac
         if !is_still_current(store, sgen, ws_id) {
             return;
         }
-        let mime = att.content_type.clone();
+        let Some(safe_mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) else {
+            sup.in_flight_attachment_images.with(|s| {
+                s.remove(&att.id);
+            });
+            return;
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let uri_opt: Option<String> = nsh_core::prelude::blocking(move || {
             use base64::Engine as _;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            Some(format!("data:{mime};base64,{b64}"))
+            Some(format!("data:{safe_mime};base64,{b64}"))
         })
         .await
         .ok()
         .flatten();
         #[cfg(target_arch = "wasm32")]
-        let uri_opt: Option<String> = crate::live_api::bytes_to_blob_object_url(&mime, &bytes);
+        let uri_opt: Option<String> = crate::live_api::bytes_to_blob_object_url(safe_mime, &bytes);
 
         if !is_still_current(store, sgen, ws_id) {
             #[cfg(target_arch = "wasm32")]

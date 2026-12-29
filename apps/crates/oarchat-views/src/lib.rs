@@ -21970,6 +21970,198 @@ mod tests {
             "setup.exe",
             "application/octet-stream"
         ));
+        // S5C-1: `+xml` / `xhtml` / `xml` MIME disguises and plaintext MUST NOT open in a web tab.
+        assert!(!is_safe_system_open_file("diagram.png", "image/xhtml+xml"));
+        assert!(!is_safe_system_open_file("clip.mp4", "video/foo+xml"));
+        assert!(!is_safe_system_open_file("photo.png", "image/xml"));
+        assert!(!is_web_tab_previewable("diagram.png", "image/xhtml+xml"));
+        assert!(!is_web_tab_previewable("notes.txt", "text/plain"));
+
+        // S5C-1: Blob MIME sanitizer coerces active/malformed/parameterized types safely.
+        use crate::live_api::sanitize_blob_object_mime;
+        assert_eq!(sanitize_blob_object_mime("image/png"), "image/png");
+        assert_eq!(
+            sanitize_blob_object_mime("image/png; name=图.png"),
+            "image/png"
+        );
+        assert_eq!(
+            sanitize_blob_object_mime("image/xhtml+xml"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_blob_object_mime("text/html; charset=utf-8"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_blob_object_mime("image/svg+xml"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_blob_object_mime("application/javascript"),
+            "application/octet-stream"
+        );
+        assert_eq!(sanitize_blob_object_mime(""), "application/octet-stream");
+        assert_eq!(
+            sanitize_blob_object_mime("bad/type/extra"),
+            "application/octet-stream"
+        );
+
+        // S5C-1: Magic-byte preview sniffer ONLY returns static safe binary types.
+        use crate::live_api_ext::sniffed_safe_web_preview_mime;
+        assert_eq!(
+            sniffed_safe_web_preview_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniffed_safe_web_preview_mime(b"%PDF-1.7\n"),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            sniffed_safe_web_preview_mime(
+                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><script>alert(1)</script></html>"
+            ),
+            None
+        );
+        assert_eq!(sniffed_safe_web_preview_mime(b"plain text notes"), None);
+    }
+
+    #[test]
+    fn wave1_s4_2_and_s4_3_notebook_rollback_and_recipient_pinning_helpers() {
+        use crate::notebook_api::{
+            is_vault_version_rollback, previewed_recipients_match,
+            reject_folder_version_regressions, reject_note_version_regressions,
+        };
+        use oarchat_protocol::notebook::{
+            NotebookFolderDto, NotebookMemberKeyDto, NotebookNoteDto, NotebookVaultDto,
+        };
+
+        let uid = uuid::Uuid::new_v4();
+        let ws = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let v3 = NotebookVaultDto {
+            user_id: uid,
+            kdf_algorithm: "argon2id-v1".into(),
+            kdf_salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            kdf_mem_kib: 65_536,
+            kdf_iters: 3,
+            kdf_parallelism: 1,
+            wrapped_master_key_b64: "A".repeat(64),
+            wrapped_master_key_nonce_b64: "A".repeat(32),
+            recovery_wrapped_master_key_b64: None,
+            recovery_wrapped_master_key_nonce_b64: None,
+            has_recovery_code: false,
+            x25519_public_key_b64: "A".repeat(44),
+            wrapped_x25519_private_key_b64: "A".repeat(64),
+            wrapped_x25519_private_key_nonce_b64: "A".repeat(32),
+            key_fingerprint: "FP-ALPHA".into(),
+            vault_version: 3,
+            updated_at: now,
+        };
+        let mut v2 = v3.clone();
+        v2.vault_version = 2;
+        assert!(is_vault_version_rollback(&v3, &v2));
+        assert!(!is_vault_version_rollback(&v3, &v3));
+        let mut rotated = v2.clone();
+        rotated.key_fingerprint = "FP-BETA".into();
+        assert!(!is_vault_version_rollback(&v3, &rotated));
+
+        let nid = uuid::Uuid::new_v4();
+        let cached_note = NotebookNoteDto {
+            id: nid,
+            workspace_id: ws,
+            owner_id: uid,
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v2".into(),
+            ciphertext_b64: "fresh_v5".into(),
+            ciphertext_nonce_b64: "nonce_v5".into(),
+            content_size_bytes: 8,
+            version: 5,
+            trashed_at: None,
+            created_at: now,
+            updated_at: now,
+            envelope: None,
+            member_count: 1,
+        };
+        let mut stale_note = cached_note.clone();
+        stale_note.version = 3;
+        stale_note.ciphertext_b64 = "stale_v3".into();
+        let mut server_notes = vec![stale_note];
+        reject_note_version_regressions(&mut server_notes, &[cached_note]);
+        assert_eq!(server_notes[0].version, 5);
+        assert_eq!(server_notes[0].ciphertext_b64, "fresh_v5");
+
+        let fid = uuid::Uuid::new_v4();
+        let cached_folder = NotebookFolderDto {
+            id: fid,
+            workspace_id: ws,
+            owner_id: uid,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v2".into(),
+            ciphertext_b64: "folder_v4".into(),
+            ciphertext_nonce_b64: "fnonce_v4".into(),
+            version: 4,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut stale_folder = cached_folder.clone();
+        stale_folder.version = 2;
+        stale_folder.ciphertext_b64 = "folder_v2".into();
+        let mut server_folders = vec![stale_folder];
+        reject_folder_version_regressions(&mut server_folders, &[cached_folder]);
+        assert_eq!(server_folders[0].version, 4);
+        assert_eq!(server_folders[0].ciphertext_b64, "folder_v4");
+
+        // S4-3: Recipient pinning detects substituted public keys or injected recipients.
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        let u3 = uuid::Uuid::new_v4();
+        let m1 = NotebookMemberKeyDto {
+            user_id: u1,
+            display_name: "Alice".into(),
+            x25519_public_key_b64: "pk1".into(),
+            key_fingerprint: "FP1".into(),
+        };
+        let m2 = NotebookMemberKeyDto {
+            user_id: u2,
+            display_name: "Bob".into(),
+            x25519_public_key_b64: "pk2".into(),
+            key_fingerprint: "FP2".into(),
+        };
+        let pending = NotebookMemberKeyDto {
+            user_id: u3,
+            display_name: "Carol".into(),
+            x25519_public_key_b64: String::new(),
+            key_fingerprint: String::new(),
+        };
+        assert!(previewed_recipients_match(
+            &[m1.clone(), m2.clone()],
+            &[m2.clone(), m1.clone(), pending]
+        ));
+        let mut swapped = m2.clone();
+        swapped.x25519_public_key_b64 = "pk_evil".into();
+        assert!(!previewed_recipients_match(
+            &[m1.clone(), m2.clone()],
+            &[m1.clone(), swapped]
+        ));
+        let injected = NotebookMemberKeyDto {
+            user_id: u3,
+            display_name: "Mallory".into(),
+            x25519_public_key_b64: "pk3".into(),
+            key_fingerprint: "FP3".into(),
+        };
+        assert!(!previewed_recipients_match(
+            &[m1.clone(), m2.clone()],
+            &[m1, m2, injected]
+        ));
     }
 
     #[test]
@@ -31593,12 +31785,12 @@ mod tests {
             .unwrap();
         db.delete_message(root_id).unwrap();
         assert!(
-            db.search_local_messages("secret_deleted_root_token", 10)
+            db.search_local_messages(None, "secret_deleted_root_token", 10)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            db.search_local_messages("secret_deleted_reply_token", 10)
+            db.search_local_messages(None, "secret_deleted_reply_token", 10)
                 .unwrap()
                 .is_empty()
         );

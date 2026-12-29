@@ -101,7 +101,22 @@ impl<S: LocalStore> AppEngine<S> {
                 let m = *message;
                 let (ch, seq, root) = (m.channel_id, m.seq, m.parent_id.is_none());
                 self.store.upsert_messages(std::slice::from_ref(&m))?;
-                self.bump_seq(ch, seq)?;
+                let prev = self
+                    .channel_watermarks
+                    .get(&ch)
+                    .copied()
+                    .or_else(|| {
+                        self.snapshot
+                            .channels
+                            .iter()
+                            .find(|c| c.id == ch)
+                            .map(|c| c.last_seq)
+                    })
+                    .unwrap_or(0);
+                // Only advance the channel watermark when there is no sequence gap (S4-7).
+                if prev == 0 || seq <= prev.saturating_add(1) {
+                    self.bump_seq(ch, seq)?;
+                }
                 if self.snapshot.active_channel_id == Some(ch) && root {
                     let v = &mut self.snapshot.active_messages;
                     match v.iter().position(|x| x.id == m.id) {
@@ -111,6 +126,16 @@ impl<S: LocalStore> AppEngine<S> {
                     if v.len() > 100 {
                         v.drain(..v.len() - 100);
                     }
+                }
+            }
+            WsServerEvent::MessageDeleted {
+                channel_id,
+                message_id,
+                ..
+            } => {
+                self.store.delete_message(message_id)?;
+                if self.snapshot.active_channel_id == Some(channel_id) {
+                    self.snapshot.active_messages.retain(|m| m.id != message_id);
                 }
             }
             WsServerEvent::MessageAck {
@@ -125,9 +150,17 @@ impl<S: LocalStore> AppEngine<S> {
             }
             WsServerEvent::ChannelRead {
                 channel_id: id,
+                user_id,
                 last_read_seq: rseq,
-                ..
             } => {
+                if self
+                    .snapshot
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|me| user_id != me.id)
+                {
+                    return Ok(());
+                }
                 if let Some(ch) = self.snapshot.channels.iter_mut().find(|c| c.id == id) {
                     ch.last_read_seq = ch.last_read_seq.max(rseq);
                     if ch.last_read_seq >= ch.last_seq {
@@ -137,13 +170,75 @@ impl<S: LocalStore> AppEngine<S> {
                 }
                 self.recompute_badges();
             }
-            WsServerEvent::ChannelRevoked { channel_id: id, .. } => {
+            WsServerEvent::ChannelRevoked {
+                channel_id: id,
+                user_id,
+                target_user_id,
+            } => {
+                let target = target_user_id.unwrap_or(user_id);
+                if self
+                    .snapshot
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|me| target != me.id)
+                {
+                    return Ok(());
+                }
                 self.store.purge_channel(id)?;
                 self.channel_watermarks.remove(&id);
                 self.snapshot.channels.retain(|c| c.id != id);
                 if self.snapshot.active_channel_id == Some(id) {
                     self.snapshot.active_channel_id = None;
                     self.snapshot.active_messages.clear();
+                }
+                self.snapshot.outbox_count = self.store.count_outbox()?;
+                self.recompute_badges();
+            }
+            WsServerEvent::WorkspaceRevoked {
+                workspace_id,
+                target_user_id,
+            } => {
+                if self
+                    .snapshot
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|me| target_user_id != me.id)
+                {
+                    return Ok(());
+                }
+                let mut purged_ids: std::collections::HashSet<Uuid> = self
+                    .store
+                    .list_channels(workspace_id)?
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                for ch in self
+                    .snapshot
+                    .channels
+                    .iter()
+                    .filter(|c| c.workspace_id == workspace_id)
+                {
+                    purged_ids.insert(ch.id);
+                }
+                for cid in &purged_ids {
+                    self.store.purge_channel(*cid)?;
+                    self.channel_watermarks.remove(cid);
+                }
+                self.snapshot
+                    .channels
+                    .retain(|c| c.workspace_id != workspace_id);
+                self.snapshot.workspaces.retain(|w| w.id != workspace_id);
+                if self.snapshot.active_workspace_id == Some(workspace_id)
+                    || self
+                        .snapshot
+                        .active_channel_id
+                        .is_some_and(|cid| purged_ids.contains(&cid))
+                {
+                    self.snapshot.active_channel_id = None;
+                    self.snapshot.active_messages.clear();
+                    if self.snapshot.active_workspace_id == Some(workspace_id) {
+                        self.snapshot.active_workspace_id = None;
+                    }
                 }
                 self.snapshot.outbox_count = self.store.count_outbox()?;
                 self.recompute_badges();
@@ -271,5 +366,152 @@ mod tests {
             })
             .unwrap();
         assert!(engine.snapshot().channels.is_empty());
+    }
+
+    #[test]
+    fn s4_7_apply_ws_event_enforces_target_user_seq_gap_delete_and_workspace_revoke() {
+        let ws = Uuid::new_v4();
+        let ch = Uuid::new_v4();
+        let me_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let mut engine = AppEngine::new(
+            MemoryLocalStore::default(),
+            EndpointRouter::new(EndpointRouterConfig::default(), None),
+            SessionPersistenceMode::OsSecureStorage,
+        );
+        engine.snapshot.current_user = Some(UserDto {
+            id: me_id,
+            email: "me@example.com".into(),
+            display_name: "Me".into(),
+            email_verified: true,
+            avatar_file_id: None,
+            title: None,
+            profile_version: 1,
+        });
+        engine
+            .hydrate_channels(ws, vec![sample_channel(ws, ch, 2, 1)])
+            .unwrap();
+        engine.select_channel(ch).unwrap();
+
+        // ChannelRead from another user MUST NOT clear my unread counts.
+        engine
+            .apply_ws_event(WsServerEvent::ChannelRead {
+                channel_id: ch,
+                user_id: other_id,
+                last_read_seq: 10,
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().total_unread, 2);
+        assert_eq!(engine.snapshot().total_mentions, 1);
+
+        // ChannelRevoked targeting another user MUST NOT purge my channel.
+        engine
+            .apply_ws_event(WsServerEvent::ChannelRevoked {
+                channel_id: ch,
+                user_id: other_id,
+                target_user_id: Some(other_id),
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().channels.len(), 1);
+
+        // MessageCreated with a sequence gap (10 -> 15) must NOT jump last_seq past the gap.
+        let gap_msg_id = Uuid::new_v4();
+        let gap_msg = MessageDto {
+            id: gap_msg_id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id: other_id,
+            sender_name: "Other".into(),
+            webhook: false,
+            seq: 15,
+            body: serde_json::json!({"text": "gap msg"}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        engine
+            .apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch,
+                message: Box::new(gap_msg),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().channels[0].last_seq, 10);
+        assert_eq!(engine.snapshot().active_messages.len(), 1);
+
+        // Contiguous MessageCreated (10 -> 11) advances last_seq cleanly.
+        let next_msg_id = Uuid::new_v4();
+        let next_msg = MessageDto {
+            id: next_msg_id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id: other_id,
+            sender_name: "Other".into(),
+            webhook: false,
+            seq: 11,
+            body: serde_json::json!({"text": "contiguous msg"}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        engine
+            .apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch,
+                message: Box::new(next_msg),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().channels[0].last_seq, 11);
+        assert_eq!(engine.snapshot().active_messages.len(), 2);
+
+        // MessageDeleted deletes from store and removes from active_messages.
+        engine
+            .apply_ws_event(WsServerEvent::MessageDeleted {
+                channel_id: ch,
+                message_id: gap_msg_id,
+                parent_id: None,
+                parent_reply_count: None,
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().active_messages.len(), 1);
+        assert_eq!(engine.snapshot().active_messages[0].id, next_msg_id);
+        assert_eq!(
+            engine.store().list_channel_messages(ch, 50).unwrap().len(),
+            1
+        );
+
+        // WorkspaceRevoked targeting another user is ignored; targeting me purges workspace channels.
+        engine
+            .apply_ws_event(WsServerEvent::WorkspaceRevoked {
+                workspace_id: ws,
+                target_user_id: other_id,
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().channels.len(), 1);
+
+        engine
+            .apply_ws_event(WsServerEvent::WorkspaceRevoked {
+                workspace_id: ws,
+                target_user_id: me_id,
+            })
+            .unwrap();
+        assert!(engine.snapshot().channels.is_empty());
+        assert!(engine.snapshot().active_channel_id.is_none());
+        assert!(engine.snapshot().active_messages.is_empty());
+        assert!(engine.store().list_channels(ws).unwrap().is_empty());
     }
 }

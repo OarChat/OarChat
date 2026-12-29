@@ -8800,10 +8800,11 @@ mod tests {
             }
             fn search_local_messages(
                 &self,
+                workspace_id: Option<Uuid>,
                 query: &str,
                 limit: usize,
             ) -> CoreResult<Vec<MessageDto>> {
-                self.inner.search_local_messages(query, limit)
+                self.inner.search_local_messages(workspace_id, query, limit)
             }
             fn enqueue_outbox(&self, entry: &OutboxEntry) -> CoreResult<()> {
                 self.inner.enqueue_outbox(entry)
@@ -8998,10 +8999,11 @@ mod tests {
             }
             fn search_local_messages(
                 &self,
+                workspace_id: Option<Uuid>,
                 query: &str,
                 limit: usize,
             ) -> CoreResult<Vec<MessageDto>> {
-                self.inner.search_local_messages(query, limit)
+                self.inner.search_local_messages(workspace_id, query, limit)
             }
             fn enqueue_outbox(&self, entry: &OutboxEntry) -> CoreResult<()> {
                 self.inner.enqueue_outbox(entry)

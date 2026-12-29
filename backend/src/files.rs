@@ -1995,10 +1995,15 @@ fns! {
     pub fn normalize_mime(raw: &str, fname: &str) -> ApiResult<String> => {
         err_if! { raw.chars().any(char::is_control) => bad_err("file_type_unsupported", "不支持的文件类型"); }
         let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        match base.as_str() {
-            "" | "application/octet-stream" | "binary/octet-stream" => Ok(infer_mime_from_filename(fname).into()),
-            _ if is_valid_mime(&base) => Ok(base),
-            _ => Err(bad_err("file_type_unsupported", "不支持的文件类型")),
+        let norm = match base.as_str() {
+            "" | "application/octet-stream" | "binary/octet-stream" => infer_mime_from_filename(fname).to_string(),
+            _ if is_valid_mime(&base) => base,
+            _ => return Err(bad_err("file_type_unsupported", "不支持的文件类型")),
+        };
+        if crate::storage::is_active_web_content(&norm, Some(fname)) {
+            Ok("application/octet-stream".to_string())
+        } else {
+            Ok(norm)
         }
     };
     pub fn infer_mime_from_filename(file_name: &str) -> &'static str => {
@@ -3174,6 +3179,24 @@ mod tests {
             normalize_mime("application/octet-stream", "app.ts").unwrap(),
             "text/typescript"
         );
+        // Security (S5C-1): Active web content types (including `+xml` disguised under safe
+        // extensions like `diagram.png` or `clip.mp4`) MUST be coerced to `application/octet-stream`.
+        for (raw, fname) in [
+            ("image/xhtml+xml", "diagram.png"),
+            ("video/foo+xml", "clip.mp4"),
+            ("image/svg+xml", "vector.svg"),
+            ("text/html; charset=utf-8", "report.png"),
+            ("application/xml", "feed.png"),
+            ("", "phish.html"),
+            ("application/octet-stream", "payload.xhtml"),
+            ("text/javascript", "app.png"),
+        ] {
+            assert_eq!(
+                normalize_mime(raw, fname).unwrap(),
+                "application/octet-stream",
+                "active web content ({raw}, {fname}) must normalize to application/octet-stream"
+            );
+        }
         // Extension blocking normalizes optional leading dot and does not false-positive on suffix substrings.
         let blocked = vec!["exe".to_string(), ".bat".to_string()];
         assert!(

@@ -63,7 +63,7 @@ sql_consts!(
     S_DEL_MSG: "DELETE FROM messages WHERE rowid=?1";
     S_LS_MSG: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
     S_LS_REPLIES: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE parent_id=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
-    S_SRCH: "SELECT m.payload_json FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid WHERE messages_fts MATCH ?1 ORDER BY COALESCE(unixepoch(json_extract(m.payload_json,'$.created_at'),'subsec'),0) DESC, m.seq DESC LIMIT ?2";
+    S_SRCH: "SELECT m.payload_json FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid LEFT JOIN channels c ON c.id=m.channel_id WHERE (?1 IS NULL OR c.workspace_id=?1) AND messages_fts MATCH ?2 ORDER BY COALESCE(unixepoch(json_extract(m.payload_json,'$.created_at'),'subsec'),0) DESC, m.seq DESC LIMIT ?3";
     S_PRUNE: "SELECT rowid, id FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT -1 OFFSET ?2";
     S_PRUNE_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id=?2";
     S_PRUNE_ORPHAN_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM messages WHERE channel_id=?1 AND parent_id IS NULL)";
@@ -358,7 +358,23 @@ impl LocalStore for SqliteLocalStore {
         fn delete_draft(&self, ch: Uuid) -> CoreResult<()> => self.exec("DELETE FROM drafts WHERE channel_id=?1", params![ch.to_string()]);
         fn set_preference(&self, k: &str, v: &str) -> CoreResult<()> => self.exec(S_UP_PREF, params![k, v]);
         fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => self.q_opt("SELECT value FROM preferences WHERE key=?1", params![k]);
-        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => self.exec(S_UP_NB_VAULT, params![uid.to_string(), to_json(v)?]);
+        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => self.with_tx(|tx| {
+            let uid_s = uid.to_string();
+            let existing: Option<NotebookVaultDto> = prep(tx, "SELECT payload_json FROM notebook_vault_cache WHERE user_id=?1")?
+                .query_row(params![&uid_s], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(se)?
+                .and_then(|j| serde_json::from_str(&j).ok());
+            // Security (S4-2): Never overwrite cached vault with a lower vault_version for the same key_fingerprint.
+            if let Some(prev) = existing
+                && prev.key_fingerprint == v.key_fingerprint
+                && v.vault_version < prev.vault_version
+            {
+                return Ok(());
+            }
+            prep(tx, S_UP_NB_VAULT)?.execute(params![uid_s, to_json(v)?]).map_err(se)?;
+            Ok(())
+        });
         fn load_notebook_vault(&self, uid: Uuid) -> CoreResult<Option<NotebookVaultDto>> => self.q_opt("SELECT payload_json FROM notebook_vault_cache WHERE user_id=?1", params![uid.to_string()])?.map(|j| serde_json::from_str(&j).map_err(pe)).transpose();
         fn upsert_notebook_notes(&self, notes: &[NotebookNoteDto]) -> CoreResult<()> => self.batch4(notes, S_UP_NB_NOTE, |n| Ok((n.id.to_string(), n.workspace_id.to_string(), n.updated_at.to_rfc3339(), to_json(n)?)));
         fn list_notebook_notes(&self, ws: Uuid) -> CoreResult<Vec<NotebookNoteDto>> => self.q_json(S_LS_NB_NOTES, params![ws.to_string()]);
@@ -426,14 +442,16 @@ impl LocalStore for SqliteLocalStore {
             Ok(())
         });
         fn clear_notebook_cache(&self) -> CoreResult<()> => self.with_tx(|tx| tx.execute_batch(S_CLEAR_NB).map_err(se));
-        fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
+        fn search_local_messages(&self, ws: Option<Uuid>, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
             let t = q.trim();
             if t.is_empty() || lim == 0 {
                 Ok(Vec::new())
             } else {
+                let ws_s = ws.map(|id| id.to_string());
                 self.q_json(
                     S_SRCH,
                     params![
+                        ws_s,
                         format!("\"{}\"", t.replace('"', "\"\"")),
                         usize_to_i64(lim)
                     ],
@@ -455,7 +473,8 @@ impl LocalStore for SqliteLocalStore {
             {
                 let tx = c.transaction().map_err(se)?;
                 tx.execute_batch(S_CLEAR).map_err(se)?;
-                tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
+                let user_mig_prefix = format!("{}.%", crate::legacy_migration::MIGRATION_PREF_KEY);
+                tx.execute("DELETE FROM preferences WHERE key!=?1 AND key NOT LIKE ?2", params![crate::legacy_migration::MIGRATION_PREF_KEY, user_mig_prefix]).map_err(se)?;
                 tx.commit().map_err(se)?;
             }
             self.pending_fts_evictions.store(0, Ordering::Relaxed);
@@ -466,7 +485,8 @@ impl LocalStore for SqliteLocalStore {
             {
                 let tx = c.transaction().map_err(se)?;
                 tx.execute_batch(S_CLEAR).map_err(se)?;
-                tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
+                let user_mig_prefix = format!("{}.%", crate::legacy_migration::MIGRATION_PREF_KEY);
+                tx.execute("DELETE FROM preferences WHERE key!=?1 AND key NOT LIKE ?2", params![crate::legacy_migration::MIGRATION_PREF_KEY, user_mig_prefix]).map_err(se)?;
                 prep(&tx, S_UP_PREF)?.execute(params![adopted_pref_key, "1"]).map_err(se)?;
                 prep(&tx, S_UP_PREF)?.execute(params![owner_pref_key, owner_value]).map_err(se)?;
                 tx.commit().map_err(se)?;
@@ -696,14 +716,16 @@ impl LocalStore for SqliteLocalStore {
 
     fn has_any_user_data(&self) -> CoreResult<bool> {
         let c = self.lock()?;
+        let user_mig_prefix = format!("{}.%", crate::LEGACY_MIGRATION_PREF_KEY);
         let has: i64 = prep(
             &c,
-            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache) OR EXISTS(SELECT 1 FROM preferences WHERE key NOT IN (?1, ?2) AND value != ''))",
+            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache) OR EXISTS(SELECT 1 FROM preferences WHERE key NOT IN (?1, ?2) AND key NOT LIKE ?3 AND value != ''))",
         )?
         .query_row(
             params![
                 crate::LEGACY_MIGRATION_PREF_KEY,
-                crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY
+                crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY,
+                user_mig_prefix
             ],
             |r| r.get(0),
         )
@@ -855,7 +877,7 @@ mod tests {
             saved: false,
         };
         store.upsert_messages(&[msg]).unwrap();
-        let hits = store.search_local_messages("FTS5", 10).unwrap();
+        let hits = store.search_local_messages(None, "FTS5", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, msg_id);
 
@@ -890,7 +912,12 @@ mod tests {
             Some("1")
         );
         assert_eq!(store.get_preference("theme").unwrap(), None);
-        assert!(store.search_local_messages("FTS5", 10).unwrap().is_empty());
+        assert!(
+            store
+                .search_local_messages(None, "FTS5", 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1010,13 +1037,13 @@ mod tests {
         );
         assert!(
             store
-                .search_local_messages("topsecret_alpha_payload", 10)
+                .search_local_messages(None, "topsecret_alpha_payload", 10)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             store
-                .search_local_messages("topsecret_reply_payload", 10)
+                .search_local_messages(None, "topsecret_reply_payload", 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1032,7 +1059,7 @@ mod tests {
         assert_eq!(store.list_channel_messages(ch_keep, 50).unwrap().len(), 1);
         assert_eq!(
             store
-                .search_local_messages("retained_general_payload", 10)
+                .search_local_messages(None, "retained_general_payload", 10)
                 .unwrap()
                 .len(),
             1
@@ -1047,7 +1074,7 @@ mod tests {
         assert!(store.list_channel_messages(ch_keep, 50).unwrap().is_empty());
         assert!(
             store
-                .search_local_messages("retained_general_payload", 10)
+                .search_local_messages(None, "retained_general_payload", 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1060,7 +1087,7 @@ mod tests {
         assert!(store.list_channels(ws2).unwrap().is_empty());
         assert!(
             store
-                .search_local_messages("retained_other_ws_payload", 10)
+                .search_local_messages(None, "retained_other_ws_payload", 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1203,7 +1230,10 @@ mod tests {
 
         assert_eq!(store.list_channel_messages(ch, 10).unwrap().len(), 1);
         assert_eq!(
-            store.search_local_messages("searchable", 10).unwrap().len(),
+            store
+                .search_local_messages(None, "searchable", 10)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -1215,7 +1245,7 @@ mod tests {
         );
         assert!(
             store
-                .search_local_messages("searchable", 10)
+                .search_local_messages(None, "searchable", 10)
                 .unwrap()
                 .is_empty(),
             "clear_message_cache must clear FTS index"
@@ -1354,19 +1384,19 @@ mod tests {
         assert_eq!(dm_msgs[0].seq, 3);
         assert!(
             store
-                .search_local_messages("old_secret_one", 10)
+                .search_local_messages(None, "old_secret_one", 10)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             store
-                .search_local_messages("old_secret_two", 10)
+                .search_local_messages(None, "old_secret_two", 10)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
-                .search_local_messages("fresh_message_three", 10)
+                .search_local_messages(None, "fresh_message_three", 10)
                 .unwrap()
                 .len(),
             1
@@ -1419,20 +1449,20 @@ mod tests {
         assert_eq!(pruned, 2, "must prune evicted root AND its child reply");
         assert!(
             store
-                .search_local_messages("old_root_alpha", 10)
+                .search_local_messages(None, "old_root_alpha", 10)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             store
-                .search_local_messages("old_reply_beta", 10)
+                .search_local_messages(None, "old_reply_beta", 10)
                 .unwrap()
                 .is_empty(),
             "pruned root's child reply must be removed from messages_fts"
         );
         assert_eq!(
             store
-                .search_local_messages("new_reply_delta", 10)
+                .search_local_messages(None, "new_reply_delta", 10)
                 .unwrap()
                 .len(),
             1
@@ -1603,7 +1633,7 @@ mod tests {
             assert!(has_col(&conn, "notebook_folders_cache", "sort_order").unwrap());
         }
         let hits = store
-            .search_local_messages("migrated_fts_needle", 10)
+            .search_local_messages(None, "migrated_fts_needle", 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, msg_id);
@@ -1696,7 +1726,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .search_local_messages("deploy_order_needle", usize::MAX)
+                .search_local_messages(None, "deploy_order_needle", usize::MAX)
                 .unwrap()
                 .len(),
             4
@@ -1704,7 +1734,7 @@ mod tests {
 
         // 21(d): Cross-channel search orders by `created_at DESC, seq DESC` (subsec > whole > old high seq).
         let hits = store
-            .search_local_messages("deploy_order_needle", 10)
+            .search_local_messages(None, "deploy_order_needle", 10)
             .unwrap();
         let hit_ids: Vec<Uuid> = hits.into_iter().map(|m| m.id).collect();
         assert_eq!(
@@ -1801,7 +1831,9 @@ mod tests {
             .collect();
         store.upsert_messages(&backfill).unwrap();
 
-        let hits = store.search_local_messages("backfill_needle", 5).unwrap();
+        let hits = store
+            .search_local_messages(None, "backfill_needle", 5)
+            .unwrap();
         assert_eq!(hits.len(), 5);
         assert_eq!(
             hits[0].id, today_newest.id,
@@ -1971,7 +2003,13 @@ mod tests {
             !contains_needle(&wal_path, secret_a.as_bytes()),
             "deleted message FTS5 terms must not linger in WAL after TRUNCATE checkpoint"
         );
-        assert_eq!(store.search_local_messages(secret_b, 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .search_local_messages(None, secret_b, 10)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Clearing message cache must also rebuild FTS5 + VACUUM so zero FTS terms remain.
         store.clear_message_cache().unwrap();
@@ -2109,7 +2147,7 @@ mod tests {
         );
         assert!(
             store
-                .search_local_messages(pruned_secret, 10)
+                .search_local_messages(None, pruned_secret, 10)
                 .unwrap()
                 .is_empty()
         );
@@ -2129,5 +2167,117 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s4_7_and_s4_2_sqlite_workspace_search_filter_and_vault_rollback_guard() {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let (ws_a, ws_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (ch_a, ch_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mk_ch = |ws: Uuid, id: Uuid, name: &str| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: name.into(),
+            topic: String::new(),
+            kind: "public".into(),
+            created_by: None,
+            can_manage: true,
+            is_default: false,
+            last_seq: 1,
+            last_read_seq: 0,
+            unread_count: 0,
+            unread_mention_count: 0,
+            pinned_count: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let mk_msg = |ch: Uuid, id: Uuid, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({"text": text}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store
+            .upsert_channels(&[mk_ch(ws_a, ch_a, "alpha"), mk_ch(ws_b, ch_b, "beta")])
+            .unwrap();
+        let msg_a = mk_msg(ch_a, Uuid::new_v4(), 1, "shared_needle_token in ws A");
+        let msg_b = mk_msg(ch_b, Uuid::new_v4(), 2, "shared_needle_token in ws B");
+        store
+            .upsert_messages(&[msg_a.clone(), msg_b.clone()])
+            .unwrap();
+
+        let hits_a = store
+            .search_local_messages(Some(ws_a), "shared_needle_token", 10)
+            .unwrap();
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].id, msg_a.id);
+
+        let hits_b = store
+            .search_local_messages(Some(ws_b), "shared_needle_token", 10)
+            .unwrap();
+        assert_eq!(hits_b.len(), 1);
+        assert_eq!(hits_b[0].id, msg_b.id);
+
+        let hits_all = store
+            .search_local_messages(None, "shared_needle_token", 10)
+            .unwrap();
+        assert_eq!(hits_all.len(), 2);
+
+        // S4-2: Vault rollback guard rejects lower vault_version for same key_fingerprint,
+        // while allowing reset when key_fingerprint changes.
+        let uid = Uuid::new_v4();
+        let mut v3 = NotebookVaultDto {
+            user_id: uid,
+            kdf_algorithm: "argon2id-v1".into(),
+            kdf_salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            kdf_mem_kib: 65_536,
+            kdf_iters: 3,
+            kdf_parallelism: 1,
+            wrapped_master_key_b64: "A".repeat(64),
+            wrapped_master_key_nonce_b64: "A".repeat(32),
+            recovery_wrapped_master_key_b64: None,
+            recovery_wrapped_master_key_nonce_b64: None,
+            has_recovery_code: false,
+            x25519_public_key_b64: "A".repeat(44),
+            wrapped_x25519_private_key_b64: "A".repeat(64),
+            wrapped_x25519_private_key_nonce_b64: "A".repeat(32),
+            key_fingerprint: "FP-1".into(),
+            vault_version: 3,
+            updated_at: Utc::now(),
+        };
+        store.save_notebook_vault(uid, &v3).unwrap();
+        let mut v2_rollback = v3.clone();
+        v2_rollback.vault_version = 2;
+        store.save_notebook_vault(uid, &v2_rollback).unwrap();
+        assert_eq!(
+            store
+                .load_notebook_vault(uid)
+                .unwrap()
+                .unwrap()
+                .vault_version,
+            3
+        );
+        v3.key_fingerprint = "FP-2".into();
+        v3.vault_version = 1;
+        store.save_notebook_vault(uid, &v3).unwrap();
+        let after_reset = store.load_notebook_vault(uid).unwrap().unwrap();
+        assert_eq!(after_reset.key_fingerprint, "FP-2");
+        assert_eq!(after_reset.vault_version, 1);
     }
 }
