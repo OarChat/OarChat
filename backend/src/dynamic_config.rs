@@ -762,13 +762,30 @@ async_fn_defs! {
             push_cfg.delivery_mode = "relay".into();
             changed = true;
         }
+        let env_inst = env_nonempty("PUSH_RELAY_INSTANCE_ID");
+        // Ensure every self-hosted instance (`!billing_enabled`) has a non-empty persistent
+        // instance identity even when push delivery is `direct` or commercial licensing is used,
+        // so fail-closed `.oar-license` `instance_id` verification always has a bound local ID.
+        if !billing_enabled && push_cfg.relay_instance_id.trim().is_empty() {
+            if let Some(id) = env_inst.clone() {
+                push_cfg.relay_instance_id = id;
+            } else if let Ok((pkcs8_b64, ed_inst_id)) =
+                crate::push::generate_push_relay_ed25519_keypair()
+            {
+                push_cfg.relay_instance_id = ed_inst_id;
+                secrets.insert("relay_ed25519_pkcs8".to_string(), Value::String(pkcs8_b64));
+                secrets_changed = true;
+            } else {
+                push_cfg.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+            }
+            changed = true;
+        }
         if push_cfg.delivery_mode == "relay" {
             if push_cfg.relay_url.trim().is_empty() {
                 push_cfg.relay_url = env_nonempty("PUSH_RELAY_URL")
                     .unwrap_or_else(|| "https://push.oarchat.com".into());
                 changed = true;
             }
-            let env_inst = env_nonempty("PUSH_RELAY_INSTANCE_ID");
             let has_auth_secret = !sec_str(&secrets, "relay_auth_secret").is_empty()
                 || env_nonempty("PUSH_RELAY_AUTH_SECRET").is_some();
             let has_ed_key = !sec_str(&secrets, "relay_ed25519_pkcs8").is_empty();

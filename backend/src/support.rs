@@ -2040,6 +2040,84 @@ pub async fn send_agent_message(
     Ok(msg)
 }
 
+pub async fn delete_session(
+    state: &AppState,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    actor_id: Uuid,
+) -> ApiResult<usize> {
+    let role = crate::db::workspace_role(&state.db, workspace_id, actor_id).await?;
+    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+        return Err(ApiError::Forbidden);
+    }
+    let mut tx = state.db.begin().await.map_err(anyhow::Error::from)?;
+    lock_active_workspace_key_share_in_tx(&mut tx, workspace_id).await?;
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    let exists: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM support_sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    )
+    .bind(session_id)
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+    if exists.is_none() {
+        return Err(ApiError::NotFound);
+    }
+
+    let att_rows = sqlx::query(
+        "SELECT id, storage_key, storage_backend, storage_endpoint, storage_bucket
+         FROM support_attachments
+         WHERE workspace_id = $1 AND session_id = $2
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+    let enqueued = att_rows.len();
+    for r in att_rows {
+        let id: Uuid = r.get("id");
+        let key: String = r.get("storage_key");
+        let backend: Option<String> = r.get("storage_backend");
+        let endpoint: Option<String> = r.get("storage_endpoint");
+        let bucket: Option<String> = r.get("storage_bucket");
+        sqlx::query(
+            "INSERT INTO deleted_storage_objects
+                (id, file_id, object_key, storage_backend, storage_endpoint, storage_bucket)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(id)
+        .bind(&key)
+        .bind(&backend)
+        .bind(&endpoint)
+        .bind(&bucket)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    }
+
+    sqlx::query("DELETE FROM support_attachments WHERE workspace_id = $1 AND session_id = $2")
+        .bind(workspace_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    sqlx::query("DELETE FROM support_sessions WHERE id = $1 AND workspace_id = $2")
+        .bind(session_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    tx.commit().await.map_err(anyhow::Error::from)?;
+    if enqueued > 0 {
+        crate::files::spawn_deleted_storage_object_flush(state.clone());
+    }
+    Ok(enqueued)
+}
+
 pub async fn update_session(
     state: &AppState,
     workspace_id: Uuid,
@@ -3563,6 +3641,9 @@ pub(crate) async fn enqueue_workspace_support_attachments_deletion_tx(
     Ok(count)
 }
 
+const MAX_SUPPORT_UNBOUND_ATTACHMENTS_PER_SESSION: i64 = 10;
+const MAX_SUPPORT_TOTAL_ATTACHMENTS_PER_SESSION: i64 = 25;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn store_support_attachment(
     state: &AppState,
@@ -3595,6 +3676,57 @@ pub async fn store_support_attachment(
     let att_id = Uuid::new_v4();
     let blob_key = support_attachment_storage_key(workspace_id, session_id, att_id);
     let size_bytes = bytes.len() as i64;
+
+    // Preflight per-session attachment cap & workspace storage quota check BEFORE writing any
+    // bytes to object storage so spam/over-quota anonymous uploads cannot churn S3 PUT/DELETE.
+    {
+        let pre_snap = state.runtime.load();
+        let mut pre_plans = pre_snap.plans.clone();
+        pre_plans.self_hosted_unrestricted = pre_snap
+            .plans
+            .is_self_hosted_unrestricted(pre_snap.billing.enabled);
+        let mut pre_tx = state.db.begin().await.map_err(anyhow::Error::from)?;
+        crate::billing::ensure_workspace_writable_in_tx(&mut pre_tx, workspace_id).await?;
+        let (unbound_cnt, total_cnt): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE message_id IS NULL)::bigint,
+                    COUNT(*)::bigint
+             FROM support_attachments
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_one(&mut *pre_tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+        if unbound_cnt >= MAX_SUPPORT_UNBOUND_ATTACHMENTS_PER_SESSION {
+            return Err(ApiError::bad_request(
+                "support_session_unbound_attachment_limit",
+                "当前会话待发送附件数量已达上限，请先发送或稍后再试",
+            ));
+        }
+        if total_cnt >= MAX_SUPPORT_TOTAL_ATTACHMENTS_PER_SESSION {
+            return Err(ApiError::bad_request(
+                "support_session_attachment_limit",
+                "当前客服会话附件总数已达上限",
+            ));
+        }
+        let max_f = crate::files::check_storage_delta_within_quota_tx(
+            &mut pre_tx,
+            workspace_id,
+            size_bytes,
+            &pre_plans,
+            MAX_SUPPORT_ATTACHMENT_BYTES as i64,
+            pre_snap.billing.extra_storage_pack_gb,
+        )
+        .await?;
+        if size_bytes > max_f {
+            return Err(ApiError::bad_request(
+                "file_too_large",
+                "附件大小超出当前套餐单文件上限",
+            ));
+        }
+        let _ = pre_tx.rollback().await;
+    }
 
     // Resolve storage backend & location from a single snapshot so object writes and metadata
     // always target the same storage instance even across dynamic config reloads.
@@ -3629,13 +3761,50 @@ pub async fn store_support_attachment(
 
     let commit_res: ApiResult<()> = async {
         let snap = state.runtime.load();
+        let mut effective_plans = snap.plans.clone();
+        effective_plans.self_hosted_unrestricted =
+            snap.plans.is_self_hosted_unrestricted(snap.billing.enabled);
         let mut tx = state.db.begin().await.map_err(anyhow::Error::from)?;
         crate::files::lock_workspace_for_storage_quota_tx(&mut tx, workspace_id).await?;
+        let sess_exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM support_sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+        )
+        .bind(session_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+        if sess_exists.is_none() {
+            return Err(ApiError::NotFound);
+        }
+        let (unbound_cnt, total_cnt): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE message_id IS NULL)::bigint,
+                    COUNT(*)::bigint
+             FROM support_attachments
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+        if unbound_cnt >= MAX_SUPPORT_UNBOUND_ATTACHMENTS_PER_SESSION {
+            return Err(ApiError::bad_request(
+                "support_session_unbound_attachment_limit",
+                "当前会话待发送附件数量已达上限，请先发送或稍后再试",
+            ));
+        }
+        if total_cnt >= MAX_SUPPORT_TOTAL_ATTACHMENTS_PER_SESSION {
+            return Err(ApiError::bad_request(
+                "support_session_attachment_limit",
+                "当前客服会话附件总数已达上限",
+            ));
+        }
         let max_f = crate::files::check_storage_delta_within_quota_tx(
             &mut tx,
             workspace_id,
             size_bytes,
-            &snap.plans,
+            &effective_plans,
             MAX_SUPPORT_ATTACHMENT_BYTES as i64,
             snap.billing.extra_storage_pack_gb,
         )

@@ -1191,6 +1191,11 @@ async fn reset_with_hash(p: &Pool, tok: &str, uid: Uuid, ph: &str) -> Res<Uuid> 
         "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1",
         &st.email_lower
     )?;
+    qexec!(
+        &mut *tx,
+        "DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1",
+        &st.email_lower
+    )?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, uid).await?;
     tx.commit().await?;
     Ok(uid)
@@ -1359,6 +1364,11 @@ async fn reset_with_otp_hash(
     qexec!(
         &mut *tx,
         "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1",
+        &st.email_lower
+    )?;
+    qexec!(
+        &mut *tx,
+        "DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1",
         &st.email_lower
     )?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, uid).await?;

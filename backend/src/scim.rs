@@ -951,6 +951,15 @@ async fn offboard_scim_user_with_token(
     .await
     .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
 
+    crate::schedules::cancel_user_scheduled_messages_in_workspace_in_tx(
+        &mut tx,
+        workspace_id,
+        target_user_id,
+        "scim_offboarded",
+    )
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
     let target_domain = target_email
         .as_deref()
         .and_then(|e| e.split_once('@').map(|(_, d)| d))
@@ -997,21 +1006,48 @@ async fn offboard_scim_user_with_token(
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
     };
 
+    if let Some(ref email_lower) = target_email {
+        sqlx::query(
+            "DELETE FROM sso_auth_attempts
+             WHERE workspace_id = $1 AND lower(verified_email) = $2",
+        )
+        .bind(workspace_id)
+        .bind(email_lower)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    }
+
     let bumped_tv = if has_other_active_ws {
         None
     } else {
         // Sole non-guest workspace: increment token_version and revoke all sessions & push devices immediately.
-        let tv: i32 = sqlx::query_scalar(
+        let (tv, locked_email): (i32, String) = sqlx::query_as(
             "UPDATE users u
              SET token_version = u.token_version + 1,
-                 deactivated_at = COALESCE(u.deactivated_at, now())
+                 deactivated_at = COALESCE(u.deactivated_at, now()),
+                 auth_revoked_at = clock_timestamp()
              WHERE u.id = $1
-             RETURNING u.token_version",
+             RETURNING u.token_version, lower(u.email)",
         )
         .bind(target_user_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+        sqlx::query(
+            "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1",
+        )
+        .bind(&locked_email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+        sqlx::query("DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1")
+            .bind(&locked_email)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
 
         crate::auth::revoke_all_user_sessions_in_tx(&mut tx, target_user_id)
             .await
@@ -1075,7 +1111,8 @@ pub async fn create_scim_user(
     .await
     .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
     let (configured_domains, verified_domains) = domain_row.unwrap_or_default();
-    let require_dns = crate::sso::requires_dns_domain_verification(st).await;
+    let require_dns =
+        crate::sso::requires_dns_domain_verification_for_workspace(st, ctx.workspace_id).await;
     let domain_is_dns_verified = verified_domains.iter().any(|d| d == email_domain);
 
     if require_dns {

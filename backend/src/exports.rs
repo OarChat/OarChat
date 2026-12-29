@@ -401,17 +401,28 @@ pub fn parse_tar_gz(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         } else {
             format!("{prefix}/{name}")
         };
-        let clean = validate_archive_entry_path(&full)?;
+        let typeflag = hdr[156];
         let size_s = read_cstr(&hdr[124..136])?.trim();
         let size = usize::from_str_radix(size_s, 8).context("invalid tar entry size")?;
         ensure!(
             size <= EXPORT_MAX_SINGLE_ENTRY_BYTES,
-            "tar entry `{clean}` exceeds single-entry restore limit"
+            "tar entry `{full}` exceeds single-entry restore limit"
         );
         off += 512;
-        ensure!(off + size <= raw.len(), "truncated tar entry `{clean}`");
-        out.insert(clean, raw[off..off + size].to_vec());
+        ensure!(off + size <= raw.len(), "truncated tar entry `{full}`");
         let pad = (512 - (size % 512)) % 512;
+        match typeflag {
+            b'0' | 0 => {
+                let clean = validate_archive_entry_path(&full)?;
+                out.insert(clean, raw[off..off + size].to_vec());
+            }
+            b'5' | b'x' | b'g' => {
+                // Skip directory and PAX metadata headers cleanly.
+            }
+            other => {
+                bail!("unsupported tar entry typeflag `0x{other:02x}` for `{full}`");
+            }
+        }
         off += size + pad;
     }
     Ok(out)
@@ -2833,6 +2844,7 @@ pub async fn create_channel_export(
         .await?
         .ok_or(ApiError::NotFound)?;
     let ch_name: String = ch.get("name");
+    let ch_kind: String = ch.get("kind");
     let range_days = req.range_days.map(|d| d.clamp(1, 3650));
     let max_file_bytes = req
         .max_file_bytes
@@ -2895,14 +2907,25 @@ pub async fn create_channel_export(
         tx.commit().await?;
     }
 
+    let (audit_ws_id, audit_meta) = if ch_kind == "direct" {
+        (
+            None,
+            json!({ "job_id": job_id, "format": format, "range_days": range_days, "kind": "direct" }),
+        )
+    } else {
+        (
+            Some(workspace_id),
+            json!({ "job_id": job_id, "format": format, "range_days": range_days, "channel_name": ch_name }),
+        )
+    };
     audit::log(
         &state.db,
-        Some(workspace_id),
+        audit_ws_id,
         Some(actor_id),
         "channel.export.created",
         "channel",
         channel_id.to_string(),
-        json!({ "job_id": job_id, "format": format, "range_days": range_days, "channel_name": ch_name }),
+        audit_meta,
         ip,
     )
     .await;
@@ -4620,23 +4643,11 @@ async fn run_personal_export_job(
                        )
                        OR NOT EXISTS (
                            SELECT 1
-                           FROM messages m_clr
-                           JOIN channel_members cm_clr
-                             ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $1
-                           WHERE m_clr.deleted_at IS NULL
-                             AND (
-                                 m_clr.seq <= cm_clr.cleared_before_seq
-                                 OR (
-                                     m_clr.parent_id IS NOT NULL
-                                     AND EXISTS (
-                                         SELECT 1 FROM messages pm_clr
-                                         WHERE pm_clr.id = m_clr.parent_id
-                                           AND pm_clr.deleted_at IS NULL
-                                           AND pm_clr.seq <= cm_clr.cleared_before_seq
-                                     )
-                                 )
-                             )
-                             AND (m_clr.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
+                           FROM messages m_any
+                           JOIN channels c_any ON c_any.id = m_any.channel_id
+                           WHERE c_any.workspace_id = f.workspace_id
+                             AND m_any.deleted_at IS NULL
+                             AND (m_any.body -> 'attachments') @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
                        )
                    )
                  ORDER BY f.created_at DESC LIMIT 200",
@@ -5766,14 +5777,31 @@ pub async fn import_workspace_archive_with_options(
         manifest.schema_version
     );
     if verify_checksum {
+        ensure!(
+            !manifest.file_checksums.is_empty(),
+            "archive manifest.json is missing required file_checksums"
+        );
         for (path, expected) in &manifest.file_checksums {
+            ensure!(
+                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+                "manifest checksum for `{path}` is not a valid 64-char SHA-256 hex digest"
+            );
             let data = entries
                 .get(path)
                 .with_context(|| format!("archive missing checksummed file `{path}`"))?;
             let actual = sha256_hex(data);
             ensure!(
-                actual == *expected,
+                actual.eq_ignore_ascii_case(expected),
                 "SHA-256 checksum mismatch for `{path}` (expected {expected}, got {actual})"
+            );
+        }
+        for path in entries.keys() {
+            if path == "manifest.json" {
+                continue;
+            }
+            ensure!(
+                manifest.file_checksums.contains_key(path),
+                "archive entry `{path}` is not covered by manifest.file_checksums"
             );
         }
     }
@@ -6317,23 +6345,42 @@ pub async fn import_workspace_archive_with_options(
             );
             let actual_sha = sha256_hex(blob);
             let f_sha = f.checksum.trim();
-            if f_sha.len() == 64 && f_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            if verify_checksum {
+                ensure!(
+                    f_sha.len() == 64 && f_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "restored file `{}` is missing a valid 64-char SHA-256 checksum",
+                    f.id
+                );
+                ensure!(
+                    actual_sha.eq_ignore_ascii_case(f_sha),
+                    "restored file `{}` SHA-256 mismatch",
+                    f.id
+                );
+            } else if f_sha.len() == 64 && f_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 ensure!(
                     actual_sha.eq_ignore_ascii_case(f_sha),
                     "restored file `{}` SHA-256 mismatch",
                     f.id
                 );
             }
+            crate::files::validate_file_with_policy(
+                &f.name,
+                &f.mime,
+                actual_size,
+                crate::files::MAX_FILE_SIZE,
+                &[],
+            )
+            .map_err(|e| anyhow::anyhow!("restored file `{}` failed policy validation: {e}", f.id))?;
+            let safe_mime = crate::files::normalize_mime(&f.mime, &f.name)
+                .map_err(|e| anyhow::anyhow!("restored file `{}` has invalid MIME: {e}", f.id))?;
             let okey = format!("imp-{}", f.id.simple());
             let dest_path = storage_dir.join(&okey);
             tokio::fs::write(&dest_path, blob).await?;
             written_paths.push(dest_path);
 
-            let safe_mime = crate::files::normalize_mime(&f.mime, &f.name)
-                .unwrap_or_else(|_| "application/octet-stream".to_string());
             let fres = sqlx::query(
-                "INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, storage_backend, created_at, uploaded_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'local', $9, now())
+                "INSERT INTO files (id, workspace_id, uploader_id, object_key, name, mime, size, checksum, storage_backend, created_at, uploaded_at, is_integration_upload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'local', $9, now(), TRUE)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(f.id)
@@ -7037,5 +7084,58 @@ mod tests {
         assert_eq!(parsed[&sh2_entry].as_ref(), p_shared.as_slice());
         drop(mem);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn parse_tar_gz_rejects_symlinks_and_skips_directories_and_pax_headers() {
+        let make_raw_tar_entry = |name: &str, typeflag: u8, data: &[u8]| -> Vec<u8> {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = typeflag;
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let ck_str = format!("{cksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(ck_str.as_bytes());
+            let mut out = hdr.to_vec();
+            out.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                out.resize(out.len() + (512 - rem), 0);
+            }
+            out
+        };
+        let gzip = |raw: &[u8]| -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // Directory (b'5') + PAX header (b'x') + regular file (b'0') parses cleanly, ignoring metadata entries.
+        let mut ok_tar = Vec::new();
+        ok_tar.extend_from_slice(&make_raw_tar_entry("data/", b'5', b""));
+        ok_tar.extend_from_slice(&make_raw_tar_entry(
+            "PaxHeaders.0/users.jsonl",
+            b'x',
+            b"20 path=data/users.jsonl\n",
+        ));
+        ok_tar.extend_from_slice(&make_raw_tar_entry("data/users.jsonl", b'0', b"{}\n"));
+        ok_tar.extend_from_slice(&[0u8; 1024]);
+        let entries = parse_tar_gz(&gzip(&ok_tar)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries["data/users.jsonl"], b"{}\n");
+
+        // Symlink entry (b'2') MUST be rejected.
+        let mut sym_tar = Vec::new();
+        sym_tar.extend_from_slice(&make_raw_tar_entry("data/evil", b'2', b""));
+        sym_tar.extend_from_slice(&[0u8; 1024]);
+        assert!(parse_tar_gz(&gzip(&sym_tar)).is_err());
     }
 }

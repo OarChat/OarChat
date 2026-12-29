@@ -298,18 +298,16 @@ pub fn sign_license(
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-/// Performs 100% local offline Ed25519 verification of a `.oar-license` blob.
+/// Verifies the Ed25519 signature of a raw `.oar-license` blob and decodes its
+/// [`LicensePayload`] without checking `instance_id` binding or expiry.
 ///
-/// - Verifies cryptographic signature & optional `instance_id` match.
-/// - Evaluates `Valid` -> `GracePeriod` (default 14 days) -> `ExpiredFallbackCommunity`.
-/// - Never contacts any network service and never returns an error merely because a valid
-///   license has expired (it returns `ExpiredFallbackCommunity` so data stays unlocked).
-pub fn verify_offline(
+/// Use [`verify_offline`] for all entitlement / authorization decisions. This helper exists
+/// strictly for reading diagnostic metadata (e.g., checking whether an existing license already
+/// binds to a legacy instance ID during startup migration).
+pub fn verify_signature_and_decode_payload(
     raw_blob: &str,
     public_key_bytes: &[u8; 32],
-    expected_instance_id: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<VerifiedLicense, LicenseError> {
+) -> Result<LicensePayload, LicenseError> {
     let cleaned = normalize_license_blob(raw_blob);
     let mut parts = cleaned.split('.');
     let Some(prefix) = parts.next() else {
@@ -361,18 +359,38 @@ pub fn verify_offline(
         ));
     }
 
+    Ok(payload)
+}
+
+/// Performs 100% local offline Ed25519 verification of a `.oar-license` blob.
+///
+/// - Verifies cryptographic signature & fail-closed `instance_id` match (non-wildcard licenses
+///   require a matching non-empty `expected_instance_id`).
+/// - Evaluates `Valid` -> `GracePeriod` (default 14 days) -> `ExpiredFallbackCommunity`.
+/// - Never contacts any network service and never returns an error merely because a valid
+///   license has expired (it returns `ExpiredFallbackCommunity` so data stays unlocked).
+pub fn verify_offline(
+    raw_blob: &str,
+    public_key_bytes: &[u8; 32],
+    expected_instance_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<VerifiedLicense, LicenseError> {
+    let payload = verify_signature_and_decode_payload(raw_blob, public_key_bytes)?;
+
     let licensed_instance = payload.instance_id.trim();
-    if let Some(actual) = expected_instance_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !licensed_instance.is_empty()
-        && licensed_instance != "*"
-        && !licensed_instance.eq_ignore_ascii_case(actual)
-    {
-        return Err(LicenseError::InstanceMismatch {
-            licensed: licensed_instance.to_string(),
-            actual: actual.to_string(),
-        });
+    if !licensed_instance.is_empty() && licensed_instance != "*" {
+        let actual = expected_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match actual {
+            Some(act) if licensed_instance.eq_ignore_ascii_case(act) => {}
+            other => {
+                return Err(LicenseError::InstanceMismatch {
+                    licensed: licensed_instance.to_string(),
+                    actual: other.unwrap_or_default().to_string(),
+                });
+            }
+        }
     }
 
     let grace_days = i64::from(payload.grace_days);
@@ -530,6 +548,22 @@ mod tests {
             verify_offline(&blob, &pk, Some("inst-beta"), now),
             Err(LicenseError::InstanceMismatch { .. })
         ));
+        // Missing or empty expected_instance_id MUST fail closed for non-wildcard licenses (S1-2)
+        assert!(matches!(
+            verify_offline(&blob, &pk, None, now),
+            Err(LicenseError::InstanceMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_offline(&blob, &pk, Some("   "), now),
+            Err(LicenseError::InstanceMismatch { .. })
+        ));
+        // Diagnostic payload decoder still reads the signed instance_id hint safely
+        assert_eq!(
+            verify_signature_and_decode_payload(&blob, &pk)
+                .unwrap()
+                .instance_id,
+            "inst-alpha"
+        );
 
         // Wrapped multi-line / commented file format verifies cleanly
         let wrapped = format!(

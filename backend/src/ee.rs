@@ -15,6 +15,7 @@ use oarchat_license::{
     DEFAULT_GRACE_DAYS, DEFAULT_OFFICIAL_PUBLIC_KEY_B64, LicenseCapabilities, LicensePayload,
     LicenseStatus, LicenseTier, VerifiedLicense, normalize_license_blob, parse_public_key_bytes,
     parse_signing_key, public_key_b64_from_signing_key, sign_license, verify_offline,
+    verify_signature_and_decode_payload,
 };
 use oarchat_protocol::ops::{
     OpsIssuedLicenseItem, OpsLicenseCapabilitiesDto, OpsLicensePanelResponse, OpsLicenseStatusDto,
@@ -151,8 +152,8 @@ fn verified_to_dto(
 /// identity auto-migration.
 pub fn parse_license_instance_id_hint(raw_blob: &str) -> Option<String> {
     let pk = resolve_verifying_public_key(None);
-    let verified = verify_offline(raw_blob, &pk, None, Utc::now()).ok()?;
-    let id = verified.payload.instance_id.trim();
+    let payload = verify_signature_and_decode_payload(raw_blob, &pk).ok()?;
+    let id = payload.instance_id.trim();
     if id.is_empty() || id == "*" {
         None
     } else {

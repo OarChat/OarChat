@@ -129,7 +129,14 @@ fwd! {
 }
 afwd! {
     pub(crate) async fn cancel_attempt(s: &AppState, prov: &str, id: Uuid) -> Res<Option<(String, Option<String>)>> => Ok(qas_opt!(&s.db, CANCEL_SQL, id, prov.trim().to_ascii_lowercase())?);
-    async fn json_ok(rb: reqwest::RequestBuilder, fm: &'static str, pm: &'static str) -> Res<Value> => { let r = rb.header("Accept", "application/json").send().await.map_err(|_| exch_err(fm))?; req!(r.status().is_success(), exch_err(fm)); r.json().await.map_err(|_| exch_err(pm)) };
+    async fn json_ok(rb: reqwest::RequestBuilder, fm: &'static str, pm: &'static str) -> Res<Value> => {
+        let r = rb.header("Accept", "application/json").send().await.map_err(|_| exch_err(fm))?;
+        req!(r.status().is_success(), exch_err(fm));
+        let bytes = crate::net_guard::read_bounded_response_bytes(r, 256 * 1024)
+            .await
+            .map_err(|_| exch_err(fm))?;
+        serde_json::from_slice(&bytes).map_err(|_| exch_err(pm))
+    };
 }
 
 const DEFAULT_MAX_PENDING_OAUTH_ATTEMPTS_PER_IP: i64 = 128;
@@ -353,13 +360,15 @@ pub(crate) async fn authorize_handoff(
         &key
     )?
     .ok_or_else(inv_state)?;
+    let snap = s.runtime.load();
     let ident = match exchange_oauth_code(
         &s.http,
-        &s.runtime.load().resolved_oauth,
+        &snap.resolved_oauth,
         &key,
         code,
         &redir,
         &ver,
+        snap.allow_loopback_endpoints,
     )
     .await
     {
@@ -490,12 +499,21 @@ async fn exchange_oauth_code(
     code: &str,
     redir: &str,
     ver: &str,
+    allow_loopback: bool,
 ) -> Res<ExternalIdentity> {
     let key = prov.trim().to_ascii_lowercase();
     let cfg = oa
         .provider(&key)
         .ok_or_else(|| unavail("该第三方登录方式尚未配置"))?;
     req!(!code.trim().is_empty(), exch_err("授权码无效或已过期"));
+    let token_url =
+        reqwest::Url::parse(&cfg.token_url).map_err(|_| exch_err("第三方登录令牌端点地址无效"))?;
+    crate::net_guard::ensure_ssrf_safe_url(&token_url, allow_loopback)
+        .map_err(|_| exch_err("第三方登录令牌端点被安全策略拦截"))?;
+    let userinfo_url = reqwest::Url::parse(&cfg.userinfo_url)
+        .map_err(|_| exch_err("第三方登录资料端点地址无效"))?;
+    crate::net_guard::ensure_ssrf_safe_url(&userinfo_url, allow_loopback)
+        .map_err(|_| exch_err("第三方登录资料端点被安全策略拦截"))?;
     let f = [
         ("client_id", cfg.client_id.as_str()),
         ("client_secret", &cfg.client_secret),
@@ -505,14 +523,14 @@ async fn exchange_oauth_code(
         ("code_verifier", ver),
     ];
     let tok = json_ok(
-        http.post(&cfg.token_url).form(&f),
+        http.post(token_url).form(&f),
         "授权码交换失败",
         "授权响应解析失败",
     )
     .await?;
     let at = jstr(&tok, "access_token").ok_or_else(|| exch_err("未获取到有效访问令牌"))?;
     let req = http
-        .get(&cfg.userinfo_url)
+        .get(userinfo_url)
         .bearer_auth(at)
         .header("User-Agent", "OarChat-Server/1.0");
     let prof = json_ok(req, "读取第三方资料失败", "读取第三方资料失败").await?;

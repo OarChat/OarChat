@@ -1170,19 +1170,12 @@ async fn resolve_attachments(
                     AND NOT f.is_integration_upload
                     AND NOT EXISTS (
                         SELECT 1
-                        FROM messages m_clr
-                        JOIN channel_members cm_clr
-                          ON cm_clr.channel_id = m_clr.channel_id AND cm_clr.user_id = $3
-                        WHERE m_clr.deleted_at IS NULL
-                          AND (m_clr.seq <= cm_clr.cleared_before_seq
-                               OR (m_clr.parent_id IS NOT NULL AND EXISTS (
-                                   SELECT 1 FROM messages pm_clr
-                                   WHERE pm_clr.id = m_clr.parent_id
-                                     AND pm_clr.deleted_at IS NULL
-                                     AND pm_clr.seq <= cm_clr.cleared_before_seq
-                               )))
-                          AND (m_clr.body -> 'attachments')
-                              @> jsonb_build_array(jsonb_build_object('file_id', $1::text))
+                        FROM messages m_any
+                        JOIN channels c_any ON c_any.id = m_any.channel_id
+                        WHERE c_any.workspace_id = f.workspace_id
+                          AND m_any.deleted_at IS NULL
+                          AND (m_any.body -> 'attachments')
+                              @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
                     ))
                    OR EXISTS (
                        SELECT 1
@@ -1838,11 +1831,12 @@ pub(crate) async fn create_message_detailed_in_tx(
         .await?;
     }
 
+    let client_body = sanitized_message_body_for_client(&body);
     let event_payload = json!({
         "message_id": message_id,
         "sender_id": user_id,
         "parent_id": parent_id,
-        "body": body,
+        "body": &client_body,
     });
     sqlx::query(
         "INSERT INTO channel_events (channel_id, seq, event_type, payload)
@@ -1893,7 +1887,6 @@ pub(crate) async fn create_message_detailed_in_tx(
         Vec::new()
     };
 
-    let client_body = sanitized_message_body_for_client(&body);
     // The message was just created, so reactions/pins/saves are empty and the
     // reply count is zero. Building the DTO directly avoids five post-commit
     // SELECTs on the ACK path.
@@ -2130,11 +2123,12 @@ async fn create_webhook_message_inner(
         .await?;
     }
 
+    let client_body = sanitized_message_body_for_client(&body);
     let event_payload = json!({
         "message_id": message_id,
         "sender_id": creator_id,
         "parent_id": Value::Null,
-        "body": body,
+        "body": &client_body,
     });
     sqlx::query(
         "INSERT INTO channel_events (channel_id, seq, event_type, payload)
@@ -2157,7 +2151,6 @@ async fn create_webhook_message_inner(
     .await?;
 
     tx.commit().await?;
-    let client_body = sanitized_message_body_for_client(&body);
     Ok(CreatedMessage {
         message: MessageDto {
             id: message_id,
@@ -2800,12 +2793,19 @@ pub async fn edit_bot_message(
     }
 
     let client_body = sanitized_message_body_for_client(&body);
-    let seq_row =
-        sqlx::query("UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq")
-            .bind(channel_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let event_seq: i64 = seq_row.get("last_seq");
+    let event_seq: i64 = sqlx::query_scalar(
+        "UPDATE channels
+         SET last_seq = GREATEST(
+             last_seq,
+             COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = $1), 0),
+             COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
+         ) + 1
+         WHERE id = $1
+         RETURNING last_seq",
+    )
+    .bind(channel_id)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO channel_events (channel_id, seq, event_type, payload)
          VALUES ($1, $2, 'message.updated', $3)",
@@ -3081,7 +3081,14 @@ pub async fn delete_bot_message(
         None
     };
     let event_seq: i64 = sqlx::query_scalar(
-        "UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+        "UPDATE channels
+         SET last_seq = GREATEST(
+             last_seq,
+             COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = $1), 0),
+             COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
+         ) + 1
+         WHERE id = $1
+         RETURNING last_seq",
     )
     .bind(channel_id)
     .fetch_one(&mut *tx)
@@ -3422,7 +3429,14 @@ pub async fn update_message_card_resolved(
 
     let client_body = sanitized_message_body_for_client(&body);
     let event_seq: i64 = sqlx::query_scalar(
-        "UPDATE channels SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
+        "UPDATE channels
+         SET last_seq = GREATEST(
+             last_seq,
+             COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = $1), 0),
+             COALESCE((SELECT MAX(seq) FROM channel_events WHERE channel_id = $1), 0)
+         ) + 1
+         WHERE id = $1
+         RETURNING last_seq",
     )
     .bind(channel_id)
     .fetch_one(&mut *tx)
@@ -3603,12 +3617,16 @@ pub async fn edit_message_detailed_with_limit(
     let has_monitor_card = original_body
         .get("monitor_card")
         .is_some_and(|v| !v.is_null());
+    let has_card = original_body.get("card").is_some_and(|v| !v.is_null());
+    let has_meeting = original_body.get("meeting").is_some_and(|v| !v.is_null());
     if raw_text.is_empty()
         && !has_attachments
         && !has_blocks
         && !has_notebook_card
         && !has_analytics_card
         && !has_monitor_card
+        && !has_card
+        && !has_meeting
     {
         return Err(ApiError::bad_request("message_empty", "消息不能为空"));
     }

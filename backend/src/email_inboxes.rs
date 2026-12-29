@@ -27,6 +27,17 @@ pub struct ResolvedEmailInbox {
     pub created_by: Uuid,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboundEmailAuthVerdict {
+    pub spf_pass: bool,
+    pub spf_domain: Option<String>,
+    pub dkim_pass: bool,
+    pub dkim_domains: Vec<String>,
+    pub dmarc_pass: bool,
+    pub dmarc_domain: Option<String>,
+    pub dmarc_explicit_fail: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedInboundEmail {
     pub recipient_address: String,
@@ -38,6 +49,7 @@ pub struct ParsedInboundEmail {
     pub external_message_id: String,
     pub in_reply_to: Option<String>,
     pub is_auto_reply: bool,
+    pub sender_auth: InboundEmailAuthVerdict,
     pub attachments: Vec<InboundEmailAttachment>,
 }
 
@@ -380,6 +392,296 @@ pub fn sender_domain_allowed(from_email: &str, allowed_domains: &[String]) -> bo
     allowed_domains.iter().any(|allowed| allowed == domain)
 }
 
+fn normalize_auth_domain(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ';' | ','));
+    let domain_part = trimmed
+        .rsplit_once('@')
+        .map(|(_, d)| d)
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain_part.is_empty()
+        || !domain_part.contains('.')
+        || domain_part
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return None;
+    }
+    Some(domain_part)
+}
+
+fn domains_aligned(from_domain: &str, auth_domain: &str) -> bool {
+    let f = from_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let a = auth_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if f.is_empty() || a.is_empty() || !a.contains('.') {
+        return false;
+    }
+    f == a || f.ends_with(&format!(".{a}"))
+}
+
+/// Verifies that the inbound email carries an explicit passing SPF/DKIM/DMARC authentication
+/// verdict aligned with the RFC 5322 `From:` domain. Used whenever `allowed_sender_domains`
+/// is non-empty so forged `From:` headers cannot bypass domain allowlists.
+pub fn sender_auth_aligned_with_from(from_email: &str, auth: &InboundEmailAuthVerdict) -> bool {
+    let Some(clean) = extract_bare_email(from_email) else {
+        return false;
+    };
+    let Some((_, from_domain)) = clean.split_once('@') else {
+        return false;
+    };
+    if auth.dmarc_explicit_fail {
+        return false;
+    }
+    if auth.dmarc_pass
+        && auth
+            .dmarc_domain
+            .as_deref()
+            .is_none_or(|d| domains_aligned(from_domain, d))
+    {
+        return true;
+    }
+    if auth.dkim_pass
+        && auth
+            .dkim_domains
+            .iter()
+            .any(|d| domains_aligned(from_domain, d))
+    {
+        return true;
+    }
+    if auth.spf_pass
+        && auth
+            .spf_domain
+            .as_deref()
+            .is_some_and(|d| domains_aligned(from_domain, d))
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_headers_from_json(obj: &serde_json::Map<String, Value>, target: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["headers", "Headers"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(map) = val.as_object() {
+                for (k, v) in map {
+                    if k.eq_ignore_ascii_case(target) {
+                        if let Some(s) = v.as_str() {
+                            out.push(s.to_string());
+                        } else if let Some(arr) = v.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(arr) = val.as_array() {
+                for item in arr {
+                    let Some(m) = item.as_object() else {
+                        continue;
+                    };
+                    let name = first_str(m, &["name", "Name"]).unwrap_or("");
+                    if name.eq_ignore_ascii_case(target)
+                        && let Some(v) = first_str(m, &["value", "Value"])
+                    {
+                        out.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_auth_results_header(raw: &str, verdict: &mut InboundEmailAuthVerdict) {
+    // Strip parenthesized RFC 8601 comments so tokens like `dmarc=pass (p=REJECT ...)` parse cleanly.
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cleaned.push(' ');
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cleaned.push(' ');
+            }
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    for clause in cleaned.split(';') {
+        let tokens: Vec<&str> = clause.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let Some((mech_raw, res_raw)) = tokens[0].split_once('=') else {
+            continue;
+        };
+        let mech = mech_raw.trim().to_ascii_lowercase();
+        let res = res_raw.trim().to_ascii_lowercase();
+        let prop = |key: &str| -> Option<String> {
+            for t in &tokens[1..] {
+                if let Some((pk, pv)) = t.split_once('=')
+                    && pk.eq_ignore_ascii_case(key)
+                {
+                    return normalize_auth_domain(pv);
+                }
+            }
+            None
+        };
+        match mech.as_str() {
+            "dmarc" => {
+                if res == "pass" {
+                    verdict.dmarc_pass = true;
+                    if let Some(d) = prop("header.from") {
+                        verdict.dmarc_domain = Some(d);
+                    }
+                } else if matches!(res.as_str(), "fail" | "reject" | "quarantine" | "permerror") {
+                    verdict.dmarc_explicit_fail = true;
+                }
+            }
+            "dkim" if res == "pass" => {
+                verdict.dkim_pass = true;
+                if let Some(d) = prop("header.d").or_else(|| prop("header.i")) {
+                    verdict.dkim_domains.push(d);
+                }
+            }
+            "spf" if res == "pass" => {
+                verdict.spf_pass = true;
+                if let Some(d) = prop("smtp.mailfrom")
+                    .or_else(|| prop("header.from"))
+                    .or_else(|| prop("smtp.helo"))
+                {
+                    verdict.spf_domain = Some(d);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_sender_auth_verdict(obj: &serde_json::Map<String, Value>) -> InboundEmailAuthVerdict {
+    let mut verdict = InboundEmailAuthVerdict::default();
+    for hdr in collect_headers_from_json(obj, "authentication-results") {
+        parse_auth_results_header(&hdr, &mut verdict);
+    }
+    for hdr in collect_headers_from_json(obj, "received-spf") {
+        let trimmed = hdr.trim_start();
+        if trimmed
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("pass"))
+        {
+            verdict.spf_pass = true;
+            for part in trimmed.split([';', ' ', '\t']) {
+                if let Some((k, v)) = part.split_once('=')
+                    && (k.eq_ignore_ascii_case("envelope-from") || k.eq_ignore_ascii_case("domain"))
+                    && let Some(d) = normalize_auth_domain(v)
+                {
+                    verdict.spf_domain = Some(d);
+                    break;
+                }
+            }
+        }
+    }
+    let apply_structured = |m: &serde_json::Map<String, Value>, v: &mut InboundEmailAuthVerdict| {
+        if let Some(val) = m.get("dmarc") {
+            if let Some(s) = val.as_str() {
+                if s.eq_ignore_ascii_case("pass") {
+                    v.dmarc_pass = true;
+                } else if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "fail" | "reject" | "quarantine"
+                ) {
+                    v.dmarc_explicit_fail = true;
+                }
+            } else if let Some(sub) = val.as_object() {
+                let st = first_str(sub, &["result", "status", "verdict"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if st == "pass" {
+                    v.dmarc_pass = true;
+                    if let Some(d) =
+                        first_str(sub, &["domain", "header_from"]).and_then(normalize_auth_domain)
+                    {
+                        v.dmarc_domain = Some(d);
+                    }
+                } else if matches!(st.as_str(), "fail" | "reject" | "quarantine") {
+                    v.dmarc_explicit_fail = true;
+                }
+            }
+        }
+        if let Some(val) = m.get("dkim") {
+            if let Some(sub) = val.as_object() {
+                let st = first_str(sub, &["result", "status", "verdict"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if st == "pass" {
+                    v.dkim_pass = true;
+                    if let Some(d) =
+                        first_str(sub, &["domain", "d"]).and_then(normalize_auth_domain)
+                    {
+                        v.dkim_domains.push(d);
+                    }
+                }
+            } else if let Some(s) = val.as_str()
+                && s.eq_ignore_ascii_case("pass")
+            {
+                v.dkim_pass = true;
+                if let Some(d) = first_str(m, &["dkim_domain"]).and_then(normalize_auth_domain) {
+                    v.dkim_domains.push(d);
+                }
+            }
+        }
+        if let Some(val) = m.get("spf") {
+            if let Some(sub) = val.as_object() {
+                let st = first_str(sub, &["result", "status", "verdict"])
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if st == "pass" {
+                    v.spf_pass = true;
+                    if let Some(d) =
+                        first_str(sub, &["domain", "mailfrom"]).and_then(normalize_auth_domain)
+                    {
+                        v.spf_domain = Some(d);
+                    }
+                }
+            } else if let Some(s) = val.as_str()
+                && s.eq_ignore_ascii_case("pass")
+            {
+                v.spf_pass = true;
+                if let Some(d) =
+                    first_str(m, &["spf_domain", "envelope_from"]).and_then(normalize_auth_domain)
+                {
+                    v.spf_domain = Some(d);
+                }
+            }
+        }
+    };
+    apply_structured(obj, &mut verdict);
+    if let Some(auth_obj) = obj.get("auth").and_then(Value::as_object) {
+        apply_structured(auth_obj, &mut verdict);
+    }
+    verdict
+}
+
 /// Verifies inbound webhook secret / HMAC / Svix header when `OARCHAT_INBOUND_EMAIL_SECRET` is configured.
 pub fn verify_inbound_email_webhook_auth(
     provider: &str,
@@ -609,6 +911,7 @@ pub fn parse_inbound_email_payload(
         .filter(|s| !s.is_empty());
 
     let is_auto_reply = detect_auto_reply_loop(obj);
+    let sender_auth = extract_sender_auth_verdict(obj);
 
     let mut attachments = Vec::new();
     if let Some(arr) = obj
@@ -660,6 +963,7 @@ pub fn parse_inbound_email_payload(
         external_message_id,
         in_reply_to,
         is_auto_reply,
+        sender_auth,
         attachments,
     })
 }
@@ -1282,5 +1586,78 @@ mod tests {
             cleaned_quoted_close.contains("After script 2"),
             "unexpected cleaned html: {cleaned_quoted_close:?}"
         );
+    }
+
+    #[test]
+    fn inbound_email_sender_auth_enforces_aligned_spf_dkim_dmarc_verdicts() {
+        // 1. Missing Authentication-Results fails closed
+        let unauth_payload = json!({
+            "From": "CFO <cfo@corp.example>",
+            "OriginalRecipient": "ch-ci-dummy-auth01@in.oarchat.mail",
+            "Subject": "Wire transfer",
+            "TextBody": "Please send funds"
+        });
+        let unauth = parse_inbound_email_payload("postmark", &unauth_payload).unwrap();
+        assert!(!sender_auth_aligned_with_from(
+            &unauth.from_email,
+            &unauth.sender_auth
+        ));
+
+        // 2. Unaligned third-party DKIM (`header.d=evil.example`) cannot spoof `From: corp.example`
+        let spoofed_dkim = json!({
+            "From": "CFO <cfo@corp.example>",
+            "OriginalRecipient": "ch-ci-dummy-auth01@in.oarchat.mail",
+            "Subject": "Wire transfer",
+            "TextBody": "Spoofed",
+            "Headers": [
+                {
+                    "Name": "Authentication-Results",
+                    "Value": "mx.inbound.example; dkim=pass header.d=evil.example; spf=pass smtp.mailfrom=bounce@evil.example"
+                }
+            ]
+        });
+        let parsed_spoof = parse_inbound_email_payload("postmark", &spoofed_dkim).unwrap();
+        assert!(!sender_auth_aligned_with_from(
+            &parsed_spoof.from_email,
+            &parsed_spoof.sender_auth
+        ));
+
+        // 3. Explicit `dmarc=fail` rejects even if SPF passed
+        let dmarc_fail = json!({
+            "From": "CFO <cfo@corp.example>",
+            "OriginalRecipient": "ch-ci-dummy-auth01@in.oarchat.mail",
+            "Subject": "Wire transfer",
+            "TextBody": "Spoofed",
+            "Headers": [
+                {
+                    "Name": "Authentication-Results",
+                    "Value": "mx.inbound.example; spf=pass smtp.mailfrom=cfo@corp.example; dmarc=fail (p=REJECT) header.from=corp.example"
+                }
+            ]
+        });
+        let parsed_fail = parse_inbound_email_payload("postmark", &dmarc_fail).unwrap();
+        assert!(!sender_auth_aligned_with_from(
+            &parsed_fail.from_email,
+            &parsed_fail.sender_auth
+        ));
+
+        // 4. Aligned DMARC pass succeeds
+        let dmarc_pass = json!({
+            "From": "CFO <cfo@mail.corp.example>",
+            "OriginalRecipient": "ch-ci-dummy-auth01@in.oarchat.mail",
+            "Subject": "Approved",
+            "TextBody": "Legitimate",
+            "Headers": [
+                {
+                    "Name": "Authentication-Results",
+                    "Value": "mx.inbound.example; dkim=pass header.d=corp.example; dmarc=pass (p=REJECT) header.from=corp.example"
+                }
+            ]
+        });
+        let parsed_ok = parse_inbound_email_payload("postmark", &dmarc_pass).unwrap();
+        assert!(sender_auth_aligned_with_from(
+            &parsed_ok.from_email,
+            &parsed_ok.sender_auth
+        ));
     }
 }

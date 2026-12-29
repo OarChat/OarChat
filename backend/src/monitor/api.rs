@@ -2856,6 +2856,16 @@ else
     fi
     if [ -n "$EXPECTED_SHA256" ]; then
       EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+      case "$EXPECTED_SHA256" in
+        *[!0-9a-f]*|'')
+          echo "Error: invalid SHA-256 checksum format for $ASSET_NAME" >&2
+          exit 1
+          ;;
+      esac
+      if [ "${{#EXPECTED_SHA256}}" -ne 64 ]; then
+        echo "Error: invalid SHA-256 checksum length for $ASSET_NAME" >&2
+        exit 1
+      fi
       ACTUAL_SHA256="$(compute_sha256 "$TMP_BIN" | tr '[:upper:]' '[:lower:]')"
       if [ -z "$ACTUAL_SHA256" ]; then
         echo "Error: cannot verify SHA-256 for $ASSET_NAME (install sha256sum, shasum, or openssl)" >&2
@@ -3005,6 +3015,10 @@ mod tests {
         assert!(script.contains("openssl dgst -sha256"));
         assert!(script.contains("tr '[:upper:]' '[:lower:]'"));
         assert!(script.contains("if [ -z \"$ACTUAL_SHA256\" ]; then"));
+        assert!(script.contains(
+            "if [ -z \"$EXPECTED_SHA256\" ] && [ \"$ALLOW_UNVERIFIED\" != \"1\" ]; then"
+        ));
+        assert!(script.contains("invalid SHA-256 checksum length"));
         assert!(script.contains("PID_FILE="));
         assert!(!script.contains("OARCHAT_AGENT_TOKEN=\"$TOKEN\""));
 

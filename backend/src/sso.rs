@@ -235,23 +235,99 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
-/// Returns `true` when DNS TXT domain ownership verification is mandatory (multi-tenant Cloud,
-/// i.e. not AGPLv3 unrestricted self-hosted and not a single-tenant self-hosted `.oar-license`).
-pub async fn requires_dns_domain_verification(st: &AppState) -> bool {
-    let snap = st.runtime.load();
-    if snap.plans.is_self_hosted_unrestricted(snap.billing.enabled) {
-        return false;
-    }
-    if !snap.billing.enabled {
-        let inst_id = (!snap.push.relay_instance_id.trim().is_empty())
-            .then_some(snap.push.relay_instance_id.trim());
-        if let Ok(lic) = ee::load_effective_license_at(&st.db, inst_id, None, Utc::now()).await
-            && lic.effective_tier != "community"
-        {
-            return false;
+/// Workspace-aware DNS TXT domain ownership verification policy (`S1-1`).
+///
+/// - Multi-tenant Cloud (`billing_enabled`): EVERY workspace requires DNS TXT verification.
+/// - Local dev / CI (`!deployed && !billing_enabled`): all workspaces exempt so local multi-workspace
+///   tests work without public DNS TXT records.
+/// - Deployed self-hosted (`deployed && !billing_enabled`):
+///   - Unrestricted or commercial `.oar-license`: ONLY the earliest-created non-suspended primary
+///     workspace is exempt; every secondary workspace requires DNS TXT verification.
+///   - Community tier: every workspace requires DNS TXT verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsVerificationPolicy {
+    ExemptAll,
+    ExemptPrimaryOnly(Option<Uuid>),
+    RequireAll,
+}
+
+impl DnsVerificationPolicy {
+    pub fn evaluate(
+        deployed: bool,
+        billing_enabled: bool,
+        self_hosted_entitled: bool,
+        primary_workspace_id: Option<Uuid>,
+    ) -> Self {
+        if billing_enabled {
+            Self::RequireAll
+        } else if !deployed {
+            Self::ExemptAll
+        } else if self_hosted_entitled {
+            Self::ExemptPrimaryOnly(primary_workspace_id)
+        } else {
+            Self::RequireAll
         }
     }
-    st.is_deployed_env() || snap.billing.enabled
+
+    pub fn requires_dns_for_workspace(self, workspace_id: Uuid) -> bool {
+        match self {
+            Self::ExemptAll => false,
+            Self::ExemptPrimaryOnly(primary_id) => primary_id != Some(workspace_id),
+            Self::RequireAll => true,
+        }
+    }
+}
+
+async fn dns_verification_policy(st: &AppState) -> DnsVerificationPolicy {
+    let snap = st.runtime.load();
+    let billing_enabled = snap.billing.enabled;
+    let deployed = st.is_deployed_env();
+    if billing_enabled {
+        return DnsVerificationPolicy::RequireAll;
+    }
+    if !deployed {
+        return DnsVerificationPolicy::ExemptAll;
+    }
+    let self_hosted_entitled = if snap.plans.is_self_hosted_unrestricted(false) {
+        true
+    } else {
+        let inst_id = (!snap.push.relay_instance_id.trim().is_empty())
+            .then_some(snap.push.relay_instance_id.trim());
+        ee::load_effective_license_at(&st.db, inst_id, None, Utc::now())
+            .await
+            .is_ok_and(|lic| lic.effective_tier != "community")
+    };
+    if !self_hosted_entitled {
+        return DnsVerificationPolicy::RequireAll;
+    }
+    let primary_ws_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspaces WHERE suspended_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .fetch_optional(&st.db)
+    .await
+    .unwrap_or(None);
+    DnsVerificationPolicy::evaluate(deployed, billing_enabled, true, primary_ws_id)
+}
+
+/// Returns `true` when DNS TXT domain ownership verification is mandatory for `workspace_id`.
+pub async fn requires_dns_domain_verification_for_workspace(
+    st: &AppState,
+    workspace_id: Uuid,
+) -> bool {
+    dns_verification_policy(st)
+        .await
+        .requires_dns_for_workspace(workspace_id)
+}
+
+/// Returns `true` when DNS TXT domain ownership verification is mandatory instance-wide
+/// (i.e. not exempt in local dev/CI). Prefer [`requires_dns_domain_verification_for_workspace`]
+/// whenever a target `workspace_id` is known.
+#[allow(dead_code)]
+pub async fn requires_dns_domain_verification(st: &AppState) -> bool {
+    !matches!(
+        dns_verification_policy(st).await,
+        DnsVerificationPolicy::ExemptAll
+    )
 }
 
 fn api_base_for_state(st: &AppState) -> String {
@@ -585,9 +661,11 @@ pub async fn update_workspace_sso_config(
         .filter(|d| email_domains.iter().any(|ed| ed == d))
         .collect();
 
-    // Multi-tenant Cloud: require DNS TXT domain ownership verification before enabling SSO
-    // so a rogue tenant cannot claim another company's domain or poison `/v1/auth/sso/discover`.
-    let require_dns_verification = requires_dns_domain_verification(st).await;
+    // Multi-tenant Cloud & secondary self-hosted workspaces: require DNS TXT domain ownership
+    // verification before enabling SSO so a rogue tenant cannot claim another company's domain
+    // or poison `/v1/auth/sso/discover`.
+    let require_dns_verification =
+        requires_dns_domain_verification_for_workspace(st, workspace_id).await;
     if req.enabled && require_dns_verification {
         let unverified: Vec<&str> = email_domains
             .iter()
@@ -971,49 +1049,71 @@ pub async fn discover_sso(st: &AppState, q: &SsoDiscoverQuery) -> ApiResult<SsoD
         })
         .filter(|d| !d.is_empty());
 
-    let row = if let Some(slug) = slug {
-        sqlx::query(
-            "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
+    let row =
+        if let Some(slug) = slug {
+            sqlx::query(
+                "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
                     c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
                     c.white_label_hide_oarchat_brand
              FROM workspaces w
              LEFT JOIN workspace_sso_configs c ON c.workspace_id = w.id
              WHERE w.slug = $1 AND w.suspended_at IS NULL
              LIMIT 1",
-        )
-        .bind(slug)
-        .fetch_optional(&st.db)
-        .await?
-    } else if let Some(domain) = domain {
-        let require_verified = requires_dns_domain_verification(st).await;
-        let sql = if require_verified {
-            "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
-                    c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
-                    c.white_label_hide_oarchat_brand
-             FROM workspace_sso_configs c
-             JOIN workspaces w ON w.id = c.workspace_id
-             WHERE w.suspended_at IS NULL AND c.enabled = TRUE
-               AND $1 = ANY(c.email_domains)
-               AND $1 = ANY(c.verified_email_domains)
-             ORDER BY c.updated_at DESC
-             LIMIT 1"
-        } else {
-            "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
-                    c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
-                    c.white_label_hide_oarchat_brand
-             FROM workspace_sso_configs c
-             JOIN workspaces w ON w.id = c.workspace_id
-             WHERE w.suspended_at IS NULL AND c.enabled = TRUE AND $1 = ANY(c.email_domains)
-             ORDER BY c.updated_at DESC
-             LIMIT 1"
-        };
-        sqlx::query(sql)
-            .bind(&domain)
+            )
+            .bind(slug)
             .fetch_optional(&st.db)
             .await?
-    } else {
-        return Ok(empty);
-    };
+        } else if let Some(domain) = domain {
+            match dns_verification_policy(st).await {
+                DnsVerificationPolicy::ExemptAll => sqlx::query(
+                    "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
+                            c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
+                            c.white_label_hide_oarchat_brand
+                     FROM workspace_sso_configs c
+                     JOIN workspaces w ON w.id = c.workspace_id
+                     WHERE w.suspended_at IS NULL AND c.enabled = TRUE AND $1 = ANY(c.email_domains)
+                     ORDER BY c.updated_at DESC
+                     LIMIT 1",
+                )
+                .bind(&domain)
+                .fetch_optional(&st.db)
+                .await?,
+                DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws_id)) => sqlx::query(
+                    "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
+                            c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
+                            c.white_label_hide_oarchat_brand
+                     FROM workspace_sso_configs c
+                     JOIN workspaces w ON w.id = c.workspace_id
+                     WHERE w.suspended_at IS NULL AND c.enabled = TRUE
+                       AND $1 = ANY(c.email_domains)
+                       AND ($1 = ANY(c.verified_email_domains) OR c.workspace_id = $2)
+                     ORDER BY c.updated_at DESC
+                     LIMIT 1",
+                )
+                .bind(&domain)
+                .bind(primary_ws_id)
+                .fetch_optional(&st.db)
+                .await?,
+                DnsVerificationPolicy::RequireAll
+                | DnsVerificationPolicy::ExemptPrimaryOnly(None) => sqlx::query(
+                    "SELECT c.workspace_id, w.slug, w.name, c.protocol, c.enabled, c.enforce_sso,
+                            c.white_label_title, c.white_label_subtitle, c.white_label_logo_url,
+                            c.white_label_hide_oarchat_brand
+                     FROM workspace_sso_configs c
+                     JOIN workspaces w ON w.id = c.workspace_id
+                     WHERE w.suspended_at IS NULL AND c.enabled = TRUE
+                       AND $1 = ANY(c.email_domains)
+                       AND $1 = ANY(c.verified_email_domains)
+                     ORDER BY c.updated_at DESC
+                     LIMIT 1",
+                )
+                .bind(&domain)
+                .fetch_optional(&st.db)
+                .await?,
+            }
+        } else {
+            return Ok(empty);
+        };
 
     let Some(r) = row else {
         return Ok(empty);
@@ -1449,6 +1549,10 @@ struct JwkKey {
     kty: String,
     #[serde(default)]
     kid: Option<String>,
+    #[serde(rename = "use", default)]
+    key_use: Option<String>,
+    #[serde(default)]
+    alg: Option<String>,
     #[serde(default)]
     n: Option<String>,
     #[serde(default)]
@@ -1493,7 +1597,7 @@ pub async fn complete_oidc_callback(
     let mut tx = st.db.begin().await?;
     let attempt = sqlx::query(
         "SELECT id, nonce, pkce_verifier, redirect_uri, client_challenge, client_kind,
-                return_origin, expires_at, consumed_at
+                return_origin, expires_at, consumed_at, created_at
          FROM sso_auth_attempts
          WHERE workspace_id = $1 AND protocol = 'oidc' AND state_token = $2
          FOR UPDATE",
@@ -1521,6 +1625,7 @@ pub async fn complete_oidc_callback(
     let client_challenge: Option<String> = attempt.get("client_challenge");
     let client_kind: String = attempt.get("client_kind");
     let return_origin: Option<String> = attempt.get("return_origin");
+    let attempt_created_at: DateTime<Utc> = attempt.get("created_at");
 
     sqlx::query("UPDATE sso_auth_attempts SET consumed_at = now() WHERE id = $1")
         .bind(attempt_id)
@@ -1646,77 +1751,13 @@ pub async fn complete_oidc_callback(
             "OIDC ID Token 仅允许 RS256 或 ES256 非对称签名算法",
         ));
     }
-    let expected_kty = match header.alg {
-        Algorithm::RS256 => "RSA",
-        Algorithm::ES256 => "EC",
-        _ => unreachable!(),
-    };
-    let jwk = jwks
-        .keys
-        .iter()
-        .find(|k| {
-            k.kty == expected_kty
-                && match (&header.kid, &k.kid) {
-                    (Some(hk), Some(kk)) => hk == kk,
-                    (None, _) => true,
-                    _ => false,
-                }
-        })
-        .or_else(|| {
-            jwks.keys
-                .iter()
-                .find(|k| k.kty == expected_kty && header.kid.is_none())
-        })
-        .ok_or_else(|| {
-            ApiError::unauthorized("oidc_jwk_not_found", "JWKS 中未找到匹配签名的公钥")
-        })?;
-
-    let decoding_key = match header.alg {
-        Algorithm::RS256 => {
-            let (Some(n), Some(e)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {
-                return Err(ApiError::unauthorized(
-                    "oidc_jwk_invalid",
-                    "RSA JWK 缺少 n/e",
-                ));
-            };
-            DecodingKey::from_rsa_components(n, e)
-                .map_err(|_| ApiError::unauthorized("oidc_jwk_invalid", "RSA JWK 公钥无效"))?
-        }
-        Algorithm::ES256 => {
-            if let Some(crv) = jwk.crv.as_deref()
-                && crv != "P-256"
-            {
-                return Err(ApiError::unauthorized(
-                    "oidc_jwk_invalid",
-                    "EC JWK 仅支持 P-256",
-                ));
-            }
-            let (Some(x), Some(y)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
-                return Err(ApiError::unauthorized(
-                    "oidc_jwk_invalid",
-                    "EC JWK 缺少 x/y",
-                ));
-            };
-            DecodingKey::from_ec_components(x, y)
-                .map_err(|_| ApiError::unauthorized("oidc_jwk_invalid", "EC JWK 公钥无效"))?
-        }
-        _ => unreachable!(),
-    };
-
-    let mut validation = Validation::new(header.alg);
-    validation.validate_exp = true;
-    validation.set_issuer(&[cfg.oidc_issuer.trim()]);
-    validation.set_audience(&[cfg.oidc_client_id.trim()]);
-    validation.leeway = 60;
-
-    let token_data =
-        decode::<OidcIdTokenClaims>(id_token, &decoding_key, &validation).map_err(|err| {
-            ApiError::unauthorized(
-                "oidc_signature_invalid",
-                format!("OIDC ID Token 验签或声明校验失败: {err}"),
-            )
-        })?;
-    let claims = token_data.claims;
+    let claims = verify_oidc_id_token_with_jwks(
+        id_token,
+        &header,
+        &jwks,
+        cfg.oidc_issuer.trim(),
+        cfg.oidc_client_id.trim(),
+    )?;
 
     if claims.nonce.as_deref() != Some(expected_nonce.as_str()) {
         return Err(ApiError::unauthorized(
@@ -1763,9 +1804,128 @@ pub async fn complete_oidc_callback(
         &email,
         display_name.as_deref(),
         meta,
+        Some(attempt_created_at),
     )
     .await?;
     Ok(SsoCallbackOutcome::DirectAuth(auth))
+}
+
+fn verify_oidc_id_token_with_jwks(
+    id_token: &str,
+    header: &jsonwebtoken::Header,
+    jwks: &JwksDocument,
+    expected_issuer: &str,
+    expected_audience: &str,
+) -> ApiResult<OidcIdTokenClaims> {
+    let (expected_kty, expected_alg_str) = match header.alg {
+        Algorithm::RS256 => ("RSA", "RS256"),
+        Algorithm::ES256 => ("EC", "ES256"),
+        _ => {
+            return Err(ApiError::unauthorized(
+                "oidc_alg_unsupported",
+                "OIDC ID Token 仅允许 RS256 或 ES256 非对称签名算法",
+            ));
+        }
+    };
+    let candidates: Vec<&JwkKey> = jwks
+        .keys
+        .iter()
+        .filter(|k| {
+            k.kty == expected_kty
+                && k.key_use
+                    .as_deref()
+                    .is_none_or(|u| u.eq_ignore_ascii_case("sig"))
+                && k.alg
+                    .as_deref()
+                    .is_none_or(|a| a.eq_ignore_ascii_case(expected_alg_str))
+                && match (&header.kid, &k.kid) {
+                    (Some(hk), Some(kk)) => hk == kk,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                }
+        })
+        .take(8)
+        .collect();
+    if candidates.is_empty() {
+        return Err(ApiError::unauthorized(
+            "oidc_jwk_not_found",
+            "JWKS 中未找到匹配签名的公钥",
+        ));
+    }
+
+    let mut validation = Validation::new(header.alg);
+    validation.validate_exp = true;
+    validation.set_issuer(&[expected_issuer]);
+    validation.set_audience(&[expected_audience]);
+    validation.leeway = 60;
+
+    let mut last_err: Option<ApiError> = None;
+    for jwk in candidates {
+        let decoding_key = match header.alg {
+            Algorithm::RS256 => {
+                let (Some(n), Some(e)) = (jwk.n.as_deref(), jwk.e.as_deref()) else {
+                    last_err = Some(ApiError::unauthorized(
+                        "oidc_jwk_invalid",
+                        "RSA JWK 缺少 n/e",
+                    ));
+                    continue;
+                };
+                match DecodingKey::from_rsa_components(n, e) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        last_err = Some(ApiError::unauthorized(
+                            "oidc_jwk_invalid",
+                            "RSA JWK 公钥无效",
+                        ));
+                        continue;
+                    }
+                }
+            }
+            Algorithm::ES256 => {
+                if let Some(crv) = jwk.crv.as_deref()
+                    && crv != "P-256"
+                {
+                    last_err = Some(ApiError::unauthorized(
+                        "oidc_jwk_invalid",
+                        "EC JWK 仅支持 P-256",
+                    ));
+                    continue;
+                }
+                let (Some(x), Some(y)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
+                    last_err = Some(ApiError::unauthorized(
+                        "oidc_jwk_invalid",
+                        "EC JWK 缺少 x/y",
+                    ));
+                    continue;
+                };
+                match DecodingKey::from_ec_components(x, y) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        last_err = Some(ApiError::unauthorized(
+                            "oidc_jwk_invalid",
+                            "EC JWK 公钥无效",
+                        ));
+                        continue;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        match decode::<OidcIdTokenClaims>(id_token, &decoding_key, &validation) {
+            Ok(token_data) => return Ok(token_data.claims),
+            Err(err) => {
+                last_err = Some(ApiError::unauthorized(
+                    "oidc_signature_invalid",
+                    format!("OIDC ID Token 验签或声明校验失败: {err}"),
+                ));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ApiError::unauthorized("oidc_jwk_not_found", "JWKS 中未找到匹配签名的公钥")
+    }))
 }
 
 pub async fn saml_sp_metadata_xml(st: &AppState, ws_slug: &str) -> ApiResult<String> {
@@ -1964,7 +2124,7 @@ pub async fn complete_saml_acs(
         )
     })?;
     let attempt = sqlx::query(
-        "SELECT id, state_token, client_challenge, client_kind, return_origin, expires_at, consumed_at
+        "SELECT id, state_token, client_challenge, client_kind, return_origin, expires_at, consumed_at, created_at
          FROM sso_auth_attempts
          WHERE workspace_id = $1 AND protocol = 'saml' AND saml_request_id = $2
          FOR UPDATE",
@@ -1994,6 +2154,7 @@ pub async fn complete_saml_acs(
     let client_challenge: Option<String> = attempt.get("client_challenge");
     let client_kind: String = attempt.get("client_kind");
     let return_origin: Option<String> = attempt.get("return_origin");
+    let attempt_created_at: DateTime<Utc> = attempt.get("created_at");
 
     // Verify RelayState against the originating AuthnRequest's CSRF state_token.
     // Mandatory whenever browser PKCE handoff is active, in deployed env, or whenever RelayState is supplied.
@@ -2070,6 +2231,7 @@ pub async fn complete_saml_acs(
         &verified.email,
         verified.display_name.as_deref(),
         meta,
+        Some(attempt_created_at),
     )
     .await?;
     Ok(SsoCallbackOutcome::DirectAuth(auth))
@@ -2145,7 +2307,7 @@ pub async fn exchange_sso_handoff(
     let mut tx = st.db.begin().await?;
     let row = sqlx::query(
         "SELECT workspace_id, client_challenge, handoff_hash, verified_email,
-                verified_display_name, failed_attempts
+                verified_display_name, failed_attempts, created_at
          FROM sso_auth_attempts
          WHERE id = $1 AND expires_at > now() AND handoff_hash IS NOT NULL
          FOR UPDATE",
@@ -2169,6 +2331,7 @@ pub async fn exchange_sso_handoff(
         .unwrap_or_default();
     let verified_display_name: Option<String> = row.get("verified_display_name");
     let failed_attempts: i32 = row.get("failed_attempts");
+    let attempt_created_at: DateTime<Utc> = row.get("created_at");
 
     if !ct_eq(stored_hash.as_bytes(), expected_hash.as_bytes())
         || !ct_eq(stored_challenge.as_bytes(), expected_challenge.as_bytes())
@@ -2243,10 +2406,12 @@ pub async fn exchange_sso_handoff(
         &verified_email,
         verified_display_name.as_deref(),
         meta,
+        Some(attempt_created_at),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_sso_login(
     st: &AppState,
     workspace_id: Uuid,
@@ -2255,6 +2420,7 @@ async fn finalize_sso_login(
     email_raw: &str,
     display_name_opt: Option<&str>,
     meta: &SessionMetadata,
+    attempt_created_at: Option<DateTime<Utc>>,
 ) -> ApiResult<AuthResponse> {
     let email = email_raw.trim().to_ascii_lowercase();
     let Some((_, domain)) = email.split_once('@') else {
@@ -2276,7 +2442,7 @@ async fn finalize_sso_login(
         ));
     }
     let domain_is_dns_verified = verified_domains.iter().any(|d| d == domain);
-    let require_dns = requires_dns_domain_verification(st).await;
+    let require_dns = requires_dns_domain_verification_for_workspace(st, workspace_id).await;
     if require_dns && !domain_is_dns_verified {
         return Err(ApiError::forbidden(
             "sso_domain_not_verified",
@@ -2321,6 +2487,8 @@ async fn finalize_sso_login(
         Option<Uuid>,
         Option<String>,
         i64,
+        bool,
+        Option<DateTime<Utc>>,
     );
 
     let (user, token_version) = match existing_uid {
@@ -2478,16 +2646,42 @@ async fn finalize_sso_login(
                 }
             }
 
-            // Lock `users` LAST and re-verify `lower(email)` & deactivation status (any Err rolls back tx).
+            // Lock `users` LAST and re-verify `lower(email)`, deactivation, recovery-lock, and
+            // `auth_revoked_at` (any Err rolls back tx).
             let locked_user: Option<SsoUserRow> = sqlx::query_as(
-                "SELECT id, lower(email), deactivated_at, platform_deactivated_at, token_version,
-                        display_name, avatar_file_id, title, profile_version
-                 FROM users WHERE id = $1 FOR UPDATE",
+                "SELECT u.id, lower(u.email), u.deactivated_at, u.platform_deactivated_at, u.token_version,
+                        u.display_name, u.avatar_file_id, u.title, u.profile_version,
+                        (u.email_reset_blocked OR (
+                            u.email_version = 1
+                            AND u.password_hash = '!oauth'
+                            AND EXISTS (
+                                SELECT 1 FROM oauth_identities oi
+                                WHERE oi.user_id = u.id AND oi.provider = 'github'
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM oauth_identities oi
+                                WHERE oi.user_id = u.id AND oi.provider = 'google'
+                            )
+                        )) AS effective_email_reset_blocked,
+                        u.auth_revoked_at
+                 FROM users u WHERE u.id = $1 FOR UPDATE",
             )
             .bind(uid)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((_, locked_email, deact, pdeact, tv, dname, av, title, pv)) = locked_user
+            let Some((
+                _,
+                locked_email,
+                deact,
+                pdeact,
+                tv,
+                dname,
+                av,
+                title,
+                pv,
+                effective_email_reset_blocked,
+                auth_revoked_at,
+            )) = locked_user
             else {
                 return Err(ApiError::unauthorized(
                     "sso_email_invalid",
@@ -2502,6 +2696,20 @@ async fn finalize_sso_login(
             }
             if pdeact.is_some() || deact.is_some() {
                 return Err(ApiError::forbidden("account_deactivated", "该账号已被停用"));
+            }
+            if let (Some(att_at), Some(rev_at)) = (attempt_created_at, auth_revoked_at)
+                && att_at <= rev_at
+            {
+                return Err(ApiError::unauthorized(
+                    "sso_state_expired",
+                    "SSO 登录状态已因账号安全变更失效，请重新登录",
+                ));
+            }
+            if effective_email_reset_blocked {
+                return Err(ApiError::bad_request(
+                    "recovery_email_required",
+                    "该账号处于安全恢复锁定状态，请先完成恢复邮箱验证并重置密码",
+                ));
             }
             sqlx::query(
                 "UPDATE users SET email_verified = TRUE WHERE id = $1 AND NOT email_verified",
@@ -2630,10 +2838,9 @@ async fn load_verified_self_hosted_license_in_tx(
     Ok(Some(verified))
 }
 
-/// Transaction-scoped counterpart to `requires_dns_domain_verification` (P0-3).
-pub async fn requires_dns_domain_verification_in_tx(
+async fn dns_verification_policy_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> ApiResult<bool> {
+) -> ApiResult<DnsVerificationPolicy> {
     let billing_val: Option<Value> =
         sqlx::query_scalar("SELECT config_public FROM platform_settings WHERE domain = 'billing'")
             .fetch_optional(&mut **tx)
@@ -2641,6 +2848,13 @@ pub async fn requires_dns_domain_verification_in_tx(
     let billing_enabled = billing_val
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
         .unwrap_or(false);
+    if billing_enabled {
+        return Ok(DnsVerificationPolicy::RequireAll);
+    }
+    let deployed = crate::config::is_deployed_env_from_process_env();
+    if !deployed {
+        return Ok(DnsVerificationPolicy::ExemptAll);
+    }
     let plans_val: Option<Value> =
         sqlx::query_scalar("SELECT config_public FROM platform_settings WHERE domain = 'plans'")
             .fetch_optional(&mut **tx)
@@ -2651,18 +2865,45 @@ pub async fn requires_dns_domain_verification_in_tx(
             crate::dynamic_config::PlansDomainConfig::from_json_with_env_overrides(v).ok()
         })
         .unwrap_or_else(crate::dynamic_config::PlansDomainConfig::default_with_env_overrides);
-    if plans.is_self_hosted_unrestricted(billing_enabled) {
-        return Ok(false);
-    }
-    if !billing_enabled
-        && load_verified_self_hosted_license_in_tx(tx)
+    let self_hosted_entitled = plans.is_self_hosted_unrestricted(false)
+        || load_verified_self_hosted_license_in_tx(tx)
             .await?
-            .is_some_and(|v| v.effective_tier != oarchat_license::LicenseTier::Community)
-    {
-        return Ok(false);
+            .is_some_and(|v| v.effective_tier != oarchat_license::LicenseTier::Community);
+    if !self_hosted_entitled {
+        return Ok(DnsVerificationPolicy::RequireAll);
     }
-    let deployed = crate::config::is_deployed_env_from_process_env();
-    Ok(deployed || billing_enabled)
+    let primary_ws_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspaces WHERE suspended_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(DnsVerificationPolicy::evaluate(
+        deployed,
+        billing_enabled,
+        true,
+        primary_ws_id,
+    ))
+}
+
+/// Transaction-scoped counterpart to [`requires_dns_domain_verification_for_workspace`].
+pub async fn requires_dns_domain_verification_for_workspace_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+) -> ApiResult<bool> {
+    Ok(dns_verification_policy_in_tx(tx)
+        .await?
+        .requires_dns_for_workspace(workspace_id))
+}
+
+/// Transaction-scoped counterpart to `requires_dns_domain_verification` (P0-3).
+#[allow(dead_code)]
+pub async fn requires_dns_domain_verification_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> ApiResult<bool> {
+    Ok(!matches!(
+        dns_verification_policy_in_tx(tx).await?,
+        DnsVerificationPolicy::ExemptAll
+    ))
 }
 
 /// Checks inside a transaction whether a workspace currently holds live `sso_scim` capability
@@ -2730,58 +2971,98 @@ pub async fn ensure_user_not_sso_enforced_in_tx(
     let Some((_, domain)) = email_lower.split_once('@') else {
         return Ok(());
     };
-    let require_verified = requires_dns_domain_verification_in_tx(tx).await?;
-    let sql = if require_verified {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)
-           AND $2 = ANY(c.verified_email_domains)"
-    } else {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)"
+    let enforced_ws_ids: Vec<Uuid> = match dns_verification_policy_in_tx(tx).await? {
+        DnsVerificationPolicy::ExemptAll => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws_id)) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND ($2 = ANY(c.verified_email_domains) OR c.workspace_id = $3)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(primary_ws_id)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::RequireAll | DnsVerificationPolicy::ExemptPrimaryOnly(None) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND $2 = ANY(c.verified_email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .fetch_all(&mut **tx)
+            .await?
+        }
     };
-    let enforced_ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
-        .bind(user_id)
-        .bind(domain)
-        .fetch_all(&mut **tx)
-        .await?;
     for ws_id in enforced_ws_ids {
         if workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
             return Err(ApiError::forbidden(
@@ -2805,41 +3086,74 @@ pub async fn ensure_user_not_sso_enforced_outside_workspace_in_tx(
     let Some((_, domain)) = email_lower.trim().split_once('@') else {
         return Ok(());
     };
-    let require_verified = requires_dns_domain_verification_in_tx(tx).await?;
-    let sql = if require_verified {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.workspace_id <> $3
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)
-           AND $2 = ANY(c.verified_email_domains)"
-    } else {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.workspace_id <> $3
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)"
+    let enforced_ws_ids: Vec<Uuid> = match dns_verification_policy_in_tx(tx).await? {
+        DnsVerificationPolicy::ExemptAll => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.workspace_id <> $3
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(target_workspace_id)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws_id)) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.workspace_id <> $3
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND ($2 = ANY(c.verified_email_domains) OR c.workspace_id = $4)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(target_workspace_id)
+            .bind(primary_ws_id)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::RequireAll | DnsVerificationPolicy::ExemptPrimaryOnly(None) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.workspace_id <> $3
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND $2 = ANY(c.verified_email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(target_workspace_id)
+            .fetch_all(&mut **tx)
+            .await?
+        }
     };
-    let enforced_ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
-        .bind(user_id)
-        .bind(domain)
-        .bind(target_workspace_id)
-        .fetch_all(&mut **tx)
-        .await?;
     for ws_id in enforced_ws_ids {
         if workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
             return Err(ApiError::forbidden(
@@ -2862,58 +3176,98 @@ pub async fn workspace_enforcing_sso_for_user(
     let Some((_, domain)) = email_lower.split_once('@') else {
         return Ok(None);
     };
-    let require_verified = requires_dns_domain_verification(st).await;
-    let sql = if require_verified {
-        "SELECT w.id, w.slug, c.protocol
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)
-           AND $2 = ANY(c.verified_email_domains)"
-    } else {
-        "SELECT w.id, w.slug, c.protocol
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND c.enforce_sso = TRUE
-           AND $2 = ANY(c.email_domains)"
+    let rows = match dns_verification_policy(st).await {
+        DnsVerificationPolicy::ExemptAll => {
+            sqlx::query(
+                "SELECT w.id, w.slug, c.protocol
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .fetch_all(&st.db)
+            .await?
+        }
+        DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws_id)) => {
+            sqlx::query(
+                "SELECT w.id, w.slug, c.protocol
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND ($2 = ANY(c.verified_email_domains) OR c.workspace_id = $3)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(primary_ws_id)
+            .fetch_all(&st.db)
+            .await?
+        }
+        DnsVerificationPolicy::RequireAll | DnsVerificationPolicy::ExemptPrimaryOnly(None) => {
+            sqlx::query(
+                "SELECT w.id, w.slug, c.protocol
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND c.enforce_sso = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND $2 = ANY(c.verified_email_domains)",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .fetch_all(&st.db)
+            .await?
+        }
     };
-    let rows = sqlx::query(sql)
-        .bind(user_id)
-        .bind(domain)
-        .fetch_all(&st.db)
-        .await?;
     let snap = st.runtime.load();
     for r in rows {
         let ws_id: Uuid = r.get("id");
@@ -2938,59 +3292,101 @@ pub async fn is_local_password_blocked_for_user_in_tx(
     let Some((_, domain)) = email_lower.trim().split_once('@') else {
         return Ok(false);
     };
-    let require_verified = requires_dns_domain_verification_in_tx(tx).await?;
-    let sql = if require_verified {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND $2 = ANY(c.email_domains)
-           AND $2 = ANY(c.verified_email_domains)
-           AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))"
-    } else {
-        "SELECT m.workspace_id
-         FROM memberships m
-         JOIN workspaces w ON w.id = m.workspace_id
-         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-         WHERE m.user_id = $1
-           AND m.deactivated_at IS NULL
-           AND m.role <> 'guest'
-           AND (
-               m.role <> 'owner'
-               OR EXISTS (
-                   SELECT 1 FROM memberships mo
-                   WHERE mo.workspace_id = c.workspace_id
-                     AND mo.user_id = c.updated_by
-                     AND mo.role = 'owner'
-                     AND mo.deactivated_at IS NULL
-               )
-           )
-           AND w.suspended_at IS NULL
-           AND c.enabled = TRUE
-           AND $2 = ANY(c.email_domains)
-           AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))"
+    let ws_ids: Vec<Uuid> = match dns_verification_policy_in_tx(tx).await? {
+        DnsVerificationPolicy::ExemptAll => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(password_hash)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws_id)) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND ($2 = ANY(c.verified_email_domains) OR c.workspace_id = $4)
+                   AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(password_hash)
+            .bind(primary_ws_id)
+            .fetch_all(&mut **tx)
+            .await?
+        }
+        DnsVerificationPolicy::RequireAll | DnsVerificationPolicy::ExemptPrimaryOnly(None) => {
+            sqlx::query_scalar(
+                "SELECT m.workspace_id
+                 FROM memberships m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+                 WHERE m.user_id = $1
+                   AND m.deactivated_at IS NULL
+                   AND m.role <> 'guest'
+                   AND (
+                       m.role <> 'owner'
+                       OR EXISTS (
+                           SELECT 1 FROM memberships mo
+                           WHERE mo.workspace_id = c.workspace_id
+                             AND mo.user_id = c.updated_by
+                             AND mo.role = 'owner'
+                             AND mo.deactivated_at IS NULL
+                       )
+                   )
+                   AND w.suspended_at IS NULL
+                   AND c.enabled = TRUE
+                   AND $2 = ANY(c.email_domains)
+                   AND $2 = ANY(c.verified_email_domains)
+                   AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))",
+            )
+            .bind(user_id)
+            .bind(domain)
+            .bind(password_hash)
+            .fetch_all(&mut **tx)
+            .await?
+        }
     };
-    let ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
-        .bind(user_id)
-        .bind(domain)
-        .bind(password_hash)
-        .fetch_all(&mut **tx)
-        .await?;
     for ws_id in ws_ids {
         if workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
             return Ok(true);
@@ -5241,5 +5637,171 @@ mod tests {
             parse_x509_spki_from_pem("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn oidc_jwks_filters_key_use_and_alg_and_iterates_multiple_candidates() {
+        let rng = SystemRandom::new();
+        let pkcs8_wrong =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp_wrong =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8_wrong.as_ref(), &rng)
+                .unwrap();
+        let pkcs8_right =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp_right =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8_right.as_ref(), &rng)
+                .unwrap();
+
+        let ec_xy = |kp: &EcdsaKeyPair| -> (String, String) {
+            let pub_bytes = kp.public_key().as_ref();
+            assert_eq!(pub_bytes.len(), 65);
+            assert_eq!(pub_bytes[0], 0x04);
+            (
+                URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]),
+                URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]),
+            )
+        };
+        let (wx, wy) = ec_xy(&kp_wrong);
+        let (rx, ry) = ec_xy(&kp_right);
+
+        let header = jsonwebtoken::Header {
+            alg: Algorithm::ES256,
+            kid: Some("shared-kid".into()),
+            ..Default::default()
+        };
+        let claims_json = serde_json::json!({
+            "iss": "https://idp.acme.example",
+            "aud": "oarchat-client",
+            "exp": (Utc::now() + Duration::minutes(10)).timestamp(),
+            "nonce": "nonce-123",
+            "email": "alice@acme.example",
+            "email_verified": true
+        });
+        let enc_key = jsonwebtoken::EncodingKey::from_ec_der(pkcs8_right.as_ref());
+        let id_token = jsonwebtoken::encode(&header, &claims_json, &enc_key).unwrap();
+
+        // JWKS places an encryption key (`use: "enc"`), a mismatched-alg key, and a wrong signing
+        // key with the SAME `kid` before the actual signing key.
+        let jwks = JwksDocument {
+            keys: vec![
+                JwkKey {
+                    kty: "EC".into(),
+                    kid: Some("shared-kid".into()),
+                    key_use: Some("enc".into()),
+                    alg: Some("ES256".into()),
+                    n: None,
+                    e: None,
+                    x: Some(rx.clone()),
+                    y: Some(ry.clone()),
+                    crv: Some("P-256".into()),
+                },
+                JwkKey {
+                    kty: "EC".into(),
+                    kid: Some("shared-kid".into()),
+                    key_use: Some("sig".into()),
+                    alg: Some("ES384".into()),
+                    n: None,
+                    e: None,
+                    x: Some(rx.clone()),
+                    y: Some(ry.clone()),
+                    crv: Some("P-256".into()),
+                },
+                JwkKey {
+                    kty: "EC".into(),
+                    kid: Some("shared-kid".into()),
+                    key_use: Some("sig".into()),
+                    alg: Some("ES256".into()),
+                    n: None,
+                    e: None,
+                    x: Some(wx),
+                    y: Some(wy),
+                    crv: Some("P-256".into()),
+                },
+                JwkKey {
+                    kty: "EC".into(),
+                    kid: Some("shared-kid".into()),
+                    key_use: Some("sig".into()),
+                    alg: Some("ES256".into()),
+                    n: None,
+                    e: None,
+                    x: Some(rx.clone()),
+                    y: Some(ry.clone()),
+                    crv: Some("P-256".into()),
+                },
+            ],
+        };
+
+        let verified = verify_oidc_id_token_with_jwks(
+            &id_token,
+            &header,
+            &jwks,
+            "https://idp.acme.example",
+            "oarchat-client",
+        )
+        .expect("should skip enc/wrong-alg/wrong-sig keys and verify against matching sig key");
+        assert_eq!(verified.email.as_deref(), Some("alice@acme.example"));
+
+        // Encryption-only JWK MUST be rejected even if its raw key matches.
+        let enc_only_jwks = JwksDocument {
+            keys: vec![JwkKey {
+                kty: "EC".into(),
+                kid: Some("shared-kid".into()),
+                key_use: Some("enc".into()),
+                alg: Some("ES256".into()),
+                n: None,
+                e: None,
+                x: Some(rx),
+                y: Some(ry),
+                crv: Some("P-256".into()),
+            }],
+        };
+        assert_eq!(
+            verify_oidc_id_token_with_jwks(
+                &id_token,
+                &header,
+                &enc_only_jwks,
+                "https://idp.acme.example",
+                "oarchat-client",
+            )
+            .unwrap_err()
+            .code(),
+            "oidc_jwk_not_found"
+        );
+    }
+
+    #[test]
+    fn dns_verification_policy_protects_primary_self_hosted_and_preserves_dev_ci() {
+        let primary_ws = Uuid::new_v4();
+        let secondary_ws = Uuid::new_v4();
+
+        // 1. Local dev / CI (`!deployed && !billing_enabled`): all workspaces exempt.
+        let dev_pol = DnsVerificationPolicy::evaluate(false, false, false, Some(primary_ws));
+        assert_eq!(dev_pol, DnsVerificationPolicy::ExemptAll);
+        assert!(!dev_pol.requires_dns_for_workspace(primary_ws));
+        assert!(!dev_pol.requires_dns_for_workspace(secondary_ws));
+
+        // 2. Deployed self-hosted (unrestricted or commercial `.oar-license`):
+        //    ONLY primary workspace is exempt; secondary workspaces MUST verify DNS TXT.
+        let sh_pol = DnsVerificationPolicy::evaluate(true, false, true, Some(primary_ws));
+        assert_eq!(
+            sh_pol,
+            DnsVerificationPolicy::ExemptPrimaryOnly(Some(primary_ws))
+        );
+        assert!(!sh_pol.requires_dns_for_workspace(primary_ws));
+        assert!(sh_pol.requires_dns_for_workspace(secondary_ws));
+
+        // 3. Deployed self-hosted Community (not entitled): all workspaces require DNS.
+        let comm_pol = DnsVerificationPolicy::evaluate(true, false, false, Some(primary_ws));
+        assert_eq!(comm_pol, DnsVerificationPolicy::RequireAll);
+        assert!(comm_pol.requires_dns_for_workspace(primary_ws));
+        assert!(comm_pol.requires_dns_for_workspace(secondary_ws));
+
+        // 4. Multi-tenant Cloud (`billing_enabled = true`): all workspaces require DNS,
+        //    even in non-deployed dev mode.
+        let cloud_pol = DnsVerificationPolicy::evaluate(false, true, true, Some(primary_ws));
+        assert_eq!(cloud_pol, DnsVerificationPolicy::RequireAll);
+        assert!(cloud_pol.requires_dns_for_workspace(primary_ws));
+        assert!(cloud_pol.requires_dns_for_workspace(secondary_ws));
     }
 }

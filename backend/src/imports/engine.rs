@@ -3280,8 +3280,9 @@ pub async fn execute_normalized_import(
             let fres = sqlx::query(
                 "INSERT INTO files (
                     id, workspace_id, uploader_id, object_key, name, mime, size, checksum,
-                    storage_backend, storage_endpoint, storage_bucket, created_at, uploaded_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+                    storage_backend, storage_endpoint, storage_bucket, created_at, uploaded_at,
+                    is_integration_upload
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), TRUE)
                 ON CONFLICT (id) DO NOTHING",
             )
             .bind(new_fid)
