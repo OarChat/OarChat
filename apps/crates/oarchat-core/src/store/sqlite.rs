@@ -323,6 +323,44 @@ impl LocalStore for SqliteLocalStore {
                 prep(tx, "DELETE FROM messages WHERE channel_id=?1 AND seq<=?2")?
                     .execute(params![&cid, max_seq])
                     .map_err(se)?;
+                let ch_json: Option<String> = prep(tx, "SELECT payload_json FROM channels WHERE id=?1")?
+                    .query_row(params![&cid], |r| r.get(0))
+                    .optional()
+                    .map_err(se)?;
+                if let Some(raw) = ch_json
+                    && let Ok(mut dto) = serde_json::from_str::<ChannelDto>(&raw)
+                {
+                    let mut changed = false;
+                    if max_seq > dto.cleared_before_seq {
+                        dto.cleared_before_seq = max_seq;
+                        changed = true;
+                    }
+                    if dto.last_seq <= dto.cleared_before_seq {
+                        if dto.last_message_preview.is_some()
+                            || dto.last_message_at.is_some()
+                            || dto.unread_count != 0
+                            || dto.unread_mention_count != 0
+                        {
+                            dto.last_message_preview = None;
+                            dto.last_message_at = None;
+                            dto.unread_count = 0;
+                            dto.unread_mention_count = 0;
+                            changed = true;
+                        }
+                    } else if dto
+                        .last_message_preview
+                        .as_ref()
+                        .is_some_and(|p| p.seq <= dto.cleared_before_seq)
+                    {
+                        dto.last_message_preview = None;
+                        changed = true;
+                    }
+                    if changed && let Ok(next) = to_json(&dto) {
+                        prep(tx, "UPDATE channels SET payload_json=?1 WHERE id=?2")?
+                            .execute(params![next, &cid])
+                            .map_err(se)?;
+                    }
+                }
                 Ok(!rids.is_empty())
             })?;
             if compacted {
@@ -636,14 +674,21 @@ impl LocalStore for SqliteLocalStore {
         let mid_str = message_id.to_string();
         let now_ts = chrono::Utc::now().timestamp();
         let compacted = self.with_tx(|tx| {
-            let rows: Vec<(i64, String, bool)> = {
+            let rows: Vec<(i64, String, bool, String, i64, Option<String>)> = {
                 let mut s = prep(
                     tx,
-                    "SELECT rowid, id, body_text != '' FROM messages WHERE id=?1 OR parent_id=?1",
+                    "SELECT rowid, id, body_text != '', channel_id, seq, parent_id FROM messages WHERE id=?1 OR parent_id=?1",
                 )?;
                 let iter = s
                     .query_map(params![&mid_str], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
                     })
                     .map_err(se)?;
                 iter.collect::<Result<_, _>>().map_err(se)?
@@ -655,13 +700,37 @@ impl LocalStore for SqliteLocalStore {
             )?;
             ins_tomb.execute(params![&mid_str, now_ts]).map_err(se)?;
             let mut any_fts_deleted = false;
-            for (rid, id_str, has_fts) in &rows {
+            let mut deleted_root_seqs: Vec<(String, i64)> = Vec::new();
+            for (rid, id_str, has_fts, ch_id, seq, parent_id) in &rows {
                 if *has_fts {
                     df.execute(params![rid]).map_err(se)?;
                     any_fts_deleted = true;
                 }
                 dm.execute(params![rid]).map_err(se)?;
                 ins_tomb.execute(params![id_str, now_ts]).map_err(se)?;
+                if parent_id.is_none() && *seq > 0 {
+                    deleted_root_seqs.push((ch_id.clone(), *seq));
+                }
+            }
+            for (ch_id, del_seq) in deleted_root_seqs {
+                let ch_json: Option<String> = prep(tx, "SELECT payload_json FROM channels WHERE id=?1")?
+                    .query_row(params![&ch_id], |r| r.get(0))
+                    .optional()
+                    .map_err(se)?;
+                if let Some(raw) = ch_json
+                    && let Ok(mut dto) = serde_json::from_str::<ChannelDto>(&raw)
+                    && dto
+                        .last_message_preview
+                        .as_ref()
+                        .is_some_and(|p| p.seq == del_seq)
+                {
+                    dto.last_message_preview = None;
+                    if let Ok(next) = to_json(&dto) {
+                        prep(tx, "UPDATE channels SET payload_json=?1 WHERE id=?2")?
+                            .execute(params![next, &ch_id])
+                            .map_err(se)?;
+                    }
+                }
             }
             if any_fts_deleted {
                 // Physically purge deleted terms from FTS5 `messages_fts_data` segments so

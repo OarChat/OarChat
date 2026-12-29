@@ -270,13 +270,11 @@ pub(crate) fn render_structured_card_view(
                 let mid_opt = message_id;
                 let inflight = mid_opt
                     .is_some_and(|mid| store.card_action_inflight.with(|s| s.contains(&mid)));
-                let mut primary_used = false;
+                // Quiet Precision UI (H3-9): in-feed message stream cards can repeat across
+                // messages, so never render solid `V::Primary` inside the scrolling feed.
                 for btn in card.actions.iter().take(2) {
                     let variant = match btn.style.as_str() {
-                        "primary" if !primary_used => {
-                            primary_used = true;
-                            V::Primary
-                        }
+                        "primary" => V::Soft,
                         "danger" => V::Danger,
                         _ => V::Secondary,
                     };
@@ -547,24 +545,34 @@ fn render_email_card_view(
                         draft,
                     );
                 });
-                let send_btn = oarchat_button(
-                    &format!("email-reply-send-{stable_key}"),
-                    store.t("emailCardReplySend"),
-                    V::Primary,
-                    profile,
-                    move || {
-                        reply_ref_btn.commit_composition();
-                        reply_composing.set(false);
-                        let draft = store.email_reply_draft.get_untracked();
-                        integrations_api::send_email_reply(
-                            store,
-                            channel_id,
-                            stable_key,
-                            to_send.clone(),
-                            draft,
-                        );
-                    },
-                );
+                let send_btn = dynamic(move || {
+                    let to_send_btn = to_send.clone();
+                    let send_var = if store.overlay.get().is_some()
+                        || store.inline_editing_message_id.get().is_some()
+                    {
+                        V::Secondary
+                    } else {
+                        V::Primary
+                    };
+                    oarchat_button(
+                        &format!("email-reply-send-{stable_key}"),
+                        store.t("emailCardReplySend"),
+                        send_var,
+                        profile,
+                        move || {
+                            reply_ref_btn.commit_composition();
+                            reply_composing.set(false);
+                            let draft = store.email_reply_draft.get_untracked();
+                            integrations_api::send_email_reply(
+                                store,
+                                channel_id,
+                                stable_key,
+                                to_send_btn.clone(),
+                                draft,
+                            );
+                        },
+                    )
+                });
                 let cancel_btn = oarchat_button(
                     &format!("email-reply-cancel-{stable_key}"),
                     store.t("cancel"),

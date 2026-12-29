@@ -1416,11 +1416,16 @@ pub(crate) fn live_support_settings_section(store: ClientStore) -> View {
         );
         let save_btn = dynamic(move || {
             let saving = sup.saving_config.get();
+            let save_var = if store.overlay.get().is_some() {
+                BVar::Secondary
+            } else {
+                BVar::Primary
+            };
             oarchat_action_button(
                 "support-save-config-btn",
                 Some(I::Check),
                 store.t("supportSaveConfigBtn"),
-                BVar::Primary,
+                save_var,
                 vp_cur,
                 !saving,
                 compact,

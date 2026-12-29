@@ -1795,7 +1795,7 @@ ce_fns! {
         };
         #[allow(clippy::too_many_arguments)]
         fn render_compact_mention_popup(
-            store: ClientStore, anchor: ElementRef, compact: bool,
+            store: ClientStore, anchor: ElementRef, compact: bool, for_thread: bool,
             open: Signal<bool>, inline_memo: Memo<Option<(usize, String)>>,
             local_q: Signal<String>, local_online: Signal<bool>,
             sel_idx: LinkedSignal<usize>, dis_at: Signal<Option<usize>>,
@@ -1815,7 +1815,9 @@ ce_fns! {
             if compact {
                 let q_memo = computed(move || {
                     let (_, q) = inline_memo.get()?;
-                    let res = crate::mention_picker::collect_mention_results(store, &q, false);
+                    let res = crate::mention_picker::collect_mention_results_for_target(
+                        store, &q, false, for_thread,
+                    );
                     (!res.is_empty()).then_some((q, res))
                 });
                 let pick_m = Rc::new(move |ch: &MentionChoice| {
@@ -1830,7 +1832,7 @@ ce_fns! {
                     dis_at.set(None);
                     local_online.set(false);
                     open.set(false);
-                    crate::mention_picker::open_mobile_mention_sheet(store, true, q);
+                    crate::mention_picker::open_mobile_mention_sheet(store, for_thread, q);
                 });
                 return overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
                     .on_press_outside(move |_: &Point<Points>| dismiss())
@@ -1843,7 +1845,7 @@ ce_fns! {
                         profile,
                         crate::mention_picker::DesktopMentionIds::COMPACT,
                         q_memo,
-                        true,
+                        for_thread,
                         pick_m,
                         expand_m,
                     ));
@@ -1867,6 +1869,7 @@ ce_fns! {
                     store,
                     profile,
                     crate::mention_picker::DesktopMentionIds::COMPACT,
+                    for_thread,
                     local_q,
                     local_online,
                     sel_idx,
@@ -1891,6 +1894,7 @@ ce_fns! {
             on_submit: Rc<dyn Fn()>, on_escape: Option<Rc<dyn Fn()>>,
         ) -> View => {
             const MAX_EMPTY_INLINE_MENTION_QUERY_CHARS: usize = 24;
+            let for_thread = paste_scope == Some(crate::state::ComposerScope::Thread);
             let ph_rich = placeholder.clone();
             let ph_src = placeholder;
             let (sub_r, sub_s) = (on_submit.clone(), on_submit);
@@ -1987,8 +1991,10 @@ ce_fns! {
                     effect(move || {
                         let open = if let Some((_, ref iq)) = inline_memo.get() {
                             let has_matches =
-                                !crate::mention_picker::collect_mention_results(store, iq, false)
-                                    .is_empty();
+                                !crate::mention_picker::collect_mention_results_for_target(
+                                    store, iq, false, for_thread,
+                                )
+                                .is_empty();
                             has_matches || (!compact && iq.chars().count() <= MAX_EMPTY_INLINE_MENTION_QUERY_CHARS)
                         } else {
                             false
@@ -2017,19 +2023,25 @@ ce_fns! {
                             on_key_with("down", KeyOptions { repeat: true, ..key_opts }, move |_| {
                                 let q = local_q.get_untracked();
                                 let online_only = local_online.get_untracked();
-                                let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                                let ch = crate::mention_picker::collect_mention_results_for_target(
+                                    store, &q, online_only, for_thread,
+                                ).choices_only();
                                 if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get_untracked(), ch.len(), 1)); }
                             });
                             on_key_with("up", KeyOptions { repeat: true, ..key_opts }, move |_| {
                                 let q = local_q.get_untracked();
                                 let online_only = local_online.get_untracked();
-                                let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                                let ch = crate::mention_picker::collect_mention_results_for_target(
+                                    store, &q, online_only, for_thread,
+                                ).choices_only();
                                 if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get_untracked(), ch.len(), -1)); }
                             });
                             let confirm_m = move || {
                                 let q = local_q.get_untracked();
                                 let online_only = local_online.get_untracked();
-                                let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                                let ch = crate::mention_picker::collect_mention_results_for_target(
+                                    store, &q, online_only, for_thread,
+                                ).choices_only();
                                 if !ch.is_empty() {
                                     let idx = ment_sel.get_untracked().min(ch.len() - 1);
                                     ment_sel.set(0);
@@ -2112,7 +2124,7 @@ ce_fns! {
                     );
 
                     let pop = render_compact_mention_popup(
-                        store, box_ref, compact, ment_open, inline_memo, local_q, local_online, ment_sel, ment_dis,
+                        store, box_ref, compact, for_thread, ment_open, inline_memo, local_q, local_online, ment_sel, ment_dis,
                         Rc::new(move |ch| apply_compact_mention_raw(draft, local_sel, has_native_sel, ch)),
                     );
                     let inp = input().test_id(test_id).element_ref(&iref).multiline(true).auto_correct(false)
@@ -2288,8 +2300,10 @@ ce_fns! {
                 effect(move || {
                     let open = if let Some((_, ref iq)) = inline_memo.get() {
                         let has_matches =
-                            !crate::mention_picker::collect_mention_results(store, iq, false)
-                                .is_empty();
+                            !crate::mention_picker::collect_mention_results_for_target(
+                                store, iq, false, for_thread,
+                            )
+                            .is_empty();
                         has_matches || (!compact && iq.chars().count() <= MAX_EMPTY_INLINE_MENTION_QUERY_CHARS)
                     } else {
                         false
@@ -2303,7 +2317,9 @@ ce_fns! {
                     ComposerPluginEvent::MentionMove(d) => {
                         let q = local_q.get_untracked();
                         let online_only = local_online.get_untracked();
-                        let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                        let ch = crate::mention_picker::collect_mention_results_for_target(
+                            store, &q, online_only, for_thread,
+                        ).choices_only();
                         if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get_untracked(), ch.len(), d)); }
                     }
                     ComposerPluginEvent::MentionDismiss => {
@@ -2319,7 +2335,9 @@ ce_fns! {
                     ComposerPluginEvent::MentionConfirm => {
                         let q = local_q.get_untracked();
                         let online_only = local_online.get_untracked();
-                        let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                        let ch = crate::mention_picker::collect_mention_results_for_target(
+                            store, &q, online_only, for_thread,
+                        ).choices_only();
                         if !ch.is_empty() {
                             let idx = ment_sel.get_untracked().min(ch.len() - 1);
                             let lbl = match &ch[idx] {
@@ -2376,7 +2394,7 @@ ce_fns! {
                 });
                 let h_pick = h.clone();
                 let pop = render_compact_mention_popup(
-                    store, box_ref, compact, ment_open, inline_memo, local_q, local_online, ment_sel, ment_dis,
+                    store, box_ref, compact, for_thread, ment_open, inline_memo, local_q, local_online, ment_sel, ment_dis,
                     Rc::new(move |ch| {
                         let lbl = match ch {
                             MentionChoice::BroadcastAll { label, .. } => label.as_str(),

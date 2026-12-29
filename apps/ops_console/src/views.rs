@@ -530,7 +530,11 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
         let secret_box = match (state.totp_setup_secret.get(), state.totp_setup_uri.get()) {
             (Some(sec), Some(uri)) => {
                 let sc = sec.clone();
-                let enable_var = if standalone { V::Primary } else { V::Secondary };
+                let enable_var = if standalone && !state.has_blocking_overlay() {
+                    V::Primary
+                } else {
+                    V::Secondary
+                };
                 ui_col(8.0)
                     .p(px(12.0))
                     .rounded(px(R::SM))
@@ -1944,6 +1948,27 @@ fn submit_workspace_quota_update(
     true
 }
 
+pub(crate) fn execute_confirmed_workspace_quota_reset(state: OpsConsoleState, ws_id: &str) {
+    let id_chk = ws_id.to_string();
+    let started = submit_workspace_quota_update(
+        state,
+        ws_id,
+        true,
+        Some(Box::new(move || {
+            state.pending_confirm.set(None);
+            if matches!(
+                state.active_drawer.get_untracked(),
+                Some(OpsDrawer::Tenant(ref cur)) if cur.id == id_chk
+            ) {
+                state.active_drawer.set(None);
+            }
+        })),
+    );
+    if !started {
+        state.pending_confirm.set(None);
+    }
+}
+
 fn queue_workspace_suspend(state: OpsConsoleState, ws_id: &str, suspend: bool) {
     let Some(ws_id) = require_ws_uuid(state, ws_id) else {
         return;
@@ -2114,14 +2139,20 @@ pub fn render_users_recovery(state: OpsConsoleState) -> View {
                             a.requested_by_email,
                             a.status
                         );
+                        let cur_email = a.current_email.clone();
+                        let new_email = a.new_email.clone().unwrap_or_else(|| "-".into());
+                        let ticket = a.ticket_id.clone();
                         let acts = if can_decide && a.status == "pending" {
                             ui_row(6.0)
-                                .child(soft_btn(&format!("btn-approve-rec-{aid}"), "批准并投递邮件", move || {
-                                    confirm!(state, false, "POST", format!("/ops/v1/users/recovery-approvals/{aid}/approve"), json!({});
-                                        "确认四眼批准换绑救援", "批准后将换绑目标用户邮箱并通过官方邮件直接投递一次性救援链接（后台不回显明文令牌）。", "确认批准", "四眼审批已通过并已发送救援邮件");
+                                .child(danger_soft_btn(&format!("btn-approve-rec-{aid}"), "批准并投递邮件", move || {
+                                    let approve_body = format!(
+                                        "将把目标用户主邮箱从 {cur_email} 换绑为 {new_email}（工单 [{ticket}]），并通过官方邮件直接投递一次性救援链接（后台不回显明文令牌）。此操作属于高危账户接管变更，请再次核对工单与新旧邮箱。"
+                                    );
+                                    confirm!(state, true, "POST", format!("/ops/v1/users/recovery-approvals/{aid}/approve"), json!({});
+                                        "确认四眼批准换绑救援", approve_body, "确认批准并换绑", "四眼审批已通过并已发送救援邮件");
                                 }))
-                                .child(danger_soft_btn(&format!("btn-reject-rec-{rid}"), "驳回", move || {
-                                    confirm!(state, true, "POST", format!("/ops/v1/users/recovery-approvals/{rid}/reject"), json!({});
+                                .child(sec_btn(&format!("btn-reject-rec-{rid}"), "驳回", move || {
+                                    confirm!(state, false, "POST", format!("/ops/v1/users/recovery-approvals/{rid}/reject"), json!({});
                                         "确认驳回换绑救援申请", "驳回后该申请将失效且不会修改用户邮箱。", "确认驳回", "已驳回换绑救援申请");
                                 }))
                         } else {
@@ -2501,7 +2532,7 @@ pub fn render_security_ops(state: OpsConsoleState) -> View {
             var,
             !busy,
             move || {
-                run_gc_request(state);
+                state.queue_storage_gc_confirm();
             },
         )
     });
@@ -4038,10 +4069,10 @@ pub fn render_cmd_palette(state: OpsConsoleState) -> View {
                     state.cmd_palette_open.set(false);
                     match aid {
                         "refresh" => state.refresh_with_feedback(),
-                        "gc" => state.run_storage_gc(),
+                        "gc" => state.queue_storage_gc_confirm(),
                         "drain" => {
                             if state.live_drain_mode.get_untracked() {
-                                state.set_maintenance_drain_mode(false);
+                                state.queue_close_maintenance_confirm();
                             } else {
                                 state.open_drain_modal();
                             }
@@ -4217,20 +4248,20 @@ fn render_tenant_drawer(state: OpsConsoleState, ws: OpsWorkspaceItem) -> View {
                             V::Secondary,
                             state.mutation_busy,
                             move || {
-                                let id_chk = reset_id.clone();
-                                submit_workspace_quota_update(
-                                    state,
-                                    &reset_id,
+                                let Some(valid_id) = require_ws_uuid(state, &reset_id) else {
+                                    return;
+                                };
+                                state.pending_confirm.set(Some(PendingConfirm::custom(
+                                    "确认恢复套餐默认配额？",
+                                    format!(
+                                        "将清空工作区 {valid_id} 的全部自定义席位、存储与单文件覆盖值并立即恢复为当前套餐默认配额，可能立即触发超额只读或席位限制。"
+                                    ),
+                                    "确认恢复默认",
                                     true,
-                                    Some(Box::new(move || {
-                                        if matches!(
-                                            state.active_drawer.get_untracked(),
-                                            Some(OpsDrawer::Tenant(ref cur)) if cur.id == id_chk
-                                        ) {
-                                            state.active_drawer.set(None);
-                                        }
-                                    })),
-                                );
+                                    crate::PendingConfirmAction::ResetWorkspaceQuota {
+                                        ws_id: valid_id,
+                                    },
+                                )));
                             },
                         ))
                 });

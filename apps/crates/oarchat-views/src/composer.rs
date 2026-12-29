@@ -247,6 +247,22 @@ const APPLE_PACKAGE_EXTS: &[&str] = &[
     "playground",
 ];
 
+async fn picked_files_to_candidates_offloaded(
+    picked: Vec<nsh_core::picker::PickedFile>,
+    max_upload_bytes: u64,
+) -> Vec<crate::live_api_ext::PendingUploadCandidate> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(move || picked_files_to_candidates(picked, max_upload_bytes))
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        picked_files_to_candidates(picked, max_upload_bytes)
+    }
+}
+
 macro_rules! comp_fns {
     ($($(#[$m:meta])* $vis:vis fn $n:ident($($a:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
         $($(#[$m])* $vis fn $n($($a)*) $(-> $r)? { $b })*
@@ -878,17 +894,18 @@ comp_fns! {
                 limit_bytes: max_upload_bytes,
             },
             nsh_core::picker::PickedStatus::Read => {
-                let bytes = f.data.bytes().to_vec();
-                if bytes.is_empty() {
+                let raw_slice = f.data.bytes();
+                let byte_len = f.len.max(raw_slice.len() as u64);
+                if raw_slice.is_empty() {
                     Cand::Empty { name: f.name }
-                } else if bytes.len() as u64 > max_upload_bytes {
+                } else if byte_len > max_upload_bytes {
                     Cand::TooLarge {
                         name: f.name,
-                        size_bytes: Some(bytes.len() as u64),
+                        size_bytes: Some(byte_len),
                         limit_bytes: max_upload_bytes,
                     }
                 } else {
-                    Cand::Valid { name: f.name, mime: f.mime, bytes }
+                    Cand::Valid { name: f.name, mime: f.mime, bytes: raw_slice.to_vec() }
                 }
             }
             _ => Cand::Empty { name: f.name },
@@ -1098,10 +1115,16 @@ comp_fns! {
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
             };
             if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
+            let cands = picked_files_to_candidates_offloaded(picked, max_bytes).await;
+            let in_edit_now = match scope {
+                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(store) || cands.is_empty() { return; }
             crate::live_api_ext::ingest_composer_upload_candidates(
                 store,
                 target,
-                picked_files_to_candidates(picked, max_bytes),
+                cands,
             );
         });
     };
@@ -2625,6 +2648,7 @@ comp_fns! {
                 s,
                 p,
                 crate::mention_picker::DesktopMentionIds::MAIN,
+                false,
                 s.mention_picker_query,
                 s.mention_picker_online_only,
                 sel_idx,
@@ -3065,8 +3089,18 @@ comp_fns! {
                 );
                 return;
             }
-            let cands = picked_files_to_candidates(ev.files.clone(), max_bytes);
-            crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
+            let files = ev.files.clone();
+            crate::live_api::spawn_app(async move {
+                let cands = picked_files_to_candidates_offloaded(files, max_bytes).await;
+                let in_edit_now = match scope {
+                    ComposerScope::Main => s.editing_message_id.get_untracked().is_some(),
+                    ComposerScope::Thread => s.thread_editing_message_id.get_untracked().is_some(),
+                };
+                if in_edit_now || !target.matches_store(s) || cands.is_empty() {
+                    return;
+                }
+                crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
+            });
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -4069,7 +4103,7 @@ comp_fns! {
             ))
     };
     #[cfg(not(target_arch = "wasm32"))]
-    fn is_safe_local_file_path(path: &std::path::Path) -> bool => {
+    pub(crate) fn is_safe_local_file_path(path: &std::path::Path) -> bool => {
         use std::path::Component;
         if !path.is_absolute() {
             return false;

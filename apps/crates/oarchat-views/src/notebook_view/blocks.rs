@@ -102,11 +102,16 @@ pub(super) fn render_single_note_lock_gate(
         move || {
             dynamic(move || {
                 let busy = nb.busy.get();
+                let bio_var = if store.overlay.get().is_some() {
+                    OarChatButtonVariant::Secondary
+                } else {
+                    OarChatButtonVariant::Primary
+                };
                 oarchat_action_button(
                     "nb-single-unlock-bio",
                     Some(I::Fingerprint),
                     store.tr("notebookUnlockBioBtn"),
-                    OarChatButtonVariant::Primary,
+                    bio_var,
                     vp,
                     !busy,
                     true,
@@ -144,6 +149,11 @@ pub(super) fn render_single_note_lock_gate(
         .child(dynamic(move || {
             let can_bio = nb.biometric_available.get() && nb.touch_id_enabled.get();
             let busy = nb.busy.get();
+            let pw_var = if can_bio || store.overlay.get().is_some() {
+                OarChatButtonVariant::Secondary
+            } else {
+                OarChatButtonVariant::Primary
+            };
             oarchat_action_button(
                 "nb-single-unlock-pw-btn",
                 None,
@@ -152,11 +162,7 @@ pub(super) fn render_single_note_lock_gate(
                 } else {
                     "notebookSingleLockUnlockBtn"
                 }),
-                if can_bio {
-                    OarChatButtonVariant::Secondary
-                } else {
-                    OarChatButtonVariant::Primary
-                },
+                pw_var,
                 vp,
                 !busy,
                 false,

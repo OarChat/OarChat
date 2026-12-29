@@ -550,8 +550,24 @@ pub(crate) mod media_helpers {
         }
     }
 
+    fn is_bidi_or_invisible_control(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    }
+
     pub(crate) fn sanitize_filename_component(raw: &str) -> String {
-        let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let no_ctrl: String = raw
+            .chars()
+            .filter(|&c| !is_bidi_or_invisible_control(c))
+            .collect();
         let leaf = no_ctrl
             .split(['/', '\\'])
             .rfind(|seg| !seg.trim().is_empty())
@@ -884,6 +900,8 @@ mod apple_image_codec {
             the_type: isize,
             value_ptr: *const c_void,
         ) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void)
+        -> bool;
         fn CFDictionaryCreate(
             allocator: *const c_void,
             keys: *const *const c_void,
@@ -892,6 +910,7 @@ mod apple_image_codec {
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
         ) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -924,10 +943,17 @@ mod apple_image_codec {
         static kCGImageSourceCreateThumbnailWithTransform: *const c_void;
         static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
         static kCGImageDestinationLossyCompressionQuality: *const c_void;
+        static kCGImagePropertyPixelWidth: *const c_void;
+        static kCGImagePropertyPixelHeight: *const c_void;
 
         fn CGImageSourceCreateWithURL(url: *const c_void, options: *const c_void) -> *const c_void;
         fn CGImageSourceCreateWithData(
             data: *const c_void,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            isrc: *const c_void,
+            index: usize,
             options: *const c_void,
         ) -> *const c_void;
         fn CGImageSourceCreateThumbnailAtIndex(
@@ -951,7 +977,9 @@ mod apple_image_codec {
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const MAX_ORIGINAL_BITMAP_PIXELS: u64 = 64_000_000;
     // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
     const K_CG_BITMAP_RGBA32: u32 = 1 | (4 << 12);
 
@@ -1055,6 +1083,30 @@ mod apple_image_codec {
         }
     }
 
+    unsafe fn probe_cg_source_dimensions(src: *const c_void) -> Option<(u64, u64)> {
+        let props = unsafe { CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null()) };
+        if props.is_null() {
+            return None;
+        }
+        let _props_guard = CfGuard(props);
+        let w_num = unsafe { CFDictionaryGetValue(props, kCGImagePropertyPixelWidth) };
+        let h_num = unsafe { CFDictionaryGetValue(props, kCGImagePropertyPixelHeight) };
+        if w_num.is_null() || h_num.is_null() {
+            return None;
+        }
+        let (mut w, mut h) = (0_i64, 0_i64);
+        let ok_w = unsafe {
+            CFNumberGetValue(w_num, K_CF_NUMBER_SINT64_TYPE, (&mut w as *mut i64).cast())
+        };
+        let ok_h = unsafe {
+            CFNumberGetValue(h_num, K_CF_NUMBER_SINT64_TYPE, (&mut h as *mut i64).cast())
+        };
+        if !ok_w || !ok_h || w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((w as u64, h as u64))
+    }
+
     unsafe fn encode_cg_source(
         src: *const c_void,
         name: &str,
@@ -1065,7 +1117,17 @@ mod apple_image_codec {
         skip_if_not_smaller: bool,
     ) -> Option<(String, String, Vec<u8>)> {
         let turns = rotation_quarter_turns % 4;
-        let max_px = max_dim.map_or(16384_i32, |d| d.clamp(640, 8192) as i32);
+        // S6-2: Enforce a 64 MP area cap before decoding when preserving original resolution
+        // so decompression bombs (e.g. 16384x16384 PNGs) cannot exhaust iOS/macOS memory.
+        let max_px = if let Some(d) = max_dim {
+            d.clamp(640, 8192) as i32
+        } else {
+            let (pw, ph) = unsafe { probe_cg_source_dimensions(src) }?;
+            if pw.saturating_mul(ph) > MAX_ORIGINAL_BITMAP_PIXELS {
+                return None;
+            }
+            pw.max(ph).min(16384) as i32
+        };
         let max_px_num = unsafe {
             CFNumberCreate(
                 std::ptr::null(),
@@ -1108,12 +1170,21 @@ mod apple_image_codec {
             return None;
         }
         let thumb_guard = CgImageGuard(thumb);
-        let rotated_guard = if turns != 0 {
-            Some(unsafe { rotate_cg_image_cw(thumb_guard.0, turns) }?)
+        let tw = unsafe { CGImageGetWidth(thumb_guard.0) } as u64;
+        let th = unsafe { CGImageGetHeight(thumb_guard.0) } as u64;
+        if tw == 0 || th == 0 || tw.saturating_mul(th) > MAX_ORIGINAL_BITMAP_PIXELS {
+            return None;
+        }
+        // Release the pre-rotation CGImage immediately after rotation so peak RAM stays
+        // bounded to a single decoded bitmap during JPEG/PNG encoding (S6-2).
+        let final_guard = if turns != 0 {
+            let rotated = unsafe { rotate_cg_image_cw(thumb_guard.0, turns) }?;
+            drop(thumb_guard);
+            rotated
         } else {
-            None
+            thumb_guard
         };
-        let final_img = rotated_guard.as_ref().map_or(thumb_guard.0, |g| g.0);
+        let final_img = final_guard.0;
 
         let data = unsafe { CFDataCreateMutable(std::ptr::null(), 0) };
         if data.is_null() {
@@ -1769,8 +1840,21 @@ mod ios_picker {
         if !exported_ok {
             return None;
         }
+        // S6-3: Check output file size on disk BEFORE calling `std::fs::read` so large
+        // exported MP4 clips cannot trigger iOS jetsam OOM kills.
+        let out_meta = std::fs::symlink_metadata(&out_path).ok()?;
+        if out_meta.file_type().is_symlink() || !out_meta.is_file() {
+            return None;
+        }
+        let out_len = out_meta.len();
+        if out_len == 0 || out_len > MAX_BATCH_MEMORY_BYTES || (!is_mov && out_len >= orig_len) {
+            return None;
+        }
         let bytes = std::fs::read(&out_path).ok()?;
-        if bytes.is_empty() || (!is_mov && (bytes.len() as u64) >= orig_len) {
+        if bytes.is_empty()
+            || (bytes.len() as u64) > MAX_BATCH_MEMORY_BYTES
+            || (!is_mov && (bytes.len() as u64) >= orig_len)
+        {
             return None;
         }
         Some((
@@ -4306,11 +4390,17 @@ mod tests {
             compose_filename("../../etc/passwd", "/tmp/a.jpg", false),
             compose_filename("a\\b\\..\\c\0d.png", "/tmp/a.png", false),
             compose_filename("../..", "../../evil", false),
+            compose_filename("photo\u{202E}gnp.exe", "/tmp/a.png", false),
+            compose_filename("clip\u{2066}fake\u{2069}.mp4", "/tmp/a.mp4", true),
         ] {
             assert!(!candidate.contains('/'));
             assert!(!candidate.contains('\\'));
             assert!(!candidate.contains(".."));
             assert!(!candidate.chars().any(char::is_control));
+            assert!(!candidate.chars().any(|c| matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )));
         }
     }
 

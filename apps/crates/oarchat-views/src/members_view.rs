@@ -49,9 +49,10 @@ fn center_v(v: View) -> View {
 }
 
 pub(crate) fn role_label(store: ClientStore, role: &str) -> String {
-    store.tr(match role {
+    store.tr(match role.trim().to_ascii_lowercase().as_str() {
         "owner" => "settingsRoleOwner",
         "admin" => "settingsRoleAdmin",
+        "guest" => "settingsRoleGuest",
         _ => "settingsRoleMember",
     })
 }
@@ -88,13 +89,13 @@ pub(crate) fn effective_me_id_untracked(store: ClientStore) -> Option<Uuid> {
 
 pub(crate) fn member_permissions(my_role: &str, member_role: &str, is_me: bool) -> (bool, bool) {
     let can_change_role = match my_role {
-        "owner" => !is_me && member_role != "owner",
+        "owner" => !is_me && !matches!(member_role, "owner" | "guest"),
         "admin" => !is_me && member_role == "member",
         _ => false,
     };
     let can_remove = match my_role {
         "owner" => !is_me && member_role != "owner",
-        "admin" => !is_me && member_role == "member",
+        "admin" => !is_me && matches!(member_role, "member" | "guest"),
         _ => false,
     };
     (can_change_role, can_remove)
@@ -1233,6 +1234,7 @@ fn build_member_row(
         let more_ref = element_ref();
         let d_nm = name_for_deact;
         let r_nm = name_for_remove;
+        let is_guest = m.role.eq_ignore_ascii_case("guest");
         let pop = when(
             move || open_more.get() == Some(uid),
             move || {
@@ -1282,17 +1284,27 @@ fn build_member_row(
                     false,
                     move || {
                         close();
-                        store.overlay.set(Some(Ov::ConfirmRemoveMember {
-                            user_id: uid,
-                            name: r_name.clone(),
-                        }));
+                        let ov = if is_guest {
+                            Ov::ConfirmRevokeGuest {
+                                user_id: uid,
+                                name: r_name.clone(),
+                            }
+                        } else {
+                            Ov::ConfirmRemoveMember {
+                                user_id: uid,
+                                name: r_name.clone(),
+                            }
+                        };
+                        store.overlay.set(Some(ov));
                     },
                 );
-                let body = ui_col(2.0)
-                    .w_full()
-                    .child(deact_row)
-                    .child(view().w_full().py(px(4.0)).px(px(4.0)).child(ui_divider()))
-                    .child(remove_row);
+                let mut body = ui_col(2.0).w_full();
+                if !is_guest {
+                    body = body
+                        .child(deact_row)
+                        .child(view().w_full().py(px(4.0)).px(px(4.0)).child(ui_divider()));
+                }
+                let body = body.child(remove_row);
                 anchored_popup(
                     store,
                     &more_ref,
@@ -2646,21 +2658,33 @@ pub(crate) fn overlay_member_action_sheet(
                     },
                 )
             };
-            spec = spec.group(vec![
-                deact_row,
-                SheetRow::danger(
-                    "member-sheet-remove",
-                    I::Trash,
-                    store.tr("settingsMembersRemove"),
-                    move || {
-                        store.trigger_haptic(nsh_core::Haptic::Selection);
-                        store.overlay.set(Some(Ov::ConfirmRemoveMember {
+            let is_guest = cur_role.eq_ignore_ascii_case("guest");
+            let remove_row = SheetRow::danger(
+                "member-sheet-remove",
+                I::Trash,
+                store.tr("settingsMembersRemove"),
+                move || {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    let ov = if is_guest {
+                        Ov::ConfirmRevokeGuest {
                             user_id: uid,
                             name: nm_rem.clone(),
-                        }));
-                    },
-                ),
-            ]);
+                        }
+                    } else {
+                        Ov::ConfirmRemoveMember {
+                            user_id: uid,
+                            name: nm_rem.clone(),
+                        }
+                    };
+                    store.overlay.set(Some(ov));
+                },
+            );
+            let mut group = Vec::new();
+            if !is_guest {
+                group.push(deact_row);
+            }
+            group.push(remove_row);
+            spec = spec.group(group);
         }
 
         return oarchat_bottom_sheet_overlay(
@@ -2727,10 +2751,11 @@ pub(crate) fn overlay_member_action_sheet(
         ));
     }
     if can_remove {
+        let is_guest = cur_role.eq_ignore_ascii_case("guest");
         let nm_d = name.clone();
         let nm_r = name.clone();
-        col = col
-            .child(oarchat_action_button(
+        if !is_guest {
+            col = col.child(oarchat_action_button(
                 "member-act-deactivate",
                 None,
                 store.t(if deactivated {
@@ -2753,23 +2778,32 @@ pub(crate) fn overlay_member_action_sheet(
                         }));
                     }
                 },
-            ))
-            .child(oarchat_action_button(
-                "member-act-remove",
-                None,
-                store.t("settingsMembersRemove"),
-                BVar::Danger,
-                vp,
-                true,
-                true,
-                false,
-                move || {
-                    store.overlay.set(Some(Ov::ConfirmRemoveMember {
+            ));
+        }
+        col = col.child(oarchat_action_button(
+            "member-act-remove",
+            None,
+            store.t("settingsMembersRemove"),
+            BVar::Danger,
+            vp,
+            true,
+            true,
+            false,
+            move || {
+                let ov = if is_guest {
+                    Ov::ConfirmRevokeGuest {
                         user_id: uid,
                         name: nm_r.clone(),
-                    }));
-                },
-            ));
+                    }
+                } else {
+                    Ov::ConfirmRemoveMember {
+                        user_id: uid,
+                        name: nm_r.clone(),
+                    }
+                };
+                store.overlay.set(Some(ov));
+            },
+        ));
     }
     let footer = oarchat_action_button(
         "member-act-close",
@@ -2792,4 +2826,17 @@ pub(crate) fn overlay_member_action_sheet(
         col,
         footer,
     )
+}
+
+#[cfg(test)]
+mod s5c6_member_permissions_tests {
+    use super::member_permissions;
+
+    #[test]
+    fn guest_permissions_disallow_role_change_and_allow_owner_admin_revoke() {
+        assert_eq!(member_permissions("owner", "guest", false), (false, true));
+        assert_eq!(member_permissions("admin", "guest", false), (false, true));
+        assert_eq!(member_permissions("member", "guest", false), (false, false));
+        assert_eq!(member_permissions("owner", "guest", true), (false, false));
+    }
 }

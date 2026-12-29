@@ -1705,13 +1705,59 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                     nb.pending_folder_creates.with(|s| {
                         s.remove(&fid);
                     });
-                    persist_offline_queue(store, ws_id);
-                    store.show_toast(
-                        err.localized(store.locale.get_untracked()),
-                        OpsToastTone::Warning,
-                    );
-                    handle_ws_folders_updated(store, ws_id);
-                    finish_folder_op_and_wake(store, true);
+                    let has_local_edits = nb.pending_folder_updates.with(|s| s.contains(&fid))
+                        || nb.raw_encrypted_folders.with(|all| {
+                            all.iter()
+                                .find(|f| f.id == fid)
+                                .is_some_and(|f| f.updated_at > f.created_at)
+                        })
+                        || nb.folders.with_untracked(|all| {
+                            all.iter()
+                                .find(|f| f.id == fid)
+                                .is_some_and(|f| f.updated_at > f.created_at)
+                        });
+                    if has_local_edits {
+                        // Folder already existed on server (e.g. initial POST committed
+                        // before timeout) AND user renamed/moved it offline: promote to
+                        // `pending_folder_updates` and adopt server `version` without
+                        // clobbering local ciphertext/parent_folder_id/sort_order (S5B-7).
+                        nb.pending_folder_updates.with(|s| {
+                            s.insert(fid);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        if let Ok((_, server_folders, _, _, _)) =
+                            fetch_workspace_notebooks_paginated(store, ws_id, None).await
+                            && is_folder_op_context_valid(store, sgen, ws_id, ugen)
+                            && let Some(srv) = server_folders.into_iter().find(|f| f.id == fid)
+                        {
+                            let mut adopted_raw = None;
+                            nb.raw_encrypted_folders.with(|all| {
+                                if let Some(slot) = all.iter_mut().find(|f| f.id == fid) {
+                                    slot.version = srv.version;
+                                    slot.created_at = srv.created_at;
+                                    adopted_raw = Some(slot.clone());
+                                }
+                            });
+                            if let Some(dto) = adopted_raw {
+                                crate::local_cache::upsert_notebook_folders_async(vec![dto]);
+                            }
+                            nb.folders.update(|all| {
+                                if let Some(f) = all.iter_mut().find(|f| f.id == fid) {
+                                    f.version = srv.version;
+                                    f.created_at = srv.created_at;
+                                }
+                            });
+                        }
+                        finish_folder_op_and_wake(store, true);
+                    } else {
+                        persist_offline_queue(store, ws_id);
+                        store.show_toast(
+                            err.localized(store.locale.get_untracked()),
+                            OpsToastTone::Warning,
+                        );
+                        handle_ws_folders_updated(store, ws_id);
+                        finish_folder_op_and_wake(store, true);
+                    }
                 }
                 Err(err) if is_transient_sync_error(&err) => {
                     nb.sync_status.set(NotebookSyncStatus::OfflineSaved);

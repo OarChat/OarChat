@@ -215,6 +215,7 @@ pub fn remove_block_from_note(store: ClientStore, note_id: Uuid, block_id: &str)
                     }
                 }
             });
+            persist_offline_queue(store, store.active_workspace_id.get_untracked());
         }
         nb.bump_structure();
         schedule_note_save(store, note_id);

@@ -733,13 +733,38 @@ pub fn pick_and_upload_support_attachment(store: ClientStore) {
                 nsh_core::picker::PickedStatus::TooLarge => {
                     store.show_toast(store.tr("supportAttachmentTooLarge"), OpsToastTone::Error);
                 }
-                nsh_core::picker::PickedStatus::Read if !f.data.bytes().is_empty() => {
+                nsh_core::picker::PickedStatus::Read => {
+                    let raw_len = f.len.max(f.data.bytes().len() as u64);
+                    if raw_len > MAX_SUPPORT_ATTACHMENT_BYTES {
+                        store
+                            .show_toast(store.tr("supportAttachmentTooLarge"), OpsToastTone::Error);
+                        continue;
+                    }
+                    if f.data.bytes().is_empty() {
+                        continue;
+                    }
                     let mime = if f.mime.trim().is_empty() {
                         "application/octet-stream".to_string()
                     } else {
                         f.mime
                     };
-                    upload_support_attachment_bytes(store, f.name, mime, f.data.bytes().to_vec());
+                    let name = f.name;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bytes = {
+                        let data = f.data;
+                        match nsh_core::prelude::blocking(move || data.bytes().to_vec()).await {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        }
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let bytes = f.data.bytes().to_vec();
+                    if !is_still_current(store, sgen, ws_id)
+                        || sup.active_session_id.get_untracked() != Some(session_id)
+                    {
+                        return;
+                    }
+                    upload_support_attachment_bytes(store, name, mime, bytes);
                 }
                 _ => {}
             }

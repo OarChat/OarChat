@@ -287,6 +287,11 @@ impl MonitorClientState {
     }
 
     pub fn open_add_node_modal(self) {
+        if self.modal.get_untracked() == MonitorModal::AddNode
+            && self.created_token_once.with_untracked(Option::is_some)
+        {
+            return;
+        }
         batch(|| {
             self.dismiss_popovers();
             self.created_token_once.set(None);

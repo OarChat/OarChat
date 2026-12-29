@@ -385,6 +385,11 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     .child(pw_group)
                     .child(view().w_full().child(dynamic(move || {
                         let busy = nb.busy.get();
+                        let unlock_var = if store.overlay.get().is_some() {
+                            OarChatButtonVariant::Secondary
+                        } else {
+                            OarChatButtonVariant::Primary
+                        };
                         oarchat_action_button(
                             "nb-rnb-go-unlock",
                             None,
@@ -393,7 +398,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                             } else {
                                 "notebookUnlockSubmit"
                             }),
-                            OarChatButtonVariant::Primary,
+                            unlock_var,
                             vp,
                             !busy,
                             true,
@@ -463,16 +468,23 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                             .line_height(px(19.0))
                             .text_center(),
                     )
-                    .child(oarchat_button(
-                        "nb-rnb-go-unlock",
-                        store.tr("notebookUnlockSubmit"),
-                        OarChatButtonVariant::Primary,
-                        vp,
-                        move || {
-                            store.set_right_panel_adaptive(RP::None);
-                            store.rail_view.set(RV::Notebook);
-                        },
-                    )),
+                    .child(dynamic(move || {
+                        let unlock_var = if store.overlay.get().is_some() {
+                            OarChatButtonVariant::Secondary
+                        } else {
+                            OarChatButtonVariant::Primary
+                        };
+                        oarchat_button(
+                            "nb-rnb-go-unlock",
+                            store.tr("notebookUnlockSubmit"),
+                            unlock_var,
+                            vp,
+                            move || {
+                                store.set_right_panel_adaptive(RP::None);
+                                store.rail_view.set(RV::Notebook);
+                            },
+                        )
+                    })),
             );
         }
 

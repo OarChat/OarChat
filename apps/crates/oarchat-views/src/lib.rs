@@ -165,16 +165,20 @@ pub(crate) fn with_row_press_feedback(
     use nsh_core::prelude::{Interactive as _, Styled as _};
     let hbg = row_hover_wash();
     let pbg = row_press_wash();
-    v.hover(move |s| {
-        s.bg(move || {
-            if store.viewport_flags_memo.get().is_touch {
-                oarchat_ui::TideAdaptivePalette::transparent()
-            } else {
-                hbg
-            }
+    let v = if store.viewport_flags_memo.get_untracked().is_touch {
+        v
+    } else {
+        v.hover(move |s| {
+            s.bg(move || {
+                if store.viewport_flags_memo.get().is_touch {
+                    oarchat_ui::TideAdaptivePalette::transparent()
+                } else {
+                    hbg
+                }
+            })
         })
-    })
-    .active(move |s| s.opacity(1.0).bg(pbg))
+    };
+    v.active(move |s| s.opacity(1.0).bg(pbg))
 }
 
 /// Same as [`with_row_press_feedback`] when `is_touch` is already known.
@@ -217,16 +221,20 @@ pub(crate) fn with_icon_btn_feedback_store(
     use nsh_core::prelude::{Interactive as _, Styled as _};
     let hbg = row_hover_wash();
     let pbg = icon_btn_press_wash();
-    v.hover(move |s| {
-        s.bg(move || {
-            if store.viewport_flags_memo.get().is_touch {
-                oarchat_ui::TideAdaptivePalette::transparent()
-            } else {
-                hbg
-            }
+    let v = if store.viewport_flags_memo.get_untracked().is_touch {
+        v
+    } else {
+        v.hover(move |s| {
+            s.bg(move || {
+                if store.viewport_flags_memo.get().is_touch {
+                    oarchat_ui::TideAdaptivePalette::transparent()
+                } else {
+                    hbg
+                }
+            })
         })
-    })
-    .active(move |s| s.opacity(1.0).bg(pbg))
+    };
+    v.active(move |s| s.opacity(1.0).bg(pbg))
 }
 
 /// Applies semantic feedback to a selectable or destructive menu/sheet row:
@@ -1921,6 +1929,7 @@ mod tests {
 
     #[component]
     fn AuditClientRegressionsFixture() -> impl IntoElement {
+        crate::state::clear_boot_signed_out();
         let store = ClientStore::init_with_fixture(Some("chat_light"));
         // #12: sign_out() / wipe_user_scoped_memory must clear privacy_export_dm_consent & export caches
         let ws_id = store.active_workspace_id.get();
@@ -2031,6 +2040,8 @@ mod tests {
                 && store.export_consent.get_untracked().consented_members == 0,
             "M8: switch_workspace must wipe new_export_passphrase_input, new_siem_token_name_input, and export_consent"
         );
+        // Reset session-storage boot_signed_out set by clear_persisted_session() above
+        crate::state::clear_boot_signed_out();
         // Re-initialize fresh fixture for interactive UI regression checks (#23, #28, #31)
         let store = ClientStore::init_with_fixture(Some("chat_light"));
         let failed_ch_exp_id = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_e999);
@@ -2123,6 +2134,9 @@ mod tests {
 
     #[test]
     fn audit_client_regressions_private_channel_toggle_failed_step3_and_channel_retry() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cfg = EngineConfig::new(windowed_root::<AuditClientRegressionsFixture>());
         cfg.viewport = Size::new(Points(1280.0), Points(820.0));
         let mut app = Headless::start(cfg).expect("start AuditClientRegressionsFixture");
@@ -20211,6 +20225,7 @@ mod tests {
         use chrono::Utc;
         use oarchat_core::{ChannelNotifyLevel, NotificationDecision};
 
+        crate::state::clear_boot_signed_out();
         let store = ClientStore::init_with_fixture(Some("chat_light"));
         let now = Utc::now();
 
@@ -20535,6 +20550,7 @@ mod tests {
             ))
         );
 
+        crate::state::clear_boot_signed_out();
         view().child(text("review-fixes-invariants-ok"))
     }
 
@@ -20554,6 +20570,9 @@ mod tests {
 
     #[test]
     fn review_fixes_invariants_and_custom_status_auto_expiry() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cfg = EngineConfig::new(windowed_root::<ReviewFixesInvariantFixture>());
         cfg.environment.os = nsh_core::platform::Os::MacOs;
         cfg.viewport = Size::new(Points(800.0), Points(600.0));
@@ -37314,11 +37333,53 @@ mod tests {
         assert!(!root.join("img-cache").exists());
         assert!(!root.join("owner.json").exists());
         assert_eq!(crate::live_api_ext::measure_dir_bytes(&root), 0);
+
+        // 8. S5B-2: Selective per-file eviction removes only target file IDs across
+        // img-cache, av-cache, and share staging while keeping unrelated files intact.
+        let fid_revoked = uuid::Uuid::new_v4();
+        let fid_keep = uuid::Uuid::new_v4();
+        std::fs::create_dir_all(root.join("img-cache")).unwrap();
+        std::fs::create_dir_all(root.join("av-cache")).unwrap();
+        std::fs::create_dir_all(root.join("share")).unwrap();
+        let p_img_rev = root
+            .join("img-cache")
+            .join(format!("f_{fid_revoked}_full.cache"));
+        let p_img_keep = root
+            .join("img-cache")
+            .join(format!("f_{fid_keep}_full.cache"));
+        let p_av_rev = root.join("av-cache").join(format!("{fid_revoked}.mp4"));
+        let p_av_keep = root.join("av-cache").join(format!("{fid_keep}.mp4"));
+        let p_sh_rev = root
+            .join("share")
+            .join(format!("dl_{fid_revoked}_report.pdf"));
+        let p_sh_keep = root.join("share").join(format!("dl_{fid_keep}_report.pdf"));
+        for p in [
+            &p_img_rev,
+            &p_img_keep,
+            &p_av_rev,
+            &p_av_keep,
+            &p_sh_rev,
+            &p_sh_keep,
+        ] {
+            std::fs::write(p, b"secret-media").unwrap();
+        }
+        let evicted =
+            crate::live_api_ext::evict_cached_media_for_file_ids_in_dir(&root, &[fid_revoked]);
+        assert_eq!(
+            evicted, 3,
+            "S5B-2: must evict img-cache, av-cache, and share entries for revoked file"
+        );
+        assert!(!p_img_rev.exists() && !p_av_rev.exists() && !p_sh_rev.exists());
+        assert!(p_img_keep.exists() && p_av_keep.exists() && p_sh_keep.exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn app_update_stale_while_revalidate_delta_sync_and_same_account_reauth_continuity() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::live_api::plan_channel_fetch_limit;
 
         // 1. Stale-while-revalidate fetch planning:

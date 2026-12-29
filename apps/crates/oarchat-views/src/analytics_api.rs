@@ -778,6 +778,13 @@ fn parse_funnel_steps_input(raw: &str) -> Vec<AnalyticsFunnelStepInput> {
 }
 
 pub fn select_funnel(store: ClientStore, funnel_id: Option<Uuid>) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     an.active_funnel_id.set(funnel_id);
     if !store.live_mode.get_untracked() {
@@ -788,6 +795,13 @@ pub fn select_funnel(store: ClientStore, funnel_id: Option<Uuid>) {
 }
 
 pub fn create_funnel(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.funnel_busy.get_untracked() {
         return;
@@ -796,7 +810,6 @@ pub fn create_funnel(store: ClientStore) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let name = an.funnel_name_in.get_untracked().trim().to_string();
@@ -878,6 +891,13 @@ pub fn create_funnel(store: ClientStore) {
 }
 
 pub fn delete_funnel(store: ClientStore, funnel_id: Uuid) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.funnel_busy.get_untracked() {
         return;
@@ -886,7 +906,6 @@ pub fn delete_funnel(store: ClientStore, funnel_id: Uuid) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -947,6 +966,13 @@ pub fn delete_funnel(store: ClientStore, funnel_id: Uuid) {
 }
 
 pub fn open_visitor_detail(store: ClientStore, visitor_id: String) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     let Some(site_id) = an.active_site_id.get_untracked() else {
         return;
@@ -1028,11 +1054,17 @@ pub fn open_visitor_detail(store: ClientStore, visitor_id: String) {
 }
 
 pub fn create_site(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.create_site_busy.get_untracked() {
         return;
     }
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let name = an.create_name.get_untracked().trim().to_string();
@@ -1172,6 +1204,13 @@ pub fn create_site(store: ClientStore) {
 }
 
 pub fn save_settings_draft(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.save_settings_busy.get_untracked() {
         return;
@@ -1387,6 +1426,13 @@ pub fn save_settings_draft(store: ClientStore) {
 }
 
 pub fn update_adguard_mode(store: ClientStore, mode: &str, end_shadow: bool) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.adguard_busy.get_untracked() {
         return;
@@ -1395,7 +1441,6 @@ pub fn update_adguard_mode(store: ClientStore, mode: &str, end_shadow: bool) {
         return;
     };
     let site_id = site.id.clone();
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let mode_str = mode.to_string();
@@ -1470,6 +1515,13 @@ pub fn update_adguard_mode(store: ClientStore, mode: &str, end_shadow: bool) {
 }
 
 pub fn delete_active_site(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.delete_site_busy.get_untracked() {
         return;
@@ -1478,7 +1530,6 @@ pub fn delete_active_site(store: ClientStore) {
         return;
     };
     let site_id = site.id.clone();
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -1548,6 +1599,13 @@ pub fn delete_active_site(store: ClientStore) {
 }
 
 pub fn rotate_proxy_secret(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.proxy_secret_busy.get_untracked() {
         return;
@@ -1556,7 +1614,6 @@ pub fn rotate_proxy_secret(store: ClientStore) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -1616,6 +1673,13 @@ pub fn rotate_proxy_secret(store: ClientStore) {
 }
 
 pub fn toggle_public_share(store: ClientStore, enabled: bool, rotate: bool) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.public_share_busy.get_untracked() {
         return;
@@ -1624,7 +1688,6 @@ pub fn toggle_public_share(store: ClientStore, enabled: bool, rotate: bool) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -1693,6 +1756,13 @@ pub fn add_composite_blocklist(
     fp_hash: String,
     subnet_kind: String,
 ) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.blocklist_busy.get_untracked() {
         return;
@@ -1701,7 +1771,6 @@ pub fn add_composite_blocklist(
         return;
     };
     let site_id = site.id.clone();
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let ttl_hours = an
@@ -1782,6 +1851,13 @@ pub fn add_composite_blocklist(
 }
 
 pub fn remove_blocklist_entry(store: ClientStore, entry_id: Uuid) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.remove_blocklist_busy.get_untracked() {
         return;
@@ -1790,7 +1866,6 @@ pub fn remove_blocklist_entry(store: ClientStore, entry_id: Uuid) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -1832,8 +1907,14 @@ pub fn remove_blocklist_entry(store: ClientStore, entry_id: Uuid) {
 }
 
 pub fn load_api_tokens(store: ClientStore) {
-    let an = store.analytics;
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
     let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
+    let an = store.analytics;
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -1863,11 +1944,17 @@ pub fn load_api_tokens(store: ClientStore) {
 }
 
 pub fn create_api_token(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.create_token_busy.get_untracked() {
         return;
     }
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let name = an.token_name_in.get_untracked().trim().to_string();
@@ -1945,11 +2032,17 @@ pub fn create_api_token(store: ClientStore) {
 }
 
 pub fn revoke_api_token(store: ClientStore, token_id: Uuid) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.revoke_token_busy.get_untracked() {
         return;
     }
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     if !store.live_mode.get_untracked() {
@@ -2018,6 +2111,13 @@ fn resolve_ai_report_lang_override(
 }
 
 pub fn generate_ai_report(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     // Prevent duplicate concurrent paid LLM calls (Item #50).
     if an.ai_generating.get_untracked() {
@@ -2027,7 +2127,6 @@ pub fn generate_ai_report(store: ClientStore) {
         return;
     };
     let site_id = site.id;
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let period = an.period.get_untracked();
@@ -2119,6 +2218,13 @@ pub fn generate_ai_report(store: ClientStore) {
 }
 
 pub fn share_card_to_channel(store: ClientStore) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
     let an = store.analytics;
     if an.share_card_busy.get_untracked() {
         return;
@@ -2126,7 +2232,6 @@ pub fn share_card_to_channel(store: ClientStore) {
     let Some(site) = an.active_site_untracked() else {
         return;
     };
-    let ws_id = store.active_workspace_id.get_untracked();
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let valid_channels = store.ordered_regular_channels();

@@ -201,6 +201,7 @@ fn ws_role_label(st: ClientStore, role: &str) -> String {
     match role.trim().to_ascii_lowercase().as_str() {
         "owner" => st.tr("roleOwner"),
         "admin" => st.tr("roleAdmin"),
+        "guest" => st.tr("settingsRoleGuest"),
         _ => st.tr("member"),
     }
 }

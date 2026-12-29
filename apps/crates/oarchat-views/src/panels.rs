@@ -1958,6 +1958,7 @@ fn thread_reply_composer(s: S) -> View {
                     s,
                     profile,
                     crate::mention_picker::DesktopMentionIds::COMPACT,
+                    true,
                     s.mention_picker_query,
                     s.mention_picker_online_only,
                     thread_mention_sel,
@@ -15047,6 +15048,67 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 },
             )
         }
+        AO::ConfirmNotebookLocalFileDrop {
+            note_id,
+            paths,
+            file_sizes,
+            shared_channel_name,
+        } => {
+            let file_list = paths
+                .iter()
+                .enumerate()
+                .map(|(idx, (path, _))| {
+                    let display = std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(path.as_str());
+                    let sz_opt = file_sizes.get(idx).copied().filter(|&v| v > 0);
+                    match sz_opt {
+                        Some(sz) => {
+                            format!(
+                                "• {display} ({})",
+                                oarchat_i18n::formatters::format_bytes(sz)
+                            )
+                        }
+                        None => format!("• {display}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut body = s.tr_args("composerConfirmLocalFileBody", &[("files", &file_list)]);
+            if let Some(ch_name) = shared_channel_name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+            {
+                let warn = s.tr_args(
+                    "notebookConfirmLocalFileSharedWarning",
+                    &[("channel", ch_name.trim())],
+                );
+                body.push_str("\n\n");
+                body.push_str(&warn);
+            }
+            oarchat_confirm_dialog(
+                "confirm-notebook-local-file-drop",
+                s.t("composerConfirmLocalFileTitle"),
+                &body,
+                s.t("cancel"),
+                s.t("composerConfirmLocalFileCta"),
+                false,
+                p,
+                move || s.overlay.set(None),
+                move || {
+                    s.overlay.set(None);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::notebook_api::execute_confirmed_notebook_local_file_drop(
+                        s,
+                        note_id,
+                        paths.clone(),
+                    );
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (note_id, &paths);
+                },
+            )
+        }
         AO::UploadQuotaBlocked(info) => overlay_upload_quota_blocked(s, *info, p),
         AO::FilesChannelPickerSheet => crate::files_view::overlay_files_channel_picker_sheet(s),
         AO::FilesSortPickerSheet => crate::files_view::overlay_files_sort_picker_sheet(s),
@@ -15065,9 +15127,20 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             },
         ),
         AO::ConfirmRemoveMember { user_id, name } => {
+            let is_guest = s.members.with_untracked(|list| {
+                list.iter()
+                    .find(|m| m.id == user_id)
+                    .is_some_and(|m| m.role.eq_ignore_ascii_case("guest"))
+            });
             let (q2a, q2b) = ("settingsMembersRemove", "settingsMembersRemoveConfirm");
             let q29 = ["confirm-remove-member", q2a, q2b, "settingsMembersRemove"];
-            cx.cfm_nm(q29, &name, move || ext::remove_member(s, user_id))
+            cx.cfm_nm(q29, &name, move || {
+                if is_guest {
+                    ext::revoke_workspace_guest(s, user_id);
+                } else {
+                    ext::remove_member(s, user_id);
+                }
+            })
         }
         AO::ConfirmDeactivateMember { user_id, name } => {
             let (q2e, q2g) = ("settingsMembersDeactivate", "confirm-deactivate-member");

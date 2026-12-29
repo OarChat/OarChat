@@ -445,6 +445,8 @@ pub struct NotebookOfflineQueue {
     pub pending_folder_deletes: HashSet<Uuid>,
     #[serde(default)]
     pub pending_note_folder_moves: HashMap<Uuid, Option<Uuid>>,
+    #[serde(default)]
+    pub pending_blob_deletes: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl NotebookOfflineQueue {
@@ -457,6 +459,7 @@ impl NotebookOfflineQueue {
             && self.pending_folder_updates.is_empty()
             && self.pending_folder_deletes.is_empty()
             && self.pending_note_folder_moves.is_empty()
+            && self.pending_blob_deletes.is_empty()
     }
 }
 

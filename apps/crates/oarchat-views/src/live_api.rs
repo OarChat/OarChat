@@ -457,7 +457,7 @@ compact_items! {
     /// pre-buffering byte capping (`Content-Length` pre-check + per-chunk limit + `AbortController`
     /// cancel) so oversized API JSON responses are aborted before exhausting memory (F-3978abf6a4).
     #[cfg(target_arch = "wasm32")]
-    async fn send_json_http_wasm_bounded(
+    pub(crate) async fn send_json_http_wasm_bounded(
         url: &str,
         method: &str,
         headers: &[(String, String)],
@@ -1678,39 +1678,28 @@ compact_items! {
                             && tok.is_some()
                             && crate::live_api_ext::is_same_api_origin(&base, &fb)
                         {
-                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                            // Security (H6/H8/S6-1): Never pass Bearer JWT to `ffmpeg`,
+                            // `AVURLAsset`, or `MediaMetadataRetriever` (which may follow
+                            // redirects or log headers). Fetch a bounded prefix in-process
+                            // (same-origin, `follow_redirects: false`) and decode locally.
+                            const MAX_VIDEO_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+                            if let Ok(prefix_bytes) = fetch_authed_bytes_prefix_with_refresh(
+                                store,
+                                &base,
+                                fb,
+                                HttpCache::Default,
+                                MAX_VIDEO_PREFIX_BYTES,
+                            )
+                            .await
+                                && !prefix_bytes.is_empty()
+                                && valid()
                             {
-                                // Security (H6/H8): Never pass Bearer JWT on `ffmpeg` CLI `-headers`;
-                                // fetch a bounded prefix in-process (same-origin, no cross-origin
-                                // redirects) and decode from a 0600 private temp file.
-                                const MAX_VIDEO_PREFIX_BYTES: usize = 4 * 1024 * 1024;
-                                if let Ok(prefix_bytes) = fetch_authed_bytes_prefix_with_refresh(
-                                    store,
-                                    &base,
-                                    fb,
-                                    HttpCache::Default,
-                                    MAX_VIDEO_PREFIX_BYTES,
-                                )
-                                .await
-                                    && !prefix_bytes.is_empty()
-                                    && valid()
-                                {
-                                    let ext = crate::media::extension_for_mime(&job.mime)
-                                        .unwrap_or("mp4");
-                                    extracted = crate::media::extract_video_poster_from_bytes_async(
-                                        std::sync::Arc::new(prefix_bytes),
-                                        format!("poster.{ext}"),
-                                        job.mime.clone(),
-                                        crate::media::RETINA_PREVIEW_MAX_DIM,
-                                    )
-                                    .await;
-                                }
-                            }
-                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                            {
-                                extracted = crate::media::extract_video_poster_from_url_async(
-                                    fb,
-                                    tok,
+                                let ext = crate::media::extension_for_mime(&job.mime)
+                                    .unwrap_or("mp4");
+                                extracted = crate::media::extract_video_poster_from_bytes_async(
+                                    std::sync::Arc::new(prefix_bytes),
+                                    format!("poster.{ext}"),
+                                    job.mime.clone(),
                                     crate::media::RETINA_PREVIEW_MAX_DIM,
                                 )
                                 .await;
@@ -6796,15 +6785,35 @@ compact_items! {
     pub fn build_saved_query_path(workspace_id: Uuid) -> String {
         format!("/v1/saved?workspace_id={workspace_id}")
     }
+    fn dto_deleted_or_cleared(
+        store: ClientStore,
+        cleared_floors: &HashMap<Uuid, i64>,
+        dto: &MessageDto,
+    ) -> bool {
+        let cleared_before = cleared_floors.get(&dto.channel_id).copied().unwrap_or(0);
+        if cleared_before > 0 && dto.seq <= cleared_before {
+            return true;
+        }
+        store.recently_deleted_message_ids.with(|d| {
+            d.contains(&dto.id)
+                || dto.parent_id.is_some_and(|p| d.contains(&p))
+                || (!dto.client_msg_id.is_nil() && d.contains(&dto.client_msg_id))
+        })
+    }
     pub(crate) fn apply_saved_dtos(
         store: ClientStore,
         dtos: Vec<SavedItemDto>,
         locale: Locale,
         now: DateTime<Utc>,
     ) {
-        let allowed_ch: HashSet<Uuid> = store
+        let (allowed_ch, cleared_floors): (HashSet<Uuid>, HashMap<Uuid, i64>) = store
             .channels
-            .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+            .with_untracked(|chs| {
+                (
+                    chs.iter().map(|c| c.id).collect(),
+                    chs.iter().map(|c| (c.id, c.cleared_before_seq)).collect(),
+                )
+            });
         let filter_channels = !allowed_ch.is_empty();
         let mut ids = HashSet::with_capacity(dtos.len());
         let mut items = Vec::with_capacity(dtos.len());
@@ -6812,6 +6821,7 @@ compact_items! {
         for dto in dtos {
             if store.is_channel_purged_untracked(dto.message.channel_id)
                 || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+                || dto_deleted_or_cleared(store, &cleared_floors, &dto.message)
             {
                 continue;
             }
@@ -6955,9 +6965,14 @@ compact_items! {
         locale: Locale,
         now: DateTime<Utc>,
     ) {
-        let allowed_ch: HashSet<Uuid> = store
+        let (allowed_ch, cleared_floors): (HashSet<Uuid>, HashMap<Uuid, i64>) = store
             .channels
-            .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+            .with_untracked(|chs| {
+                (
+                    chs.iter().map(|c| c.id).collect(),
+                    chs.iter().map(|c| (c.id, c.cleared_before_seq)).collect(),
+                )
+            });
         let filter_channels = !allowed_ch.is_empty();
         let mut unread = store.thread_unread_counts.get_untracked();
         let mut followed = store.followed_thread_ids.get_untracked();
@@ -6996,6 +7011,7 @@ compact_items! {
             let rid = dto.parent.id;
             if store.is_channel_purged_untracked(dto.parent.channel_id)
                 || (filter_channels && !allowed_ch.contains(&dto.parent.channel_id))
+                || dto_deleted_or_cleared(store, &cleared_floors, &dto.parent)
             {
                 disallowed_ids.insert(rid);
                 continue;
@@ -7148,9 +7164,14 @@ compact_items! {
         locale: Locale,
         now: DateTime<Utc>,
     ) {
-        let allowed_ch: HashSet<Uuid> = store
+        let (allowed_ch, cleared_floors): (HashSet<Uuid>, HashMap<Uuid, i64>) = store
             .channels
-            .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+            .with_untracked(|chs| {
+                (
+                    chs.iter().map(|c| c.id).collect(),
+                    chs.iter().map(|c| (c.id, c.cleared_before_seq)).collect(),
+                )
+            });
         let filter_channels = !allowed_ch.is_empty();
         let mut ids = HashSet::with_capacity(dtos.len());
         let mut items = Vec::with_capacity(dtos.len());
@@ -7158,6 +7179,7 @@ compact_items! {
         for dto in dtos {
             if store.is_channel_purged_untracked(dto.message.channel_id)
                 || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+                || dto_deleted_or_cleared(store, &cleared_floors, &dto.message)
             {
                 continue;
             }
@@ -7813,15 +7835,21 @@ compact_items! {
         locale: Locale,
         now: DateTime<Utc>,
     ) {
-        let allowed_ch: HashSet<Uuid> = store
+        let (allowed_ch, cleared_floors): (HashSet<Uuid>, HashMap<Uuid, i64>) = store
             .channels
-            .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+            .with_untracked(|chs| {
+                (
+                    chs.iter().map(|c| c.id).collect(),
+                    chs.iter().map(|c| (c.id, c.cleared_before_seq)).collect(),
+                )
+            });
         let filter_channels = !allowed_ch.is_empty();
         let mut items = Vec::with_capacity(dtos.len());
         let mut meta = HashMap::with_capacity(dtos.len());
         for dto in dtos {
             if store.is_channel_purged_untracked(dto.message.channel_id)
                 || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+                || dto_deleted_or_cleared(store, &cleared_floors, &dto.message)
             {
                 continue;
             }

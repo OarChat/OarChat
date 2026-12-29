@@ -14,10 +14,17 @@
 //! - On Web (`wasm32`) or environments without an OS Keychain, persistent storage
 //!   returns `Err("os_keychain_unavailable")` and never falls back to RAM.
 
-use zeroize::Zeroize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use base64::Engine as _;
+
+fn test_notebook_key_map() -> &'static Mutex<HashMap<String, Zeroizing<[u8; 32]>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Zeroizing<[u8; 32]>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn account_key(scope: &str) -> String {
     let clean: String = scope
@@ -32,6 +39,13 @@ fn account_key(scope: &str) -> String {
 /// Returns `Err` when no real OS Keychain is available (never fakes persistence in RAM).
 pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), String> {
     let acct = account_key(scope);
+    if crate::is_in_memory_credential_test_mode() {
+        test_notebook_key_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(acct, Zeroizing::new(*key));
+        return Ok(());
+    }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -85,6 +99,13 @@ pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), Strin
 /// vault without caching any copy in static RAM.
 pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String> {
     let acct = account_key(scope);
+    if crate::is_in_memory_credential_test_mode() {
+        return Ok(test_notebook_key_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&acct)
+            .map(|k| **k));
+    }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -158,17 +179,42 @@ pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String>
 /// vault for `scope` and immediately zeroizes any temporary buffer so no key
 /// material stays in RAM while locked.
 pub fn has_saved_notebook_master_key(scope: &str) -> bool {
-    match load_notebook_master_key(scope) {
-        Ok(Some(mut key)) => {
-            key.zeroize();
-            true
+    let acct = account_key(scope);
+    if crate::is_in_memory_credential_test_mode() {
+        return test_notebook_key_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&acct);
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if !crate::PlatformCredentialStore::os_keychain_enabled() {
+            return false;
         }
-        _ => false,
+        return apple_keychain_exists_no_ui(&acct);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = acct;
+        match load_notebook_master_key(scope) {
+            Ok(Some(mut key)) => {
+                key.zeroize();
+                true
+            }
+            _ => false,
+        }
     }
 }
 
 pub fn clear_notebook_master_key(scope: &str) {
     let acct = account_key(scope);
+    if crate::is_in_memory_credential_test_mode() {
+        test_notebook_key_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&acct);
+        return;
+    }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -215,6 +261,9 @@ pub fn clear_all_ram_notebook_keys() {}
 /// device-owner authentication (Touch ID / Face ID on Apple platforms) and the
 /// OS Keychain is enabled.
 pub fn is_biometric_available() -> bool {
+    if crate::is_in_memory_credential_test_mode() {
+        return false;
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         crate::PlatformCredentialStore::os_keychain_enabled() && apple_biometrics::is_available()
@@ -257,12 +306,24 @@ fn apple_keychain_write(acct: &str, key: &[u8; 32]) -> Result<(), String> {
     use security_framework::access_control::{ProtectionMode, SecAccessControl};
     use security_framework::passwords::{PasswordOptions, set_generic_password_options};
 
+    // SecAccessControlCreateFlags:
+    // - kSecAccessControlUserPresence = 1 << 0
+    // - kSecAccessControlBiometryCurrentSet = 1 << 3
+    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: usize = 1 << 0;
+    const K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET: usize = 1 << 3;
+
     let service = apple_keychain_service();
     let build_ios_acl_opts = || -> Result<PasswordOptions, String> {
         let acl = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
-            0,
+            K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET,
         )
+        .or_else(|_| {
+            SecAccessControl::create_with_protection(
+                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                K_SEC_ACCESS_CONTROL_USER_PRESENCE,
+            )
+        })
         .map_err(|e| e.to_string())?;
         let mut opts = PasswordOptions::new_generic_password(service, acct);
         opts.set_access_synchronized(Some(false));
@@ -276,8 +337,9 @@ fn apple_keychain_write(acct: &str, key: &[u8; 32]) -> Result<(), String> {
     // valid in a `SecItemUpdate` search query on iOS, updating an existing item
     // fails with `errSecParam` (-50) or `errSecItemNotFound` (-25300) instead
     // of surfacing -25299. Delete the prior item and re-add with the exact
-    // `AccessibleWhenUnlockedThisDeviceOnly` ACL (upgrading any legacy plain
-    // entry as well), and never silently downgrade to a backup-migratable ACL.
+    // `AccessibleWhenUnlockedThisDeviceOnly` + BiometryCurrentSet ACL (upgrading
+    // any legacy plain entry as well), and never silently downgrade to a
+    // backup-migratable ACL.
     match set_generic_password_options(key, build_ios_acl_opts()?) {
         Ok(()) => Ok(()),
         Err(e) if matches!(e.code(), -25299 | -25300 | -50) => {
@@ -285,6 +347,112 @@ fn apple_keychain_write(acct: &str, key: &[u8; 32]) -> Result<(), String> {
             set_generic_password_options(key, build_ios_acl_opts()?).map_err(|err| err.to_string())
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Checks whether a Keychain entry exists for `acct` on iOS WITHOUT triggering a
+/// Face ID / Touch ID prompt by passing `kSecUseAuthenticationUI = kSecUseAuthenticationUIFail`
+/// and treating `errSecInteractionNotAllowed (-25308)` as `true`.
+#[cfg(target_os = "ios")]
+fn apple_keychain_exists_no_ui(acct: &str) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanFalse: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external: u8,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: *const c_void;
+        static kSecClassGenericPassword: *const c_void;
+        static kSecAttrService: *const c_void;
+        static kSecAttrAccount: *const c_void;
+        static kSecAttrSynchronizable: *const c_void;
+        static kSecUseAuthenticationUI: *const c_void;
+        static kSecUseAuthenticationUIFail: *const c_void;
+        fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
+    }
+    struct CfDrop(*const c_void);
+    impl Drop for CfDrop {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    let service = apple_keychain_service();
+    unsafe {
+        let svc_cf = CFStringCreateWithBytes(
+            std::ptr::null(),
+            service.as_ptr(),
+            service.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        let acct_cf = CFStringCreateWithBytes(
+            std::ptr::null(),
+            acct.as_ptr(),
+            acct.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        let _g_svc = CfDrop(svc_cf);
+        let _g_acct = CfDrop(acct_cf);
+        if svc_cf.is_null() || acct_cf.is_null() {
+            return false;
+        }
+        let kcb = (&raw const kCFTypeDictionaryKeyCallBacks).cast();
+        let vcb = (&raw const kCFTypeDictionaryValueCallBacks).cast();
+        let keys = [
+            kSecClass,
+            kSecAttrService,
+            kSecAttrAccount,
+            kSecAttrSynchronizable,
+            kSecUseAuthenticationUI,
+        ];
+        let vals = [
+            kSecClassGenericPassword,
+            svc_cf,
+            acct_cf,
+            kCFBooleanFalse,
+            kSecUseAuthenticationUIFail,
+        ];
+        let query = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            keys.len() as isize,
+            kcb,
+            vcb,
+        );
+        let _g_q = CfDrop(query);
+        if query.is_null() {
+            return false;
+        }
+        let status = SecItemCopyMatching(query, std::ptr::null_mut());
+        matches!(status, ERR_SEC_SUCCESS | ERR_SEC_INTERACTION_NOT_ALLOWED)
     }
 }
 

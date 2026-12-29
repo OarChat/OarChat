@@ -549,73 +549,6 @@ compact_items! {
         )
         .await
     }
-    /// Fetch authenticated binary payload with automatic single-flight 401 token refresh and typed error decoding (M9, #25).
-    async fn fetch_authed_bytes_with_refresh_res(
-        store: ClientStore,
-        url: String,
-        cache: HttpCache,
-    ) -> Result<Vec<u8>, ApiClientError> {
-        let parse_err = |status: u16, body: &[u8]| -> ApiClientError {
-            let text = String::from_utf8_lossy(body);
-            let parsed = serde_json::from_str::<Value>(&text).ok();
-            let default_code = match status {
-                401 => "unauthorized",
-                403 => "forbidden",
-                404 => "not_found",
-                429 => "rate_limited",
-                _ => "download_failed",
-            };
-            let code = parsed
-                .as_ref()
-                .and_then(|v| v.get("code").or_else(|| v.get("error")).and_then(Value::as_str))
-                .unwrap_or(default_code)
-                .to_string();
-            let message = parsed
-                .as_ref()
-                .and_then(|v| v.get("message").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string();
-            ApiClientError { status, code, message }
-        };
-        let (sgen, expected_origin, sent) = (
-            current_session_generation(),
-            crate::state::normalize_api_origin(&store.api_base_url.get_untracked()),
-            store.access_token.get_untracked(),
-        );
-        // Never attach Bearer credentials to a cross-origin URL or follow redirects (M4).
-        if !is_same_api_origin(&expected_origin, &url) {
-            return Err(ApiClientError { status: 0, code: "untrusted_origin".into(), message: String::new() });
-        }
-        let headers = sent.as_ref().map_or_else(Vec::new, |t| vec![("Authorization".into(), format!("Bearer {t}"))]);
-        let r = fetch(HttpRequest { method: "GET".into(), url: url.clone(), headers, body: HttpBody::Empty, follow_redirects: false, cache })
-            .await
-            .map_err(|_| ApiClientError { status: 0, code: "network_error".into(), message: String::new() })?;
-        if r.status() == 401 {
-            let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &sent).await else {
-                return Err(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() });
-            };
-            if current_session_generation() != sgen
-                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
-                    != expected_origin
-            {
-                return Err(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() });
-            }
-            let retry_headers = vec![("Authorization".into(), format!("Bearer {fresh}"))];
-            let r2 = fetch(HttpRequest { method: "GET".into(), url, headers: retry_headers, body: HttpBody::Empty, follow_redirects: false, cache })
-                .await
-                .map_err(|_| ApiClientError { status: 0, code: "network_error".into(), message: String::new() })?;
-            return if (200..300).contains(&r2.status()) {
-                Ok(r2.body)
-            } else {
-                Err(parse_err(r2.status(), &r2.body))
-            };
-        }
-        if (200..300).contains(&r.status()) {
-            Ok(r.body)
-        } else {
-            Err(parse_err(r.status(), &r.body))
-        }
-    }
     pub(crate) fn spawn_authed_quiet(store: ClientStore, method: &'static str, path: String, body: Option<Value>) {
         spawn_app(async move { let _ = authed_request(store, method, &path, body).await; });
     }
@@ -4101,9 +4034,15 @@ compact_items! {
                 d.contains(&id) || (!client_id.is_nil() && d.contains(&client_id))
             })
         };
+        let cleared_before = store.channels.with_untracked(|chs| {
+            chs.iter()
+                .find(|c| c.id == channel_id)
+                .map_or(0, |c| c.cleared_before_seq)
+        });
         for item in dtos {
             if item.message.channel_id != channel_id
                 || is_deleted(item.message.id, item.message.client_msg_id)
+                || (cleared_before > 0 && item.message.seq <= cleared_before)
                 || newer_ws_unpinned.contains(&item.message.id)
             {
                 continue;
@@ -10067,6 +10006,41 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn web_media_cache_evict_file_ids(file_ids: Vec<Uuid>) {
+        use wasm_bindgen::JsCast as _;
+        if file_ids.is_empty() {
+            return;
+        }
+        let needles: Vec<(String, String)> = file_ids
+            .into_iter()
+            .filter(|id| !id.is_nil())
+            .map(|id| (format!("f_{id}_"), format!("/{id}")))
+            .collect();
+        if needles.is_empty() {
+            return;
+        }
+        let Some(cache) = web_open_media_cache().await else {
+            return;
+        };
+        let Ok(keys_val) = crate::media::await_js_promise(cache.keys()).await else {
+            return;
+        };
+        let arr = js_sys::Array::from(&keys_val);
+        for req_val in arr.iter() {
+            let Ok(req) = req_val.dyn_into::<web_sys::Request>() else {
+                continue;
+            };
+            let url = req.url();
+            if needles
+                .iter()
+                .any(|(img_pat, id_pat)| url.contains(img_pat) || url.contains(id_pat))
+            {
+                let _ = crate::media::await_js_promise(cache.delete_with_request(&req)).await;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn web_media_cache_purge() {
         let Some(win) = web_sys::window() else {
             return;
@@ -10972,6 +10946,95 @@ compact_items! {
         {
             let _ = engine_data_dir;
             Ok(())
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn evict_cached_media_for_file_ids_in_dir(
+        root: &std::path::Path,
+        file_ids: &[Uuid],
+    ) -> usize {
+        let ids: Vec<String> = file_ids
+            .iter()
+            .filter(|id| !id.is_nil())
+            .map(ToString::to_string)
+            .collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for (sub, mode) in [
+            ("img-cache", 0u8),
+            ("img-cache-inflight", 0u8),
+            ("av-cache", 1u8),
+            ("av-cache-inflight", 1u8),
+            ("share", 2u8),
+            ("share-inflight", 2u8),
+        ] {
+            let dir = root.join(sub);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(fname) = name.to_str() else {
+                    continue;
+                };
+                let matches = match mode {
+                    0 => ids.iter().any(|id| {
+                        fname
+                            .strip_prefix("f_")
+                            .and_then(|rest| rest.strip_prefix(id.as_str()))
+                            .is_some_and(|rest| rest.starts_with('_'))
+                    }),
+                    1 => ids.iter().any(|id| {
+                        fname
+                            .strip_prefix(id.as_str())
+                            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+                    }),
+                    _ => ids.iter().any(|id| fname.contains(id.as_str())),
+                };
+                if matches && std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Evicts cached media artifacts (`img-cache`, `av-cache`, `share` staging on native;
+    /// `oarchat-media-v1` Cache API on Web) for revoked or deleted file IDs off the UI thread.
+    pub(crate) fn evict_cached_media_for_file_ids(file_ids: Vec<Uuid>) {
+        let mut dedup: Vec<Uuid> = file_ids.into_iter().filter(|id| !id.is_nil()).collect();
+        dedup.sort_unstable();
+        dedup.dedup();
+        if dedup.is_empty() {
+            return;
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        {
+            let engine_data_dir = capture_engine_data_dir();
+            spawn_app(async move {
+                let _ = nsh_core::prelude::blocking(move || {
+                    if let Ok(root) = private_user_cache_root(engine_data_dir.as_deref()) {
+                        let _ = evict_cached_media_for_file_ids_in_dir(&root, &dedup);
+                    }
+                    for legacy in legacy_volatile_cache_roots() {
+                        let _ = evict_cached_media_for_file_ids_in_dir(&legacy, &dedup);
+                    }
+                })
+                .await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            spawn_app(async move {
+                web_media_cache_evict_file_ids(dedup).await;
+            });
+        }
+        #[cfg(all(not(target_arch = "wasm32"), test))]
+        {
+            let _ = dedup;
         }
     }
 
@@ -11896,6 +11959,86 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    async fn fetch_authed_bytes_wasm_bounded(
+        store: ClientStore,
+        url: String,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ApiClientError> {
+        let sgen = current_session_generation();
+        let expected_origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        if !is_same_api_origin(&expected_origin, &url) {
+            return Err(ApiClientError {
+                status: 0,
+                code: "untrusted_origin".into(),
+                message: String::new(),
+            });
+        }
+        let tok = store.access_token.get_untracked();
+        let sent_tok = tok.clone();
+        let mut hdrs = Vec::new();
+        if let Some(ref t) = tok {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {t}")));
+        }
+        let (st1, b1) = crate::live_api::send_json_http_wasm_bounded(
+            &url,
+            "GET",
+            &hdrs,
+            None,
+            max_bytes,
+        )
+        .await?;
+        if st1 == 401 {
+            let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &sent_tok).await
+            else {
+                return Err(ApiClientError {
+                    status: 401,
+                    code: "unauthorized".into(),
+                    message: String::new(),
+                });
+            };
+            let hdrs2 = vec![("Authorization".to_string(), format!("Bearer {fresh}"))];
+            let (st2, b2) = crate::live_api::send_json_http_wasm_bounded(
+                &url,
+                "GET",
+                &hdrs2,
+                None,
+                max_bytes,
+            )
+            .await?;
+            if (200..300).contains(&st2) {
+                return Ok(b2);
+            }
+            return Err(ApiClientError {
+                status: st2,
+                code: if st2 == 403 {
+                    "forbidden"
+                } else if st2 == 404 {
+                    "not_found"
+                } else {
+                    "download_failed"
+                }
+                .into(),
+                message: String::new(),
+            });
+        }
+        if (200..300).contains(&st1) {
+            return Ok(b1);
+        }
+        Err(ApiClientError {
+            status: st1,
+            code: if st1 == 403 {
+                "forbidden"
+            } else if st1 == 404 {
+                "not_found"
+            } else {
+                "download_failed"
+            }
+            .into(),
+            message: String::new(),
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
     async fn fetch_original_file_bytes_wasm(
         store: ClientStore,
         file_id: Uuid,
@@ -11926,64 +12069,52 @@ compact_items! {
                 message: direct_allowed.unwrap_or_default(),
             });
         }
-        // When metadata size is unknown (`0`), probe `Content-Length` via HEAD on the direct
-        // URL before reading a potentially multi-hundred-MiB payload into WASM memory.
-        if known_size == 0
-            && let Some(ref trimmed) = direct_allowed
-            && let Ok(head_r) = fetch(HttpRequest {
-                method: "HEAD".into(),
-                url: trimmed.clone(),
-                headers: Vec::new(),
-                body: HttpBody::Empty,
-                follow_redirects: false,
-                cache: HttpCache::NoStore,
-            })
-            .await
-            && (200..300).contains(&head_r.status())
-            && head_r
-                .head
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-                .is_some_and(|cl| cl > MAX_WASM_IN_MEMORY_FILE_BYTES)
-        {
-            return Err(ApiClientError {
-                status: 0,
-                code: "web_file_too_large".into(),
-                message: trimmed.clone(),
-            });
-        }
+        let max_bytes = MAX_WASM_IN_MEMORY_FILE_BYTES as usize;
+        let map_too_large = |err: ApiClientError, direct: Option<&str>| {
+            if err.code == "response_too_large" || err.status == 413 {
+                ApiClientError {
+                    status: 0,
+                    code: "web_file_too_large".into(),
+                    message: direct.unwrap_or_default().to_string(),
+                }
+            } else {
+                err
+            }
+        };
+        // Stream via `ReadableStreamDefaultReader` + `Content-Length` pre-check so oversized
+        // responses abort before buffering into WASM linear memory (S5C-3).
         let bytes = if let Some(ref trimmed) = direct_allowed {
-            match fetch(HttpRequest {
-                method: "GET".into(),
-                url: trimmed.clone(),
-                headers: Vec::new(),
-                body: HttpBody::Empty,
-                follow_redirects: false,
-                cache: HttpCache::NoStore,
-            })
+            match crate::live_api::send_json_http_wasm_bounded(
+                trimmed,
+                "GET",
+                &[],
+                None,
+                max_bytes,
+            )
             .await
             {
-                Ok(r) if (200..300).contains(&r.status()) && !r.body.is_empty() => r.body,
+                Ok((st, body)) if (200..300).contains(&st) && !body.is_empty() => body,
+                Err(e) if e.code == "response_too_large" || e.status == 413 => {
+                    return Err(map_too_large(e, Some(trimmed.as_str())));
+                }
                 // Fall back to authenticated backend download on CORS/network rejection as well
                 // as non-2xx or empty responses from object storage.
-                _ => {
-                    fetch_authed_bytes_with_refresh_res(
-                        store,
-                        resolve_backend_url(&base_url, resp.fallback_url),
-                        HttpCache::NoStore,
-                    )
-                    .await?
-                }
+                _ => fetch_authed_bytes_wasm_bounded(
+                    store,
+                    resolve_backend_url(&base_url, resp.fallback_url),
+                    max_bytes,
+                )
+                .await
+                .map_err(|e| map_too_large(e, Some(trimmed.as_str())))?,
             }
         } else {
-            fetch_authed_bytes_with_refresh_res(
+            fetch_authed_bytes_wasm_bounded(
                 store,
                 resolve_backend_url(&base_url, resp.fallback_url),
-                HttpCache::NoStore,
+                max_bytes,
             )
-            .await?
+            .await
+            .map_err(|e| map_too_large(e, None))?
         };
         if bytes.is_empty() {
             return Err(ApiClientError {
@@ -14854,6 +14985,207 @@ compact_items! {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_authed_url_to_private_staging_file(
+        store: ClientStore,
+        url: String,
+        base_url: String,
+        fallback_id: Uuid,
+        filename: &str,
+        max_bytes: u64,
+        expected_sgen: u64,
+        expected_uid: Option<Uuid>,
+    ) -> Result<std::path::PathBuf, ApiClientError> {
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        let engine_data_dir = capture_engine_data_dir();
+        let (staging_dir, inflight_dir) = nsh_core::prelude::blocking(move || {
+            let st = private_user_cache_dir("share", engine_data_dir.as_deref())?;
+            let inf = private_user_cache_dir("share-inflight", engine_data_dir.as_deref())?;
+            Ok::<_, String>((st, inf))
+        })
+        .await
+        .map_err(|_| ApiClientError {
+            status: 0,
+            code: "write_failed".into(),
+            message: String::new(),
+        })?
+        .map_err(|e| ApiClientError {
+            status: 0,
+            code: "write_failed".into(),
+            message: e,
+        })?;
+        let make_part_path = || inflight_dir.join(format!("{fallback_id}-{}.part", Uuid::new_v4()));
+        if !is_same_api_origin(&expected_origin, &url) {
+            return Err(ApiClientError {
+                status: 0,
+                code: "untrusted_origin".into(),
+                message: String::new(),
+            });
+        }
+        let tok = store.access_token.get_untracked();
+        if !is_same_live_session(store, expected_sgen, expected_uid)
+            || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                != expected_origin
+        {
+            return Err(ApiClientError {
+                status: 0,
+                code: "session_changed".into(),
+                message: String::new(),
+            });
+        }
+        let sent_tok = tok.clone();
+        let part1 = make_part_path();
+        let p1 = part1.clone();
+        let url1 = url.clone();
+        let base1 = base_url.clone();
+        let first = match nsh_core::prelude::blocking(move || {
+            stream_http_to_private_file(
+                &url1,
+                tok.as_deref(),
+                false,
+                &base1,
+                expected_sgen,
+                &p1,
+                max_bytes,
+            )
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                spawn_remove_staged_handoff_file(part1);
+                return Err(e);
+            }
+            Err(_) => {
+                spawn_remove_staged_handoff_file(part1);
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "network_error".into(),
+                    message: String::new(),
+                });
+            }
+        };
+        let staged_part = if first.0 == 401 {
+            spawn_remove_staged_handoff_file(part1);
+            let Some(fresh) =
+                resolve_401_token(store, expected_sgen, &expected_origin, &sent_tok).await
+            else {
+                return Err(ApiClientError {
+                    status: 401,
+                    code: "unauthorized".into(),
+                    message: String::new(),
+                });
+            };
+            if !is_same_live_session(store, expected_sgen, expected_uid)
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+            {
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "session_changed".into(),
+                    message: String::new(),
+                });
+            }
+            let part2 = make_part_path();
+            let p2 = part2.clone();
+            let base2 = base_url.clone();
+            let second = match nsh_core::prelude::blocking(move || {
+                stream_http_to_private_file(
+                    &url,
+                    Some(&fresh),
+                    false,
+                    &base2,
+                    expected_sgen,
+                    &p2,
+                    max_bytes,
+                )
+            })
+            .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    spawn_remove_staged_handoff_file(part2);
+                    return Err(e);
+                }
+                Err(_) => {
+                    spawn_remove_staged_handoff_file(part2);
+                    return Err(ApiClientError {
+                        status: 0,
+                        code: "network_error".into(),
+                        message: String::new(),
+                    });
+                }
+            };
+            if !(200..300).contains(&second.0) || second.2 == 0 {
+                spawn_remove_staged_handoff_file(part2);
+                return Err(ApiClientError {
+                    status: second.0,
+                    code: if second.0 == 403 {
+                        "forbidden"
+                    } else if second.0 == 404 {
+                        "not_found"
+                    } else {
+                        "download_failed"
+                    }
+                    .into(),
+                    message: String::new(),
+                });
+            }
+            part2
+        } else if !(200..300).contains(&first.0) || first.2 == 0 {
+            spawn_remove_staged_handoff_file(part1);
+            return Err(ApiClientError {
+                status: first.0,
+                code: if first.0 == 403 {
+                    "forbidden"
+                } else if first.0 == 404 {
+                    "not_found"
+                } else {
+                    "download_failed"
+                }
+                .into(),
+                message: String::new(),
+            });
+        } else {
+            part1
+        };
+        if !is_same_live_session(store, expected_sgen, expected_uid) {
+            spawn_remove_staged_handoff_file(staged_part);
+            return Err(ApiClientError {
+                status: 0,
+                code: "session_changed".into(),
+                message: String::new(),
+            });
+        }
+        let safe_name = sanitize_download_filename(filename, fallback_id);
+        let final_name = format!("{fallback_id}-{}-{safe_name}", Uuid::new_v4().simple());
+        nsh_core::prelude::blocking(move || {
+            let final_path = staging_dir.join(final_name);
+            if let Err(e) = std::fs::rename(&staged_part, &final_path) {
+                let _ = std::fs::remove_file(&staged_part);
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "write_failed".into(),
+                    message: e.to_string(),
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(final_path)
+        })
+        .await
+        .map_err(|_| ApiClientError {
+            status: 0,
+            code: "write_failed".into(),
+            message: String::new(),
+        })?
+    }
+
     pub fn download_export_job(store: ClientStore, job_id: Uuid, fallback_name: String) {
         if !store.is_live_connected_untracked() {
             store.toast_ok("exportDownloadStartedToast");
@@ -14901,29 +15233,76 @@ compact_items! {
                 }
                 return;
             }
-            let bytes = match fetch_authed_bytes_with_refresh_res(
-                store,
-                resolve_backend_url(&base_url, resp.fallback_url),
-                HttpCache::NoStore,
-            )
-            .await
+            let fname = if resp.file_name.is_empty() {
+                fallback_name
+            } else {
+                resp.file_name
+            };
+            let full_url = resolve_backend_url(&base_url, resp.fallback_url);
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                Ok(b) => b,
-                Err(e) => {
-                    if still_same_user() {
-                        toast_err(store, &e);
+                const MAX_EXPORT_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+                let staged = match stream_authed_url_to_private_staging_file(
+                    store,
+                    full_url,
+                    base_url,
+                    job_id,
+                    &fname,
+                    MAX_EXPORT_STREAM_BYTES,
+                    sgen,
+                    me_id,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if still_same_user() {
+                            toast_err(store, &e);
+                        }
+                        return;
                     }
+                };
+                if save_staged_file_to_destination(
+                    store,
+                    staged,
+                    fname,
+                    "application/octet-stream".to_string(),
+                    job_id,
+                    sgen,
+                    me_id,
+                )
+                .await
+                    && still_same_user()
+                {
+                    store.toast_ok("exportDownloadStartedToast");
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let bytes = match fetch_authed_bytes_wasm_bounded(
+                    store,
+                    full_url,
+                    MAX_WASM_IN_MEMORY_FILE_BYTES as usize,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if still_same_user() {
+                            toast_err(store, &e);
+                        }
+                        return;
+                    }
+                };
+                if !still_same_user() {
                     return;
                 }
-            };
-            if !still_same_user() {
-                return;
-            }
-            let fname = if resp.file_name.is_empty() { fallback_name } else { resp.file_name };
-            if save_downloaded_bytes(store, fname, job_id, "application/octet-stream", bytes).await
-                && still_same_user()
-            {
-                store.toast_ok("exportDownloadStartedToast");
+                if save_downloaded_bytes(store, fname, job_id, "application/octet-stream", bytes)
+                    .await
+                    && still_same_user()
+                {
+                    store.toast_ok("exportDownloadStartedToast");
+                }
             }
         });
     }
@@ -15060,30 +15439,73 @@ compact_items! {
             url.push_str(&format!("&q={}", url_encode(q.trim())));
         }
         spawn_app(async move {
-            let bytes = match fetch_authed_bytes_with_refresh_res(
-                store,
-                resolve_backend_url(&base_url, url),
-                HttpCache::NoStore,
-            )
-            .await
+            let full_url = resolve_backend_url(&base_url, url);
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                Ok(b) => b,
-                Err(e) => {
-                    store.audit_exporting.set(false);
-                    if still_same_ctx() {
-                        toast_err(store, &e);
+                const MAX_AUDIT_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+                let staged = match stream_authed_url_to_private_staging_file(
+                    store,
+                    full_url,
+                    base_url,
+                    ws_id,
+                    &fname,
+                    MAX_AUDIT_STREAM_BYTES,
+                    sgen,
+                    me_id,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        store.audit_exporting.set(false);
+                        if still_same_ctx() {
+                            toast_err(store, &e);
+                        }
+                        return;
                     }
+                };
+                let saved = save_staged_file_to_destination(
+                    store,
+                    staged,
+                    fname,
+                    mime.to_string(),
+                    ws_id,
+                    sgen,
+                    me_id,
+                )
+                .await;
+                store.audit_exporting.set(false);
+                if saved && still_same_ctx() {
+                    store.toast_ok("auditExportFileToast");
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let bytes = match fetch_authed_bytes_wasm_bounded(
+                    store,
+                    full_url,
+                    MAX_WASM_IN_MEMORY_FILE_BYTES as usize,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        store.audit_exporting.set(false);
+                        if still_same_ctx() {
+                            toast_err(store, &e);
+                        }
+                        return;
+                    }
+                };
+                if !still_same_ctx() {
+                    store.audit_exporting.set(false);
                     return;
                 }
-            };
-            if !still_same_ctx() {
+                let saved = save_downloaded_bytes(store, fname, ws_id, mime, bytes).await;
                 store.audit_exporting.set(false);
-                return;
-            }
-            let saved = save_downloaded_bytes(store, fname, ws_id, mime, bytes).await;
-            store.audit_exporting.set(false);
-            if saved && still_same_ctx() {
-                store.toast_ok("auditExportFileToast");
+                if saved && still_same_ctx() {
+                    store.toast_ok("auditExportFileToast");
+                }
             }
         });
     }

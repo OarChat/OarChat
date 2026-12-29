@@ -529,7 +529,10 @@ pub fn create_node(store: ClientStore) {
         return;
     }
     let mon = store.monitor;
-    if mon.busy.get_untracked() {
+    if mon.busy.get_untracked()
+        || (mon.modal.get_untracked() == MonitorModal::AddNode
+            && mon.created_token_once.with_untracked(Option::is_some))
+    {
         return;
     }
     let name = mon.add_name.get_untracked().trim().to_string();
@@ -893,7 +896,10 @@ pub fn rotate_node_token(store: ClientStore, node_id: String, node_name: String)
         return;
     }
     let mon = store.monitor;
-    if mon.busy.get_untracked() {
+    if mon.busy.get_untracked()
+        || (mon.modal.get_untracked() == MonitorModal::AddNode
+            && mon.created_token_once.with_untracked(Option::is_some))
+    {
         return;
     }
     if !store.live_mode.get_untracked() {
@@ -932,17 +938,21 @@ pub fn rotate_node_token(store: ClientStore, node_id: String, node_name: String)
                     }
                     return;
                 }
+                let clobbers_open_secret = mon.modal.get_untracked() == MonitorModal::AddNode
+                    && mon.created_token_once.with_untracked(Option::is_some);
                 batch(|| {
                     if busy_matches {
                         mon.busy.set(false);
                     }
-                    mon.token_modal_is_rotation.set(true);
-                    mon.created_token_once.set(Some((
-                        node_name,
-                        resp.agent_token,
-                        resp.ingest_base_url,
-                    )));
-                    mon.modal.set(MonitorModal::AddNode);
+                    if !clobbers_open_secret {
+                        mon.token_modal_is_rotation.set(true);
+                        mon.created_token_once.set(Some((
+                            node_name,
+                            resp.agent_token,
+                            resp.ingest_base_url,
+                        )));
+                        mon.modal.set(MonitorModal::AddNode);
+                    }
                 });
                 store.show_toast(store.tr("beaconToastTokenRotated"), OpsToastTone::Success);
             }

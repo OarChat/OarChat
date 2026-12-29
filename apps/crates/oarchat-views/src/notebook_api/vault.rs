@@ -9,8 +9,14 @@ pub fn clear_keychain_only_for_account(uid: Uuid, origin: &str) {
         return;
     }
     let scope = keychain_scope_for_account(uid, origin);
+    let legacy_scope = legacy_keychain_scope_for_account(uid, origin);
     oarchat_nshm::clear_all_ram_notebook_keys();
-    clear_keychain_key_serialized_async(scope);
+    clear_keychain_key_serialized_async(scope.clone());
+    if let Some(leg) = legacy_scope
+        && leg != scope
+    {
+        clear_keychain_key_serialized_async(leg);
+    }
 }
 
 pub fn clear_keychain_for_account(uid: Uuid, origin: &str) {
@@ -106,12 +112,18 @@ pub fn set_touch_id_enabled(store: ClientStore, enabled: bool) {
     let effective = enabled && nb.biometric_available.get_untracked();
     nb.persist_touch_id_pref(effective);
     let scope = keychain_scope_for(store);
+    let legacy_scope = legacy_keychain_scope_for(store);
     if effective {
         if let Some(sec) = nb.secrets.with(|s| s.clone()) {
             save_keychain_key_async(scope, sec.master_key);
         }
     } else if let Some(sc) = scope {
-        clear_keychain_key_serialized_async(sc);
+        clear_keychain_key_serialized_async(sc.clone());
+        if let Some(leg) = legacy_scope
+            && leg != sc
+        {
+            clear_keychain_key_serialized_async(leg);
+        }
     }
 }
 
@@ -161,11 +173,14 @@ pub fn lock_vault_now(store: ClientStore) {
         && nb.touch_id_enabled.get_untracked()
         && let Some(scope) = keychain_scope_for(store)
     {
+        let legacy_scope = legacy_keychain_scope_for(store);
         let sgen = store.session_generation.get_untracked();
         let vgen = nb.vault_op_gen.get();
         spawn_app(async move {
-            let has_key =
-                run_cpu_task(move || oarchat_nshm::has_saved_notebook_master_key(&scope)).await;
+            let has_key = run_cpu_task(move || {
+                has_saved_keychain_key_with_legacy(&scope, legacy_scope.as_deref())
+            })
+            .await;
             if has_key
                 && store.session_generation.get_untracked() == sgen
                 && nb.vault_op_gen.get() == vgen
@@ -565,6 +580,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let legacy_scope = legacy_keychain_scope_for(store);
         let sgen = store.session_generation.get_untracked();
         let ws_id = store.active_workspace_id.get_untracked();
         let vgen = bump_vault_op_gen(nb);
@@ -589,9 +605,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
                 return;
             }
             let mk_opt = run_cpu_task(move || {
-                oarchat_nshm::load_notebook_master_key(&key_scope)
-                    .ok()
-                    .flatten()
+                load_keychain_key_with_legacy(&key_scope, legacy_scope.as_deref())
             })
             .await;
             if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
@@ -1129,6 +1143,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
                         }
                         nb.bump_structure();
                     });
+                    flush_all_deferred_blob_deletes_if_safe(store);
                 }
                 Err(_) => {
                     nb.single_lock_error

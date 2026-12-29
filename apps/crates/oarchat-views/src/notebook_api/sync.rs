@@ -176,6 +176,7 @@ fn close_overlays_targeting_notes(store: ClientStore, del_set: &std::collections
                     | Ov::ConfirmDestroyNotebookNote(id)
                     | Ov::ConfirmDeleteNotebookBlock { note_id: id, .. }
                     | Ov::ConfirmDeleteNotebookImage { note_id: id, .. }
+                    | Ov::ConfirmNotebookLocalFileDrop { note_id: id, .. }
             ) if del_set.contains(id)
         )
     });
@@ -189,7 +190,54 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
         return;
     }
     let nb = store.notebook;
-    let del_set: std::collections::HashSet<Uuid> = deleted_ids.iter().copied().collect();
+    let mut del_set: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut preserved_any_conflict = false;
+    let mut deferred_any_locked = false;
+    for &id in deleted_ids {
+        let user_deleted_locally = nb.pending_offline_deletes.with(|s| s.contains(&id));
+        if is_note_locally_dirty(nb, id) && !user_deleted_locally {
+            let can_fork = nb.is_unlocked_untracked()
+                && nb.find_any_note(id).is_some_and(|n| !n.is_locked_hidden());
+            if can_fork {
+                if nb.md_source_dirty_note.get() == Some(id) {
+                    flush_markdown_source_if_active(store, Some(id));
+                }
+                if preserve_local_conflict_copy(store, id).is_some() {
+                    preserved_any_conflict = true;
+                    del_set.insert(id);
+                } else {
+                    // Vault secrets unavailable (e.g. locked mid-flight): defer
+                    // tombstone wipe so unlocking retries and forks safely (S5B-4).
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(id);
+                    });
+                    deferred_any_locked = true;
+                }
+            } else {
+                // Vault or note is locked (or conflict fork could not encrypt right now):
+                // defer tombstone wipe and keep `id` queued so unlocking retries and forks
+                // the Conflict Copy safely instead of destroying unsynced edits (S5B-4).
+                nb.pending_offline_saves.with(|s| {
+                    s.insert(id);
+                });
+                deferred_any_locked = true;
+            }
+        } else {
+            del_set.insert(id);
+        }
+    }
+    if deferred_any_locked {
+        persist_offline_queue(store, workspace_id);
+    }
+    if preserved_any_conflict {
+        store.show_toast(
+            store.tr("notebookConflictPreservedToast"),
+            OpsToastTone::Warning,
+        );
+    }
+    if del_set.is_empty() {
+        return;
+    }
     let mut active_removed = false;
     let mut changed = false;
     for &nid in &del_set {
@@ -352,12 +400,12 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
 /// workspaces), note-targeted overlays, and re-syncs `active_note_id` to the
 /// active filter instead of unfiltered notes.
 pub fn handle_ws_note_deleted(store: ClientStore, workspace_id: Uuid, note_id: Uuid) {
-    crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
     if store.active_workspace_id.get_untracked() == workspace_id {
-        // `apply_deleted_note_tombstones` guards `persist_offline_queue` on
-        // `nb.hydrated_workspace == Some(workspace_id)` and falls back to
-        // per-note `remove_note_from_persisted_notebook_offline_queue` when
-        // unhydrated so unrelated offline queue entries are never wiped (W6-03).
+        // `apply_deleted_note_tombstones` handles `delete_notebook_note_async`
+        // ONLY for IDs that actually enter `del_set` (skipping deferred dirty
+        // locked notes so unsynced local ciphertext is never wiped before
+        // unlock, S5B-4) and guards `persist_offline_queue` on
+        // `nb.hydrated_workspace == Some(workspace_id)` (W6-03).
         apply_deleted_note_tombstones(store, workspace_id, &[note_id]);
     } else if let Some(uid) = store
         .current_user_id
@@ -365,7 +413,16 @@ pub fn handle_ws_note_deleted(store: ClientStore, workspace_id: Uuid, note_id: U
         .filter(|u| !u.is_nil())
     {
         let origin = store.api_base_url.get_untracked();
-        remove_note_from_persisted_notebook_offline_queue(uid, &origin, workspace_id, note_id);
+        let persisted_q = load_persisted_notebook_offline_queue(uid, &origin, workspace_id);
+        let has_unsynced_local_edits = !persisted_q.pending_note_deletes.contains(&note_id)
+            && (persisted_q.pending_note_creates.contains(&note_id)
+                || persisted_q.pending_note_saves.contains(&note_id));
+        if !has_unsynced_local_edits {
+            crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
+            remove_note_from_persisted_notebook_offline_queue(uid, &origin, workspace_id, note_id);
+        }
+    } else {
+        crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
     }
 }
 
@@ -751,6 +808,16 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                     m.entry(nid).or_insert(fid);
                 }
             });
+            nb.pending_blob_deletes.with(|m| {
+                for (nid, bids) in persisted_q.pending_blob_deletes {
+                    let entry = m.entry(nid).or_default();
+                    for bid in bids {
+                        if !entry.contains(&bid) {
+                            entry.push(bid);
+                        }
+                    }
+                }
+            });
         }
 
         let mut continuation_cursor: Option<i64> = None;
@@ -1037,7 +1104,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
         // Returning device: probe hardware biometrics off the UI thread and ONLY
         // offer BiometricLocked when real hardware biometrics are available,
         // enabled, and a Keychain entry exists. NEVER auto-unlock without explicit auth.
-        let bio_avail = run_cpu_task(oarchat_nshm::is_biometric_available).await;
+        let bio_avail = run_cpu_task(|| {
+            ensure_notebook_keychain_test_isolation();
+            oarchat_nshm::is_biometric_available()
+        })
+        .await;
         if !is_still_current() {
             return;
         }
@@ -1051,8 +1122,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
             && touch_pref
             && let Some(scope) = key_scope
         {
-            let has_key =
-                run_cpu_task(move || oarchat_nshm::has_saved_notebook_master_key(&scope)).await;
+            let legacy_scope = legacy_keychain_scope_for(store);
+            let has_key = run_cpu_task(move || {
+                has_saved_keychain_key_with_legacy(&scope, legacy_scope.as_deref())
+            })
+            .await;
             if !is_still_current() {
                 return;
             }
@@ -2632,21 +2706,32 @@ fn retry_offline_delete(store: ClientStore, note_id: Uuid) {
 /// Drains deferred remote blob deletions for `note_id` ONLY after the note's
 /// `PATCH` / `POST` succeeded, double-checking across ALL loaded notes that no
 /// queued blob is still referenced by `note_id` or any sibling/original note
-/// (H4, W2b-10).
+/// (H4, W2b-10, S5B-6). Defers whenever any single-locked note is hidden so
+/// shared Conflict-Copy blobs referenced by a locked note are never deleted!
 pub(super) fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    if !nb.pending_blob_deletes.with(|m| m.contains_key(&note_id)) {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    let has_locked_hidden = !nb.is_unlocked_untracked()
+        || nb
+            .notes
+            .with_untracked(|all| all.iter().any(|n| n.is_locked_hidden()));
+    if has_locked_hidden || !has_live_session(store) {
+        persist_offline_queue(store, ws_id);
+        return;
+    }
     let Some(queued) = nb.pending_blob_deletes.with(|m| m.remove(&note_id)) else {
         return;
     };
-    if queued.is_empty() || !has_live_session(store) {
+    persist_offline_queue(store, ws_id);
+    if queued.is_empty() {
         return;
     }
     let mut still_referenced = std::collections::HashSet::new();
     nb.notes.with_untracked(|all| {
         for note in all {
-            if note.is_locked_hidden() {
-                continue;
-            }
             for b in &note.payload.blocks {
                 if let NoteBlock::Images { items, .. } = b {
                     for im in items {
@@ -2681,6 +2766,34 @@ pub(super) fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id
             .await;
         }
     });
+}
+
+/// Drains all persisted/deferred blob deletions for notes that have no pending
+/// unsynced saves once all locked notes in the workspace are unlocked (S5B-6).
+pub(super) fn flush_all_deferred_blob_deletes_if_safe(store: ClientStore) {
+    let nb = store.notebook;
+    if !has_live_session(store)
+        || !nb.is_unlocked_untracked()
+        || nb
+            .notes
+            .with_untracked(|all| all.iter().any(|n| n.is_locked_hidden()))
+    {
+        return;
+    }
+    let eligible: Vec<Uuid> = nb.pending_blob_deletes.with(|m| {
+        m.keys()
+            .copied()
+            .filter(|nid| {
+                !nb.pending_offline_creates.with(|s| s.contains(nid))
+                    && !nb.pending_offline_saves.with(|s| s.contains(nid))
+                    && !nb.in_flight_creates.with(|s| s.contains(nid))
+                    && !nb.in_flight_saves.with(|m| m.contains_key(nid))
+            })
+            .collect()
+    });
+    for nid in eligible {
+        flush_deferred_blob_deletes_after_save(store, nid);
+    }
 }
 
 /// Synchronously encrypts and persists the latest snapshot of a single-locked
@@ -3359,8 +3472,10 @@ pub fn flush_pending_offline_saves(store: ClientStore) {
         retry_offline_trash_op(store, nid, true);
     }
 
-    // 7. Resume any interrupted conflict-copy image re-encryptions (W2b-09).
+    // 7. Resume any interrupted conflict-copy image re-encryptions (W2b-09)
+    //    and drain deferred blob deletions once all notes are unlocked (S5B-6).
     resume_pending_conflict_image_reencryptions(store);
+    flush_all_deferred_blob_deletes_if_safe(store);
 }
 
 /// 240Hz O(1) instant local mutation + debounced, per-note serialized
@@ -3782,32 +3897,54 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             }
             Ok(_) => {}
             Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
-                nb.lock_flushed_while_saving.with(|m| {
-                    m.remove(&note_id);
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 // Preserve local unsynced edits as a private Conflict Copy BEFORE
                 // pulling the authoritative server snapshot so multi-device edits
                 // are never silently overwritten (#4), and cancel deferred blob
                 // deletions so server-referenced blobs stay intact (H4).
                 let preserved = preserve_local_conflict_copy(store, note_id).is_some();
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_resave_after_save.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_blob_deletes.with(|m| {
-                    m.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = if preserved {
-                    store.tr("notebookConflictPreservedToast")
+                let locked_cant_preserve = !preserved
+                    && (!nb.is_unlocked_untracked()
+                        || nb
+                            .find_any_note(note_id)
+                            .is_some_and(|n| n.is_locked_hidden()));
+                if locked_cant_preserve {
+                    // Vault or single note locked while PATCH was in flight (`nb.secrets`
+                    // wiped): keep `note_id` queued (restoring any lock-flushed snapshot)
+                    // and skip server overwrite so the next unlock forks the Conflict Copy
+                    // safely (S5B-3).
+                    if let Some(dto) = lock_flushed {
+                        upsert_raw_note_dto(nb, dto.clone());
+                        crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                    }
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
-                    err.localized(store.locale.get_untracked())
-                };
-                store.show_toast(msg, OpsToastTone::Warning);
-                refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_resave_after_save.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = if preserved {
+                        store.tr("notebookConflictPreservedToast")
+                    } else {
+                        err.localized(store.locale.get_untracked())
+                    };
+                    store.show_toast(msg, OpsToastTone::Warning);
+                    refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                }
             }
             Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
@@ -3820,22 +3957,69 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
             Err(err) if in_hydrated_ws => {
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_resave_after_save.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_blob_deletes.with(|m| {
-                    m.remove(&note_id);
-                });
-                nb.lock_flushed_while_saving.with(|s| {
-                    s.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = err.localized(store.locale.get_untracked());
-                store.show_toast(msg, OpsToastTone::Error);
+                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
+                let remote_gone_or_trashed = err.status == 404
+                    || err.status == 403
+                    || err.code == "notebook_trashed"
+                    || err.code == "note_not_found"
+                    || err.code == "not_found";
+                if remote_gone_or_trashed {
+                    let preserved = preserve_local_conflict_copy(store, note_id).is_some();
+                    let locked_cant_preserve = !preserved
+                        && (!nb.is_unlocked_untracked()
+                            || nb
+                                .find_any_note(note_id)
+                                .is_some_and(|n| n.is_locked_hidden()));
+                    if locked_cant_preserve {
+                        if let Some(dto) = lock_flushed {
+                            upsert_raw_note_dto(nb, dto.clone());
+                            crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                        }
+                        nb.pending_offline_saves.with(|s| {
+                            s.insert(note_id);
+                        });
+                        nb.pending_blob_deletes.with(|m| {
+                            m.remove(&note_id);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    } else {
+                        nb.pending_offline_saves.with(|s| {
+                            s.remove(&note_id);
+                        });
+                        nb.pending_resave_after_save.with(|s| {
+                            s.remove(&note_id);
+                        });
+                        nb.pending_blob_deletes.with(|m| {
+                            m.remove(&note_id);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        nb.sync_status.set(NotebookSyncStatus::Synced);
+                        if preserved {
+                            store.show_toast(
+                                store.tr("notebookConflictPreservedToast"),
+                                OpsToastTone::Warning,
+                            );
+                        } else {
+                            let msg = err.localized(store.locale.get_untracked());
+                            store.show_toast(msg, OpsToastTone::Error);
+                        }
+                    }
+                } else {
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_resave_after_save.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = err.localized(store.locale.get_untracked());
+                    store.show_toast(msg, OpsToastTone::Error);
+                }
             }
             Err(_) => {
                 if store.session_generation.get_untracked() == sgen {
@@ -5406,26 +5590,36 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
             }
             Ok(_) => {}
             Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
-                nb.lock_flushed_while_saving.with(|m| {
-                    m.remove(&note_id);
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 // Preserve local unsynced content from `original_note_snapshot`
                 // (since `nb.notes[note_id]` was already wiped on UI thread, #017).
                 let preserved =
                     preserve_local_conflict_copy_from_note(store, &original_note_snapshot)
                         .is_some();
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = if preserved {
-                    store.tr("notebookConflictPreservedToast")
+                if !preserved && !nb.is_unlocked_untracked() {
+                    if let Some(dto) = lock_flushed {
+                        upsert_raw_note_dto(nb, dto.clone());
+                        crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                    }
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
-                    err.localized(store.locale.get_untracked())
-                };
-                store.show_toast(msg, OpsToastTone::Warning);
-                refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = if preserved {
+                        store.tr("notebookConflictPreservedToast")
+                    } else {
+                        err.localized(store.locale.get_untracked())
+                    };
+                    store.show_toast(msg, OpsToastTone::Warning);
+                    refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                }
             }
             Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
