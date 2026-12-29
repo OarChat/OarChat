@@ -90,14 +90,15 @@ pub use settings::{
 };
 pub use state::{
     ActiveOverlay, AttachmentItem, AuditLogItem, AuthStage, BillingSummary, ChannelItem,
-    ChatMessageItem, ClientStore, ComposerScope, DesktopUnreadConversation, DesktopUpdateChannel,
-    DesktopUpdateInfo, DesktopUpdateState, DeviceSessionItem, DraftMention, EndpointRegion,
-    FilesSortOrder, FilesViewMode, InstallBlockedReason, LaterMeta, LocalePreference, MemberItem,
-    MembersFilter, MentionMeta, MessageDensity, MobileMessagesSegment, MobileTab,
-    PendingPostAuthAction, PinnedMeta, RailView, ReactionItem, ReactionPickerAnchor, RightPanel,
-    SavedMeta, SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
-    WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceFileItem,
-    WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView, wire_system_locale_sync,
+    ChatMessageItem, ClientStore, ComposerScope, ConnectionUiState, DesktopUnreadConversation,
+    DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState, DeviceSessionItem, DraftMention,
+    EndpointRegion, FilesSortOrder, FilesViewMode, InstallBlockedReason, LaterMeta,
+    LocalePreference, MemberItem, MembersFilter, MentionMeta, MessageDensity,
+    MobileMessagesSegment, MobileTab, PendingPostAuthAction, PinnedMeta, RailView, ReactionItem,
+    ReactionPickerAnchor, RightPanel, SavedMeta, SearchCategory, SettingsSection, ThemePreference,
+    ThreadSummaryMeta, ThreadsFilter, WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId,
+    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView,
+    wire_system_locale_sync,
 };
 pub use support_view::{
     mobile_hub_support_card, support_desktop_chat_island, support_desktop_queue_sidebar,

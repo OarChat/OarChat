@@ -101,6 +101,9 @@ pub fn hydrate_analytics(store: ClientStore, force: bool) {
         an.seed_demo_data(ws_id);
         return;
     }
+    if !store.is_live_connected_untracked() {
+        return;
+    }
     let sgen = current_session_generation();
     let wgen = store.current_workspace_generation_untracked();
     let seq = next_seq(an.hydrate_seq);

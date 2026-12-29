@@ -24,6 +24,7 @@ use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 pub const AGENT_TOKEN_PREFIX: &str = "ocm_live_";
@@ -68,7 +69,7 @@ pub(crate) async fn unmute_expired_incidents(
 ) -> Result<u64, sqlx::Error> {
     let res = sqlx::query(
         "UPDATE monitor_incidents i
-         SET status = 'open', muted_until = NULL
+         SET status = 'open', acked_by = NULL, acked_at = NULL, muted_until = NULL
          FROM monitor_nodes n
          JOIN workspaces w ON w.id = n.workspace_id
          LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id
@@ -113,7 +114,7 @@ pub(crate) async fn unmute_expired_incidents_for_workspace(
     }
     let res = sqlx::query(
         "UPDATE monitor_incidents i
-         SET status = 'open', muted_until = NULL
+         SET status = 'open', acked_by = NULL, acked_at = NULL, muted_until = NULL
          FROM monitor_nodes n
          JOIN workspaces w ON w.id = n.workspace_id
          LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id
@@ -175,7 +176,8 @@ pub(crate) fn sha256_hex(raw: &str) -> String {
 pub(crate) fn truncate_clean(raw: &str, max_chars: usize) -> String {
     raw.trim()
         .chars()
-        .filter(|c| !c.is_control() || *c == '\n')
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .filter(|c| !c.is_control())
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -569,6 +571,7 @@ pub(crate) fn node_summary_from_row_with_probes(
         has_down_probe,
     );
     let is_off = status == "offline";
+    let is_pending = status == "pending";
     let now = Utc::now();
     let muted_until: Option<DateTime<Utc>> = row
         .get::<Option<DateTime<Utc>>, _>("muted_until")
@@ -616,13 +619,22 @@ pub(crate) fn node_summary_from_row_with_probes(
             row.get::<i64, _>("uptime_secs").max(0) as u64
         },
         latency_ms: if is_off { None } else { row.get("latency_ms") },
-        container_count: row.get::<i32, _>("container_count").max(0) as u32,
+        container_count: if is_off {
+            0
+        } else {
+            row.get::<i32, _>("container_count").max(0) as u32
+        },
         agent_version: row.get("agent_version"),
         alert_channel_id: row.get("alert_channel_id"),
+        alert_channel_redacted: false,
         muted_until,
         last_seen_at,
         created_at: row.get("created_at"),
-        spark_cpu,
+        spark_cpu: if is_off || is_pending {
+            Vec::new()
+        } else {
+            spark_cpu
+        },
     }
 }
 
@@ -631,6 +643,51 @@ pub(crate) fn node_summary_from_row(
     spark_cpu: Vec<f64>,
 ) -> MonitorNodeSummaryDto {
     node_summary_from_row_with_probes(row, spark_cpu, false)
+}
+
+/// Masks private `alert_channel_id` bindings on `nodes` when `caller_id` is not a member of
+/// that private channel, setting `alert_channel_id = None` and `alert_channel_redacted = true`.
+pub(crate) async fn mask_inaccessible_node_alert_channels(
+    pool: &PgPool,
+    caller_id: Uuid,
+    nodes: &mut [MonitorNodeSummaryDto],
+) -> ApiResult<()> {
+    let channel_ids: Vec<Uuid> = nodes
+        .iter()
+        .filter_map(|n| n.alert_channel_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if channel_ids.is_empty() {
+        return Ok(());
+    }
+    let redacted_ids: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        "SELECT c.id
+         FROM channels c
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
+         WHERE c.id = ANY($1::uuid[])
+           AND c.kind = 'private'
+           AND cm.user_id IS NULL",
+    )
+    .bind(&channel_ids)
+    .bind(caller_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    if !redacted_ids.is_empty() {
+        for node in nodes.iter_mut() {
+            if node
+                .alert_channel_id
+                .is_some_and(|id| redacted_ids.contains(&id))
+            {
+                node.alert_channel_id = None;
+                node.alert_channel_redacted = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Posts a server-generated Beacon alert card into a target workspace channel using a dedicated

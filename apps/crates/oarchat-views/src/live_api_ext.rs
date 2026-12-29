@@ -3875,7 +3875,11 @@ compact_items! {
             return;
         }
         if !store.is_live_connected_untracked() {
-            store.toast_warn("errNetwork");
+            if store.is_live_restoring_untracked() {
+                store.toast_restoring_or_offline();
+            } else {
+                store.toast_warn("errNetwork");
+            }
             return;
         }
         let (ws_id, req_seq, sgen) = (
@@ -3916,7 +3920,11 @@ compact_items! {
             return;
         }
         if !store.is_live_connected_untracked() {
-            store.toast_warn("errNetwork");
+            if store.is_live_restoring_untracked() {
+                store.toast_restoring_or_offline();
+            } else {
+                store.toast_warn("errNetwork");
+            }
             return;
         }
         let (ws_id, req_seq) = (
@@ -3948,7 +3956,11 @@ compact_items! {
             return;
         }
         if !store.is_live_connected_untracked() {
-            store.toast_warn("errNetwork");
+            if store.is_live_restoring_untracked() {
+                store.toast_restoring_or_offline();
+            } else {
+                store.toast_warn("errNetwork");
+            }
             return;
         }
         let (ws_id, req_seq) = (

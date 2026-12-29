@@ -3351,7 +3351,7 @@ comp_fns! {
                     return;
                 }
                 if store.is_live_restoring_untracked() {
-                    store.toast_warn("errOfflineCached");
+                    store.toast_restoring_or_offline();
                     return;
                 }
                 let is_src = store.markdown_source_mode.get_untracked();

@@ -84,6 +84,10 @@ pub enum MonitorModal {
         node_id: String,
         node_name: String,
     },
+    ConfirmRotateToken {
+        node_id: String,
+        node_name: String,
+    },
     MobileNodeSheet {
         node_id: String,
     },
@@ -99,11 +103,18 @@ pub struct MonitorClientState {
     pub section: Signal<MonitorSection>,
     pub fleet_view_mode: Signal<MonitorFleetViewMode>,
     pub group_filter: Signal<MonitorGroupFilter>,
+    pub alert_filter: Signal<String>,
     pub sort_order: Signal<MonitorSortOrder>,
     pub search_query: Signal<String>,
     pub period: Signal<String>,
     pub node_sub_tab: Signal<MonitorNodeSubTab>,
     pub chart_hover_idx: Signal<Option<usize>>,
+    pub docker_abnormal_only: Signal<bool>,
+    pub proc_sort_by_mem: Signal<bool>,
+    pub alerts_sub_tab: Signal<String>,
+    pub alert_node_filter: Signal<Option<(String, String)>>,
+    pub mobile_specs_expanded: Signal<bool>,
+    pub auto_period_hint: Signal<bool>,
     /// Drives native Level-4 `MobileRoute::BeaconNode` push screen on iOS/Android.
     pub mobile_node_open: Signal<bool>,
     pub loading: Signal<bool>,
@@ -135,12 +146,16 @@ pub struct MonitorClientState {
     pub add_group_key: Signal<String>,
     pub add_alert_channel_id: Signal<Option<Uuid>>,
     pub add_platform: Signal<MonitorInstallPlatform>,
+    pub token_modal_is_rotation: Signal<bool>,
     pub created_token_once: Signal<Option<(String, String, String)>>, // (node_name, token, base_url)
     // Edit-node modal form signals
     pub edit_name: Signal<String>,
     pub edit_region: Signal<String>,
     pub edit_group_key: Signal<String>,
     pub edit_alert_channel_id: Signal<Option<Uuid>>,
+    pub edit_alert_channel_initial: Signal<Option<Uuid>>,
+    pub edit_alert_channel_redacted: Signal<bool>,
+    pub edit_alert_channel_touched: Signal<bool>,
     // Share-card modal signals
     pub share_channel_id: Signal<Option<Uuid>>,
     pub share_note: Signal<String>,
@@ -156,6 +171,9 @@ pub struct MonitorClientState {
     pub rule_cooldown_secs: Signal<String>,
     pub rule_severity: Signal<String>,
     pub rule_channel_id: Signal<Option<Uuid>>,
+    pub rule_channel_initial: Signal<Option<Uuid>>,
+    pub rule_channel_redacted: Signal<bool>,
+    pub rule_channel_touched: Signal<bool>,
 }
 
 impl Default for MonitorClientState {
@@ -175,11 +193,18 @@ impl MonitorClientState {
             section: signal(MonitorSection::Fleet),
             fleet_view_mode: signal(MonitorFleetViewMode::Cards),
             group_filter: signal(MonitorGroupFilter::All),
+            alert_filter: signal("all".to_string()),
             sort_order: signal(MonitorSortOrder::Status),
             search_query: signal(String::new()),
             period: signal("1h".to_string()),
             node_sub_tab: signal(MonitorNodeSubTab::Metrics),
             chart_hover_idx: signal(None),
+            docker_abnormal_only: signal(false),
+            proc_sort_by_mem: signal(false),
+            alerts_sub_tab: signal("all".to_string()),
+            alert_node_filter: signal(None),
+            mobile_specs_expanded: signal(false),
+            auto_period_hint: signal(false),
             mobile_node_open: signal(false),
             loading: signal(false),
             detail_loading: signal(false),
@@ -208,11 +233,15 @@ impl MonitorClientState {
             add_group_key: signal("prod".to_string()),
             add_alert_channel_id: signal(None),
             add_platform: signal(MonitorInstallPlatform::Linux),
+            token_modal_is_rotation: signal(false),
             created_token_once: signal(None),
             edit_name: signal(String::new()),
             edit_region: signal(String::new()),
             edit_group_key: signal("prod".to_string()),
             edit_alert_channel_id: signal(None),
+            edit_alert_channel_initial: signal(None),
+            edit_alert_channel_redacted: signal(false),
+            edit_alert_channel_touched: signal(false),
             share_channel_id: signal(None),
             share_note: signal(String::new()),
             probe_name: signal(String::new()),
@@ -225,6 +254,9 @@ impl MonitorClientState {
             rule_cooldown_secs: signal("900".to_string()),
             rule_severity: signal("warn".to_string()),
             rule_channel_id: signal(None),
+            rule_channel_initial: signal(None),
+            rule_channel_redacted: signal(false),
+            rule_channel_touched: signal(false),
         }
     }
 
@@ -249,6 +281,7 @@ impl MonitorClientState {
         batch(|| {
             self.modal.set(MonitorModal::None);
             self.created_token_once.set(None);
+            self.token_modal_is_rotation.set(false);
             self.create_node_seq.update(|n| *n = n.wrapping_add(1));
         });
     }
@@ -257,6 +290,7 @@ impl MonitorClientState {
         batch(|| {
             self.dismiss_popovers();
             self.created_token_once.set(None);
+            self.token_modal_is_rotation.set(false);
             self.create_node_seq.update(|n| *n = n.wrapping_add(1));
             self.add_name.set(String::new());
             self.add_region.set(String::new());
@@ -277,12 +311,16 @@ impl MonitorClientState {
             "other".to_string()
         };
         let alert_ch = node.alert_channel_id;
+        let alert_ch_redacted = node.alert_channel_redacted;
         batch(|| {
             self.dismiss_popovers();
             self.edit_name.set(name);
             self.edit_region.set(region);
             self.edit_group_key.set(group_key);
             self.edit_alert_channel_id.set(alert_ch);
+            self.edit_alert_channel_initial.set(alert_ch);
+            self.edit_alert_channel_redacted.set(alert_ch_redacted);
+            self.edit_alert_channel_touched.set(false);
             self.modal.set(MonitorModal::EditNode { node_id: nid });
         });
     }
@@ -297,6 +335,9 @@ impl MonitorClientState {
             self.rule_cooldown_secs.set("900".to_string());
             self.rule_severity.set("warn".to_string());
             self.rule_channel_id.set(None);
+            self.rule_channel_initial.set(None);
+            self.rule_channel_redacted.set(false);
+            self.rule_channel_touched.set(false);
             self.modal.set(MonitorModal::EditRule { rule_id: None });
         });
     }
@@ -310,6 +351,7 @@ impl MonitorClientState {
         let cd = rule.cooldown_secs.to_string();
         let sev = rule.severity.clone();
         let ch = rule.channel_id;
+        let ch_redacted = rule.channel_redacted;
         batch(|| {
             self.dismiss_popovers();
             self.rule_name.set(name);
@@ -319,6 +361,9 @@ impl MonitorClientState {
             self.rule_cooldown_secs.set(cd);
             self.rule_severity.set(sev);
             self.rule_channel_id.set(ch);
+            self.rule_channel_initial.set(ch);
+            self.rule_channel_redacted.set(ch_redacted);
+            self.rule_channel_touched.set(false);
             self.modal
                 .set(MonitorModal::EditRule { rule_id: Some(rid) });
         });
@@ -338,6 +383,7 @@ impl MonitorClientState {
             || self.incidents.with_untracked(|v| !v.is_empty())
             || self.rules.with_untracked(|v| !v.is_empty())
             || self.active_node_id.get_untracked().is_some()
+            || self.alert_node_filter.with_untracked(Option::is_some)
             || self.hydrated_workspace_id.get_untracked().is_some()
             || self.last_synced_ms.get_untracked() != 0
             || self.poller_active_seq.get_untracked().is_some()
@@ -354,8 +400,16 @@ impl MonitorClientState {
             || self.alerts_loading.get_untracked()
             || !self.add_name.get_untracked().is_empty()
             || !self.edit_name.get_untracked().is_empty()
+            || self.edit_alert_channel_id.get_untracked().is_some()
+            || self.edit_alert_channel_initial.get_untracked().is_some()
+            || self.edit_alert_channel_redacted.get_untracked()
+            || self.edit_alert_channel_touched.get_untracked()
             || !self.probe_target.get_untracked().is_empty()
             || !self.rule_name.get_untracked().is_empty()
+            || self.rule_channel_id.get_untracked().is_some()
+            || self.rule_channel_initial.get_untracked().is_some()
+            || self.rule_channel_redacted.get_untracked()
+            || self.rule_channel_touched.get_untracked()
             || !self.share_note.get_untracked().is_empty()
             || has_unscrubbed_seqs;
         if !needs_clear {
@@ -382,6 +436,24 @@ impl MonitorClientState {
             }
             if self.active_node_id.get_untracked().is_some() {
                 self.active_node_id.set(None);
+            }
+            if self.alert_node_filter.with_untracked(Option::is_some) {
+                self.alert_node_filter.set(None);
+            }
+            if self.auto_period_hint.get_untracked() {
+                self.auto_period_hint.set(false);
+            }
+            if self.docker_abnormal_only.get_untracked() {
+                self.docker_abnormal_only.set(false);
+            }
+            if self.proc_sort_by_mem.get_untracked() {
+                self.proc_sort_by_mem.set(false);
+            }
+            if self.mobile_specs_expanded.get_untracked() {
+                self.mobile_specs_expanded.set(false);
+            }
+            if self.alerts_sub_tab.with_untracked(|s| s != "all") {
+                self.alerts_sub_tab.set("all".to_string());
             }
             if self.hydrated_workspace_id.get_untracked().is_some() {
                 self.hydrated_workspace_id.set(None);
@@ -437,6 +509,18 @@ impl MonitorClientState {
             if !self.edit_region.get_untracked().is_empty() {
                 self.edit_region.set(String::new());
             }
+            if self.edit_alert_channel_id.get_untracked().is_some() {
+                self.edit_alert_channel_id.set(None);
+            }
+            if self.edit_alert_channel_initial.get_untracked().is_some() {
+                self.edit_alert_channel_initial.set(None);
+            }
+            if self.edit_alert_channel_redacted.get_untracked() {
+                self.edit_alert_channel_redacted.set(false);
+            }
+            if self.edit_alert_channel_touched.get_untracked() {
+                self.edit_alert_channel_touched.set(false);
+            }
             if !self.probe_name.get_untracked().is_empty() {
                 self.probe_name.set(String::new());
             }
@@ -445,6 +529,18 @@ impl MonitorClientState {
             }
             if !self.rule_name.get_untracked().is_empty() {
                 self.rule_name.set(String::new());
+            }
+            if self.rule_channel_id.get_untracked().is_some() {
+                self.rule_channel_id.set(None);
+            }
+            if self.rule_channel_initial.get_untracked().is_some() {
+                self.rule_channel_initial.set(None);
+            }
+            if self.rule_channel_redacted.get_untracked() {
+                self.rule_channel_redacted.set(false);
+            }
+            if self.rule_channel_touched.get_untracked() {
+                self.rule_channel_touched.set(false);
             }
             if !self.share_note.get_untracked().is_empty() {
                 self.share_note.set(String::new());
@@ -469,11 +565,18 @@ impl MonitorClientState {
             self.active_node_id.set(None);
             self.section.set(MonitorSection::Fleet);
             self.group_filter.set(MonitorGroupFilter::All);
+            self.alert_filter.set("all".to_string());
             self.sort_order.set(MonitorSortOrder::Status);
             self.search_query.set(String::new());
             self.period.set("1h".to_string());
             self.node_sub_tab.set(MonitorNodeSubTab::Metrics);
             self.chart_hover_idx.set(None);
+            self.docker_abnormal_only.set(false);
+            self.proc_sort_by_mem.set(false);
+            self.alerts_sub_tab.set("all".to_string());
+            self.alert_node_filter.set(None);
+            self.mobile_specs_expanded.set(false);
+            self.auto_period_hint.set(false);
             self.mobile_node_open.set(false);
             self.loading.set(false);
             self.detail_loading.set(false);
@@ -494,11 +597,15 @@ impl MonitorClientState {
             self.add_group_key.set("prod".to_string());
             self.add_alert_channel_id.set(None);
             self.add_platform.set(MonitorInstallPlatform::Linux);
+            self.token_modal_is_rotation.set(false);
             self.created_token_once.set(None);
             self.edit_name.set(String::new());
             self.edit_region.set(String::new());
             self.edit_group_key.set("prod".to_string());
             self.edit_alert_channel_id.set(None);
+            self.edit_alert_channel_initial.set(None);
+            self.edit_alert_channel_redacted.set(false);
+            self.edit_alert_channel_touched.set(false);
             self.share_channel_id.set(None);
             self.share_note.set(String::new());
             self.probe_name.set(String::new());
@@ -511,6 +618,9 @@ impl MonitorClientState {
             self.rule_cooldown_secs.set("900".to_string());
             self.rule_severity.set("warn".to_string());
             self.rule_channel_id.set(None);
+            self.rule_channel_initial.set(None);
+            self.rule_channel_redacted.set(false);
+            self.rule_channel_touched.set(false);
             self.hydrate_seq.update(|n| *n = n.wrapping_add(1));
             self.detail_seq.update(|n| *n = n.wrapping_add(1));
             self.alerts_seq.update(|n| *n = n.wrapping_add(1));
@@ -593,6 +703,7 @@ impl MonitorClientState {
                 container_count: 3,
                 agent_version: "v0.1.0".to_string(),
                 alert_channel_id: None,
+                alert_channel_redacted: false,
                 muted_until: None,
                 last_seen_at: Some(now - Duration::minutes(4)),
                 created_at: now - Duration::days(30),
@@ -633,6 +744,7 @@ impl MonitorClientState {
                 container_count: 6,
                 agent_version: "v0.1.0".to_string(),
                 alert_channel_id: None,
+                alert_channel_redacted: false,
                 muted_until: None,
                 last_seen_at: Some(now - Duration::seconds(4)),
                 created_at: now - Duration::days(68),
@@ -673,6 +785,7 @@ impl MonitorClientState {
                 container_count: 9,
                 agent_version: "v0.1.0".to_string(),
                 alert_channel_id: None,
+                alert_channel_redacted: false,
                 muted_until: None,
                 last_seen_at: Some(now - Duration::seconds(3)),
                 created_at: now - Duration::days(42),
@@ -713,6 +826,7 @@ impl MonitorClientState {
                 container_count: 7,
                 agent_version: "v0.1.0".to_string(),
                 alert_channel_id: None,
+                alert_channel_redacted: false,
                 muted_until: None,
                 last_seen_at: Some(now - Duration::seconds(2)),
                 created_at: now - Duration::days(29),
@@ -796,6 +910,7 @@ impl MonitorClientState {
                 severity: "crit".to_string(),
                 channel_id: None,
                 channel_name: Some("ops-alerts".to_string()),
+                channel_redacted: false,
                 enabled: true,
                 cooldown_secs: 900,
             },
@@ -809,6 +924,7 @@ impl MonitorClientState {
                 severity: "warn".to_string(),
                 channel_id: None,
                 channel_name: Some("ops-alerts".to_string()),
+                channel_redacted: false,
                 enabled: true,
                 cooldown_secs: 900,
             },
@@ -822,6 +938,7 @@ impl MonitorClientState {
                 severity: "crit".to_string(),
                 channel_id: None,
                 channel_name: Some("ops-alerts".to_string()),
+                channel_redacted: false,
                 enabled: true,
                 cooldown_secs: 900,
             },
@@ -835,6 +952,7 @@ impl MonitorClientState {
                 severity: "warn".to_string(),
                 channel_id: None,
                 channel_name: Some("ops-alerts".to_string()),
+                channel_redacted: false,
                 enabled: true,
                 cooldown_secs: 900,
             },
@@ -966,7 +1084,7 @@ pub fn build_demo_node_detail(
             net_in_mbps: if is_off { 0.0 } else { node.net_in_mbps },
             net_out_mbps: if is_off { 0.0 } else { node.net_out_mbps },
             uptime_text: if is_off {
-                "offline".to_string()
+                String::new()
             } else {
                 "42d".to_string()
             },
@@ -983,7 +1101,7 @@ pub fn build_demo_node_detail(
             net_in_mbps: if is_off { 0.0 } else { 18.0 },
             net_out_mbps: if is_off { 0.0 } else { 14.0 },
             uptime_text: if is_off {
-                "offline".to_string()
+                String::new()
             } else {
                 "42d".to_string()
             },
@@ -991,47 +1109,39 @@ pub fn build_demo_node_detail(
         },
     ];
 
-    let processes = vec![
-        MonitorProcessDto {
-            pid: 1842,
-            user: if node.group_key == "db" {
-                "postgres"
-            } else {
-                "oarchat"
-            }
-            .to_string(),
-            command: if node.group_key == "db" {
-                "postgres: walwriter + logical replication".to_string()
-            } else {
-                "oarchat-server --workers 8 --ws-fanout".to_string()
+    let processes = if is_off {
+        Vec::new()
+    } else {
+        vec![
+            MonitorProcessDto {
+                pid: 1842,
+                user: if node.group_key == "db" {
+                    "postgres"
+                } else {
+                    "oarchat"
+                }
+                .to_string(),
+                command: if node.group_key == "db" {
+                    "postgres: walwriter + logical replication".to_string()
+                } else {
+                    "oarchat-server --workers 8 --ws-fanout".to_string()
+                },
+                cpu_pct: (node.cpu_pct * 0.55 * 10.0).round() / 10.0,
+                mem_pct: (node.ram_pct * 0.45 * 10.0).round() / 10.0,
+                rss_mb: (node.ram_used_gb * 450.0).round(),
+                state: "R".to_string(),
             },
-            cpu_pct: if is_off {
-                0.0
-            } else {
-                (node.cpu_pct * 0.55 * 10.0).round() / 10.0
+            MonitorProcessDto {
+                pid: 904,
+                user: "oarchat".to_string(),
+                command: "/usr/local/bin/oarchat-agent --interval 10s".to_string(),
+                cpu_pct: 0.2,
+                mem_pct: 0.01,
+                rss_mb: 7.4,
+                state: "S".to_string(),
             },
-            mem_pct: if is_off {
-                0.0
-            } else {
-                (node.ram_pct * 0.45 * 10.0).round() / 10.0
-            },
-            rss_mb: if is_off {
-                0.0
-            } else {
-                (node.ram_used_gb * 450.0).round()
-            },
-            state: if is_off { "N/A" } else { "R" }.to_string(),
-        },
-        MonitorProcessDto {
-            pid: 904,
-            user: "oarchat".to_string(),
-            command: "/usr/local/bin/oarchat-agent --interval 10s".to_string(),
-            cpu_pct: if is_off { 0.0 } else { 0.2 },
-            mem_pct: 0.01,
-            rss_mb: 7.4,
-            state: if is_off { "N/A" } else { "S" }.to_string(),
-        },
-    ];
+        ]
+    };
 
     let probes = vec![MonitorProbeDto {
         id: format!("probe-{}", node.id),

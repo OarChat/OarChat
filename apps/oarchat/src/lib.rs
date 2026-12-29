@@ -1402,6 +1402,12 @@ fn wire_live_runtime(
             store.desktop_window_focused.set(visible_and_focused);
             if visible_and_focused {
                 store.mark_active_channel_read_if_visible();
+                if store.needs_session_restore_untracked() {
+                    oarchat_views::live_api::on_app_foreground_restore(store);
+                } else if store.is_live_connected_untracked() && !store.ws_connected.get_untracked()
+                {
+                    oarchat_views::live_api::ensure_ws_alive_or_reconnect(store, false);
+                }
                 if store.auth_stage.get_untracked() == AuthStage::Authenticated
                     && store.desktop_notifications_enabled.get_untracked()
                 {
@@ -2358,15 +2364,62 @@ fn restoring_splash_surface(store: ClientStore) -> View {
         .items_center()
         .justify_center()
         .child(oarchat_brand_mark(42.0, P::brand_surface()));
+    let net_hint = when(
+        move || !store.os_network_online() || store.os_cellular_restricted(),
+        move || {
+            text(move || {
+                let hint_key = if store.os_cellular_restricted() {
+                    "restoringCellularRestrictedHint"
+                } else {
+                    "restoringOfflineHint"
+                };
+                store.tr(hint_key)
+            })
+            .test_id("auth-restoring-network-hint")
+            .mt(px(16.0))
+            .max_w(px(300.0))
+            .text_size(px(13.0))
+            .line_height(px(19.0))
+            .text_color(P::ink3())
+            .text_center()
+        },
+    );
+    let can_open_app_settings = signal(false);
+    spawn(async move {
+        let avail = nsh_core::prelude::app_settings_available().await;
+        can_open_app_settings.set(avail);
+    });
     let actions = when(
-        move || store.session_restore_retry_actions_visible.get(),
+        move || {
+            store.session_restore_retry_actions_visible.get()
+                || !store.os_network_online()
+                || store.os_cellular_restricted()
+        },
         move || {
             let profile = store.viewport.get_untracked();
+            let open_settings_btn = when(
+                move || store.os_cellular_restricted() && can_open_app_settings.get(),
+                move || {
+                    oarchat_button(
+                        "auth-restoring-open-settings-btn",
+                        store.tr("openSystemSettings"),
+                        BtnV::Primary,
+                        profile,
+                        move || {
+                            spawn(async {
+                                let _ = nsh_core::prelude::open_app_settings().await;
+                            });
+                        },
+                    )
+                },
+            );
             ui_row(8.0)
                 .test_id("auth-restoring-recovery-actions")
                 .mt(px(20.0))
+                .flex_wrap()
                 .items_center()
                 .justify_center()
+                .child(open_settings_btn)
                 .child(oarchat_button(
                     "auth-restoring-retry-btn",
                     store.tr("updaterActionRetry"),
@@ -2392,7 +2445,13 @@ fn restoring_splash_surface(store: ClientStore) -> View {
         .bg(P::canvas())
         .items_center()
         .justify_center()
-        .child(ui_col(0.0).items_center().child(tile).child(actions))
+        .child(
+            ui_col(0.0)
+                .items_center()
+                .child(tile)
+                .child(net_hint)
+                .child(actions),
+        )
 }
 
 pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
@@ -2543,7 +2602,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 store.refresh_notification_permission();
             }
             if store.needs_session_restore_untracked() {
-                oarchat_views::live_api::restore_saved_session_if_any(store);
+                oarchat_views::live_api::on_app_foreground_restore(store);
             } else if store.is_live_connected_untracked() {
                 oarchat_views::local_cache::flush_offline_outbox(store);
                 oarchat_views::live_api::on_app_foreground_resume(store);
@@ -2569,6 +2628,35 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             }
             oarchat_views::local_cache::flush_pending_credential_save_if_needed();
             oarchat_views::local_cache::checkpoint_wal_background();
+        }
+    });
+    // React to OS network route changes (NWPathMonitor on Apple, ConnectivityManager on Android,
+    // navigator.onLine on Web) and desktop OS sleep-wake events (`wake_count()`, which fires even
+    // when a laptop lid closes/opens with the app left Active in front).
+    let prev_net = stored(nsh_core::prelude::network());
+    effect(move || {
+        let cur = nsh_core::prelude::network();
+        let prev = prev_net.with(|p| {
+            let old = *p;
+            *p = cur;
+            old
+        });
+        if cur == prev {
+            return;
+        }
+        let route_changed = prev.online() && cur.online() && prev.kind != cur.kind;
+        oarchat_views::live_api::on_network_or_wake_recovered(store, route_changed);
+    });
+    let prev_wake = stored(nsh_core::prelude::wake_count());
+    effect(move || {
+        let cur = nsh_core::prelude::wake_count();
+        let woke = prev_wake.with(|p| {
+            let changed = cur != *p;
+            *p = cur;
+            changed
+        });
+        if woke {
+            oarchat_views::live_api::on_network_or_wake_recovered(store, false);
         }
     });
     if scenario.is_none() {
@@ -4522,6 +4610,156 @@ mod tests {
             .expect("click sign-in exit on restoring splash");
         app.wait_for("text:stage=SignIn;tok=false")
             .expect("sign-in exit must move Restoring -> SignIn and clear transient token");
+    }
+
+    #[test]
+    fn restoring_splash_shows_offline_and_ios_cellular_restricted_prompts_and_wake_recovers_ws() {
+        use nsh_core::platform::{CellularData, Network, NetworkKind};
+
+        #[component]
+        fn RestoringNetAndWakeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.live_mode.set(true);
+            store.session_identity_verified.set(false);
+            store.auth_stage.set(AuthStage::Restoring);
+            store.access_token.set(Some("verified-tok".into()));
+            store.session_restore_retry_actions_visible.set(false);
+
+            let prev_net = stored(nsh_core::prelude::network());
+            effect(move || {
+                let cur = nsh_core::prelude::network();
+                let prev = prev_net.with(|p| {
+                    let old = *p;
+                    *p = cur;
+                    old
+                });
+                if cur != prev {
+                    let route_changed = prev.online() && cur.online() && prev.kind != cur.kind;
+                    oarchat_views::live_api::on_network_or_wake_recovered(store, route_changed);
+                }
+            });
+            let prev_wake = stored(nsh_core::prelude::wake_count());
+            effect(move || {
+                let cur = nsh_core::prelude::wake_count();
+                let woke = prev_wake.with(|p| {
+                    let changed = cur != *p;
+                    *p = cur;
+                    changed
+                });
+                if woke {
+                    oarchat_views::live_api::on_network_or_wake_recovered(store, false);
+                }
+            });
+
+            let mark_authed_disconnected = view()
+                .test_id("mark-authed-disconnected")
+                .w(px(20.0))
+                .h(px(20.0))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &()| {
+                    store.session_identity_verified.set(true);
+                    store.auth_stage.set(AuthStage::Authenticated);
+                    store.ws_generation.set(0);
+                    store.ws_connected.set(false);
+                    store.ws_connecting.set(false);
+                });
+            let mark_ws_connected = view()
+                .test_id("mark-ws-connected")
+                .w(px(20.0))
+                .h(px(20.0))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &()| {
+                    store.ws_connected.set(true);
+                    store.ws_connecting.set(false);
+                    store.clear_connection_grace_window();
+                });
+
+            let probe = text(move || {
+                format!(
+                    "wsgen={}|conn={}|grace={}|ws_connecting={}",
+                    store.ws_generation.get(),
+                    store.ws_connected.get(),
+                    store.connection_grace_active.get(),
+                    store.ws_connecting.get()
+                )
+            });
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .h(px(24.0))
+                        .child(mark_authed_disconnected)
+                        .child(mark_ws_connected)
+                        .child(probe),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(restoring_splash_surface(store)),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RestoringNetAndWakeFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.environment.app_settings = true;
+        cfg.environment.network = Network::new(NetworkKind::None);
+        let mut app = Headless::start(cfg).expect("start RestoringNetAndWakeFixture");
+
+        // 1. OS reports NetworkKind::None -> splash shows calm offline hint + Retry/Sign-in
+        app.wait_for("id:auth-restoring-network-hint")
+            .expect("offline hint shown on restoring splash");
+        app.wait_for("当前无网络连接，恢复网络后将自动进入")
+            .expect("zh-CN offline hint rendered");
+        app.wait_for("id:auth-restoring-retry-btn")
+            .expect("retry button visible when offline");
+
+        // 2. iOS CellularData::Restricted -> shows wireless data permission hint + Open Settings button
+        app.set_environment("ios-cellular-restricted", |env| {
+            env.network =
+                Network::new(NetworkKind::Cellular).cellular_data(CellularData::Restricted);
+        })
+        .expect("set cellular restricted");
+        app.wait_for(
+            "系统未开启无线数据权限，无法连接服务器，请在系统设置中允许 OarChat 使用无线数据",
+        )
+        .expect("cellular restricted hint rendered");
+        app.wait_for("id:auth-restoring-open-settings-btn")
+            .expect("Open Settings button shown when cellular data restricted on iOS");
+
+        // 3. Verified authenticated session disconnected -> system wake immediately bumps ws_generation
+        //    and arms quiet grace window instead of waiting for backoff!
+        app.set_environment("wifi-online", |env| {
+            env.network = Network::new(NetworkKind::Wifi);
+        })
+        .expect("restore wifi");
+        app.press("id:mark-authed-disconnected")
+            .expect("mark authenticated & disconnected");
+        app.wait_for("text:wsgen=0|conn=false|grace=false|ws_connecting=false")
+            .expect("initial disconnected baseline");
+        app.set_environment("laptop-wake", |env| {
+            env.wake_count = env.wake_count.wrapping_add(1);
+        })
+        .expect("trigger OS wake");
+        app.wait_for("text:wsgen=1|conn=false|grace=true|ws_connecting=true")
+            .expect("OS wake immediately restarts WS with quiet grace window");
+
+        // 4. Turning on Airplane Mode while connected proactively tears down dangling WS at 0ms.
+        app.press("id:mark-ws-connected")
+            .expect("mark ws connected");
+        app.wait_for("text:wsgen=1|conn=true|grace=false|ws_connecting=false")
+            .expect("connected baseline");
+        app.set_environment("airplane-drop", |env| {
+            env.network = Network::new(NetworkKind::None);
+        })
+        .expect("enter airplane mode");
+        app.wait_for("text:wsgen=2|conn=false|grace=false|ws_connecting=false")
+            .expect("Airplane Mode immediately tears down dangling WS");
     }
 
     #[test]
@@ -13270,6 +13508,8 @@ mod tests {
             .expect("Apps Directory Hub mounted inside floating island");
         dapp.wait_for("id:apps-hub-card-pulse")
             .expect("Pulse app card visible in Apps Hub");
+        dapp.wait_for("id:apps-hub-card-beacon")
+            .expect("Beacon app card visible in Apps Hub");
 
         let sb_b = dapp
             .screen()
@@ -13292,6 +13532,65 @@ mod tests {
         assert!(
             sb_b.origin.x.0 + sb_b.size.width.0 <= isl_b.origin.x.0 + 0.5,
             "Apps sidebar must sit on canvas to the left of desktop-floating-island (sb={sb_b:?}, isl={isl_b:?})"
+        );
+
+        // Equal-height responsive 2-column grid + aligned bottom actions across cards.
+        let pulse_card_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-pulse")
+            .unwrap()
+            .expect("pulse card bounds")
+            .bounds;
+        let beacon_card_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-beacon")
+            .unwrap()
+            .expect("beacon card bounds")
+            .bounds;
+        let pulse_pin_b = dapp
+            .screen()
+            .layout("id:apps-card-pin-pulse")
+            .unwrap()
+            .expect("pulse pin btn bounds")
+            .bounds;
+        let pulse_open_b = dapp
+            .screen()
+            .layout("id:apps-card-open-pulse")
+            .unwrap()
+            .expect("pulse open btn bounds")
+            .bounds;
+        let beacon_open_b = dapp
+            .screen()
+            .layout("id:apps-card-open-beacon")
+            .unwrap()
+            .expect("beacon open btn bounds")
+            .bounds;
+        assert!(
+            (pulse_card_b.origin.y.0 - beacon_card_b.origin.y.0).abs() <= 0.5,
+            "Pulse and Beacon cards must share row top baseline (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+        );
+        assert!(
+            (pulse_card_b.size.height.0 - beacon_card_b.size.height.0).abs() <= 0.5,
+            "Cards in the same row must stretch to equal height (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+        );
+        assert!(
+            (pulse_card_b.size.width.0 - beacon_card_b.size.width.0).abs() <= 1.0,
+            "2-column cards must share equal responsive width (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+        );
+        assert!(
+            ((beacon_card_b.origin.x.0 + beacon_card_b.size.width.0)
+                - (isl_b.origin.x.0 + isl_b.size.width.0 - 24.0))
+                .abs()
+                <= 2.5,
+            "Trailing card must align flush with toolbar right edge (beacon={beacon_card_b:?}, isl={isl_b:?})"
+        );
+        assert!(
+            (pulse_open_b.origin.y.0 - beacon_open_b.origin.y.0).abs() <= 0.5,
+            "Card footer Open buttons must align horizontally across the row (pulse={pulse_open_b:?}, beacon={beacon_open_b:?})"
+        );
+        assert!(
+            (pulse_pin_b.size.height.0 - pulse_open_b.size.height.0).abs() <= 0.5,
+            "Pin and Open buttons in card footer must match control height (pin={pulse_pin_b:?}, open={pulse_open_b:?})"
         );
 
         // Pin Pulse from Hub card -> mounts `rail-pinned-app-pulse` inside Left Rail.

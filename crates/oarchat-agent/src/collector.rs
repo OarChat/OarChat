@@ -703,6 +703,7 @@ async fn run_cmd_with_timeout(
 ) -> Option<String> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -824,7 +825,10 @@ pub fn parse_proc_stat_cpu(raw: &str) -> Option<(u64, u64)> {
 
 pub fn parse_proc_meminfo(raw: &str) -> (f64, f64, f64, f64) {
     let mut mem_total_kb = 0u64;
-    let mut mem_avail_kb = 0u64;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb = 0u64;
+    let mut buffers_kb = 0u64;
+    let mut cached_kb = 0u64;
     let mut swap_total_kb = 0u64;
     let mut swap_free_kb = 0u64;
     for line in raw.lines() {
@@ -835,14 +839,23 @@ pub fn parse_proc_meminfo(raw: &str) -> (f64, f64, f64, f64) {
         };
         match key {
             "MemTotal:" => mem_total_kb = val,
-            "MemAvailable:" => mem_avail_kb = val,
+            "MemAvailable:" => mem_avail_kb = Some(val),
+            "MemFree:" => mem_free_kb = val,
+            "Buffers:" => buffers_kb = val,
+            "Cached:" => cached_kb = val,
             "SwapTotal:" => swap_total_kb = val,
             "SwapFree:" => swap_free_kb = val,
             _ => {}
         }
     }
+    let avail_kb = mem_avail_kb.unwrap_or_else(|| {
+        mem_free_kb
+            .saturating_add(buffers_kb)
+            .saturating_add(cached_kb)
+            .min(mem_total_kb)
+    });
     let total_gb = mem_total_kb as f64 / 1_048_576.0;
-    let used_kb = mem_total_kb.saturating_sub(mem_avail_kb);
+    let used_kb = mem_total_kb.saturating_sub(avail_kb);
     let used_gb = used_kb as f64 / 1_048_576.0;
     let ram_pct = if mem_total_kb > 0 {
         (used_kb as f64 / mem_total_kb as f64) * 100.0
@@ -1380,10 +1393,12 @@ pub fn parse_df_posix_with_host_root(
 
 async fn sample_disk_partitions(host_root: Option<&str>) -> Option<Vec<MonitorDiskPartitionDto>> {
     // Prefer local filesystems (`-l`) first so a stale/hung NFS or FUSE mount cannot
-    // stall `df` past `CMD_TIMEOUT` and blank out local disk monitoring.
-    let raw = match run_cmd("df", &["-kPl"]).await {
+    // stall `df` past `CMD_TIMEOUT` and blank out local disk monitoring. Allow partial
+    // stdout on non-zero exit so a single unreadable FUSE/gvfs mount (EACCES) does not
+    // wipe out all valid partition telemetry.
+    let raw = match run_cmd_allow_partial("df", &["-kPl"]).await {
         Some(s) => s,
-        None => run_cmd("df", &["-kP"]).await?,
+        None => run_cmd_allow_partial("df", &["-kP"]).await?,
     };
     let parts = parse_df_posix_with_host_root(&raw, host_root);
     (!parts.is_empty()).then_some(parts)
@@ -2522,5 +2537,22 @@ tmpfs 102400 0 102400 0% /host/run
 
         server.abort();
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn parse_proc_meminfo_falls_back_when_mem_available_missing() {
+        let raw = "\
+MemTotal:       16777216 kB
+MemFree:         2097152 kB
+Buffers:         1048576 kB
+Cached:          5242880 kB
+SwapTotal:       4194304 kB
+SwapFree:        3145728 kB
+";
+        let (total_gb, used_gb, ram_pct, swap_pct) = parse_proc_meminfo(raw);
+        assert!((total_gb - 16.0).abs() < 0.01);
+        assert!((used_gb - 8.0).abs() < 0.01);
+        assert!((ram_pct - 50.0).abs() < 0.1);
+        assert!((swap_pct - 25.0).abs() < 0.1);
     }
 }

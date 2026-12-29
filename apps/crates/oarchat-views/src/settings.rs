@@ -5672,9 +5672,11 @@ fn about_section(store: ClientStore) -> View {
                 .truncate(),
         );
 
-    let (rt_key, rt_color) = if ws_connected {
+    let (rt_key, rt_color) = if !store.os_network_online() || store.os_cellular_restricted() {
+        ("statusOffline", P::ink3())
+    } else if ws_connected {
         ("statusConnected", P::green())
-    } else if ws_connecting {
+    } else if ws_connecting || store.session_restoring.get() {
         ("statusConnecting", P::amber())
     } else {
         ("statusOffline", P::ink3())
