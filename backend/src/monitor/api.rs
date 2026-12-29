@@ -9,10 +9,10 @@ use crate::monitor::{
     clamp_report_interval, compute_live_status_with_probes, effective_offline_grace_secs,
     ensure_alert_channel_bindable_in_tx, ensure_default_rules, generate_prefixed_id,
     group_label_for, is_rule_in_cooldown, jobs::evaluate_probe_rules_for_node,
-    node_summary_from_row, node_summary_from_row_with_probes, normalize_group_key,
-    post_system_monitor_card_to_channel, probes::validate_probe_target, random_token,
-    rule_dedup_key, severity_badge_label, sha256_hex, truncate_clean,
-    unmute_expired_incidents_for_workspace,
+    mask_inaccessible_node_alert_channels, node_summary_from_row,
+    node_summary_from_row_with_probes, normalize_group_key, post_system_monitor_card_to_channel,
+    probes::validate_probe_target, random_token, rule_dedup_key, severity_badge_label, sha256_hex,
+    truncate_clean, unmute_expired_incidents_for_workspace,
 };
 use crate::state::AppState;
 use axum::Json;
@@ -21,6 +21,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use oarchat_protocol::{
+    BatchAckMonitorIncidentsRequest, BatchAckMonitorIncidentsResponse,
     CreateMonitorAlertRuleRequest, CreateMonitorNodeRequest, CreateMonitorNodeResponse,
     CreateMonitorProbeRequest, MessageDto, MonitorAgentIngestRequest, MonitorAgentIngestResponse,
     MonitorAlertRuleDto, MonitorAlertsResponse, MonitorCardDto, MonitorContainerDto,
@@ -285,7 +286,7 @@ pub async fn get_fleet_overview(
     Path(workspace_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> ApiResult<Json<MonitorFleetOverviewResponse>> {
-    let _ = require_workspace_non_guest(&state, &headers, workspace_id).await?;
+    let (caller_id, _) = require_workspace_non_guest(&state, &headers, workspace_id).await?;
     ensure_default_rules(&state.db, workspace_id).await?;
 
     let rows = sqlx::query(
@@ -308,6 +309,7 @@ pub async fn get_fleet_overview(
             node_summary_from_row_with_probes(r, sp, has_down)
         })
         .collect();
+    mask_inaccessible_node_alert_channels(&state.db, caller_id, &mut nodes).await?;
 
     // Status-first default ordering: offline -> warn -> online -> pending
     nodes.sort_by(|a, b| {
@@ -541,16 +543,27 @@ pub async fn get_node_detail(
     };
 
     let (lookback_secs, bucket_secs, preferred_gran): (i64, f64, &str) = match period {
-        "6h" => (6 * 3600, 180.0, "raw"),
+        "6h" => (6 * 3600, 180.0, "1m"),
         "24h" => (24 * 3600, 720.0, "1m"),
         "7d" => (7 * 86400, 5400.0, "15m"),
         "30d" => (30 * 86400, 21600.0, "15m"),
         _ => (3600, 30.0, "raw"),
     };
     let since = Utc::now() - Duration::seconds(lookback_secs);
+    let raw_interval_secs: i32 = row
+        .try_get("report_interval_secs")
+        .unwrap_or(DEFAULT_REPORT_INTERVAL_SECS);
+    let raw_weight_secs = raw_sample_weight_secs(raw_interval_secs);
 
-    let sample_rows =
-        load_node_series_rows(&state.db, &node_id, preferred_gran, since, bucket_secs).await?;
+    let sample_rows = load_node_series_rows(
+        &state.db,
+        &node_id,
+        preferred_gran,
+        since,
+        bucket_secs,
+        raw_weight_secs,
+    )
+    .await?;
 
     let series: Vec<MonitorMetricPointDto> = sample_rows
         .into_iter()
@@ -579,9 +592,9 @@ pub async fn get_node_detail(
 
     let partitions: Vec<MonitorDiskPartitionDto> =
         serde_json::from_value(row.get("partitions_json")).unwrap_or_default();
-    let containers: Vec<MonitorContainerDto> =
+    let mut containers: Vec<MonitorContainerDto> =
         serde_json::from_value(row.get("containers_json")).unwrap_or_default();
-    let processes: Vec<MonitorProcessDto> =
+    let mut processes: Vec<MonitorProcessDto> =
         serde_json::from_value(row.get("processes_json")).unwrap_or_default();
 
     let probe_rows = sqlx::query(
@@ -609,7 +622,19 @@ pub async fn get_node_detail(
         })
         .collect();
     let has_down_probe = probes.iter().any(|p| p.status == "down");
-    let node = node_summary_from_row_with_probes(&row, spark_cpu, has_down_probe);
+    let mut node = node_summary_from_row_with_probes(&row, spark_cpu, has_down_probe);
+    mask_inaccessible_node_alert_channels(&state.db, user_id, std::slice::from_mut(&mut node))
+        .await?;
+    if node.status == "offline" {
+        for c in &mut containers {
+            c.status = "unreachable".to_string();
+            c.cpu_pct = 0.0;
+            c.mem_used_mb = 0.0;
+            c.net_in_mbps = 0.0;
+            c.net_out_mbps = 0.0;
+        }
+        processes.clear();
+    }
 
     Ok(Json(MonitorNodeDetailResponse {
         node,
@@ -706,9 +731,10 @@ pub async fn update_node(
 
     let spark = load_sparkline_for_node(&state, &node_id).await?;
     let has_down = node_has_down_probe(&state.db, &node_id).await?;
-    Ok(Json(node_summary_from_row_with_probes(
-        &row, spark, has_down,
-    )))
+    let mut node = node_summary_from_row_with_probes(&row, spark, has_down);
+    mask_inaccessible_node_alert_channels(&state.db, user_id, std::slice::from_mut(&mut node))
+        .await?;
+    Ok(Json(node))
 }
 
 pub async fn delete_node(
@@ -941,22 +967,27 @@ pub async fn list_alerts(
     Path(workspace_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> ApiResult<Json<MonitorAlertsResponse>> {
-    let _ = require_workspace_non_guest(&state, &headers, workspace_id).await?;
+    let (caller_id, _) = require_workspace_non_guest(&state, &headers, workspace_id).await?;
     ensure_default_rules(&state.db, workspace_id).await?;
     let _ = unmute_expired_incidents_for_workspace(&state.db, workspace_id, Utc::now()).await;
 
+    // Mask private channel id/name when the calling workspace member is not in that private channel.
     let inc_rows = sqlx::query(
         "SELECT i.*, n.name AS node_name, n.region AS node_region,
-                c.name AS channel_name, u.display_name AS acked_by_name
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE i.channel_id END AS visible_channel_id,
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE c.name END AS visible_channel_name,
+                u.display_name AS acked_by_name
          FROM monitor_incidents i
          JOIN monitor_nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
          LEFT JOIN channels c ON c.id = i.channel_id
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
          LEFT JOIN users u ON u.id = i.acked_by
          WHERE i.workspace_id = $1 AND i.status <> 'resolved'
          ORDER BY CASE i.severity WHEN 'crit' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, i.triggered_at DESC
          LIMIT 100",
     )
     .bind(workspace_id)
+    .bind(caller_id)
     .fetch_all(&state.db)
     .await?;
 
@@ -973,8 +1004,8 @@ pub async fn list_alerts(
             status: r.get("status"),
             title: r.get("title"),
             detail: r.get("detail"),
-            channel_id: r.get("channel_id"),
-            channel_name: r.get("channel_name"),
+            channel_id: r.get("visible_channel_id"),
+            channel_name: r.get("visible_channel_name"),
             acked_by: r.get("acked_by"),
             acked_by_name: r.get("acked_by_name"),
             acked_at: r.get("acked_at"),
@@ -985,13 +1016,18 @@ pub async fn list_alerts(
         .collect();
 
     let rule_rows = sqlx::query(
-        "SELECT r.*, c.name AS channel_name
+        "SELECT r.*,
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE r.channel_id END AS visible_channel_id,
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE c.name END AS visible_channel_name,
+                COALESCE(c.kind = 'private' AND cm.user_id IS NULL, FALSE) AS channel_redacted
          FROM monitor_alert_rules r
          LEFT JOIN channels c ON c.id = r.channel_id
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
          WHERE r.workspace_id = $1
          ORDER BY r.created_at ASC",
     )
     .bind(workspace_id)
+    .bind(caller_id)
     .fetch_all(&state.db)
     .await?;
 
@@ -1005,8 +1041,9 @@ pub async fn list_alerts(
             threshold: r.get("threshold"),
             duration_secs: r.get("duration_secs"),
             severity: r.get("severity"),
-            channel_id: r.get("channel_id"),
-            channel_name: r.get("channel_name"),
+            channel_id: r.get("visible_channel_id"),
+            channel_name: r.get("visible_channel_name"),
+            channel_redacted: r.get("channel_redacted"),
             enabled: r.get("enabled"),
             cooldown_secs: r.get("cooldown_secs"),
         })
@@ -1117,6 +1154,7 @@ pub async fn create_alert_rule(
         severity: severity.to_string(),
         channel_id: req.channel_id,
         channel_name,
+        channel_redacted: false,
         enabled,
         cooldown_secs,
     }))
@@ -1228,13 +1266,25 @@ pub async fn update_alert_rule(
         .await?;
     }
 
-    let channel_name = if let Some(ch_id) = channel_id {
-        sqlx::query_scalar::<_, String>("SELECT name FROM channels WHERE id = $1")
-            .bind(ch_id)
-            .fetch_optional(&mut *tx)
-            .await?
+    let (visible_channel_id, channel_name, channel_redacted) = if let Some(ch_id) = channel_id {
+        match sqlx::query_as::<_, (String, bool)>(
+            "SELECT c.name,
+                    COALESCE(c.kind = 'private' AND cm.user_id IS NULL, FALSE) AS channel_redacted
+             FROM channels c
+             LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
+             WHERE c.id = $1",
+        )
+        .bind(ch_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            Some((_, true)) => (None, None, true),
+            Some((ch_name, false)) => (Some(ch_id), Some(ch_name), false),
+            None => (Some(ch_id), None, false),
+        }
     } else {
-        None
+        (None, None, false)
     };
     tx.commit().await?;
 
@@ -1246,8 +1296,9 @@ pub async fn update_alert_rule(
         threshold: row.get("threshold"),
         duration_secs: row.get("duration_secs"),
         severity: row.get("severity"),
-        channel_id,
+        channel_id: visible_channel_id,
         channel_name,
+        channel_redacted,
         enabled: row.get("enabled"),
         cooldown_secs: row.get("cooldown_secs"),
     }))
@@ -1364,7 +1415,7 @@ pub async fn act_on_incident(
         }
         "unmute" => sqlx::query(
             "UPDATE monitor_incidents i
-                 SET status = 'open', muted_until = NULL
+                 SET status = 'open', acked_by = NULL, acked_at = NULL, muted_until = NULL
                  FROM monitor_nodes n
                  WHERE i.id = $1
                    AND n.id = i.node_id
@@ -1416,14 +1467,18 @@ pub async fn act_on_incident(
 
     let r = sqlx::query(
         "SELECT i.*, n.name AS node_name, n.region AS node_region,
-                c.name AS channel_name, u.display_name AS acked_by_name
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE i.channel_id END AS visible_channel_id,
+                CASE WHEN c.kind = 'private' AND cm.user_id IS NULL THEN NULL ELSE c.name END AS visible_channel_name,
+                u.display_name AS acked_by_name
          FROM monitor_incidents i
          JOIN monitor_nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
          LEFT JOIN channels c ON c.id = i.channel_id
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
          LEFT JOIN users u ON u.id = i.acked_by
          WHERE i.id = $1",
     )
     .bind(&incident_id)
+    .bind(user_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound)?;
@@ -1439,14 +1494,63 @@ pub async fn act_on_incident(
         status: r.get("status"),
         title: r.get("title"),
         detail: r.get("detail"),
-        channel_id: r.get("channel_id"),
-        channel_name: r.get("channel_name"),
+        channel_id: r.get("visible_channel_id"),
+        channel_name: r.get("visible_channel_name"),
         acked_by: r.get("acked_by"),
         acked_by_name: r.get("acked_by_name"),
         acked_at: r.get("acked_at"),
         muted_until: r.get("muted_until"),
         triggered_at: r.get("triggered_at"),
         resolved_at: r.get("resolved_at"),
+    }))
+}
+
+pub async fn ack_all_incidents(
+    State(state): St,
+    Path(workspace_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<BatchAckMonitorIncidentsRequest>,
+) -> ApiResult<Json<BatchAckMonitorIncidentsResponse>> {
+    let (user_id, _) = require_workspace_non_guest(&state, &headers, workspace_id).await?;
+    enforce_monitor_write_rate(&state, workspace_id, user_id).await?;
+    crate::billing::ensure_workspace_writable(&state.db, workspace_id).await?;
+    let _ = unmute_expired_incidents_for_workspace(&state.db, workspace_id, Utc::now()).await;
+
+    let node_filter = req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let res = sqlx::query(
+        "UPDATE monitor_incidents i
+         SET status = 'acked', acked_by = $2, acked_at = now(), muted_until = NULL
+         FROM monitor_nodes n
+         WHERE i.workspace_id = $1
+           AND n.id = i.node_id
+           AND n.deleted_at IS NULL
+           AND i.status = 'open'
+           AND ($3::text IS NULL OR i.node_id = $3)",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .bind(node_filter)
+    .execute(&state.db)
+    .await?;
+    let acked_count = res.rows_affected() as u32;
+
+    let open_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM monitor_incidents i
+         JOIN monitor_nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
+         WHERE i.workspace_id = $1 AND i.status = 'open'",
+    )
+    .bind(workspace_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(Json(BatchAckMonitorIncidentsResponse {
+        acked_count,
+        active_incident_count: open_cnt.max(0) as u32,
     }))
 }
 
@@ -1553,10 +1657,13 @@ pub async fn share_monitor_card_to_channel(
             .count();
         let offline = nodes.iter().filter(|n| n.status == "offline").count();
         let warn = nodes.iter().filter(|n| n.status == "warn").count();
+        let all_pending = total > 0 && online == 0 && offline == 0;
         let sev = if offline > 0 {
             "crit"
         } else if warn > 0 {
             "warn"
+        } else if all_pending {
+            "info"
         } else {
             "ok"
         };
@@ -1572,6 +1679,8 @@ pub async fn share_monitor_card_to_channel(
                 format!("{offline} OFFLINE")
             } else if warn > 0 {
                 format!("{warn} WARN")
+            } else if all_pending {
+                "PENDING".to_string()
             } else {
                 "HEALTHY".to_string()
             }),
@@ -1771,9 +1880,21 @@ pub async fn ingest_agent_telemetry(
 
     let ctrs_json = serde_json::to_value(&containers).unwrap_or_else(|_| serde_json::json!([]));
     let procs_json = serde_json::to_value(&processes).unwrap_or_else(|_| serde_json::json!([]));
-    let os_name = req.os_name.as_deref().map(|s| truncate_clean(s, 80));
-    let ip_addr = req.ip_addr.as_deref().map(|s| truncate_clean(s, 64));
-    let cpu_model = req.cpu_model.as_deref().map(|s| truncate_clean(s, 96));
+    let os_name = req
+        .os_name
+        .as_deref()
+        .map(|s| truncate_clean(s, 80))
+        .filter(|s| !s.is_empty());
+    let ip_addr = req
+        .ip_addr
+        .as_deref()
+        .map(|s| truncate_clean(s, 64))
+        .filter(|s| !s.is_empty());
+    let cpu_model = req
+        .cpu_model
+        .as_deref()
+        .map(|s| truncate_clean(s, 96))
+        .filter(|s| !s.is_empty());
     let agent_ver = truncate_clean(&req.agent_version, 32);
 
     // Serialize concurrent ingests & concurrent node soft-deletion/token-rotation inside a
@@ -1922,8 +2043,8 @@ pub async fn ingest_agent_telemetry(
     .bind(os_name)
     .bind(ip_addr)
     .bind(cpu_model)
-    .bind(vcpu_count_i32)
-    .bind(req.ram_total_gb.map(clamp_nonneg))
+    .bind(vcpu_count_i32.filter(|&v| v > 0))
+    .bind(req.ram_total_gb.map(clamp_nonneg).filter(|&v| v > 0.0))
     .bind(disk_total_gb_opt)
     .bind(&parts_json)
     .bind(&ctrs_json)
@@ -1984,27 +2105,28 @@ pub async fn ingest_agent_telemetry(
     tx.commit().await?;
 
     // Evaluate enabled threshold & container restart rules.
+    // Even while muted, still evaluate auto-resolution for already-open incidents whose
+    // underlying metric has recovered, while suppressing new incident triggers.
     let is_node_muted = node_muted_until.is_some_and(|m| m > now);
-    if !is_node_muted {
-        evaluate_threshold_rules(
-            &state,
-            workspace_id,
-            &node_id,
-            &node_name,
-            &region,
-            node_alert_channel,
-            cpu_pct,
-            ram_pct,
-            disk_pct,
-            has_disk_sample,
-            net_in_mbps,
-            effective_interval,
-            &containers,
-            &container_events,
-            now,
-        )
-        .await;
-    }
+    evaluate_threshold_rules(
+        &state,
+        workspace_id,
+        &node_id,
+        &node_name,
+        &region,
+        node_alert_channel,
+        is_node_muted,
+        cpu_pct,
+        ram_pct,
+        disk_pct,
+        has_disk_sample,
+        net_in_mbps,
+        effective_interval,
+        &containers,
+        &container_events,
+        now,
+    )
+    .await;
 
     Ok(Json(MonitorAgentIngestResponse {
         ok: true,
@@ -2135,27 +2257,24 @@ async fn is_metric_sustained(
     sample_count >= 2 && (now - since_ts).num_seconds() >= i64::from(duration_secs)
 }
 
-async fn load_node_series_rows(
-    pool: &sqlx::PgPool,
-    node_id: &str,
-    preferred_gran: &str,
-    since: DateTime<Utc>,
-    bucket_secs: f64,
-) -> ApiResult<Vec<sqlx::postgres::PgRow>> {
-    // Combine rolled-up data with fresher finer-granularity tail points so charts never lose
-    // recent minutes while waiting for background rollups, and return <= 120 points spanning
-    // the full requested period right up to the latest sample (H6).
-    let combined_cte = match preferred_gran {
+fn raw_sample_weight_secs(raw_interval_secs: i32) -> f64 {
+    f64::from(clamp_report_interval(raw_interval_secs.max(1)))
+}
+
+fn series_combined_cte(preferred_gran: &str) -> &'static str {
+    match preferred_gran {
         "1m" => {
             "WITH m1 AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        60.0::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = '1m' AND recorded_at >= $2
              ),
              raw_tail AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        $3::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = 'raw' AND recorded_at >= $2
                    AND recorded_at >= COALESCE((SELECT MAX(recorded_at) + interval '1 minute' FROM m1), '-infinity'::timestamptz)
@@ -2169,20 +2288,23 @@ async fn load_node_series_rows(
         "15m" => {
             "WITH m15 AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        900.0::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = '15m' AND recorded_at >= $2
              ),
              m1_tail AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        60.0::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = '1m' AND recorded_at >= $2
                    AND recorded_at >= COALESCE((SELECT MAX(recorded_at) + interval '15 minutes' FROM m15), '-infinity'::timestamptz)
              ),
              raw_tail AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        $3::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = 'raw' AND recorded_at >= $2
                    AND recorded_at >= GREATEST(
@@ -2201,17 +2323,35 @@ async fn load_node_series_rows(
         _ => {
             "WITH src AS (
                  SELECT recorded_at, cpu_pct, load_1, ram_pct, swap_pct,
-                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps
+                        net_in_mbps, net_out_mbps, disk_read_mbps, disk_write_mbps,
+                        $3::double precision AS w
                  FROM monitor_samples
                  WHERE node_id = $1 AND granularity = 'raw' AND recorded_at >= $2
              )"
         }
-    };
+    }
+}
+
+async fn load_node_series_rows(
+    pool: &sqlx::PgPool,
+    node_id: &str,
+    preferred_gran: &str,
+    since: DateTime<Utc>,
+    bucket_secs: f64,
+    raw_weight_secs: f64,
+) -> ApiResult<Vec<sqlx::postgres::PgRow>> {
+    // Combine rolled-up data with fresher finer-granularity tail points so charts never lose
+    // recent minutes while waiting for background rollups, and return <= 120 points spanning
+    // the full requested period right up to the latest sample (H6).
+    // Weight each point by the wall-clock seconds it represents (`60.0` for `1m`, `900.0` for
+    // `15m`, and `raw_weight_secs` for `raw`) so custom agent intervals weight accurately.
+    let combined_cte = series_combined_cte(preferred_gran);
 
     let count_sql = format!("{combined_cte} SELECT COUNT(*)::bigint FROM src");
     let total_rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
         .bind(node_id)
         .bind(since)
+        .bind(raw_weight_secs)
         .fetch_one(pool)
         .await?;
 
@@ -2226,6 +2366,7 @@ async fn load_node_series_rows(
         return Ok(sqlx::query(sqlx::AssertSqlSafe(direct_sql))
             .bind(node_id)
             .bind(since)
+            .bind(raw_weight_secs)
             .fetch_all(pool)
             .await?);
     }
@@ -2234,15 +2375,15 @@ async fn load_node_series_rows(
         "{combined_cte},
          bucketed AS (
              SELECT MAX(recorded_at) AS recorded_at,
-                    AVG(cpu_pct) AS cpu_pct,
-                    AVG(load_1) AS load_1,
-                    AVG(ram_pct) AS ram_pct,
-                    AVG(swap_pct) AS swap_pct,
-                    AVG(net_in_mbps) AS net_in_mbps,
-                    AVG(net_out_mbps) AS net_out_mbps,
-                    AVG(disk_read_mbps) AS disk_read_mbps,
-                    AVG(disk_write_mbps) AS disk_write_mbps,
-                    to_timestamp(floor(extract(epoch FROM recorded_at) / $3) * $3) AS bucket_ts
+                    SUM(cpu_pct * w) / NULLIF(SUM(w), 0) AS cpu_pct,
+                    SUM(load_1 * w) / NULLIF(SUM(w), 0) AS load_1,
+                    SUM(ram_pct * w) / NULLIF(SUM(w), 0) AS ram_pct,
+                    SUM(swap_pct * w) / NULLIF(SUM(w), 0) AS swap_pct,
+                    SUM(net_in_mbps * w) / NULLIF(SUM(w), 0) AS net_in_mbps,
+                    SUM(net_out_mbps * w) / NULLIF(SUM(w), 0) AS net_out_mbps,
+                    SUM(disk_read_mbps * w) / NULLIF(SUM(w), 0) AS disk_read_mbps,
+                    SUM(disk_write_mbps * w) / NULLIF(SUM(w), 0) AS disk_write_mbps,
+                    to_timestamp(floor(extract(epoch FROM recorded_at) / $4) * $4) AS bucket_ts
              FROM src
              GROUP BY bucket_ts
              ORDER BY bucket_ts DESC
@@ -2256,6 +2397,7 @@ async fn load_node_series_rows(
     Ok(sqlx::query(sqlx::AssertSqlSafe(bucketed_sql))
         .bind(node_id)
         .bind(since)
+        .bind(raw_weight_secs)
         .bind(bucket_secs.max(1.0))
         .fetch_all(pool)
         .await?)
@@ -2269,6 +2411,7 @@ async fn evaluate_threshold_rules(
     node_name: &str,
     region: &str,
     node_alert_channel: Option<Uuid>,
+    is_node_muted: bool,
     cpu_pct: f64,
     ram_pct: f64,
     disk_pct: f64,
@@ -2322,6 +2465,9 @@ async fn evaluate_threshold_rules(
             let effective_threshold = threshold.max(1.0);
 
             if observed >= effective_threshold {
+                if is_node_muted {
+                    continue;
+                }
                 let existing: Option<(String,)> = sqlx::query_as(
                     "SELECT id FROM monitor_incidents
                      WHERE node_id = $1 AND dedup_key = $2 AND status <> 'resolved'
@@ -2437,6 +2583,9 @@ async fn evaluate_threshold_rules(
         };
 
         if current >= threshold {
+            if is_node_muted {
+                continue;
+            }
             let sustained = is_metric_sustained(
                 &state.db,
                 node_id,
@@ -2542,9 +2691,15 @@ pub(crate) fn render_agent_install_script(
     raw_base: &str,
     raw_download_base: Option<&str>,
 ) -> String {
-    let base = raw_base.trim_end_matches('/').replace('\'', "");
+    let base = raw_base
+        .trim_end_matches('/')
+        .replace(['\'', '\r', '\n'], "");
     let download_base = raw_download_base
-        .map(|s| s.trim().trim_end_matches('/').replace('\'', ""))
+        .map(|s| {
+            s.trim()
+                .trim_end_matches('/')
+                .replace(['\'', '\r', '\n'], "")
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             "https://github.com/OarChat/OarChat/releases/latest/download".to_string()
@@ -2560,6 +2715,7 @@ TOKEN="${{OARCHAT_AGENT_TOKEN:-}}"
 INTERVAL="${{OARCHAT_INTERVAL:-10}}"
 BIN_URL="${{OARCHAT_AGENT_BIN_URL:-}}"
 EXPECTED_SHA256="${{OARCHAT_AGENT_SHA256:-}}"
+ALLOW_UNVERIFIED="${{OARCHAT_AGENT_ALLOW_UNVERIFIED:-0}}"
 SKIP_DOWNLOAD="${{OARCHAT_AGENT_SKIP_DOWNLOAD:-0}}"
 DEFAULT_DOWNLOAD_BASE='{download_base}'
 INSTALL_BIN="${{OARCHAT_AGENT_INSTALL_BIN:-/usr/local/bin/oarchat-agent}}"
@@ -2586,6 +2742,8 @@ while [ "$#" -gt 0 ]; do
     --sha256)
       [ "$#" -ge 2 ] || {{ echo "Error: --sha256 requires a value" >&2; exit 1; }}
       EXPECTED_SHA256="$2"; shift 2 ;;
+    --allow-unverified)
+      ALLOW_UNVERIFIED="1"; shift 1 ;;
     --skip-download)
       SKIP_DOWNLOAD="1"; shift 1 ;;
     *) shift 1 ;;
@@ -2611,9 +2769,17 @@ case "$TOKEN" in
 esac
 
 case "$SERVER$TOKEN" in
-  *"'"*|*"
-"*)
-    echo "Error: --server and --token must not contain single quotes or newlines" >&2
+  *"'"*|*"\\"*|*"
+"*|*"$(printf '\r')"*)
+    echo "Error: --server and --token must not contain quotes, backslashes, or newlines" >&2
+    exit 1
+    ;;
+esac
+
+case "$INSTALL_BIN$CONFIG_DIR" in
+  *"'"*|*'"'*|*"<"*|*">"*|*"&"*|*"\\"*|*"
+"*|*"$(printf '\r')"*)
+    echo "Error: INSTALL_BIN and CONFIG_DIR must not contain quotes, XML characters, or newlines" >&2
     exit 1
     ;;
 esac
@@ -2683,6 +2849,10 @@ else
       if fetch_url "$DEFAULT_DOWNLOAD_BASE/oarchat-agent-checksums.txt" "$TMP_SUMS" 2>/dev/null; then
         EXPECTED_SHA256="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) {{print $1; exit}}' "$TMP_SUMS")"
       fi
+    fi
+    if [ -z "$EXPECTED_SHA256" ] && [ "$ALLOW_UNVERIFIED" != "1" ]; then
+      echo "Error: missing SHA-256 checksum for $ASSET_NAME (pass --sha256 <HEX> or --allow-unverified)" >&2
+      exit 1
     fi
     if [ -n "$EXPECTED_SHA256" ]; then
       EXPECTED_SHA256="$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
@@ -2785,9 +2955,14 @@ else
       ''|*[!0-9]*) ;;
       *)
         if kill -0 "$OLD_PID" 2>/dev/null; then
-          echo "Stopping previous oarchat-agent process (PID $OLD_PID)..."
-          kill "$OLD_PID" 2>/dev/null || true
-          sleep 1
+          OLD_CMD="$(ps -p "$OLD_PID" -o args= 2>/dev/null || true)"
+          case "$OLD_CMD" in
+            *oarchat-agent*)
+              echo "Stopping previous oarchat-agent process (PID $OLD_PID)..."
+              kill "$OLD_PID" 2>/dev/null || true
+              sleep 1
+              ;;
+          esac
         fi
         ;;
     esac
@@ -2873,5 +3048,29 @@ mod tests {
         assert!(validate_rule_threshold("ssl_expiry", 0.0).is_ok());
         assert!(validate_rule_threshold("ssl_expiry", 14.0).is_ok());
         assert!(validate_rule_threshold("ssl_expiry", 9999.0).is_err());
+    }
+
+    #[test]
+    fn interval_aware_series_weights_cover_exact_seconds_and_contiguous_bind_slots() {
+        assert_eq!(raw_sample_weight_secs(0), 5.0);
+        assert_eq!(raw_sample_weight_secs(5), 5.0);
+        assert_eq!(raw_sample_weight_secs(10), 10.0);
+        assert_eq!(raw_sample_weight_secs(60), 60.0);
+        assert_eq!(raw_sample_weight_secs(900), 300.0);
+
+        let cte_raw = series_combined_cte("raw");
+        assert!(cte_raw.contains("$3::double precision AS w"));
+        assert!(!cte_raw.contains("$4"));
+
+        let cte_1m = series_combined_cte("1m");
+        assert!(cte_1m.contains("60.0::double precision AS w"));
+        assert!(cte_1m.contains("$3::double precision AS w"));
+        assert!(!cte_1m.contains("$4"));
+
+        let cte_15m = series_combined_cte("15m");
+        assert!(cte_15m.contains("900.0::double precision AS w"));
+        assert!(cte_15m.contains("60.0::double precision AS w"));
+        assert!(cte_15m.contains("$3::double precision AS w"));
+        assert!(!cte_15m.contains("$4"));
     }
 }

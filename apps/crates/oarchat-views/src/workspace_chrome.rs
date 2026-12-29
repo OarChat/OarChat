@@ -6,10 +6,11 @@ use crate::composer::message_composer;
 use crate::message_stream::message_stream;
 use crate::panels::right_inspector_panel;
 use crate::state::{
-    ActiveOverlay as Ov, ChannelItem, ClientStore, MemberItem, MessageDensity as MD,
-    MobileMessagesSegment as MMSeg, RailView as RV, RightPanel as RP, SettingsSection as SSec,
-    SidebarDragPayload as DragP, SidebarDropTarget as DropT, ThemePreference as TP,
-    WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceItem, reactive_avatar, reactive_user_avatar,
+    ActiveOverlay as Ov, ChannelItem, ClientStore, ConnectionUiState, MemberItem,
+    MessageDensity as MD, MobileMessagesSegment as MMSeg, RailView as RV, RightPanel as RP,
+    SettingsSection as SSec, SidebarDragPayload as DragP, SidebarDropTarget as DropT,
+    ThemePreference as TP, WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceItem, reactive_avatar,
+    reactive_user_avatar,
 };
 use crate::{
     icon_btn_press_wash, row_hover_wash, row_press_wash, with_icon_btn_feedback,
@@ -244,10 +245,10 @@ fn user_status_text(st: ClientStore) -> String {
             _ => tx,
         };
     }
-    if st.is_connection_online() {
-        st.tr("online")
-    } else {
-        st.tr("offline")
+    match st.connection_ui_state() {
+        ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => st.tr("online"),
+        ConnectionUiState::ConnectingVisible => st.tr("statusConnecting"),
+        ConnectionUiState::Offline => st.tr("offline"),
     }
 }
 
@@ -2591,11 +2592,13 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
             return with_tip(b, store, "settingsNotificationsFocusEnd").into_element();
         }
 
-        let online = store.is_connection_online();
-        let online_text = if online {
-            store.tr("online")
-        } else {
-            store.tr("offline")
+        let conn = store.connection_ui_state();
+        let (online_text, conn_dot_color) = match conn {
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => {
+                (store.tr("online"), P::green_dot())
+            }
+            ConnectionUiState::ConnectingVisible => (store.tr("statusConnecting"), P::amber()),
+            ConnectionUiState::Offline => (store.tr("offline"), P::ink4()),
         };
         let status = store.active_user_status();
         let inner = match status {
@@ -2616,7 +2619,7 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
                     .w(px(6.0))
                     .h(px(6.0))
                     .rounded(px(R::FULL))
-                    .bg(if online { P::green_dot() } else { P::ink4() });
+                    .bg(conn_dot_color);
                 let label = if tx.is_empty() { online_text } else { tx };
                 ui_row(5.0).min_w(px(0.0)).child(dot).child(
                     view()
@@ -2631,7 +2634,7 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
                     .w(px(6.0))
                     .h(px(6.0))
                     .rounded(px(R::FULL))
-                    .bg(if online { P::green_dot() } else { P::ink4() });
+                    .bg(conn_dot_color);
                 ui_row(5.0).min_w(px(0.0)).child(dot).child(
                     view()
                         .min_w(px(0.0))
@@ -3492,15 +3495,50 @@ pub fn channel_island_header(store: ClientStore) -> View {
     );
 
     let offline_pill = when(
-        move || store.live_mode.get() && !store.ws_connected.get(),
         move || {
-            let d = view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL));
-            let p = ui_row(4.0).h(px(24.0)).px(px(8.0)).mr(px(4.0));
-            let p = p
+            matches!(
+                store.connection_ui_state(),
+                ConnectionUiState::ConnectingVisible | ConnectionUiState::Offline
+            )
+        },
+        move || {
+            let is_connecting =
+                move || store.connection_ui_state() == ConnectionUiState::ConnectingVisible;
+            let d = view()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(move || {
+                    if is_connecting() {
+                        P::amber()
+                    } else {
+                        P::ink4()
+                    }
+                });
+            let lbl = text(move || {
+                store.t(if is_connecting() {
+                    "statusConnecting"
+                } else {
+                    "offline"
+                })
+            })
+            .text_size(px(T::MICRO))
+            .text_color(move || {
+                if is_connecting() {
+                    P::ink2()
+                } else {
+                    P::ink3()
+                }
+            });
+            ui_row(4.0)
+                .test_id("channel-connection-pill")
+                .h(px(24.0))
+                .px(px(8.0))
+                .mr(px(4.0))
                 .rounded(px(R::FULL))
                 .bg(P::subtle())
-                .child(d.bg(P::ink4()));
-            p.child(tc(store.t("offline"), T::MICRO, P::ink3()))
+                .child(d)
+                .child(lbl)
         },
     );
     let s_sp = ("header-btn-search", I::Search, "search");
@@ -3972,7 +4010,11 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         .w(px(6.0))
         .h(px(6.0))
         .rounded(px(R::FULL))
-        .bg(move || [P::ink4(), P::green_dot()][store.is_connection_online() as usize]);
+        .bg(move || match store.connection_ui_state() {
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => P::green_dot(),
+            ConnectionUiState::ConnectingVisible => P::amber(),
+            ConnectionUiState::Offline => P::ink4(),
+        });
     let ws_sub_row = ui_row(5.0)
         .w_full()
         .min_w(px(0.0))
@@ -6180,7 +6222,7 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
         let raw_fid = crate::state::parse_avatar_file_id(raw_av.as_deref());
         let cur_epoch = store.media_retry_epoch.get_untracked();
         let av = store.resolved_avatar_shared(raw_av.as_deref());
-        let online = store.is_connection_online();
+        let conn_state = store.connection_ui_state();
         let active_status = store.active_user_status();
         let status_label =
             active_status
@@ -6273,22 +6315,23 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
             .child(name_row)
             .child(sub_el);
 
+        let (pill_bg, pill_fg, pill_lbl) = match conn_state {
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => {
+                (P::green_soft(), P::green(), store.tr("online"))
+            }
+            ConnectionUiState::ConnectingVisible => {
+                (P::amber_soft(), P::amber(), store.tr("statusConnecting"))
+            }
+            ConnectionUiState::Offline => (P::well(), P::ink3(), store.tr("offline")),
+        };
         let online_pill = view()
             .test_id("mobile-profile-online-pill")
             .flex_shrink_0()
             .px(px(9.0))
             .py(px(4.0))
             .rounded(px(R::FULL))
-            .bg(if online { P::green_soft() } else { P::well() })
-            .child(tsb(
-                if online {
-                    store.tr("online")
-                } else {
-                    store.tr("offline")
-                },
-                11.0,
-                if online { P::green() } else { P::ink3() },
-            ));
+            .bg(pill_bg)
+            .child(tsb(pill_lbl, 11.0, pill_fg));
 
         let profile_main = with_row_press_feedback(
             ui_pressable("mobile-profile-card", move || {

@@ -323,12 +323,24 @@ compact_items! {
             code: "network_error".into(),
             message: msg,
         };
+        let map_ureq_err = |e: ureq::Error| {
+            let code = if matches!(e, ureq::Error::Timeout(_)) {
+                "timeout"
+            } else {
+                "network_error"
+            };
+            ApiClientError {
+                status: 0,
+                code: code.into(),
+                message: e.to_string(),
+            }
+        };
         let mut resp = match body {
             Some(bytes) => {
                 let req = builder.body(bytes).map_err(|e| map_net_err(e.to_string()))?;
                 native_json_http_agent()
                     .run(req)
-                    .map_err(|e| map_net_err(e.to_string()))?
+                    .map_err(map_ureq_err)?
             }
             None => {
                 // RFC 9110 §8.6: bodyless GET/HEAD/DELETE omit `Content-Length`, while
@@ -342,12 +354,12 @@ compact_items! {
                         .map_err(|e| map_net_err(e.to_string()))?;
                     native_json_http_agent()
                         .run(req)
-                        .map_err(|e| map_net_err(e.to_string()))?
+                        .map_err(map_ureq_err)?
                 } else {
                     let req = builder.body(()).map_err(|e| map_net_err(e.to_string()))?;
                     native_json_http_agent()
                         .run(req)
-                        .map_err(|e| map_net_err(e.to_string()))?
+                        .map_err(map_ureq_err)?
                 }
             }
         };
@@ -371,10 +383,17 @@ compact_items! {
             .as_reader()
             .take(limit)
             .read_to_end(&mut out)
-            .map_err(|e| ApiClientError {
-                status: 0,
-                code: "network_error".into(),
-                message: e.to_string(),
+            .map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "network_error"
+                };
+                ApiClientError {
+                    status: 0,
+                    code: code.into(),
+                    message: e.to_string(),
+                }
             })?;
         if out.len() > max_bytes {
             return Err(ApiClientError {
@@ -483,26 +502,21 @@ compact_items! {
         Ok((status, out))
     }
 
-    async fn send_json_http(
-        base_url: &str, method: &str, path: &str, token: Option<&str>, extra_headers: &[(&str, &str)], body: Option<&Value>,
-    ) -> Result<Vec<u8>, ApiClientError> {
-        let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
-        if let Some(tok) = token.filter(|t| !t.is_empty()) {
-            headers.push(("Authorization".into(), format!("Bearer {tok}")));
-        }
-        headers.extend(extra_headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
-        let body_bytes = match body {
-            Some(v) => {
-                headers.push(("Content-Type".into(), "application/json".into()));
-                Some(serde_json::to_vec(v).unwrap_or_default())
-            }
-            None => None,
-        };
-        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    pub(crate) fn is_idempotent_transport_retryable(method: &str, path: &str) -> bool {
+        method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || (method.eq_ignore_ascii_case("POST")
+                && (path == "/v1/auth/refresh" || path == "/v1/auth/web-refresh"))
+    }
+
+    async fn send_json_http_once(
+        url: String,
+        method: &str,
+        headers: Vec<(String, String)>,
+        body_bytes: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>), ApiClientError> {
         #[cfg(all(not(target_arch = "wasm32"), test))]
-        let (status, resp_body) = if url.starts_with("http://127.0.0.1:")
-            || url.starts_with("http://localhost:")
-        {
+        let res = if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
             let method_owned = method.to_string();
             nsh_core::prelude::blocking(move || {
                 send_json_http_native_bounded(
@@ -546,7 +560,7 @@ compact_items! {
             (r.status(), r.body)
         };
         #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-        let (status, resp_body) = {
+        let res = {
             let method_owned = method.to_string();
             nsh_core::prelude::blocking(move || {
                 send_json_http_native_bounded(
@@ -565,7 +579,7 @@ compact_items! {
             })??
         };
         #[cfg(target_arch = "wasm32")]
-        let (status, resp_body) = send_json_http_wasm_bounded(
+        let res = send_json_http_wasm_bounded(
             &url,
             method,
             &headers,
@@ -573,6 +587,65 @@ compact_items! {
             MAX_API_JSON_RESPONSE_BYTES,
         )
         .await?;
+        Ok(res)
+    }
+
+    async fn send_json_http(
+        base_url: &str, method: &str, path: &str, token: Option<&str>, extra_headers: &[(&str, &str)], body: Option<&Value>,
+    ) -> Result<Vec<u8>, ApiClientError> {
+        let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
+        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            headers.push(("Authorization".into(), format!("Bearer {tok}")));
+        }
+        headers.extend(extra_headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+        let body_bytes = match body {
+            Some(v) => {
+                headers.push(("Content-Type".into(), "application/json".into()));
+                Some(serde_json::to_vec(v).unwrap_or_default())
+            }
+            None => None,
+        };
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        let can_retry = is_idempotent_transport_retryable(method, path);
+        let (status, resp_body) = match send_json_http_once(
+            url.clone(),
+            method,
+            headers.clone(),
+            body_bytes.clone(),
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(err)
+                if can_retry
+                    && err.status == 0
+                    && err.code == "network_error"
+                    && crate::state::current_os_network().online() =>
+            {
+                // Transient transport reset (e.g. stale pooled keep-alive socket after sleep
+                // or mobile Wi-Fi/cellular handoff): retry once after 250ms on a fresh socket.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if nsh_core::prelude::try_os().is_some() {
+                        timer(Duration::from_millis(250)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if !headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                    {
+                        headers.push(("Connection".to_string(), "close".to_string()));
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    timer(Duration::from_millis(250)).await;
+                }
+                send_json_http_once(url, method, headers, body_bytes).await?
+            }
+            Err(err) => return Err(err),
+        };
         if (200..300).contains(&status) { return Ok(resp_body); }
         let parsed = decode_json_bytes_off_engine::<Value>(resp_body).await.unwrap_or_else(|_| json!({}));
         let fallback = match status {
@@ -2220,6 +2293,8 @@ compact_items! {
             store.session_token_origin.replace(None);
         }
         store.session_restore_inflight.replace((sgen, true));
+        store.session_restoring.set(true);
+        store.session_restore_backoff_pending.set(false);
         if store.access_token.with_untracked(Option::is_some) {
             RestoreStepPlan::VerifyMeWithExistingToken {
                 sgen,
@@ -2233,11 +2308,17 @@ compact_items! {
         }
     }
     pub fn finish_session_restore_flight(store: ClientStore, sgen: u64) {
-        store.session_restore_inflight.with(|slot| {
+        let cleared = store.session_restore_inflight.with(|slot| {
             if slot.0 == sgen {
                 slot.1 = false;
+                true
+            } else {
+                false
             }
         });
+        if cleared {
+            store.session_restoring.set(false);
+        }
     }
     pub(crate) const MAX_RESTORING_SPLASH_RETRIES: u32 = 2;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2276,6 +2357,16 @@ compact_items! {
         if nsh_core::prelude::lifecycle() != nsh_core::platform::Lifecycle::Active {
             return SessionRestoreRetryPlan::Ignored;
         }
+        // When the OS explicitly reports no network route (`NetworkKind::None`) or iOS
+        // wireless data restriction, pause bounded splash retries so we do NOT kick the
+        // user to SignIn after 6s offline; the reactive `network()` observer retries at
+        // once as soon as connectivity returns.
+        if !store.os_network_online() || store.os_cellular_restricted() {
+            if store.auth_stage.get_untracked() == AuthStage::Restoring {
+                store.session_restore_retry_actions_visible.set(true);
+            }
+            return SessionRestoreRetryPlan::Ignored;
+        }
         let attempt = store.session_restore_retry_attempt.with(|n| {
             let cur = *n;
             *n = cur.saturating_add(1);
@@ -2293,6 +2384,9 @@ compact_items! {
                 show_restoring_actions: true,
             };
         }
+        store
+            .ws_consecutive_failures
+            .update(|n| *n = n.saturating_add(1));
         let delay_secs = BACKOFF_SECS[(attempt as usize).min(BACKOFF_SECS.len() - 1)];
         SessionRestoreRetryPlan::ScheduleBackoff {
             delay_secs,
@@ -2301,11 +2395,17 @@ compact_items! {
     }
     fn schedule_session_restore_retry(store: ClientStore, sgen: u64, expected_origin: String) {
         match plan_session_restore_retry(store, sgen, &expected_origin) {
-            SessionRestoreRetryPlan::Ignored => {}
+            SessionRestoreRetryPlan::Ignored => {
+                store.session_restore_backoff_pending.set(false);
+            }
             SessionRestoreRetryPlan::FallbackToSignInPreservingData => {
+                store.session_restore_backoff_pending.set(false);
                 crate::live_api_ext::fetch_auth_providers(store);
             }
             SessionRestoreRetryPlan::ScheduleBackoff { delay_secs, .. } => {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    store.session_restore_backoff_pending.set(true);
+                }
                 spawn_app(async move {
                     nsh_core::prelude::timer(std::time::Duration::from_secs(delay_secs)).await;
                     if current_session_generation() == sgen
@@ -2314,6 +2414,8 @@ compact_items! {
                         && store.needs_session_restore_untracked()
                     {
                         restore_saved_session_if_any(store);
+                    } else if current_session_generation() == sgen {
+                        store.session_restore_backoff_pending.set(false);
                     }
                 });
             }
@@ -2334,6 +2436,9 @@ compact_items! {
         let next_gen = crate::local_cache::bump_session_generation();
         store.session_generation.set(next_gen);
         store.session_restore_inflight.replace((next_gen, false));
+        store.session_restoring.set(false);
+        store.session_restore_backoff_pending.set(false);
+        store.ws_consecutive_failures.set(0);
         store.session_restore_retry_attempt.replace(0);
         restore_saved_session_if_any(store);
     }
@@ -2504,6 +2609,8 @@ compact_items! {
         store.boot_snapshot_origin.replace(None);
         store.session_restore_retry_attempt.replace(0);
         store.session_restore_retry_actions_visible.set(false);
+        store.session_restore_backoff_pending.set(false);
+        store.ws_consecutive_failures.set(0);
         store
             .session_token_origin
             .replace((!cur_origin.is_empty()).then_some(cur_origin.clone()));
@@ -3033,17 +3140,38 @@ compact_items! {
             finish_session_restore_flight(store, sgen);
             return;
         };
-        finish_session_restore_flight(store, sgen);
-        finish_session_restore_flight(store, next_sgen);
         if current_session_generation() != next_sgen
             || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
                 != expected_origin
         {
+            finish_session_restore_flight(store, sgen);
+            finish_session_restore_flight(store, next_sgen);
             return;
         }
-        start_live_websocket(store);
+        // Start WS before clearing `session_restoring` so `ws_connecting` hands off
+        // without a single-frame Offline flicker between `/v1/me` and WS handshake.
+        batch(|| {
+            store.session_restore_backoff_pending.set(false);
+            start_live_websocket(store);
+            finish_session_restore_flight(store, sgen);
+            finish_session_restore_flight(store, next_sgen);
+        });
         if apply_ws {
             hydrate_active_workspace(store);
+        }
+        if !store.is_workspace_guest_untracked() {
+            if (store.rail_view.get_untracked() == RailView::Apps
+                && store.active_workspace_app.get_untracked()
+                    == Some(crate::state::WorkspaceAppId::Beacon))
+                || store.monitor.mobile_node_open.get_untracked()
+            {
+                crate::monitor_api::hydrate_monitor(store, false);
+            } else if store.rail_view.get_untracked() == RailView::Apps
+                && store.active_workspace_app.get_untracked()
+                    == Some(crate::state::WorkspaceAppId::Pulse)
+            {
+                crate::analytics_api::hydrate_analytics(store, false);
+            }
         }
         store.consume_pending_post_auth_action();
     }
@@ -3814,7 +3942,139 @@ compact_items! {
         });
     }
 
+    /// Ensures the realtime WebSocket is healthy after foreground resume, laptop wake,
+    /// or OS network route change:
+    /// - If disconnected (or `force_reconnect`, e.g. Wi-Fi <-> Cellular handoff), interrupts
+    ///   any sleeping exponential backoff timer immediately and restarts WS with a quiet grace window.
+    /// - If currently marked connected, dispatches an immediate `Ping` and verifies activity
+    ///   within 3.5s so half-open zombie sockets reconnect in seconds instead of waiting 65s.
+    pub fn ensure_ws_alive_or_reconnect(store: ClientStore, force_reconnect: bool) {
+        if !store.is_live_connected_untracked()
+            || !store.os_network_online()
+            || store.os_cellular_restricted()
+        {
+            return;
+        }
+        if force_reconnect || !store.ws_connected.get_untracked() {
+            if !force_reconnect
+                && store.ws_connecting.get_untracked()
+                && store.ws_consecutive_failures.get_untracked() == 0
+            {
+                return;
+            }
+            store.ws_consecutive_failures.set(0);
+            store.arm_connection_grace_window(crate::state::CONNECTION_GRACE_MS);
+            start_live_websocket(store);
+            return;
+        }
+        let probe_sent_ms = Utc::now().timestamp_millis();
+        let probe_gen = store.ws_probe_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        let ping_frame =
+            serde_json::to_string(&WsClientMessage::Ping).unwrap_or_else(|_| r#"{"type":"ping"}"#.into());
+        send_ws_raw_frame(ping_frame);
+        let sgen = current_session_generation();
+        spawn_app(async move {
+            timer(Duration::from_millis(3_500)).await;
+            let same_probe = store
+                .ws_probe_gen
+                .try_with(|g| *g == probe_gen)
+                .unwrap_or(false);
+            if !same_probe
+                || current_session_generation() != sgen
+                || !store.is_live_connected_untracked()
+                || !store.ws_connected.get_untracked()
+                || !store.os_network_online()
+                || store.os_cellular_restricted()
+            {
+                return;
+            }
+            let last_rx = store.ws_last_rx_ms.with(|t| *t);
+            if last_rx < probe_sent_ms {
+                store.ws_consecutive_failures.set(0);
+                store.arm_connection_grace_window(crate::state::CONNECTION_GRACE_MS);
+                start_live_websocket(store);
+            }
+        });
+    }
+
+    /// Foreground-resume / desktop-focus session restore entry point: resets prior
+    /// backoff failure counts and arms a quiet connection grace window when the OS
+    /// reports an online, unrestricted route before re-invoking `restore_saved_session_if_any`.
+    pub fn on_app_foreground_restore(store: ClientStore) {
+        if !store.needs_session_restore_untracked() {
+            return;
+        }
+        if store.os_network_online() && !store.os_cellular_restricted() {
+            store.session_restore_retry_attempt.replace(0);
+            store.ws_consecutive_failures.set(0);
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                store.arm_connection_grace_window(crate::state::CONNECTION_GRACE_MS);
+            }
+        }
+        restore_saved_session_if_any(store);
+    }
+
+    /// Reacts to OS network reachability / route transitions (`nsh_core::prelude::network()`)
+    /// and desktop OS sleep-wake cycles (`nsh_core::prelude::wake_count()`).
+    pub fn on_network_or_wake_recovered(store: ClientStore, route_changed: bool) {
+        if !store.live_mode.get_untracked() {
+            return;
+        }
+        if !store.os_network_online() || store.os_cellular_restricted() {
+            // Proactively tear down any dead/dangling WS when the OS drops its network route
+            // so we don't sit on a zombie socket for 65s; coming back online immediately starts
+            // a clean fresh socket at 0ms.
+            let next_ws_gen = store.ws_generation.get_untracked().wrapping_add(1);
+            batch(|| {
+                store.clear_connection_grace_window();
+                store.session_restore_backoff_pending.set(false);
+                store.ws_generation.set(next_ws_gen);
+                store.ws_connected.set(false);
+                store.ws_connecting.set(false);
+                if store.auth_stage.get_untracked() == AuthStage::Restoring {
+                    store.session_restore_retry_actions_visible.set(true);
+                }
+            });
+            store.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
+            clear_ws_outbound_tx();
+            return;
+        }
+        if store.needs_session_restore_untracked() {
+            // If an earlier `/v1/me` verification flight (with an already-refreshed access token)
+            // is stuck on a dead pre-drop/pre-sleep/pre-handoff socket, supersede it on any network
+            // recovery or OS wake so the fresh route finishes immediately instead of hanging until
+            // the 45s read timeout. Never supersede an in-flight `/v1/auth/refresh` (when
+            // `access_token` is still `None`) to preserve single-flight refresh-token rotation safety.
+            let inflight = store
+                .session_restore_inflight
+                .with(|(g, active)| *g == current_session_generation() && *active);
+            if inflight && store.access_token.with_untracked(Option::is_some) {
+                let next_gen = crate::local_cache::bump_session_generation();
+                store.session_generation.set(next_gen);
+                store.session_restore_inflight.replace((next_gen, false));
+                store.session_restoring.set(false);
+            }
+            on_app_foreground_restore(store);
+            return;
+        }
+        if store.is_live_connected_untracked() {
+            crate::local_cache::flush_offline_outbox(store);
+            if nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active {
+                on_app_foreground_resume_inner(store, route_changed);
+            } else {
+                ensure_ws_alive_or_reconnect(store, route_changed);
+            }
+        }
+    }
+
     pub fn on_app_foreground_resume(store: ClientStore) {
+        on_app_foreground_resume_inner(store, false);
+    }
+
+    fn on_app_foreground_resume_inner(store: ClientStore, force_ws_reconnect: bool) {
         if !store.is_live_connected_untracked() {
             return;
         }
@@ -3822,6 +4082,7 @@ compact_items! {
             if !store.is_live_connected_untracked() {
                 return;
             }
+            ensure_ws_alive_or_reconnect(store, force_ws_reconnect);
             crate::live_api_ext::retry_mobile_push_device_sync_if_needed(store);
             store.clear_media_negative_cache();
             replay_pending_live_media_resolutions(store);
@@ -3850,12 +4111,10 @@ compact_items! {
             });
             if should_refresh_members {
                 refresh_workspace_members_and_presence(store, ws_id);
-        crate::integrations_api::load_scheduled_messages(store);
-        crate::integrations_api::load_custom_slash_commands(store);
-                if store.ws_connected.get_untracked() {
-                    refresh_workspace_channels_only(store);
-                    fetch_threads(store);
-                }
+                crate::integrations_api::load_scheduled_messages(store);
+                crate::integrations_api::load_custom_slash_commands(store);
+                refresh_workspace_channels_only(store);
+                fetch_threads(store);
             }
         };
         // If the access token expired (or is within 2 minutes of expiry) while backgrounded,
@@ -8291,9 +8550,13 @@ compact_items! {
         WsAttemptPrep::Ready(token, format!("{}/v1/ws?v=2", ws_base.trim_end_matches('/')))
     }
     fn ws_on_connected(store: ClientStore, connected_once: &mut bool) {
+        store.ws_last_rx_ms.replace(Utc::now().timestamp_millis());
+        store.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
         batch(|| {
             store.ws_connecting.set(false);
             store.ws_connected.set(true);
+            store.ws_consecutive_failures.set(0);
+            store.clear_connection_grace_window();
             crate::live_api_ext::retry_failed_orphan_file_deletes(store);
         });
         crate::local_cache::flush_pending_credential_save_if_needed();
@@ -8338,6 +8601,385 @@ compact_items! {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn ws_tls_connector() -> Option<tokio_tungstenite::Connector> {
+        static CFG: std::sync::OnceLock<Option<std::sync::Arc<rustls::ClientConfig>>> =
+            std::sync::OnceLock::new();
+        CFG.get_or_init(|| {
+            use rustls_platform_verifier::BuilderVerifierExt as _;
+            #[allow(deprecated)]
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?;
+            let cfg = builder
+                .with_platform_verifier()
+                .ok()?
+                .with_no_client_auth();
+            Some(std::sync::Arc::new(cfg))
+        })
+        .clone()
+        .map(tokio_tungstenite::Connector::Rustls)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn parse_ws_host_port(ws_url: &str) -> Option<(bool, String, u16)> {
+        let trimmed = ws_url.trim();
+        let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://").or_else(|| {
+            trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("wss://"))
+                .then(|| &trimmed[6..])
+        }) {
+            (true, r)
+        } else {
+            let r = trimmed.strip_prefix("ws://").or_else(|| {
+                trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("ws://"))
+                    .then(|| &trimmed[5..])
+            })?;
+            (false, r)
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        let default_port = if is_tls { 443 } else { 80 };
+        if let Some(v6) = authority.strip_prefix('[') {
+            let (host, tail) = v6.split_once(']')?;
+            let port = if let Some(p) = tail.strip_prefix(':') {
+                p.parse::<u16>().ok()?
+            } else if tail.is_empty() {
+                default_port
+            } else {
+                return None;
+            };
+            Some((is_tls, host.to_string(), port))
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p.parse::<u16>().ok()?;
+            (!h.is_empty()).then(|| (is_tls, h.to_string(), port))
+        } else {
+            Some((is_tls, authority.to_string(), default_port))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ws_no_proxy_matches(host: &str, no_proxy: &str) -> bool {
+        let h = host.trim().trim_matches(&['[', ']'][..]).to_ascii_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        for raw in no_proxy.split(',') {
+            let pat = raw.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                continue;
+            }
+            if pat == "*" {
+                return true;
+            }
+            let pat_host = if let Some(v6) = pat.strip_prefix('[') {
+                v6.split(']').next().unwrap_or("")
+            } else if pat.bytes().filter(|&b| b == b':').count() > 1 {
+                pat.as_str()
+            } else {
+                pat.split(':').next().unwrap_or("")
+            };
+            let trimmed = pat_host.trim_start_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if h == trimmed || (h.len() > trimmed.len() && h.ends_with(trimmed) && h.as_bytes()[h.len() - trimmed.len() - 1] == b'.') {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_ws_loopback_host(host: &str) -> bool {
+        let h = host.trim().trim_matches(&['[', ']'][..]);
+        if h.eq_ignore_ascii_case("localhost") || h.eq_ignore_ascii_case("localhost.") {
+            return true;
+        }
+        if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
+            return v4.is_loopback();
+        }
+        if let Ok(v6) = h.parse::<std::net::Ipv6Addr>() {
+            return v6.is_loopback();
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resolve_ws_proxy_from_env(
+        ws_url: &str,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let (is_tls, host, _) = parse_ws_host_port(ws_url)?;
+        if is_ws_loopback_host(&host) {
+            return None;
+        }
+        if let Some(np) = get_env("NO_PROXY").or_else(|| get_env("no_proxy"))
+            && ws_no_proxy_matches(&host, &np)
+        {
+            return None;
+        }
+        let keys: &[&str] = if is_tls {
+            &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        } else {
+            &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        };
+        for k in keys {
+            if let Some(v) = get_env(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn percent_decode_lossy(raw: &str) -> String {
+        fn hex_val(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    fn parse_proxy_url(raw: &str) -> Option<(String, Option<(String, String)>, String, u16)> {
+        let trimmed = raw.trim();
+        let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+            (s.to_ascii_lowercase(), r)
+        } else {
+            ("http".to_string(), trimmed)
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        let (creds, hostport) = match authority.rsplit_once('@') {
+            Some((u, hp)) => {
+                let (user, pass) = u.split_once(':').unwrap_or((u, ""));
+                (
+                    Some((percent_decode_lossy(user), percent_decode_lossy(pass))),
+                    hp,
+                )
+            }
+            None => (None, authority),
+        };
+        let default_port = match scheme.as_str() {
+            "socks5" | "socks5h" => 1080,
+            "https" => 443,
+            _ => 8080,
+        };
+        let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+            let (h, tail) = v6.split_once(']')?;
+            let p = if let Some(ps) = tail.strip_prefix(':') {
+                ps.parse::<u16>().ok()?
+            } else if tail.is_empty() {
+                default_port
+            } else {
+                return None;
+            };
+            (h.to_string(), p)
+        } else if let Some((h, ps)) = hostport.rsplit_once(':') {
+            (h.to_string(), ps.parse::<u16>().ok()?)
+        } else {
+            (hostport.to_string(), default_port)
+        };
+        (!host.is_empty()).then_some((scheme, creds, host, port))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn connect_ws_tcp_with_proxy(
+        ws_url: &str,
+        proxy_url: Option<&str>,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (_, target_host, target_port) = parse_ws_host_port(ws_url).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid ws url")
+        })?;
+        let Some(proxy_raw) = proxy_url else {
+            return tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await;
+        };
+        let (scheme, creds, proxy_host, proxy_port) = parse_proxy_url(proxy_raw).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid proxy url")
+        })?;
+        let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
+        match scheme.as_str() {
+            "http" => {
+                let target_authority = if target_host.contains(':') {
+                    format!("[{target_host}]:{target_port}")
+                } else {
+                    format!("{target_host}:{target_port}")
+                };
+                let mut req = format!(
+                    "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
+                );
+                if let Some((user, pass)) = creds {
+                    let encoded = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{user}:{pass}"));
+                    req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+                }
+                req.push_str("\r\n");
+                stream.write_all(req.as_bytes()).await?;
+                let mut buf = Vec::with_capacity(256);
+                let mut byte = [0u8; 1];
+                while buf.len() < 8192 {
+                    let n = stream.read(&mut byte).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "proxy closed during CONNECT",
+                        ));
+                    }
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if !buf.ends_with(b"\r\n\r\n") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "proxy CONNECT response headers too large",
+                    ));
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let first = head.lines().next().unwrap_or("");
+                let code = first
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|c| c.parse::<u16>().ok())
+                    .unwrap_or(0);
+                if !(200..300).contains(&code) {
+                    return Err(std::io::Error::other(format!(
+                        "proxy CONNECT rejected ({code})"
+                    )));
+                }
+                Ok(stream)
+            }
+            "socks5" | "socks5h" => {
+                let auth_methods: &[u8] = if creds.is_some() {
+                    &[0x05, 0x02, 0x00, 0x02]
+                } else {
+                    &[0x05, 0x01, 0x00]
+                };
+                stream.write_all(auth_methods).await?;
+                let mut sel = [0u8; 2];
+                stream.read_exact(&mut sel).await?;
+                if sel[0] != 0x05 {
+                    return Err(std::io::Error::other("invalid SOCKS5 version"));
+                }
+                if sel[1] == 0x02 {
+                    let (user, pass) = creds.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "SOCKS5 proxy requires credentials",
+                        )
+                    })?;
+                    let ub = user.as_bytes();
+                    let pb = pass.as_bytes();
+                    if ub.len() > 255 || pb.len() > 255 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "SOCKS5 credentials too long",
+                        ));
+                    }
+                    let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+                    auth.push(0x01);
+                    auth.push(ub.len() as u8);
+                    auth.extend_from_slice(ub);
+                    auth.push(pb.len() as u8);
+                    auth.extend_from_slice(pb);
+                    stream.write_all(&auth).await?;
+                    let mut aresp = [0u8; 2];
+                    stream.read_exact(&mut aresp).await?;
+                    if aresp[1] != 0x00 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "SOCKS5 auth failed",
+                        ));
+                    }
+                } else if sel[1] != 0x00 {
+                    return Err(std::io::Error::other("SOCKS5 unsupported auth method"));
+                }
+                let mut cmd = Vec::with_capacity(7 + target_host.len());
+                cmd.extend_from_slice(&[0x05, 0x01, 0x00]);
+                if let Ok(v4) = target_host.parse::<std::net::Ipv4Addr>() {
+                    cmd.push(0x01);
+                    cmd.extend_from_slice(&v4.octets());
+                } else if let Ok(v6) = target_host.parse::<std::net::Ipv6Addr>() {
+                    cmd.push(0x04);
+                    cmd.extend_from_slice(&v6.octets());
+                } else {
+                    let hb = target_host.as_bytes();
+                    if hb.len() > 255 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "SOCKS5 host too long",
+                        ));
+                    }
+                    cmd.push(0x03);
+                    cmd.push(hb.len() as u8);
+                    cmd.extend_from_slice(hb);
+                }
+                cmd.extend_from_slice(&target_port.to_be_bytes());
+                stream.write_all(&cmd).await?;
+                let mut rep = [0u8; 4];
+                stream.read_exact(&mut rep).await?;
+                if rep[0] != 0x05 || rep[1] != 0x00 {
+                    return Err(std::io::Error::other(format!(
+                        "SOCKS5 connect failed (rep={})",
+                        rep[1]
+                    )));
+                }
+                let addr_len = match rep[3] {
+                    0x01 => 4usize,
+                    0x04 => 16usize,
+                    0x03 => {
+                        let mut l = [0u8; 1];
+                        stream.read_exact(&mut l).await?;
+                        l[0] as usize
+                    }
+                    _ => return Err(std::io::Error::other("SOCKS5 invalid atyp")),
+                };
+                let mut drain = vec![0u8; addr_len + 2];
+                stream.read_exact(&mut drain).await?;
+                Ok(stream)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported WS proxy scheme",
+            )),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_native_ws_io(
         ws_url: String, token: String, tx: tokio::sync::mpsc::Sender<WsIncoming>,
         mut out_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -8345,15 +8987,30 @@ compact_items! {
         nsh_core::prelude::background(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
-            let Ok(mut req) = ws_url.into_client_request() else {
+            let Ok(mut req) = ws_url.as_str().into_client_request() else {
                 let _ = tx.send(WsIncoming::Disconnected).await;
                 return;
             };
             if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}")) {
                 req.headers_mut().insert("Authorization", hv);
             }
-            match tokio_tungstenite::connect_async(req).await {
-                Ok((mut stream, _)) => {
+            let proxy_url = resolve_ws_proxy_from_env(&ws_url, |k| std::env::var(k).ok());
+            let is_tls = parse_ws_host_port(&ws_url).is_some_and(|(tls, _, _)| tls);
+            let connector = if is_tls {
+                ws_tls_connector()
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
+            };
+            let connect_res = tokio::time::timeout(Duration::from_secs(12), async {
+                let tcp = connect_ws_tcp_with_proxy(&ws_url, proxy_url.as_deref())
+                    .await
+                    .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+                let _ = tcp.set_nodelay(true);
+                tokio_tungstenite::client_async_tls_with_config(req, tcp, None, connector).await
+            })
+            .await;
+            match connect_res {
+                Ok(Ok((mut stream, _))) => {
                     if tx.send(WsIncoming::Connected).await.is_err() { return; }
                     let mut hb = tokio::time::interval(Duration::from_secs(25));
                     let mut last_rx = std::time::Instant::now();
@@ -8373,20 +9030,23 @@ compact_items! {
                                     last_rx = std::time::Instant::now();
                                     if let Ok(ev) = serde_json::from_str::<WsServerEvent>(&txt) && tx.send(WsIncoming::Event(ev)).await.is_err() { return; }
                                 }
-                                Some(Ok(WsMsg::Pong(_))) => last_rx = std::time::Instant::now(),
+                                Some(Ok(WsMsg::Ping(_) | WsMsg::Pong(_))) => {
+                                    last_rx = std::time::Instant::now();
+                                    let _ = tx.try_send(WsIncoming::Activity);
+                                }
                                 Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => break,
                                 _ => {}
                             }
                         }
                     }
                 }
-                Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
                     if resp.status().as_u16() == 401 =>
                 {
                     let _ = tx.send(WsIncoming::AuthRejected).await;
                     return;
                 }
-                Err(_) => {}
+                Ok(Err(_)) | Err(_) => {}
             }
             let _ = tx.send(WsIncoming::Disconnected).await;
         });
@@ -8399,10 +9059,27 @@ compact_items! {
             store.ws_connected.set(false);
             store.ws_connecting.set(true);
         });
+        if store.ws_consecutive_failures.get_untracked() == 0
+            && store.os_network_online()
+            && !store.os_cellular_restricted()
+            && !store.connection_grace_active.get_untracked()
+        {
+            store.arm_connection_grace_window(crate::state::CONNECTION_GRACE_MS);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         spawn_app(async move {
             let (mut backoff_secs, mut connected_once, mut needs_refresh, mut consec_exp, mut consec_unopened) = (1u64, false, false, 0u32, 0u32);
             loop {
+                if !store.os_network_online() || store.os_cellular_restricted() {
+                    if store.ws_generation.get_untracked() == generation {
+                        store.ws_connecting.set(false);
+                    }
+                    timer(Duration::from_secs(15)).await;
+                    if store.ws_generation.get_untracked() != generation {
+                        return;
+                    }
+                    continue;
+                }
                 let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut needs_refresh).await {
                     WsAttemptPrep::Abort => {
                         clear_ws_outbound_tx_if_gen(generation);
@@ -8414,6 +9091,9 @@ compact_items! {
                     WsAttemptPrep::Backoff => {
                         if store.ws_generation.get_untracked() == generation {
                             store.ws_connecting.set(true);
+                            store
+                                .ws_consecutive_failures
+                                .update(|n| *n = n.saturating_add(1));
                         }
                         timer(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(15);
@@ -8444,6 +9124,9 @@ compact_items! {
                             connected_at = Some(std::time::Instant::now());
                             ws_on_connected(store, &mut connected_once);
                         }
+                        WsIncoming::Activity => {
+                            store.ws_last_rx_ms.replace(Utc::now().timestamp_millis());
+                        }
                         WsIncoming::AuthRejected => {
                             batch(|| {
                                 store.ws_connected.set(false);
@@ -8456,14 +9139,28 @@ compact_items! {
                             break;
                         }
                         WsIncoming::Disconnected => {
+                            let stable_drop = connected_at
+                                .is_some_and(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(10));
                             batch(|| {
                                 store.ws_connected.set(false);
                                 store.ws_connecting.set(true);
+                                if stable_drop {
+                                    store.ws_consecutive_failures.set(1);
+                                } else {
+                                    store
+                                        .ws_consecutive_failures
+                                        .update(|n| *n = n.saturating_add(1));
+                                }
                             });
-                            if connected_at.is_some_and(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(10)) {
+                            if stable_drop {
                                 backoff_secs = 1;
                                 consec_exp = 0;
                                 consec_unopened = 0;
+                                if store.os_network_online() && !store.os_cellular_restricted() {
+                                    store.arm_connection_grace_window(
+                                        crate::state::CONNECTION_GRACE_MS,
+                                    );
+                                }
                             } else if connected_at.is_none() {
                                 consec_unopened = consec_unopened.saturating_add(1);
                                 if consec_unopened >= 3 {
@@ -8491,6 +9188,7 @@ compact_items! {
                             batch(|| {
                                 store.ws_connected.set(false);
                                 store.ws_connecting.set(true);
+                                store.ws_consecutive_failures.set(2);
                             });
                             clear_ws_outbound_tx_if_gen(generation);
                             if backoff_secs <= 1 {
@@ -8500,6 +9198,7 @@ compact_items! {
                             break;
                         }
                         WsIncoming::Event(first_ev) => {
+                            store.ws_last_rx_ms.replace(Utc::now().timestamp_millis());
                             let mut ev_batch = vec![first_ev];
                             while ev_batch.len() < 64 {
                                 match rx.try_recv() {
@@ -8510,6 +9209,7 @@ compact_items! {
                                         }
                                         ev_batch.push(ev);
                                     }
+                                    Ok(WsIncoming::Activity) => {}
                                     Ok(ctrl) => { pending = Some(ctrl); break; }
                                     Err(_) => break,
                                 }
@@ -8540,6 +9240,16 @@ compact_items! {
             spawn_app(async move {
                 let (mut backoff_secs, mut connected_once, mut needs_refresh, mut consec_exp, mut consec_unopened) = (1u64, false, false, 0u32, 0u32);
                 loop {
+                    if !store.os_network_online() {
+                        if store.ws_generation.get_untracked() == generation {
+                            store.ws_connecting.set(false);
+                        }
+                        timer(Duration::from_secs(15)).await;
+                        if store.ws_generation.get_untracked() != generation {
+                            return;
+                        }
+                        continue;
+                    }
                     let (token, ws_url) = match ws_prepare_attempt(store, generation, &mut needs_refresh).await {
                         WsAttemptPrep::Abort => {
                             if store.ws_generation.get_untracked() == generation {
@@ -8550,6 +9260,9 @@ compact_items! {
                         WsAttemptPrep::Backoff => {
                             if store.ws_generation.get_untracked() == generation {
                                 store.ws_connecting.set(true);
+                                store
+                                    .ws_consecutive_failures
+                                    .update(|n| *n = n.saturating_add(1));
                             }
                             timer(Duration::from_secs(backoff_secs)).await;
                             backoff_secs = (backoff_secs * 2).min(15);
@@ -8564,7 +9277,12 @@ compact_items! {
                     protocols.push(&wasm_bindgen::JsValue::from_str("oarchat.v2"));
                     protocols.push(&wasm_bindgen::JsValue::from_str(&format!("oarchat-bearer.{token}")));
                     let Ok(ws) = web_sys::WebSocket::new_with_str_sequence(&ws_url, &protocols) else {
-                        store.ws_connected.set(false);
+                        batch(|| {
+                            store.ws_connected.set(false);
+                            store
+                                .ws_consecutive_failures
+                                .update(|n| *n = n.saturating_add(1));
+                        });
                         timer(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(15);
                         continue;
@@ -8618,14 +9336,28 @@ compact_items! {
                                 ws_on_connected(store, &mut connected_once);
                             }
                             WebWsMsg::Disconnected => {
+                                let stable_drop = connected_at_ms
+                                    .is_some_and(|t| js_sys::Date::now() - t >= 10_000.0);
                                 batch(|| {
                                     store.ws_connected.set(false);
                                     store.ws_connecting.set(true);
+                                    if stable_drop {
+                                        store.ws_consecutive_failures.set(1);
+                                    } else {
+                                        store
+                                            .ws_consecutive_failures
+                                            .update(|n| *n = n.saturating_add(1));
+                                    }
                                 });
-                                if connected_at_ms.is_some_and(|t| js_sys::Date::now() - t >= 10_000.0) {
+                                if stable_drop {
                                     backoff_secs = 1;
                                     consec_exp = 0;
                                     consec_unopened = 0;
+                                    if store.os_network_online() {
+                                        store.arm_connection_grace_window(
+                                            crate::state::CONNECTION_GRACE_MS,
+                                        );
+                                    }
                                 } else if connected_at_ms.is_none() {
                                     consec_unopened = consec_unopened.saturating_add(1);
                                     if consec_unopened >= 2 {
@@ -8636,6 +9368,7 @@ compact_items! {
                                 break;
                             }
                             WebWsMsg::RawText(first_txt) => {
+                                store.ws_last_rx_ms.replace(Utc::now().timestamp_millis());
                                 let perf = web_sys::window().and_then(|w| w.performance());
                                 let t0 = perf.as_ref().map_or(0.0, |p| p.now());
                                 let (mut ev_batch, mut expired, mut ip_blocked) = (Vec::with_capacity(12), false, false);
@@ -8658,6 +9391,7 @@ compact_items! {
                                     batch(|| {
                                         store.ws_connected.set(false);
                                         store.ws_connecting.set(true);
+                                        store.ws_consecutive_failures.set(2);
                                     });
                                     let _ = ws.close();
                                     if backoff_secs <= 1 {
@@ -8764,7 +9498,7 @@ compact_items! {
         out
     }
     #[cfg(not(target_arch = "wasm32"))]
-    enum WsIncoming { Connected, AuthRejected, Disconnected, Event(WsServerEvent) }
+    enum WsIncoming { Connected, Activity, AuthRejected, Disconnected, Event(WsServerEvent) }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -9041,5 +9775,613 @@ mod tests {
             "POST with body must emit exact Content-Length header, got:\n{}",
             reqs[4]
         );
+    }
+
+    #[test]
+    fn ws_proxy_resolution_and_no_proxy_matching_work() {
+        assert_eq!(
+            parse_ws_host_port("wss://api.oarchat.com/v1/ws?v=2"),
+            Some((true, "api.oarchat.com".into(), 443))
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://127.0.0.1:8091/v1/ws?v=2"),
+            Some((false, "127.0.0.1".into(), 8091))
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://[::1]:8443/v1/ws"),
+            Some((true, "::1".into(), 8443))
+        );
+        assert!(ws_no_proxy_matches("127.0.0.1", "localhost,127.0.0.1"));
+        assert!(ws_no_proxy_matches("chat.corp.internal", ".corp.internal"));
+        assert!(!ws_no_proxy_matches("evilcorp.internal", ".corp.internal"));
+        assert!(ws_no_proxy_matches("anything.example", "*"));
+        assert!(ws_no_proxy_matches("::1", "::1"));
+        assert!(ws_no_proxy_matches("fd00::10", "localhost,fd00::10"));
+        assert!(!ws_no_proxy_matches("api.fd00", "fd00::10"));
+
+        let env_map = |k: &str| match k {
+            "HTTPS_PROXY" => Some("http://proxy.local:7890".into()),
+            "HTTP_PROXY" => Some("socks5h://127.0.0.1:1080".into()),
+            "NO_PROXY" => Some("localhost,127.0.0.1,.corp.internal".into()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_ws_proxy_from_env("wss://api.oarchat.com/v1/ws", env_map).as_deref(),
+            Some("http://proxy.local:7890")
+        );
+        assert_eq!(
+            resolve_ws_proxy_from_env("ws://team.example/v1/ws", env_map).as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(
+            resolve_ws_proxy_from_env("ws://127.0.0.1:8091/v1/ws", env_map),
+            None
+        );
+        // Loopback must ALWAYS bypass env proxies even when NO_PROXY is unset.
+        let env_no_bypass = |k: &str| match k {
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" => Some("http://127.0.0.1:7890".into()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_ws_proxy_from_env("ws://127.0.0.1:8091/v1/ws", env_no_bypass),
+            None
+        );
+        assert_eq!(
+            resolve_ws_proxy_from_env("ws://localhost:8091/v1/ws", env_no_bypass),
+            None
+        );
+        assert_eq!(
+            resolve_ws_proxy_from_env("ws://[::1]:8091/v1/ws", env_no_bypass),
+            None
+        );
+        assert_eq!(
+            resolve_ws_proxy_from_env("wss://chat.corp.internal/v1/ws", env_map),
+            None
+        );
+    }
+
+    #[test]
+    fn ws_tcp_connect_through_http_connect_and_socks5_proxies_works() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            // 1. Mock HTTP CONNECT proxy with Basic auth.
+            let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind http proxy");
+            let http_addr = http_listener.local_addr().expect("http proxy addr");
+            let http_task = tokio::spawn(async move {
+                let (mut s, _) = http_listener.accept().await.expect("accept http proxy");
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    s.read_exact(&mut b).await.expect("read connect header");
+                    req.push(b[0]);
+                }
+                let txt = String::from_utf8_lossy(&req).into_owned();
+                assert!(txt.starts_with("CONNECT api.oarchat.test:443 HTTP/1.1\r\n"));
+                assert!(txt.contains("Proxy-Authorization: Basic "));
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .expect("write 200");
+                let mut ping = [0u8; 4];
+                s.read_exact(&mut ping).await.expect("read tunneled ping");
+                assert_eq!(&ping, b"PING");
+                s.write_all(b"PONG").await.expect("write tunneled pong");
+            });
+            let proxy_url = format!("http://alice:secret@{http_addr}");
+            let mut client =
+                connect_ws_tcp_with_proxy("wss://api.oarchat.test/v1/ws", Some(&proxy_url))
+                    .await
+                    .expect("HTTP CONNECT tunnel succeeds");
+            client.write_all(b"PING").await.expect("send ping");
+            let mut pong = [0u8; 4];
+            client.read_exact(&mut pong).await.expect("read pong");
+            assert_eq!(&pong, b"PONG");
+            http_task.await.expect("http proxy task");
+
+            // 2. Mock SOCKS5h proxy with RFC 1929 username/password auth.
+            let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind socks5 proxy");
+            let socks_addr = socks_listener.local_addr().expect("socks5 proxy addr");
+            let socks_task = tokio::spawn(async move {
+                let (mut s, _) = socks_listener.accept().await.expect("accept socks5");
+                let mut greet = [0u8; 4];
+                s.read_exact(&mut greet).await.expect("read greet");
+                assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+                s.write_all(&[0x05, 0x02]).await.expect("select user/pass");
+                let mut ahdr = [0u8; 2];
+                s.read_exact(&mut ahdr).await.expect("read auth hdr");
+                assert_eq!(ahdr[0], 0x01);
+                let mut ubuf = vec![0u8; ahdr[1] as usize];
+                s.read_exact(&mut ubuf).await.expect("read user");
+                let mut plen = [0u8; 1];
+                s.read_exact(&mut plen).await.expect("read pass len");
+                let mut pbuf = vec![0u8; plen[0] as usize];
+                s.read_exact(&mut pbuf).await.expect("read pass");
+                assert_eq!(
+                    (ubuf.as_slice(), pbuf.as_slice()),
+                    (&b"bob"[..], &b"pw"[..])
+                );
+                s.write_all(&[0x01, 0x00]).await.expect("auth ok");
+                let mut chdr = [0u8; 5];
+                s.read_exact(&mut chdr).await.expect("read connect hdr");
+                assert_eq!(&chdr[..4], &[0x05, 0x01, 0x00, 0x03]);
+                let mut host = vec![0u8; chdr[4] as usize];
+                s.read_exact(&mut host).await.expect("read host");
+                let mut port = [0u8; 2];
+                s.read_exact(&mut port).await.expect("read port");
+                assert_eq!(host, b"api.oarchat.test");
+                assert_eq!(u16::from_be_bytes(port), 443);
+                s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .expect("connect ok");
+                let mut hi = [0u8; 2];
+                s.read_exact(&mut hi).await.expect("read hi");
+                assert_eq!(&hi, b"HI");
+                s.write_all(b"OK").await.expect("write ok");
+            });
+            let socks_url = format!("socks5h://bob:pw@{socks_addr}");
+            let mut sclient =
+                connect_ws_tcp_with_proxy("wss://api.oarchat.test/v1/ws", Some(&socks_url))
+                    .await
+                    .expect("SOCKS5h tunnel succeeds");
+            sclient.write_all(b"HI").await.expect("send hi");
+            let mut ok = [0u8; 2];
+            sclient.read_exact(&mut ok).await.expect("read ok");
+            assert_eq!(&ok, b"OK");
+            socks_task.await.expect("socks5 proxy task");
+        });
+    }
+
+    #[test]
+    fn ws_tcp_connect_percent_decodes_proxy_creds_and_rejects_oversized_connect_headers() {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        assert_eq!(
+            percent_decode_lossy("alice%40corp:p%3Ass%40123%25%ZZ%2"),
+            "alice@corp:p:ss@123%%ZZ%2"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            // 1. Percent-encoded proxy credentials over HTTP CONNECT Basic auth.
+            let expected_basic =
+                base64::engine::general_purpose::STANDARD.encode("alice@corp:p:ss@123%");
+            let expected_auth_line = format!("Proxy-Authorization: Basic {expected_basic}\r\n");
+            let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind http proxy");
+            let http_addr = http_listener.local_addr().expect("http proxy addr");
+            let http_task = tokio::spawn(async move {
+                let (mut s, _) = http_listener.accept().await.expect("accept http proxy");
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    s.read_exact(&mut b).await.expect("read connect header");
+                    req.push(b[0]);
+                }
+                let txt = String::from_utf8_lossy(&req).into_owned();
+                assert!(
+                    txt.contains(&expected_auth_line),
+                    "expected decoded Basic auth header {expected_auth_line:?}, got:\n{txt}"
+                );
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .expect("write 200");
+            });
+            let http_proxy_url = format!("http://alice%40corp:p%3Ass%40123%25@{http_addr}");
+            let _client =
+                connect_ws_tcp_with_proxy("wss://api.oarchat.test/v1/ws", Some(&http_proxy_url))
+                    .await
+                    .expect("HTTP CONNECT with percent-encoded creds succeeds");
+            http_task.await.expect("http proxy task");
+
+            // 2. Percent-encoded proxy credentials over SOCKS5h RFC 1929 auth.
+            let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind socks5 proxy");
+            let socks_addr = socks_listener.local_addr().expect("socks5 proxy addr");
+            let socks_task = tokio::spawn(async move {
+                let (mut s, _) = socks_listener.accept().await.expect("accept socks5");
+                let mut greet = [0u8; 4];
+                s.read_exact(&mut greet).await.expect("read greet");
+                assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+                s.write_all(&[0x05, 0x02]).await.expect("select user/pass");
+                let mut ahdr = [0u8; 2];
+                s.read_exact(&mut ahdr).await.expect("read auth hdr");
+                assert_eq!(ahdr[0], 0x01);
+                let mut ubuf = vec![0u8; ahdr[1] as usize];
+                s.read_exact(&mut ubuf).await.expect("read user");
+                let mut plen = [0u8; 1];
+                s.read_exact(&mut plen).await.expect("read pass len");
+                let mut pbuf = vec![0u8; plen[0] as usize];
+                s.read_exact(&mut pbuf).await.expect("read pass");
+                assert_eq!(
+                    (ubuf.as_slice(), pbuf.as_slice()),
+                    (&b"bob@corp"[..], &b"p:w#1"[..])
+                );
+                s.write_all(&[0x01, 0x00]).await.expect("auth ok");
+                let mut chdr = [0u8; 5];
+                s.read_exact(&mut chdr).await.expect("read connect hdr");
+                let mut host = vec![0u8; chdr[4] as usize];
+                s.read_exact(&mut host).await.expect("read host");
+                let mut port = [0u8; 2];
+                s.read_exact(&mut port).await.expect("read port");
+                s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .expect("connect ok");
+            });
+            let socks_url = format!("socks5h://bob%40corp:p%3Aw%231@{socks_addr}");
+            let _sclient =
+                connect_ws_tcp_with_proxy("wss://api.oarchat.test/v1/ws", Some(&socks_url))
+                    .await
+                    .expect("SOCKS5h with percent-encoded creds succeeds");
+            socks_task.await.expect("socks5 proxy task");
+
+            // 3. Oversized (>8 KiB) HTTP CONNECT 200 header block without \r\n\r\n terminator.
+            let over_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind oversized http proxy");
+            let over_addr = over_listener.local_addr().expect("oversized proxy addr");
+            let over_task = tokio::spawn(async move {
+                let (mut s, _) = over_listener
+                    .accept()
+                    .await
+                    .expect("accept oversized http proxy");
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    s.read_exact(&mut b).await.expect("read connect header");
+                    req.push(b[0]);
+                }
+                let mut resp = b"HTTP/1.1 200 Connection Established\r\nX-Pad: ".to_vec();
+                resp.extend_from_slice(&[b'a'; 8200]);
+                resp.extend_from_slice(b"\r\n");
+                let _ = s.write_all(&resp).await;
+                let _ = s.read(&mut b).await;
+            });
+            let over_proxy_url = format!("http://{over_addr}");
+            let err =
+                connect_ws_tcp_with_proxy("wss://api.oarchat.test/v1/ws", Some(&over_proxy_url))
+                    .await
+                    .expect_err("oversized HTTP CONNECT headers without CRLFCRLF must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            over_task.await.expect("oversized proxy task");
+        });
+    }
+
+    #[test]
+    fn idempotent_get_retries_once_on_transport_reset_while_non_idempotent_post_does_not() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = std::thread::spawn(move || {
+            // Connection 1 (GET): abrupt EOF (simulates stale keep-alive reset after sleep)
+            // Connection 2 (GET silent retry): 200 OK
+            // Connection 3 (POST /v1/messages): abrupt EOF -> must NOT auto-retry!
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut tmp = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.read(&mut tmp);
+                if idx == 1 {
+                    let resp =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    stream.write_all(resp).expect("write 200");
+                }
+                drop(stream);
+            }
+        });
+
+        #[component]
+        fn IdempotentRetryFixture() -> impl IntoElement {
+            let status = signal(String::new());
+            let base = std::env::var("OARCHAT_TEST_RETRY_BASE").unwrap_or_default();
+            spawn_app(async move {
+                let g = api_request_raw(&base, "GET", "/v1/me", None, &[], None).await;
+                let p = api_request_raw(
+                    &base,
+                    "POST",
+                    "/v1/messages",
+                    None,
+                    &[],
+                    Some(json!({"body": "hi"})),
+                )
+                .await;
+                status.set(format!(
+                    "get_ok={}|post_err={}",
+                    g.ok().and_then(|v| v.get("ok").and_then(Value::as_bool)) == Some(true),
+                    p.is_err()
+                ));
+            });
+            view().child(text(move || status.get()))
+        }
+
+        // Pass ephemeral loopback URL via thread-local/env for the fixture component.
+        unsafe { std::env::set_var("OARCHAT_TEST_RETRY_BASE", format!("http://{addr}")) };
+        let mut cfg = EngineConfig::new(windowed_root::<IdempotentRetryFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start IdempotentRetryFixture");
+        app.wait_for("text:get_ok=true|post_err=true")
+            .expect("GET retried silently once while non-idempotent POST did not");
+        srv.join().expect("server thread");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "expected exactly 2 hits for GET retry + 1 hit for POST"
+        );
+    }
+
+    #[test]
+    fn three_state_connection_grace_window_os_offline_and_cellular_restricted() {
+        use nsh_core::platform::{CellularData, Network, NetworkKind};
+
+        #[component]
+        fn ConnStateFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.live_mode.set(true);
+            store.ws_connected.set(false);
+            store.ws_connecting.set(false);
+            store.session_identity_verified.set(false);
+            store.session_restoring.set(true);
+            store.arm_connection_grace_window(60_000);
+
+            let expire_grace = oarchat_ui::ui_pressable("cs-expire-grace", move || {
+                store.clear_connection_grace_window();
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let trigger_backoff1 = oarchat_ui::ui_pressable("cs-backoff-1", move || {
+                store.session_restoring.set(false);
+                store.session_restore_backoff_pending.set(true);
+                store.ws_consecutive_failures.set(1);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let trigger_fail2 = oarchat_ui::ui_pressable("cs-fail-2", move || {
+                store.ws_consecutive_failures.set(2);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let mark_ws_connected = oarchat_ui::ui_pressable("cs-ws-up", move || {
+                store.ws_connected.set(true);
+                store.ws_connecting.set(false);
+                store.session_restoring.set(false);
+                store.ws_consecutive_failures.set(0);
+                store.clear_connection_grace_window();
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let try_early_react = oarchat_ui::ui_pressable("cs-early-react", move || {
+                let mid = store.messages.with_untracked(|ms| ms[0].id);
+                store.toggle_reaction(mid, "👍");
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let check_retry_plan = oarchat_ui::ui_pressable("cs-plan-retry", move || {
+                store.auth_stage.set(AuthStage::Restoring);
+                let sgen = crate::local_cache::current_session_generation();
+                let exp = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+                let plan = plan_session_restore_retry(store, sgen, &exp);
+                assert_eq!(plan, SessionRestoreRetryPlan::Ignored);
+                assert_eq!(store.auth_stage.get_untracked(), AuthStage::Restoring);
+                assert!(store.session_restore_retry_actions_visible.get_untracked());
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            let probe = text(move || {
+                let st = store.connection_ui_state();
+                format!("cs={st:?}|online={}", store.is_connection_online())
+            });
+            let toast_probe = text(move || store.toast.get().map(|t| t.0).unwrap_or_default());
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(crate::workspace_chrome::channel_island_header(store))
+                .child(
+                    view()
+                        .flex_row()
+                        .child(expire_grace)
+                        .child(trigger_backoff1)
+                        .child(trigger_fail2)
+                        .child(mark_ws_connected)
+                        .child(try_early_react)
+                        .child(check_retry_plan),
+                )
+                .child(probe)
+                .child(toast_probe)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<ConnStateFixture>());
+        cfg.viewport = Size::new(Points(1024.0), Points(640.0));
+        cfg.environment.network = Network::new(NetworkKind::Wifi);
+        let mut app = Headless::start(cfg).expect("start ConnStateFixture");
+
+        // 1. Inside grace window while restoring -> ConnectingQuiet, header pill hidden (no 离线 flash!)
+        app.wait_for("text:cs=ConnectingQuiet|online=true")
+            .expect("quiet connecting during grace window");
+        assert!(
+            app.screen()
+                .layout("id:channel-connection-pill")
+                .unwrap()
+                .is_none(),
+            "channel header must NOT flash offline pill during quiet grace window"
+        );
+
+        // 1b. OS explicitly reports NetworkKind::None -> 0ms immediate Offline even during grace!
+        app.set_environment("os-offline", |env| {
+            env.network = Network::new(NetworkKind::None);
+        })
+        .expect("set os offline");
+        app.wait_for("text:cs=Offline|online=false")
+            .expect("OS offline must bypass grace immediately");
+        app.wait_for("id:channel-connection-pill")
+            .expect("offline pill shown immediately on OS offline");
+        app.set_environment("os-wifi-back", |env| {
+            env.network = Network::new(NetworkKind::Wifi);
+        })
+        .expect("restore os wifi");
+        app.wait_for("text:cs=ConnectingQuiet|online=true")
+            .expect("returns to ConnectingQuiet when wifi restored inside grace");
+
+        // 2. Early reaction while restoring & OS online -> calm "正在连接服务器，请稍候" toast (NOT 离线!)
+        app.press("id:cs-early-react").expect("early react");
+        app.wait_for("正在连接服务器，请稍候")
+            .expect("restoring action shows connecting toast instead of offline");
+
+        // 3. Grace expires while still connecting -> ConnectingVisible ("连接中")
+        app.press("id:cs-expire-grace").expect("expire grace");
+        app.wait_for("text:cs=ConnectingVisible|online=false")
+            .expect("transitions to ConnectingVisible after grace");
+        app.wait_for("id:channel-connection-pill")
+            .expect("connecting pill rendered after grace");
+        app.wait_for("连接中")
+            .expect("connecting label rendered after grace");
+
+        // 3b. Restore attempt 0 fails and enters 2s backoff -> stays steadily ConnectingVisible (no flicker to Offline!)
+        app.press("id:cs-backoff-1").expect("enter backoff 1");
+        app.wait_for("text:cs=ConnectingVisible|online=false")
+            .expect("backoff sleep must stay ConnectingVisible without oscillating to Offline");
+
+        // 4. Consecutive failures >= 2 -> Offline ("离线")
+        app.press("id:cs-fail-2").expect("bump failures");
+        app.wait_for("text:cs=Offline|online=false")
+            .expect("offline state after repeated failures");
+        app.wait_for("离线")
+            .expect("offline label after repeated failures");
+
+        // 5. Connected -> Online, pill hides
+        app.press("id:cs-ws-up").expect("mark ws connected");
+        app.wait_for("text:cs=Online|online=true")
+            .expect("back to Online");
+        assert!(
+            app.screen()
+                .layout("id:channel-connection-pill")
+                .unwrap()
+                .is_none()
+        );
+
+        // 5b. Airplane Mode while WS was connected -> 0ms immediate Offline (does not wait 65s!)
+        app.set_environment("airplane-while-ws-connected", |env| {
+            env.network = Network::new(NetworkKind::None);
+        })
+        .expect("set airplane mode while ws connected");
+        app.wait_for("text:cs=Offline|online=false").expect(
+            "Airplane Mode must immediately flip to Offline even while ws_connected was true",
+        );
+        app.wait_for("id:channel-connection-pill")
+            .expect("offline pill shown immediately in Airplane Mode");
+
+        // 6. OS reports CellularData::Restricted -> plan_session_restore_retry pauses without kicking to SignIn
+        app.set_environment("cellular-restricted", |env| {
+            env.network =
+                Network::new(NetworkKind::Cellular).cellular_data(CellularData::Restricted);
+        })
+        .expect("set cellular restricted");
+        app.press("id:cs-plan-retry")
+            .expect("check cellular restricted retry pause");
+    }
+
+    #[test]
+    fn native_ws_io_connects_over_loopback_and_handles_ping_pong_and_activity() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ws loopback");
+            let addr = listener.local_addr().expect("ws loopback addr");
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept tcp");
+                let mut ws = tokio_tungstenite::accept_async(tcp)
+                    .await
+                    .expect("accept ws handshake");
+                // Send protocol-level Ping -> client should refresh Activity
+                ws.send(WsMsg::Ping(b"hb".to_vec().into()))
+                    .await
+                    .expect("send protocol ping");
+                // Wait for client JSON Ping -> reply JSON Pong
+                while let Some(Ok(frame)) = ws.next().await {
+                    if let WsMsg::Text(txt) = frame
+                        && txt.contains("\"ping\"")
+                    {
+                        ws.send(WsMsg::Text(r#"{"type":"pong"}"#.into()))
+                            .await
+                            .expect("send json pong");
+                        break;
+                    }
+                }
+                let _ = ws.close(None).await;
+            });
+
+            let ws_url = format!("ws://{addr}/v1/ws?v=2");
+            let req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    ws_url.as_str(),
+                )
+                .expect("build ws req");
+            let tcp = connect_ws_tcp_with_proxy(&ws_url, None)
+                .await
+                .expect("connect direct tcp");
+            let (mut stream, _) = tokio_tungstenite::client_async_tls_with_config(
+                req,
+                tcp,
+                None,
+                Some(tokio_tungstenite::Connector::Plain),
+            )
+            .await
+            .expect("ws handshake over Plain connector");
+
+            let mut saw_ping = false;
+            let mut saw_pong = false;
+            stream
+                .send(WsMsg::Text(r#"{"type":"ping"}"#.into()))
+                .await
+                .expect("send client ping");
+            while let Some(Ok(msg)) = stream.next().await {
+                match msg {
+                    WsMsg::Ping(_) => saw_ping = true,
+                    WsMsg::Text(txt) => {
+                        if matches!(
+                            serde_json::from_str::<WsServerEvent>(&txt),
+                            Ok(WsServerEvent::Pong)
+                        ) {
+                            saw_pong = true;
+                            break;
+                        }
+                    }
+                    WsMsg::Close(_) => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_ping, "expected protocol Ping frame from server");
+            assert!(saw_pong, "expected JSON WsServerEvent::Pong from server");
+            srv.await.expect("ws server task");
+        });
     }
 }

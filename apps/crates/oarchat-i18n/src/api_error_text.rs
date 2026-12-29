@@ -67,6 +67,7 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "sso_public_domain_forbidden" => "errSsoPublicDomainForbidden",
             "sso_domain_already_claimed" => "errSsoDomainAlreadyClaimed",
             "sso_cross_workspace_account_blocked" => "errSsoCrossWorkspaceAccountBlocked",
+            "timeout" => "errTimeout",
         }
         pairs {
             "invalid_url" => ("链接地址无效或暂不支持预览", "Invalid URL or unsupported preview target."),

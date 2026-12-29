@@ -10,6 +10,7 @@ use crate::state::{ClientStore, RailView, WorkspaceAppId};
 use chrono::{Duration, Utc};
 use nsh_core::prelude::*;
 use oarchat_protocol::{
+    BatchAckMonitorIncidentsRequest, BatchAckMonitorIncidentsResponse,
     CreateMonitorAlertRuleRequest, CreateMonitorNodeRequest, CreateMonitorNodeResponse,
     CreateMonitorProbeRequest, MessageDto, MonitorAlertRuleDto, MonitorAlertsResponse,
     MonitorFleetOverviewResponse, MonitorIncidentActionRequest, MonitorIncidentDto,
@@ -165,17 +166,26 @@ pub fn ensure_monitor_poller(store: ClientStore) {
                 break;
             }
             if !mon.loading.get_untracked() && !mon.busy.get_untracked() {
-                hydrate_monitor_inner(store, true, false);
+                hydrate_monitor_inner(store, true, false, false);
             }
         }
     });
 }
 
 pub fn hydrate_monitor(store: ClientStore, force: bool) {
-    hydrate_monitor_inner(store, force, force);
+    hydrate_monitor_inner(store, force, force, false);
 }
 
-fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: bool) {
+pub fn refresh_monitor_manual(store: ClientStore) {
+    hydrate_monitor_inner(store, true, true, true);
+}
+
+fn hydrate_monitor_inner(
+    store: ClientStore,
+    force: bool,
+    clear_existing_error: bool,
+    toast_on_success: bool,
+) {
     if store.is_workspace_guest_untracked() {
         return;
     }
@@ -189,6 +199,12 @@ fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: 
             return;
         }
         mon.seed_demo_data(ws_id);
+        if toast_on_success {
+            store.show_toast(store.tr("beaconToastRefreshed"), OpsToastTone::Info);
+        }
+        return;
+    }
+    if !store.is_live_connected_untracked() {
         return;
     }
 
@@ -229,9 +245,11 @@ fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: 
                 }
                 let first_id = resp.nodes.first().map(|n| n.id.clone());
                 let cur_id = mon.active_node_id.get_untracked();
-                let next_id = cur_id
-                    .filter(|id| resp.nodes.iter().any(|n| &n.id == id))
-                    .or(first_id);
+                // Do not clobber a newly-opened / deep-linked node whose detail fetch is in flight.
+                let preserve_cur = cur_id.as_ref().is_some_and(|id| {
+                    resp.nodes.iter().any(|n| &n.id == id) || mon.detail_loading.get_untracked()
+                });
+                let next_id = if preserve_cur { cur_id } else { first_id };
                 let stale_detail = mon.node_detail.with_untracked(|det| {
                     det.as_ref()
                         .is_some_and(|d| next_id.as_deref() != Some(d.node.id.as_str()))
@@ -249,6 +267,9 @@ fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: 
                     mon.loading.set(false);
                     mon.error_msg.set(None);
                 });
+                if toast_on_success {
+                    store.show_toast(store.tr("beaconToastRefreshed"), OpsToastTone::Info);
+                }
                 fetch_alerts(store);
                 if let Some(nid) = next_id
                     && (mon.section.get_untracked() == MonitorSection::NodeDetail
@@ -268,9 +289,13 @@ fn hydrate_monitor_inner(store: ClientStore, force: bool, clear_existing_error: 
                     return;
                 }
                 let msg = err.localized(store.locale.get_untracked());
+                let is_silent_background_poll = !clear_existing_error && !toast_on_success;
+                let has_cached_overview = mon.overview.with_untracked(Option::is_some);
                 batch(|| {
                     mon.loading.set(false);
-                    mon.error_msg.set(Some(msg));
+                    if !is_silent_background_poll || !has_cached_overview {
+                        mon.error_msg.set(Some(msg));
+                    }
                 });
             }
         }
@@ -312,6 +337,9 @@ pub fn fetch_node_detail(store: ClientStore, node_id: String) {
             mon.detail_error.set(None);
             mon.node_detail.set(demo);
         });
+        return;
+    }
+    if !store.is_live_connected_untracked() {
         return;
     }
 
@@ -370,7 +398,10 @@ pub fn fetch_node_detail(store: ClientStore, node_id: String) {
 }
 
 pub fn fetch_alerts(store: ClientStore) {
-    if store.is_workspace_guest_untracked() || !store.live_mode.get_untracked() {
+    if store.is_workspace_guest_untracked()
+        || !store.live_mode.get_untracked()
+        || !store.is_live_connected_untracked()
+    {
         return;
     }
     let ws_id = store.active_workspace_id.get_untracked();
@@ -427,15 +458,59 @@ pub fn fetch_alerts(store: ClientStore) {
     });
 }
 
+pub(crate) fn smart_offline_period_for_age(
+    age_secs: i64,
+    current_period: &str,
+) -> Option<&'static str> {
+    let cur_limit = match current_period {
+        "1h" => 50 * 60,
+        "6h" => 330 * 60,
+        "24h" => 23 * 3600,
+        "7d" => 156 * 3600,
+        _ => return None,
+    };
+    if age_secs <= cur_limit {
+        return None;
+    }
+    let recommended = if age_secs <= 5 * 3600 {
+        "6h"
+    } else if age_secs <= 22 * 3600 {
+        "24h"
+    } else if age_secs <= 6 * 86_400 {
+        "7d"
+    } else {
+        "30d"
+    };
+    (recommended != current_period).then_some(recommended)
+}
+
 pub fn open_node_detail(store: ClientStore, node_id: String, mobile_push: bool) {
     let mon = store.monitor;
     let switching_node = mon
         .node_detail
         .with_untracked(|det| det.as_ref().is_some_and(|d| d.node.id != node_id));
+    let auto_period = mon.overview.with_untracked(|ov| {
+        let node = ov.as_ref()?.nodes.iter().find(|n| n.id == node_id)?;
+        if node.status != "offline" {
+            return None;
+        }
+        let last_seen = node.last_seen_at?;
+        let age_secs = (Utc::now() - last_seen).num_seconds().max(0);
+        let cur = mon.period.get_untracked();
+        smart_offline_period_for_age(age_secs, &cur)
+    });
     batch(|| {
         mon.active_node_id.set(Some(node_id.clone()));
         if switching_node {
             mon.node_detail.set(None);
+            mon.docker_abnormal_only.set(false);
+            mon.mobile_specs_expanded.set(false);
+        }
+        if let Some(next_p) = auto_period {
+            mon.period.set(next_p.to_string());
+            mon.auto_period_hint.set(true);
+        } else {
+            mon.auto_period_hint.set(false);
         }
         mon.detail_error.set(None);
         mon.chart_hover_idx.set(None);
@@ -479,7 +554,13 @@ pub fn create_node(store: ClientStore) {
             } else {
                 region
             },
-            group_label: group_key.clone(),
+            group_label: match group_key.as_str() {
+                "prod" => "Production",
+                "db" => "Database",
+                "edge" => "Edge",
+                _ => "General",
+            }
+            .to_string(),
             group_key,
             ip_addr: "10.24.0.88".to_string(),
             os_name: "Ubuntu 24.04 LTS".to_string(),
@@ -507,6 +588,7 @@ pub fn create_node(store: ClientStore) {
             container_count: 0,
             agent_version: "v0.1.0".to_string(),
             alert_channel_id,
+            alert_channel_redacted: false,
             muted_until: None,
             last_seen_at: None,
             created_at: now,
@@ -707,6 +789,8 @@ pub fn update_node(store: ClientStore, node_id: String) {
     let region = mon.edit_region.get_untracked().trim().to_string();
     let group_key = mon.edit_group_key.get_untracked();
     let alert_channel_id = mon.edit_alert_channel_id.get_untracked();
+    let ch_changed = mon.edit_alert_channel_touched.get_untracked()
+        || alert_channel_id != mon.edit_alert_channel_initial.get_untracked();
     let group_label = match group_key.as_str() {
         "prod" => "Production",
         "db" => "Database",
@@ -724,7 +808,10 @@ pub fn update_node(store: ClientStore, node_id: String) {
                 n.region = region.clone();
                 n.group_key = group_key.clone();
                 n.group_label = group_label.clone();
-                n.alert_channel_id = alert_channel_id;
+                if ch_changed {
+                    n.alert_channel_id = alert_channel_id;
+                    n.alert_channel_redacted = false;
+                }
             }
         });
         mon.node_detail.update(|det| {
@@ -735,7 +822,10 @@ pub fn update_node(store: ClientStore, node_id: String) {
                 d.node.region = region;
                 d.node.group_key = group_key;
                 d.node.group_label = group_label;
-                d.node.alert_channel_id = alert_channel_id;
+                if ch_changed {
+                    d.node.alert_channel_id = alert_channel_id;
+                    d.node.alert_channel_redacted = false;
+                }
             }
         });
         mon.close_modal();
@@ -757,7 +847,7 @@ pub fn update_node(store: ClientStore, node_id: String) {
             name: Some(name.clone()),
             region: Some(region),
             group_key: Some(group_key),
-            alert_channel_id: Some(alert_channel_id),
+            alert_channel_id: ch_changed.then_some(alert_channel_id),
             mute_minutes: None,
         };
         let path = format!("/v1/monitor/nodes/{node_id}");
@@ -808,6 +898,7 @@ pub fn rotate_node_token(store: ClientStore, node_id: String, node_name: String)
     }
     if !store.live_mode.get_untracked() {
         batch(|| {
+            mon.token_modal_is_rotation.set(true);
             mon.created_token_once.set(Some((
                 node_name,
                 "ocm_live_rotated_demo_7721a9".to_string(),
@@ -845,6 +936,7 @@ pub fn rotate_node_token(store: ClientStore, node_id: String, node_name: String)
                     if busy_matches {
                         mon.busy.set(false);
                     }
+                    mon.token_modal_is_rotation.set(true);
                     mon.created_token_once.set(Some((
                         node_name,
                         resp.agent_token,
@@ -1047,6 +1139,9 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
                     }
                     "unmute" => {
                         inc.status = "open".to_string();
+                        inc.acked_by = None;
+                        inc.acked_by_name = None;
+                        inc.acked_at = None;
                         inc.muted_until = None;
                     }
                     "mute" => {
@@ -1111,6 +1206,144 @@ pub fn act_on_incident(store: ClientStore, incident_id: String, action: &'static
                             OpsToastTone::Error,
                         );
                     }
+                }
+            }
+        }
+    });
+}
+
+pub fn ack_all_open_incidents(store: ClientStore, node_id_filter: Option<String>) {
+    if store.is_workspace_guest_untracked() {
+        return;
+    }
+    let mon = store.monitor;
+    if mon.busy.get_untracked() {
+        return;
+    }
+    let open_ids: Vec<String> = mon.incidents.with_untracked(|list| {
+        list.iter()
+            .filter(|i| {
+                i.status == "open" && node_id_filter.as_deref().is_none_or(|nid| i.node_id == nid)
+            })
+            .map(|i| i.id.clone())
+            .collect()
+    });
+    if open_ids.is_empty() {
+        return;
+    }
+    let total = open_ids.len();
+
+    if !store.live_mode.get_untracked() {
+        let mut remaining_open = 0u32;
+        batch(|| {
+            mon.incidents.update(|list| {
+                for inc in list.iter_mut() {
+                    if inc.status == "open"
+                        && node_id_filter
+                            .as_deref()
+                            .is_none_or(|nid| inc.node_id == nid)
+                    {
+                        inc.status = "acked".to_string();
+                        inc.muted_until = None;
+                    }
+                    if inc.status == "open" {
+                        remaining_open += 1;
+                    }
+                }
+            });
+            mon.overview.update(|ov| {
+                if let Some(o) = ov {
+                    o.active_incident_count = remaining_open;
+                }
+            });
+        });
+        store.show_toast(
+            store.tr_args("beaconToastAckAll", &[("count", &total.to_string())]),
+            OpsToastTone::Success,
+        );
+        return;
+    }
+
+    if !store.is_live_connected_untracked() {
+        if store.is_live_restoring_untracked() {
+            store.toast_restoring_or_offline();
+        } else {
+            store.toast_warn("errNetwork");
+        }
+        return;
+    }
+
+    let ws_id = store.active_workspace_id.get_untracked();
+    if ws_id.is_nil() {
+        return;
+    }
+    let sgen = current_session_generation();
+    let wgen = store.current_workspace_generation_untracked();
+    let busy_seq = next_seq(mon.busy_seq);
+    mon.busy.set(true);
+
+    spawn_app(async move {
+        let req = BatchAckMonitorIncidentsRequest {
+            node_id: node_id_filter.clone(),
+        };
+        let path = format!("/v1/workspaces/{ws_id}/monitor/incidents/ack-all");
+        let body = serde_json::to_value(req).ok();
+        match authed_request_typed::<BatchAckMonitorIncidentsResponse>(store, "POST", &path, body)
+            .await
+        {
+            Ok(resp) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                if store.is_workspace_guest_untracked() {
+                    mon.busy.set(false);
+                    return;
+                }
+                let acked_count = if resp.acked_count > 0 {
+                    resp.acked_count
+                } else {
+                    total as u32
+                };
+                batch(|| {
+                    mon.busy.set(false);
+                    mon.incidents.update(|list| {
+                        for inc in list.iter_mut() {
+                            if inc.status == "open"
+                                && node_id_filter
+                                    .as_deref()
+                                    .is_none_or(|nid| inc.node_id == nid)
+                            {
+                                inc.status = "acked".to_string();
+                                inc.muted_until = None;
+                            }
+                        }
+                    });
+                    mon.overview.update(|ov| {
+                        if let Some(o) = ov {
+                            o.active_incident_count = resp.active_incident_count;
+                        }
+                    });
+                });
+                store.show_toast(
+                    store.tr_args("beaconToastAckAll", &[("count", &acked_count.to_string())]),
+                    OpsToastTone::Success,
+                );
+                hydrate_monitor(store, true);
+            }
+            Err(err) => {
+                if !same_ws_session(store, sgen, wgen, ws_id)
+                    || mon.busy_seq.get_untracked() != busy_seq
+                {
+                    return;
+                }
+                mon.busy.set(false);
+                if !store.is_workspace_guest_untracked() {
+                    store.show_toast(
+                        err.localized(store.locale.get_untracked()),
+                        OpsToastTone::Error,
+                    );
                 }
             }
         }
@@ -1343,7 +1576,13 @@ pub fn delete_probe(store: ClientStore, node_id: String, probe_id: String, probe
                     store.tr_args("beaconToastProbeDeleted", &[("name", &probe_name)]),
                     OpsToastTone::Info,
                 );
-                fetch_node_detail(store, node_id);
+                // `hydrate_monitor(store, true)` automatically re-fetches active node detail
+                // when NodeDetail or MobileNodeScreen is open, avoiding a duplicate request.
+                if mon.section.get_untracked() != MonitorSection::NodeDetail
+                    && !mon.mobile_node_open.get_untracked()
+                {
+                    fetch_node_detail(store, node_id);
+                }
                 hydrate_monitor(store, true);
             }
             Err(err) => {
@@ -1434,6 +1673,8 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
     };
     let severity = mon.rule_severity.get_untracked();
     let channel_id = mon.rule_channel_id.get_untracked();
+    let ch_changed = mon.rule_channel_touched.get_untracked()
+        || channel_id != mon.rule_channel_initial.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
 
     if !store.live_mode.get_untracked() {
@@ -1450,8 +1691,11 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
                     r.duration_secs = duration_secs;
                     r.cooldown_secs = cooldown_secs;
                     r.severity = severity;
-                    r.channel_id = channel_id;
-                    r.channel_name = channel_name;
+                    if ch_changed {
+                        r.channel_id = channel_id;
+                        r.channel_name = channel_name;
+                        r.channel_redacted = false;
+                    }
                 }
             });
         } else {
@@ -1466,6 +1710,7 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
                     severity,
                     channel_id,
                     channel_name,
+                    channel_redacted: false,
                     enabled: true,
                     cooldown_secs,
                 });
@@ -1491,7 +1736,7 @@ pub fn save_alert_rule(store: ClientStore, rule_id: Option<String>) {
                 threshold: Some(threshold),
                 duration_secs: Some(duration_secs),
                 severity: Some(severity),
-                channel_id: Some(channel_id),
+                channel_id: ch_changed.then_some(channel_id),
                 enabled: None,
                 cooldown_secs: Some(cooldown_secs),
             };
@@ -1650,10 +1895,15 @@ pub fn share_card_to_channel(store: ClientStore, node_id: Option<String>) {
     let busy_seq = next_seq(mon.busy_seq);
     mon.busy.set(true);
     spawn_app(async move {
+        let card_kind = if node_id.is_some() {
+            "snapshot"
+        } else {
+            "fleet_summary"
+        };
         let req = ShareMonitorCardRequest {
             channel_id,
             node_id,
-            card_kind: Some("snapshot".to_string()),
+            card_kind: Some(card_kind.to_string()),
             note: (!note.is_empty()).then_some(note),
         };
         let path = format!("/v1/workspaces/{ws_id}/monitor/share-card");

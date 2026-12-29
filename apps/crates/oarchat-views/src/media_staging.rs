@@ -1946,7 +1946,7 @@ pub fn try_commit_stashed_media_for_scope(store: ClientStore, scope: ComposerSco
         return true;
     }
     if store.is_live_restoring_untracked() {
-        store.toast_warn("errOfflineCached");
+        store.toast_restoring_or_offline();
         return true;
     }
     if store.live_mode.get_untracked() && !store.is_live_connected_untracked() {

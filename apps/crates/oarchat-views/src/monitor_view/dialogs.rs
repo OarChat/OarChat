@@ -19,6 +19,18 @@ use oarchat_ui::{
     oarchat_input, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
 };
 
+fn rule_metric_meta(kind: &str) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        "ram" => ("beaconRuleMetricRam", "%", "90"),
+        "disk" => ("beaconRuleMetricDisk", "%", "85"),
+        "offline" => ("beaconRuleMetricOffline", "s", "60"),
+        "container_restart" => ("beaconRuleMetricContainer", "×", "2"),
+        "probe_down" => ("beaconRuleMetricProbeDown", "×", "1"),
+        "ssl_expiry" => ("beaconRuleMetricSsl", "d", "14"),
+        _ => ("beaconRuleMetricCpu", "%", "85"),
+    }
+}
+
 fn copy_install_cmd(store: ClientStore, text_val: String) {
     let write = set_clipboard_text(text_val);
     crate::live_api::spawn_app(async move {
@@ -118,26 +130,61 @@ fn render_scrollable_alert_channel_chips(
     store: ClientStore,
     id_prefix: &'static str,
     ch_sig: Signal<Option<uuid::Uuid>>,
+    redacted_state: Option<(Signal<bool>, Signal<bool>)>,
     vp: ViewportProfile,
 ) -> AnyElement {
     dynamic(move || {
         let channels = store.channels.get();
         let selected_ch = ch_sig.get();
-        let mut row = ui_row(6.0).flex_wrap().child(oarchat_filter_chip(
+        let has_redacted = redacted_state.is_some_and(|(redacted_sig, _)| redacted_sig.get());
+        let is_untouched_redacted =
+            has_redacted && redacted_state.is_some_and(|(_, touched_sig)| !touched_sig.get());
+        let mut row = ui_row(6.0).flex_wrap();
+        if let Some((_, touched_sig)) = redacted_state
+            && has_redacted
+        {
+            row = row.child(oarchat_filter_chip(
+                &format!("{id_prefix}-redacted"),
+                store.tr("beaconPrivateChannelRedacted"),
+                signal(is_untouched_redacted),
+                vp,
+                move || {
+                    batch(|| {
+                        touched_sig.set(false);
+                        ch_sig.set(None);
+                    });
+                },
+            ));
+        }
+        row = row.child(oarchat_filter_chip(
             &format!("{id_prefix}-none"),
             store.tr("beaconRuleChannelUnbound"),
-            signal(selected_ch.is_none()),
+            signal(!is_untouched_redacted && selected_ch.is_none()),
             vp,
-            move || ch_sig.set(None),
+            move || {
+                batch(|| {
+                    if let Some((_, touched_sig)) = redacted_state {
+                        touched_sig.set(true);
+                    }
+                    ch_sig.set(None);
+                });
+            },
         ));
         for ch in channels.iter().filter(|c| !c.is_direct()) {
             let cid = ch.id;
             row = row.child(oarchat_filter_chip(
                 &format!("{id_prefix}-{cid}"),
                 format!("#{}", ch.name),
-                signal(selected_ch == Some(cid)),
+                signal(!is_untouched_redacted && selected_ch == Some(cid)),
                 vp,
-                move || ch_sig.set(Some(cid)),
+                move || {
+                    batch(|| {
+                        if let Some((_, touched_sig)) = redacted_state {
+                            touched_sig.set(true);
+                        }
+                        ch_sig.set(Some(cid));
+                    });
+                },
             ));
         }
         scroll()
@@ -237,6 +284,7 @@ pub fn render_monitor_modal(store: ClientStore) -> AnyElement {
     dynamic(move || {
         let is_guest = store.is_workspace_guest();
         let modal = store.monitor.modal.get();
+        let is_rot = store.monitor.token_modal_is_rotation.get();
         let (_lk, _loc) = (layout_key.get(), store.locale.get());
         if is_guest {
             store.monitor.clear_for_guest_downgrade();
@@ -246,7 +294,7 @@ pub fn render_monitor_modal(store: ClientStore) -> AnyElement {
             return view().key("beacon-modal-none");
         }
         let vp = store.viewport.get_untracked();
-        let key = format!("beacon-modal-{:?}", std::mem::discriminant(&modal));
+        let key = format!("beacon-modal-{:?}-{is_rot}", std::mem::discriminant(&modal));
 
         on_key_with(
             "Escape",
@@ -333,7 +381,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 move || copy_install_cmd(store, cmd_for_copy.clone()),
                             )));
 
-                        ui_col(12.0)
+                        let mut body_col = ui_col(12.0)
                             .w_full()
                             .child(ui_txt(
                                 store.tr("beaconInstallTitle"),
@@ -348,8 +396,16 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                                 P::ink2(),
                             ))
                             .child(plat_row)
-                            .child(code_box)
-                            .into_element()
+                            .child(code_box);
+                        if plat == MonitorInstallPlatform::Macos {
+                            body_col = body_col.child(ui_txt(
+                                store.tr("beaconInstallMacosHint"),
+                                T::MICRO,
+                                FontWeight::NORMAL,
+                                P::ink3(),
+                            ));
+                        }
+                        body_col.into_element()
                     })
                     .into_element();
                 }
@@ -362,6 +418,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                     store,
                     "beacon-add-ch",
                     mon.add_alert_channel_id,
+                    None,
                     vp,
                 );
 
@@ -464,10 +521,21 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 row
             });
 
+            let is_rotation = mon.token_modal_is_rotation.get_untracked();
+            let dialog_title = store.tr(if is_rotation {
+                "beaconDialogRotateTitle"
+            } else {
+                "beaconDialogAddTitle"
+            });
+            let dialog_sub = store.tr(if is_rotation {
+                "beaconDialogRotateSubtitle"
+            } else {
+                "beaconDialogAddSubtitle"
+            });
             oarchat_dialog_dismissible(
                 "beacon-add-node-dialog",
-                &store.tr("beaconDialogAddTitle"),
-                Some(&store.tr("beaconDialogAddSubtitle")),
+                &dialog_title,
+                Some(&dialog_sub),
                 vp,
                 || true,
                 dismiss,
@@ -484,6 +552,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 store,
                 "beacon-edit-ch",
                 mon.edit_alert_channel_id,
+                Some((
+                    mon.edit_alert_channel_redacted,
+                    mon.edit_alert_channel_touched,
+                )),
                 vp,
             );
             let body = ui_col(12.0)
@@ -605,6 +677,18 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 move || monitor_api::delete_node(store, node_id.clone(), node_name.clone()),
             )
         }
+        MonitorModal::ConfirmRotateToken { node_id, node_name } => {
+            let msg = store.tr_args("beaconRotateConfirmBody", &[("name", &node_name)]);
+            render_destructive_confirm_dialog(
+                store,
+                "beacon-rotate-token-confirm",
+                &store.tr("beaconRotateConfirmTitle"),
+                msg,
+                store.tr("beaconRotateConfirmAction"),
+                vp,
+                move || monitor_api::rotate_node_token(store, node_id.clone(), node_name.clone()),
+            )
+        }
         MonitorModal::ConfirmDeleteProbe {
             node_id,
             probe_id,
@@ -698,6 +782,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                 store,
                 "beacon-rule-ch",
                 mon.rule_channel_id,
+                (!is_create).then_some((mon.rule_channel_redacted, mon.rule_channel_touched)),
                 vp,
             );
 
@@ -739,6 +824,41 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                         ))
                         .child(metric_picker),
                 );
+            } else {
+                let bound_kind = mon.rule_metric_kind.get_untracked();
+                let (bound_lbl_key, _, _) = rule_metric_meta(&bound_kind);
+                body = body.child(
+                    ui_row(8.0)
+                        .test_id("beacon-rule-bound-metric")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(R::SM))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .items_center()
+                        .justify_between()
+                        .child(ui_txt(
+                            store.tr("beaconRuleBoundMetric"),
+                            T::CAPTION,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(
+                            view()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::accent_soft())
+                                .child(ui_txt(
+                                    store.tr(bound_lbl_key),
+                                    T::MICRO,
+                                    FontWeight::SEMIBOLD,
+                                    P::accent(),
+                                )),
+                        ),
+                );
             }
             body = body
                 .child(
@@ -749,20 +869,32 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                             ui_col(5.0)
                                 .flex_1()
                                 .min_w(px(110.0))
-                                .child(ui_txt(
-                                    store.tr("beaconRuleThreshold"),
-                                    T::CAPTION,
-                                    FontWeight::SEMIBOLD,
-                                    P::ink2(),
-                                ))
+                                .child(
+                                    text(move || {
+                                        let (_, unit, _) =
+                                            rule_metric_meta(&mon.rule_metric_kind.get());
+                                        store.tr_args(
+                                            "beaconRuleThresholdWithUnit",
+                                            &[("unit", unit)],
+                                        )
+                                    })
+                                    .text_size(px(T::CAPTION))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(P::ink2()),
+                                )
                                 .child(
                                     oarchat_input(
                                         "beacon-rule-threshold",
                                         mon.rule_threshold,
-                                        "85",
+                                        "",
                                         vp,
                                         false,
                                     )
+                                    .placeholder(move || {
+                                        let (_, _, ph) =
+                                            rule_metric_meta(&mon.rule_metric_kind.get());
+                                        ph.to_string()
+                                    })
                                     .element_ref(&threshold_ref)
                                     .w_full(),
                                 ),
@@ -893,8 +1025,25 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
             let ch_picker = dynamic(move || {
                 let channels = store.channels.get();
                 let selected_ch = mon.share_channel_id.get();
+                let eligible: Vec<_> = channels.iter().filter(|c| !c.is_direct()).collect();
+                if eligible.is_empty() {
+                    return view()
+                        .w_full()
+                        .py(px(16.0))
+                        .px(px(10.0))
+                        .rounded(px(R::SM))
+                        .bg(P::subtle())
+                        .items_center()
+                        .child(ui_txt(
+                            store.tr("beaconShareChannelsEmpty"),
+                            T::CAPTION,
+                            FontWeight::NORMAL,
+                            P::ink3(),
+                        ))
+                        .into_element();
+                }
                 let mut ch_list = ui_col(4.0).w_full();
-                for ch in channels.iter().filter(|c| !c.is_direct()) {
+                for ch in eligible {
                     let cid = ch.id;
                     let is_sel = selected_ch == Some(cid);
                     ch_list = ch_list.child(
@@ -942,6 +1091,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                     .bounces(false)
                     .oarchat_vertical_scroll(true)
                     .child(ch_list)
+                    .into_element()
             });
 
             // Keep `beacon-share-note` statically mounted outside the channel-list `dynamic`
@@ -1152,9 +1302,16 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                             .map(|d| d.node.clone())
                     })
                 });
+            let now = chrono::Utc::now();
             let (node_name, node_region, is_muted) = node_opt
                 .as_ref()
-                .map(|n| (n.name.clone(), n.region.clone(), n.muted_until.is_some()))
+                .map(|n| {
+                    (
+                        n.name.clone(),
+                        n.region.clone(),
+                        n.muted_until.is_some_and(|m| m > now),
+                    )
+                })
                 .unwrap_or_else(|| (node_id.clone(), String::new(), false));
 
             let nid_share = node_id.clone();
@@ -1219,8 +1376,10 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                     I::KeyRound,
                     store.tr("beaconRotateToken"),
                     move || {
-                        mon.close_modal();
-                        monitor_api::rotate_node_token(store, nid_rot.clone(), nname_rot.clone());
+                        mon.modal.set(MonitorModal::ConfirmRotateToken {
+                            node_id: nid_rot.clone(),
+                            node_name: nname_rot.clone(),
+                        });
                     },
                 ));
             }

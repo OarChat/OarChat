@@ -65,6 +65,28 @@ pub_consts! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionUiState {
+    Online,
+    /// Quietly establishing/restoring connection during the startup/resume grace window.
+    ConnectingQuiet,
+    /// Still connecting after the quiet grace window elapsed (low-noise "Connecting" cue).
+    ConnectingVisible,
+    /// Confirmed offline (OS reports `NetworkKind::None`, repeated failures, or disconnected idle).
+    Offline,
+}
+
+#[inline]
+pub fn current_os_network() -> nsh_core::platform::Network {
+    if nsh_core::prelude::try_os().is_some() {
+        nsh_core::prelude::network()
+    } else {
+        nsh_core::platform::Network::default()
+    }
+}
+
+pub(crate) const CONNECTION_GRACE_MS: u64 = 2_500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadQuotaBlockReason {
     SingleFileLimitExceeded,
     WorkspaceStorageExceeded,
@@ -1799,6 +1821,7 @@ define_client_store! {
     (c: StoreInit)
     sig_def {
         access_token: Option<String>, refresh_token: Option<String>, ws_connected: bool, ws_connecting: bool, ws_generation: u64,
+        session_restoring: bool, session_restore_backoff_pending: bool, connection_grace_active: bool, ws_consecutive_failures: u32,
         auth_loading: bool, quiet_hours: QuietHours, notification_permission_denied: bool, desktop_attention_seq: u64,
         demo_enabled: bool, demo_sandbox_mode: bool, demo_reset_interval_hours: u64,
         local_demo_active: bool,
@@ -2055,6 +2078,9 @@ define_client_store! {
         pub boot_snapshot_origin: Option<String>,
         pub session_restore_inflight: (u64, bool),
         pub session_restore_retry_attempt: u32,
+        pub connection_grace_gen: u64,
+        pub ws_last_rx_ms: i64,
+        pub ws_probe_gen: u64,
         pub session_token_origin: Option<String>,
         pub deep_link_pinned_origin: Option<String>,
         pub workspace_hydration_count: u64,
@@ -2444,7 +2470,86 @@ impl_store_inlines! {
             && (self.access_token.with_untracked(Option::is_none)
                 || !self.session_identity_verified.get_untracked())
     }
-    pub fn is_connection_online(self) -> bool { !self.live_mode.get() || self.ws_connected.get() }
+    pub fn os_network_online(self) -> bool {
+        current_os_network().online()
+    }
+    pub fn os_cellular_restricted(self) -> bool {
+        let net = current_os_network();
+        net.cellular_data == nsh_core::platform::CellularData::Restricted
+            && !matches!(
+                net.kind,
+                nsh_core::platform::NetworkKind::Wifi | nsh_core::platform::NetworkKind::Wired
+            )
+    }
+    pub fn arm_connection_grace_window(self, duration_ms: u64) {
+        if !self.live_mode.get_untracked() || self.ws_connected.get_untracked() {
+            return;
+        }
+        let next_gen = self.connection_grace_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        if duration_ms == 0 {
+            self.connection_grace_active.set(false);
+            return;
+        }
+        self.connection_grace_active.set(true);
+        crate::live_api::spawn_app(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_millis(duration_ms)).await;
+            let still_same = self
+                .connection_grace_gen
+                .try_with(|g| *g == next_gen)
+                .unwrap_or(false);
+            if still_same {
+                self.connection_grace_active.set(false);
+            }
+        });
+    }
+    pub fn clear_connection_grace_window(self) {
+        self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+        self.connection_grace_active.set(false);
+    }
+    pub fn connection_ui_state(self) -> ConnectionUiState {
+        if !self.live_mode.get() {
+            return ConnectionUiState::Online;
+        }
+        // OS explicitly reports no network route (`NetworkKind::None`) or iOS restricted cellular:
+        // surface Offline immediately with 0ms delay even before TCP/WS heartbeat detects drop.
+        if !self.os_network_online() || self.os_cellular_restricted() {
+            return ConnectionUiState::Offline;
+        }
+        if self.ws_connected.get() {
+            return ConnectionUiState::Online;
+        }
+        let connecting = self.ws_connecting.get()
+            || self.session_restoring.get()
+            || self.session_restore_backoff_pending.get();
+        let fails = self.ws_consecutive_failures.get();
+        if connecting && fails < 2 {
+            if self.connection_grace_active.get() {
+                ConnectionUiState::ConnectingQuiet
+            } else {
+                ConnectionUiState::ConnectingVisible
+            }
+        } else {
+            ConnectionUiState::Offline
+        }
+    }
+    pub fn is_connection_online(self) -> bool {
+        matches!(
+            self.connection_ui_state(),
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet
+        )
+    }
+    pub(crate) fn toast_restoring_or_offline(self) {
+        if !self.os_network_online() || self.os_cellular_restricted() {
+            self.toast_warn("errOfflineCached");
+        } else if self.is_live_restoring_untracked() {
+            self.toast_info("errConnectingServer");
+        } else {
+            self.toast_warn("errOfflineCached");
+        }
+    }
     pub fn tr(self, key: &str) -> String { oarchat_i18n::t(self.locale.get(), key).to_string() }
     pub fn t(self, key: &'static str) -> &'static str { oarchat_i18n::t_static(self.locale.get(), key) }
     pub fn tr_args(self, key: &str, args: &[(&str, &str)]) -> String { oarchat_i18n::t_args(self.locale.get(), key, args) }
@@ -4824,7 +4929,7 @@ impl_store_inlines! {
         if self.is_live_restoring_untracked()
             || (self.live_mode.get_untracked() && !self.is_live_connected_untracked())
         {
-            self.toast_warn("errOfflineCached");
+            self.toast_restoring_or_offline();
             return;
         }
         let live_connected = self.is_live_connected_untracked();
@@ -5420,7 +5525,7 @@ impl_store_inlines! {
                 return;
             }
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return;
             }
             batch(|| self.cancel_inline_edit());
@@ -6759,6 +6864,7 @@ compact_items! {
                 self.magic_link_busy.set(false);
                 self.auth_stage.set(AuthStage::Authenticated);
             });
+            self.arm_connection_grace_window(CONNECTION_GRACE_MS);
             true
         }
         pub fn show_toast(self, message: String, tone: OpsToastTone) {
@@ -8063,7 +8169,9 @@ compact_items! {
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
-                set_defaults!(self.current_user_id, self.ws_connected, self.ws_connecting);
+                set_defaults!(self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_consecutive_failures);
+                self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified.set(!self.live_mode.get_untracked());
                 self.ws_generation.set(self.ws_generation.get_untracked().wrapping_add(1));
                 self.boot_restored_optimistically.replace(false);
@@ -8107,6 +8215,9 @@ compact_items! {
                 self.boot_restored_optimistically.replace(false);
                 self.boot_snapshot_origin.replace(None);
                 self.session_restore_inflight.replace((next_gen, false));
+                self.session_restoring.set(false);
+                self.session_restore_backoff_pending.set(false);
+                self.ws_consecutive_failures.set(0);
                 self.session_restore_retry_attempt.replace(0);
                 self.session_restore_retry_actions_visible.set(false);
                 self.session_token_origin.replace((!cur_origin.is_empty()).then_some(cur_origin.clone()));
@@ -8242,7 +8353,9 @@ compact_items! {
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
-                set_defaults!(self.access_token, self.refresh_token, self.current_user_id, self.ws_connected, self.ws_connecting);
+                set_defaults!(self.access_token, self.refresh_token, self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_consecutive_failures);
+                self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified.set(!self.live_mode.get_untracked());
                 self.ws_generation.set(self.ws_generation.get_untracked().wrapping_add(1));
                 self.boot_restored_optimistically.replace(false);
@@ -8322,6 +8435,10 @@ compact_items! {
                     self.refresh_token,
                     self.ws_connected,
                     self.ws_connecting,
+                    self.session_restoring,
+                    self.session_restore_backoff_pending,
+                    self.connection_grace_active,
+                    self.ws_consecutive_failures,
                     self.auth_loading,
                     self.auth_status_banner,
                     self.auth_status_banner_is_error,
@@ -8404,6 +8521,10 @@ compact_items! {
                     self.current_user_id,
                     self.ws_connected,
                     self.ws_connecting,
+                    self.session_restoring,
+                    self.session_restore_backoff_pending,
+                    self.connection_grace_active,
+                    self.ws_consecutive_failures,
                     self.auth_loading,
                     self.auth_status_banner,
                     self.auth_status_banner_is_error,
@@ -8532,6 +8653,11 @@ compact_items! {
             batch(|| {
                 self.session_generation.set(next_gen);
                 self.session_restore_inflight.replace((next_gen, false));
+                self.session_restoring.set(false);
+                self.session_restore_backoff_pending.set(false);
+                self.connection_grace_active.set(false);
+                self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_consecutive_failures.set(0);
                 self.session_restore_retry_attempt.replace(0);
                 self.session_token_origin.replace(None);
                 self.session_identity_verified
@@ -8574,8 +8700,14 @@ compact_items! {
                     self.refresh_token,
                     self.current_user_id,
                     self.ws_connected,
-                    self.ws_connecting
+                    self.ws_connecting,
+                    self.session_restoring,
+                    self.session_restore_backoff_pending,
+                    self.connection_grace_active,
+                    self.ws_consecutive_failures
                 );
+                self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified
                     .set(!self.live_mode.get_untracked());
                 self.ws_generation
@@ -10195,8 +10327,12 @@ compact_items! {
                     }
                 }
                 WsServerEvent::Hello { .. } | WsServerEvent::Pong => {
+                    self.ws_last_rx_ms.replace(Utc::now().timestamp_millis());
                     if !self.ws_connected.get_untracked() {
                         self.ws_connected.set(true);
+                        self.ws_connecting.set(false);
+                        self.ws_consecutive_failures.set(0);
+                        self.clear_connection_grace_window();
                         crate::live_api_ext::retry_failed_orphan_file_deletes(self);
                     }
                 }
@@ -10977,7 +11113,7 @@ compact_items! {
         }
         fn apply_local_message_edit(self, msg_id: Uuid, body: String) {
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return;
             }
             let optimistic_edited_at = Some(Utc::now());
@@ -11497,7 +11633,7 @@ compact_items! {
                     return true;
                 }
                 if self.is_live_restoring_untracked() {
-                    self.toast_warn("errOfflineCached");
+                    self.toast_restoring_or_offline();
                     return false;
                 }
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -11514,7 +11650,7 @@ compact_items! {
             let attachments = self.pending_attachments.get();
             if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return false;
             }
             if has_stashed {
@@ -11683,7 +11819,7 @@ compact_items! {
                     return true;
                 }
                 if self.is_live_restoring_untracked() {
-                    self.toast_warn("errOfflineCached");
+                    self.toast_restoring_or_offline();
                     return false;
                 }
                 crate::message_stream::prewarm_markdown_draft(self, &body);
@@ -11701,7 +11837,7 @@ compact_items! {
             let attachments = self.thread_pending_attachments.get();
             if body.is_empty() && attachments.is_empty() && !has_stashed { return false; }
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return false;
             }
             if has_stashed {
@@ -11844,7 +11980,7 @@ compact_items! {
         }
         pub fn toggle_reaction(self, msg_id: Uuid, emoji: &str) {
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return;
             }
             self.trigger_haptic(nsh_core::Haptic::Selection);
@@ -11959,7 +12095,7 @@ compact_items! {
         }
         fn set_pin_state(self, msg_id: Uuid, desired: Option<bool>) {
             if self.is_live_restoring_untracked() {
-                self.toast_warn("errOfflineCached");
+                self.toast_restoring_or_offline();
                 return;
             }
             let found_msg = [

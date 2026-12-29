@@ -420,7 +420,8 @@ pub async fn evaluate_probe_rules_for_node(
 ) -> anyhow::Result<()> {
     let now = Utc::now();
     let node_row = sqlx::query(
-        "SELECT n.name, n.region, n.alert_channel_id, n.muted_until
+        "SELECT n.name, n.region, n.alert_channel_id, n.muted_until,
+                n.status, n.last_seen_at, n.report_interval_secs
          FROM monitor_nodes n
          JOIN workspaces w ON w.id = n.workspace_id
          LEFT JOIN workspace_quotas wq ON wq.workspace_id = w.id
@@ -439,6 +440,14 @@ pub async fn evaluate_probe_rules_for_node(
     };
     let muted_until: Option<DateTime<Utc>> = node_row.get("muted_until");
     let is_node_muted = muted_until.is_some_and(|m| m > now);
+    let stored_status: String = node_row.get("status");
+    let last_seen_at: Option<DateTime<Utc>> = node_row.get("last_seen_at");
+    let report_interval_secs: i32 = node_row
+        .try_get("report_interval_secs")
+        .unwrap_or(DEFAULT_REPORT_INTERVAL_SECS);
+    let offline_grace = effective_offline_grace_secs(report_interval_secs);
+    let node_is_offline = stored_status == "offline"
+        || last_seen_at.is_some_and(|ts| (now - ts).num_seconds() > offline_grace);
     let node_name: String = node_row.get("name");
     let region: String = node_row.get("region");
     let node_ch: Option<Uuid> = node_row.get("alert_channel_id");
@@ -520,7 +529,10 @@ pub async fn evaluate_probe_rules_for_node(
                 .collect();
 
             if !failing.is_empty() {
-                if is_node_muted {
+                // Suppress redundant `probe_down` alert storms while the host is muted or
+                // already offline (covered by the node's `offline` incident), while still
+                // allowing recovered probes to auto-resolve below.
+                if is_node_muted || node_is_offline {
                     continue;
                 }
                 let existing: Option<(String,)> = sqlx::query_as(
@@ -765,7 +777,7 @@ async fn run_sample_rollup_and_retention_locked(state: &AppState) -> anyhow::Res
                 AVG(disk_pct), AVG(net_in_mbps), AVG(net_out_mbps), AVG(disk_read_mbps), AVG(disk_write_mbps)
          FROM monitor_samples
          WHERE granularity = 'raw'
-           AND recorded_at >= date_trunc('minute', $1) - interval '90 minutes'
+           AND recorded_at >= date_trunc('minute', $1) - interval '6 hours'
            AND recorded_at < date_trunc('minute', $1)
          GROUP BY node_id, workspace_id, b
          ON CONFLICT (node_id, granularity, recorded_at) WHERE granularity IN ('1m', '15m')

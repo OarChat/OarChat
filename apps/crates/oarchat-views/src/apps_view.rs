@@ -12,12 +12,13 @@ use crate::row_hover_wash;
 use crate::state::{
     ClientStore, RailView, WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId,
 };
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as BVar, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, oarchat_button, oarchat_filter_chip, oarchat_input, oarchat_tooltip,
-    tide_icon, ui_col, ui_divider, ui_pressable, ui_row,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
+    oarchat_filter_chip, oarchat_input, oarchat_tooltip, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row,
 };
 
 fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: impl IntoReactive<AdaptiveColor>) -> Text {
@@ -326,16 +327,20 @@ fn render_desktop_app_card(
     store: ClientStore,
     desc: WorkspaceAppDescriptor,
     vp: ViewportProfile,
-    narrow: bool,
 ) -> View {
     let app_id = desc.id;
     let is_pinned = store.is_workspace_app_pinned(app_id);
+    let touch_idx = vp.is_touch as usize;
+    let ctrl_h = vp.control_height();
+    let ctrl_rad = [R::SM, R::MD][touch_idx];
+    let open_font_sz = T::scaled([T::SUBHEAD, T::BODY_MOBILE][touch_idx], vp.text_scale);
+    let pin_font_sz = T::scaled([T::CAPTION, T::SUBHEAD][touch_idx], vp.text_scale);
 
     let icon_box = view()
         .flex_shrink_0()
         .w(px(40.0))
         .h(px(40.0))
-        .rounded(px(10.0))
+        .rounded(px(R::MD))
         .bg(P::subtle())
         .border_1()
         .border_color(P::line())
@@ -366,6 +371,13 @@ fn render_desktop_app_card(
         );
     }
 
+    let desc_box = view()
+        .w_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .mt(px(12.0))
+        .child(tc(store.tr(desc.description_key), T::CAPTION, P::ink2()).line_height(px(20.0)));
+
     let pin_label = if is_pinned {
         store.tr("appsUnpinFromRail")
     } else {
@@ -374,24 +386,32 @@ fn render_desktop_app_card(
     let pin_btn = ui_pressable(&format!("apps-card-pin-{}", desc.slug), move || {
         store.toggle_pin_workspace_app(app_id);
     })
-    .min_h(px(if vp.is_touch { 44.0 } else { 30.0 }))
+    .min_h(px(ctrl_h))
     .px(px(10.0))
-    .rounded(px(R::SM))
+    .ml(px(if is_pinned { 0.0 } else { -10.0 }))
+    .rounded(px(ctrl_rad))
     .border_1()
     .border_color(if is_pinned {
         P::accent_border()
     } else {
-        P::line()
+        P::transparent()
     })
     .bg(if is_pinned {
         P::accent_soft()
     } else {
-        P::surface()
+        P::transparent()
     })
     .flex_row()
     .items_center()
     .gap(px(6.0))
-    .hover(|s| s.bg(row_hover_wash()))
+    .hover(move |s| {
+        s.bg(if is_pinned {
+            P::accent_soft_hover()
+        } else {
+            P::subtle()
+        })
+    })
+    .focus_visible(|s| s.border_color(P::accent()))
     .child(tide_icon(
         I::Pin,
         13.5,
@@ -399,23 +419,40 @@ fn render_desktop_app_card(
     ))
     .child(tm(
         pin_label,
-        T::CAPTION,
+        pin_font_sz,
         if is_pinned { P::accent() } else { P::ink2() },
     ));
 
-    let open_btn = oarchat_button(
-        &format!("apps-card-open-{}", desc.slug),
-        store.tr("appsOpenAction"),
-        BVar::Primary,
-        vp,
-        move || store.open_workspace_app(app_id),
-    );
+    // Quiet Precision UI: peer app cards use calm Secondary action buttons rather than
+    // repeating solid `Primary` CTAs across the viewport.
+    let open_btn = ui_pressable(&format!("apps-card-open-{}", desc.slug), move || {
+        store.open_workspace_app(app_id);
+    })
+    .flex_row()
+    .items_center()
+    .justify_center()
+    .gap(px(5.0))
+    .min_h(px(ctrl_h))
+    .px(px([12.0, 16.0][touch_idx]))
+    .rounded(px(ctrl_rad))
+    .bg(P::surface())
+    .border_1()
+    .border_color(P::line_strong())
+    .hover(|s| s.bg(P::subtle()).border_color(P::ink4()))
+    .active(|s| s.opacity(0.90).scale(0.98))
+    .focus_visible(|s| s.border_color(P::accent()))
+    .child(tm(store.tr("appsOpenAction"), open_font_sz, P::ink()))
+    .child(tide_icon(
+        I::ArrowUpRight,
+        [13.5, 15.0][touch_idx],
+        P::ink3(),
+    ));
 
+    // Build footer separation via proximity (`20px` top margin + stretched `desc_box`)
+    // instead of an inner hairline divider.
     let footer = ui_row(8.0)
         .w_full()
-        .pt(px(12.0))
-        .border_t_1()
-        .border_color(P::line())
+        .mt(px(20.0))
         .items_center()
         .justify_between()
         .flex_wrap()
@@ -423,24 +460,22 @@ fn render_desktop_app_card(
         .child(open_btn);
 
     let card_tid = format!("apps-hub-card-{}", desc.slug);
-    let mut card = ui_col(12.0)
+    view()
         .test_id(&card_tid)
-        .p(px(16.0))
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .p(px(20.0))
         .rounded(px(R::LG))
         .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .shadow_2xs()
+        .transition()
+        .hover(|s| s.border_color(P::line_strong()))
         .child(top_row)
-        .child(tc(store.tr(desc.description_key), T::CAPTION, P::ink2()).line_height(px(19.0)))
-        .child(footer);
-
-    if narrow {
-        card = card.w_full();
-    } else {
-        card = card.w(px(336.0));
-    }
-    card
+        .child(desc_box)
+        .child(footer)
 }
 
 fn apps_desktop_hub_page(store: ClientStore) -> View {
@@ -525,7 +560,34 @@ fn apps_desktop_hub_page(store: ClientStore) -> View {
         ));
     }
 
-    let search_box = view()
+    let search_h = vp_init.control_height();
+    let search_rad = [R::SM, R::MD][vp_init.is_touch as usize];
+    let search_font_sz = T::scaled(
+        if vp_init.is_touch {
+            T::BODY_MOBILE
+        } else {
+            T::SUBHEAD
+        },
+        vp_init.text_scale,
+    );
+    let clear_search_btn = when(
+        move || !store.apps_search_query.with(|q| q.is_empty()),
+        move || {
+            let clear_sz = if vp_init.is_touch { 32.0 } else { 20.0 };
+            ui_pressable("apps-search-clear", move || {
+                store.apps_search_query.set(String::new());
+            })
+            .flex_shrink_0()
+            .w(px(clear_sz))
+            .h(px(clear_sz))
+            .rounded(px(R::FULL))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(row_hover_wash()))
+            .child(tide_icon(I::Close, 12.0, P::ink3()))
+        },
+    );
+    let search_box = ui_row(7.0)
         .w(move || {
             px(if store.viewport.get().width < 760.0 {
                 220.0
@@ -533,22 +595,37 @@ fn apps_desktop_hub_page(store: ClientStore) -> View {
                 260.0
             })
         })
+        .h(px(search_h))
+        .px(px(10.0))
+        .rounded(px(search_rad))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .transition()
+        .hover(|s| s.border_color(P::ink4()))
+        .focus_within(|s| s.border_color(P::accent()))
+        .items_center()
+        .child(tide_icon(I::Search, 14.0, P::ink3()))
         .child(
-            oarchat_input(
-                "apps-search-input",
-                store.apps_search_query,
-                store.t("appsSearchPlaceholder"),
-                vp_init,
-                false,
-            )
-            .w_full(),
-        );
+            input()
+                .test_id("apps-search-input")
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(P::transparent())
+                .value(move || store.apps_search_query.get())
+                .placeholder(move || store.tr("appsSearchPlaceholder"))
+                .text_size(px(search_font_sz))
+                .text_color(P::ink())
+                .on_change(move |next: &str| store.apps_search_query.set(next.to_string())),
+        )
+        .child(clear_search_btn);
 
     let toolbar = ui_row(12.0)
         .w_full()
         .px(px(24.0))
         .pt(px(16.0))
-        .pb(px(10.0))
+        .pb(px(12.0))
         .items_center()
         .justify_between()
         .flex_wrap()
@@ -557,9 +634,24 @@ fn apps_desktop_hub_page(store: ClientStore) -> View {
 
     let body = dynamic(move || {
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
+        let sidebar_visible = !store.apps_sidebar_collapsed.get() && !vf.sidebar_as_drawer;
         let visible_all = store.visible_workspace_apps();
         let filtered = filtered_visible_apps(store);
-        let narrow = vp.width < 760.0;
+
+        let chrome_w = if sidebar_visible {
+            if vp.width < 900.0 { 300.0 } else { 316.0 }
+        } else {
+            88.0
+        };
+        let island_w = (vp.width - chrome_w).max(320.0);
+        let cols = if island_w < 680.0 {
+            1usize
+        } else if island_w >= 1120.0 && visible_all.len() >= 3 {
+            3usize
+        } else {
+            2usize
+        };
 
         if visible_all.is_empty() {
             ui_col(8.0)
@@ -580,14 +672,16 @@ fn apps_desktop_hub_page(store: ClientStore) -> View {
                 .child(tsb(store.tr("appsEmptySearch"), T::SUBHEAD, P::ink2()))
                 .child(tc(store.tr("appsEmptySearchSub"), T::CAPTION, P::ink3()))
         } else {
-            let mut grid = ui_row(14.0)
-                .w_full()
-                .px(px(24.0))
-                .py(px(12.0))
-                .flex_wrap()
-                .items_start();
-            for desc in filtered {
-                grid = grid.child(render_desktop_app_card(store, desc, vp, narrow));
+            let mut grid = ui_col(16.0).w_full().px(px(24.0)).pt(px(8.0)).pb(px(24.0));
+            for chunk in filtered.chunks(cols) {
+                let mut row = view().w_full().flex_row().items_stretch().gap(px(16.0));
+                for desc in chunk {
+                    row = row.child(render_desktop_app_card(store, *desc, vp));
+                }
+                for _ in chunk.len()..cols {
+                    row = row.child(view().flex_1().min_w(px(0.0)));
+                }
+                grid = grid.child(row);
             }
             grid
         }

@@ -372,6 +372,7 @@ pub fn router(state: AppState) -> Router {
         "/v1/workspaces/{workspace_id}/monitor/overview" => get(crate::monitor::api::get_fleet_overview),
         "/v1/workspaces/{workspace_id}/monitor/nodes" => post(crate::monitor::api::create_node),
         "/v1/workspaces/{workspace_id}/monitor/alerts" => get(crate::monitor::api::list_alerts),
+        "/v1/workspaces/{workspace_id}/monitor/incidents/ack-all" => post(crate::monitor::api::ack_all_incidents),
         "/v1/workspaces/{workspace_id}/monitor/rules" => post(crate::monitor::api::create_alert_rule),
         "/v1/workspaces/{workspace_id}/monitor/share-card" => post(crate::monitor::api::share_monitor_card_to_channel),
         "/v1/monitor/nodes/{node_id}" => get(crate::monitor::api::get_node_detail).patch(crate::monitor::api::update_node).delete(crate::monitor::api::delete_node),

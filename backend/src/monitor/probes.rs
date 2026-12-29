@@ -140,6 +140,12 @@ pub fn validate_probe_target(
                     "HTTP/HTTPS probe target must begin with https:// or http://",
                 ));
             }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(ApiError::bad_request(
+                    "monitor_probe_credentials_forbidden",
+                    "HTTP/HTTPS probe target must not embed credentials",
+                ));
+            }
             ensure_ssrf_safe_url(&parsed, allow_loopback).map_err(|reason| {
                 ApiError::bad_request(
                     "monitor_probe_ssrf_blocked",
@@ -470,7 +476,14 @@ async fn fetch_tls_cert_days_left(url: &reqwest::Url, allow_loopback: bool) -> O
             continue;
         };
         if let Some(not_after) = parse_x509_not_after(&der) {
-            let days = (not_after - Utc::now()).num_days();
+            // Round positive sub-24h validity up to `1` day so valid certificates expiring
+            // in e.g. 23h are never falsely reported as `0` (already expired / down).
+            let secs = (not_after - Utc::now()).num_seconds();
+            let days = if secs > 0 {
+                secs.saturating_add(86_399) / 86_400
+            } else {
+                secs / 86_400
+            };
             return Some(days.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
         }
     }
@@ -748,5 +761,17 @@ mod tests {
             code, 200,
             "0-byte /healthz returning 405 on HEAD must receive 200 (not 416) on fallback GET"
         );
+    }
+
+    #[test]
+    fn http_probe_rejects_embedded_credentials() {
+        let err = validate_probe_target("https", "https://user:secret@example.com/healthz", false)
+            .expect_err("embedded HTTP credentials must be rejected");
+        assert!(format!("{err:?}").contains("monitor_probe_credentials_forbidden"));
+
+        let err_user_only =
+            validate_probe_target("https", "https://token@example.com/healthz", false)
+                .expect_err("embedded HTTP username must be rejected");
+        assert!(format!("{err_user_only:?}").contains("monitor_probe_credentials_forbidden"));
     }
 }

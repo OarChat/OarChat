@@ -130,6 +130,8 @@ dto! {
         agent_version: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alert_channel_id: Option<Uuid>,
+        #[serde(default)]
+        alert_channel_redacted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         muted_until: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +231,8 @@ dto! {
         channel_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel_name: Option<String>,
+        #[serde(default)]
+        channel_redacted: bool,
         enabled: bool,
         cooldown_secs: i32,
     }
@@ -330,6 +334,16 @@ dto! {
         action: String,
         #[serde(default)]
         mute_minutes: Option<i64>,
+    }
+
+    struct BatchAckMonitorIncidentsRequest [PartialEq] {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+    }
+
+    struct BatchAckMonitorIncidentsResponse [PartialEq] {
+        acked_count: u32,
+        active_incident_count: u32,
     }
 
     struct ShareMonitorCardRequest [PartialEq] {
