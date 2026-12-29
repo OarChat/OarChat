@@ -317,6 +317,16 @@ jobs:
           OARCHAT_API_CN_BASE_URL: ${{ secrets.OARCHAT_API_CN_BASE_URL }}
         run: |
           set -euo pipefail
+          HOME_REMAP="${HOME}"
+          if [ "${MATRIX_TARGET}" = "windows" ]; then
+            HOME_REMAP="${USERPROFILE:-${HOME}}"
+          fi
+          REMAP_FLAGS="--remap-path-prefix=${HOME_REMAP}=/build --remap-path-prefix=${GITHUB_WORKSPACE}=/workspace"
+          if [ -n "${CARGO_HOME:-}" ]; then
+            REMAP_FLAGS="${REMAP_FLAGS} --remap-path-prefix=${CARGO_HOME}=/cargo"
+          fi
+          export CARGO_BUILD_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS:+${CARGO_BUILD_RUSTFLAGS} }${REMAP_FLAGS}"
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}"
           OUT_DIR="${RUNNER_TEMP}/oarchat-dist"
           mkdir -p "${OUT_DIR}"
           ARGS=(--target "${MATRIX_TARGET}" --app-version "${RELEASE_VERSION}" -o "${OUT_DIR}")

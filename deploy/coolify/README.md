@@ -32,9 +32,9 @@ Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on your own [Coolify](https:/
 Open **Terminal** on the `oarchat` container inside Coolify (or run via SSH) and execute:
 
 ```bash
-oarchat-server --create-admin \
+printf '%s\n' '<strong-password>' | oarchat-server --create-admin \
   --email ops@yourcompany.com \
-  --password "<strong-password>" \
+  --password-stdin \
   --name "Official Owner" \
   --role owner
 ```

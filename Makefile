@@ -27,6 +27,8 @@ check-ios:
 	RUSTFLAGS="-D warnings" cargo check --manifest-path apps/Cargo.toml -p oarchat -p oarchat-nshm -p oarchat-views -p oarchat-core --target aarch64-apple-ios
 
 package-macos: nsh-version-check
+	CARGO_BUILD_RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
+	RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
 	nsh package apps/oarchat --target macos --id com.omachat.omachatApp
 
 # Build a Retina macOS .dmg installer locally:
@@ -44,6 +46,8 @@ package-macos-dmg: nsh-version-check
 	mkdir -p "$$out_base"; \
 	out_dir="$$(mktemp -d "$$out_base/out-dmg-$$arch-XXXXXX")"; \
 	trap 'rc=$$?; if [ "$$rc" -ne 0 ]; then rm -rf "$$out_dir"; fi; exit "$$rc"' EXIT; \
+	CARGO_BUILD_RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
+	RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
 	nsh package apps/oarchat --target macos --arch "$$arch" --app-version "$$ver" --sign "$$sign_id" -o "$$out_dir"; \
 	test -d "$$out_dir/OarChat.app" || { echo "ERROR: nsh package did not produce $$out_dir/OarChat.app" >&2; exit 1; }; \
 	set -- --app "$$out_dir/OarChat.app" --out "$$out_dir/OarChat-$$ver-macos-$$arch.dmg" --volume-name "OarChat $$ver"; \
@@ -64,6 +68,8 @@ package-macos-dmg-all: nsh-version-check
 	$(MAKE) package-macos-dmg ARCH=universal
 
 package-ios: nsh-version-check
+	CARGO_BUILD_RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
+	RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
 	nsh package apps/oarchat --target ios --id com.oarchat.app
 
 package-android: nsh-version-check

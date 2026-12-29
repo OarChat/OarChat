@@ -7,6 +7,9 @@
 #   domain or Render *.onrender.com URL (set APP_BASE_URL in Render env vars or Zero-Peek Ops Console).
 # - OarChat runs as hardened non-root UID 10001; configure Cloudflare R2 or S3 in Ops Console
 #   (or env vars) for permanent zero-egress file attachments instead of Render's root-owned disks.
+# - Proxy-header isolation: TRUSTED_PROXY_CIDRS trusts Render's internal edge proxy ranges
+#   (100.64.0.0/10, 10.0.0.0/8, loopback). Keep OarChat isolated from untrusted sibling services
+#   on the same Render private network, or set TRUST_PROXY_HEADERS=false if co-locating untrusted apps.
 
 services:
   - type: web
@@ -37,7 +40,7 @@ services:
       - key: TRUST_PROXY_HEADERS
         value: "true"
       - key: TRUSTED_PROXY_CIDRS
-        value: 100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
+        value: 100.64.0.0/10,10.0.0.0/8,127.0.0.1/32
       - key: STORAGE_BACKEND
         value: local
       - key: FILES_DIR

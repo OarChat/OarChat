@@ -23,9 +23,9 @@ Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on your [Dokploy](https://dok
 Open **Terminal** on the `oarchat` container inside Dokploy and run:
 
 ```bash
-oarchat-server --create-admin \
+printf '%s\n' '<strong-password>' | oarchat-server --create-admin \
   --email ops@yourcompany.com \
-  --password "<strong-password>" \
+  --password-stdin \
   --name "Official Owner" \
   --role owner
 ```

@@ -21,9 +21,9 @@ After creation, Zeabur returns a shareable 1-click deploy link (`https://zeabur.
 Open **Command** on the `OarChat` service in the Zeabur Dashboard and run:
 
 ```bash
-oarchat-server --create-admin \
+printf '%s\n' '<strong-password>' | oarchat-server --create-admin \
   --email ops@yourcompany.com \
-  --password "<strong-password>" \
+  --password-stdin \
   --name "Official Owner" \
   --role owner
 ```

@@ -25,10 +25,10 @@ If deploying directly from the GitHub repository instead of the Marketplace temp
 | `DB_MANAGED_CONFIG` | `true` | Allows clean first boot before configuring Resend/SMTP or S3 |
 | `APP_BASE_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` | Public HTTPS workspace URL |
 | `PUBLIC_API_BASE_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` | Same as `APP_BASE_URL` |
-| `TRUST_PROXY_HEADERS` | `true` | Reads real client IP from Railway's edge proxy |
-| `TRUSTED_PROXY_CIDRS` | `100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,127.0.0.1/32` | Railway internal proxy ranges |
+| `TRUST_PROXY_HEADERS` | `true` | Reads real client IP from Railway's edge proxy (keep OarChat in a dedicated Railway project without untrusted sibling services on the shared private network, or set `false`) |
+| `TRUSTED_PROXY_CIDRS` | `100.64.0.0/10,10.0.0.0/8,127.0.0.1/32` | Railway internal proxy ranges (exclude `192.168.0.0/16` and `172.16.0.0/12`; isolate untrusted services from this private network) |
 | `FILES_DIR` | `/data/files` | Matches the attached Railway Volume mount path |
-| `RAILWAY_RUN_UID` | `0` | Required when mounting a Railway Volume at `/data/files` so container writes succeed on Railway's root-owned volume mount |
+| `RAILWAY_RUN_UID` | *(omit with R2/S3; `0` only for Railway Volume)* | **Security recommendation**: use Cloudflare R2 / S3 object storage (below) so the internet-facing OarChat container stays non-root (`UID 10001`) instead of permanently setting `RAILWAY_RUN_UID=0` for Railway's root-owned volume mounts |
 | `OARCHAT_ADMIN_BIND` | `127.0.0.1:9091` | Keeps the Zero-Peek Ops Console isolated on loopback |
 
 ### Optional: Cloudflare R2 / S3 Object Storage (Zero Egress)
@@ -63,9 +63,9 @@ Railway automatically probes `GET /readyz` (configured in [`railway.toml`](../..
 To bootstrap an initial Ops Console owner via Railway CLI (`railway run` or `railway ssh`):
 
 ```bash
-railway ssh -- oarchat-server --create-admin \
+printf '%s\n' '<strong-password>' | railway ssh -- oarchat-server --create-admin \
   --email ops@yourcompany.com \
-  --password "<strong-password>" \
+  --password-stdin \
   --name "Official Owner" \
   --role owner
 ```

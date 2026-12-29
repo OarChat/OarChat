@@ -561,6 +561,28 @@ if (!fs.existsSync(middlewarePath)) {
     }
   }
 
+  // S7-1 regression: /zh//* and /zh/\* must collapse leading slashes/backslashes and never redirect off-origin
+  for (const [evilUrl, expectedSafeLoc] of [
+    ['https://oarchat.com/zh//evil.example/path?x=1', 'https://oarchat.com/evil.example/path?x=1'],
+    ['https://oarchat.com/zh/\\evil.example', 'https://oarchat.com/evil.example'],
+    ['https://oarchat.com/zh///\\\\evil.example/a?b=2', 'https://oarchat.com/evil.example/a?b=2'],
+  ]) {
+    const evilParsed = new URL(evilUrl);
+    const resolved = mw.resolveZhRedirect(evilParsed);
+    if (!resolved || new URL(resolved).origin !== 'https://oarchat.com' || resolved !== expectedSafeLoc) {
+      errors.push(`middleware resolveZhRedirect(${evilUrl}) must stay same-origin -> ${expectedSafeLoc}, got ${resolved}`);
+    }
+    const redirRes = await mw.onRequest({
+      request: new Request(evilUrl, { headers: { Accept: 'text/html' } }),
+      env: { ASSETS: mockAssets },
+      next: async () => new Response('Should not reach next()', { status: 200 }),
+    });
+    const loc = redirRes.headers.get('Location');
+    if (redirRes.status !== 301 || !loc || new URL(loc).origin !== 'https://oarchat.com' || loc !== expectedSafeLoc) {
+      errors.push(`middleware onRequest open-redirect guard for ${evilUrl} expected 301 -> ${expectedSafeLoc}, got ${redirRes.status} -> ${loc}`);
+    }
+  }
+
   const mdRes = await mw.onRequest({
     request: new Request('https://oarchat.com/pricing/', {
       headers: { Accept: 'text/markdown' },

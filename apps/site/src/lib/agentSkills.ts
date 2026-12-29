@@ -61,9 +61,9 @@ Use this skill when a user or engineering team wants to deploy private, self-hos
    - Isolated Zero-Peek Ops Console: \`http://127.0.0.1:9091\` (loopback-bound; cannot read private DM or draft bodies)
 4. **Create the initial operator account**:
    \`\`\`bash
-   docker compose exec omachat oarchat-server --create-admin \\
+   printf '%s\\n' '<strong-password>' | docker compose exec -T omachat oarchat-server --create-admin \\
      --email ops@yourcompany.com \\
-     --password "<strong-password>" \\
+     --password-stdin \\
      --name "Workspace Owner" \\
      --role owner
    \`\`\`

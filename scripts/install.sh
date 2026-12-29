@@ -48,8 +48,8 @@ PROXY_IP="${OARCHAT_PROXY_IP:-}"
 BACKEND_PROXY_IP="${OARCHAT_BACKEND_PROXY_IP:-}"
 PROXY_GATEWAY=""
 
-CADDY_IMAGE="caddy:2-alpine"
-CLOUDFLARED_IMAGE="cloudflare/cloudflared:latest"
+CADDY_IMAGE="${OARCHAT_CADDY_IMAGE:-caddy:2.10.0-alpine}"
+CLOUDFLARED_IMAGE="${OARCHAT_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.4.2}"
 
 # --- Output helpers ----------------------------------------------------------
 
@@ -551,6 +551,18 @@ if [ -z "$RESEND_KEY" ] && can_prompt && [ "$MODE" != "local" ]; then
   fi
 fi
 
+if [ -n "$ADMIN_EMAIL" ] && [ -z "$ADMIN_PASSWORD" ]; then
+  if can_prompt; then
+    ADMIN_PASSWORD="$(prompt_secret "Initial Ops Console owner password for $ADMIN_EMAIL (min 12 chars)")"
+  else
+    die "--admin-email requires --admin-password-file <path> or OARCHAT_ADMIN_PASSWORD in non-interactive mode."
+  fi
+fi
+if [ -n "$ADMIN_EMAIL" ]; then
+  [ -n "$ADMIN_PASSWORD" ] || die "An initial Ops Console owner password is required when --admin-email is set (use --admin-password-file <path>, OARCHAT_ADMIN_PASSWORD, or interactive prompt)."
+  [ "${#ADMIN_PASSWORD}" -ge 12 ] || die "Admin password must be at least 12 characters."
+fi
+
 # --- Clone or locate repository ----------------------------------------------
 
 if [ "$SKIP_CLONE" = "0" ]; then
@@ -588,6 +600,8 @@ if [ "$OARCHAT_IMAGE_EXPLICIT" = "0" ] && [ -n "$EXISTING_IMAGE" ]; then
   OARCHAT_IMAGE="$EXISTING_IMAGE"
 fi
 validate_image_ref "$OARCHAT_IMAGE" || die "Invalid --image reference: '$OARCHAT_IMAGE' (allowed characters: A-Z a-z 0-9 . _ : @ / -)"
+validate_image_ref "$CADDY_IMAGE" || die "Invalid OARCHAT_CADDY_IMAGE reference: '$CADDY_IMAGE' (allowed characters: A-Z a-z 0-9 . _ : @ / -)"
+validate_image_ref "$CLOUDFLARED_IMAGE" || die "Invalid OARCHAT_CLOUDFLARED_IMAGE reference: '$CLOUDFLARED_IMAGE' (allowed characters: A-Z a-z 0-9 . _ : @ / -)"
 
 if is_placeholder_secret "$EXISTING_PG_PW"; then
   EXISTING_PG_PW=""
@@ -876,6 +890,7 @@ fi
 
 # --- Optional initial Ops Console owner bootstrap ----------------------------
 
+ADMIN_CREATED=0
 if [ -n "$ADMIN_EMAIL" ] && [ -n "$ADMIN_PASSWORD" ]; then
   info "Bootstrapping initial Ops Console owner ($ADMIN_EMAIL)..."
   if ADMIN_BOOTSTRAP_PASSWORD="$ADMIN_PASSWORD" \
@@ -883,6 +898,7 @@ if [ -n "$ADMIN_EMAIL" ] && [ -n "$ADMIN_PASSWORD" ]; then
       --email "$ADMIN_EMAIL" \
       --name "$ADMIN_NAME" \
       --role owner; then
+    ADMIN_CREATED=1
     ok "Created Ops Console owner: $ADMIN_EMAIL"
   else
     warn "Admin bootstrap returned non-zero (account may already exist)."
@@ -912,7 +928,7 @@ if [ "$MODE" = "tunnel" ]; then
   printf '    https://%s  ->  http://omachat:8091\n\n' "$DOMAIN"
 fi
 
-if [ -z "$ADMIN_EMAIL" ]; then
+if [ "$ADMIN_CREATED" != "1" ]; then
   printf '%sNext step — create your first Zero-Peek Ops Console owner:%s\n' "$C_BOLD" "$C_RESET"
   printf '  cd %s && stty -echo && printf "Admin password: " && IFS= read -r ADMIN_BOOTSTRAP_PASSWORD && stty echo && echo && \\\n' "$INSTALL_DIR"
   printf '    ADMIN_BOOTSTRAP_PASSWORD="$ADMIN_BOOTSTRAP_PASSWORD" \\\n'

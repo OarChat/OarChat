@@ -109,6 +109,19 @@ impl IpNet {
                 _ => false,
             }
         }
+        /// Returns `true` when the CIDR covers an overly broad supernet for a
+        /// trusted reverse-proxy allowlist (`< /16` IPv4, `< /24` non-CGNAT IPv4,
+        /// or `< /64` IPv6) where sibling workloads could spoof `X-Forwarded-For`.
+        pub fn is_overly_broad_proxy_cidr(self) -> bool => {
+            match self {
+                Self::V4 { network, mask } => {
+                    let prefix = mask.count_ones();
+                    let is_cgnat = prefix >= 10 && (network & 0xFFC0_0000) == 0x6440_0000;
+                    prefix < 16 || (!is_cgnat && prefix < 24)
+                }
+                Self::V6 { mask, .. } => mask.count_ones() < 64,
+            }
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 # Multi-stage Pure Rust OarChat Beacon Agent container image (`ghcr.io/oarchat/agent`).
-# Run with read-only host mounts and zero inbound ports (auto-detects `/host` when mounted):
+# Runs as unprivileged `oarchat-agent` (UID 10001) with read-only host mounts and zero inbound ports
+# (auto-detects `/host` when mounted):
 #   docker run -d --name oarchat-agent --restart unless-stopped \
+#     --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --net=host --pid=host \
 #     -v /:/host:ro -v /var/run/docker.sock:/var/run/docker.sock:ro \
 #     -e OARCHAT_SERVER='https://chat.example.com' \
@@ -33,10 +35,12 @@ LABEL org.opencontainers.image.title="OarChat Beacon Agent" \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates procps coreutils \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin oarchat-agent
 
 WORKDIR /app
 COPY --from=builder /usr/local/bin/oarchat-agent /usr/local/bin/oarchat-agent
 COPY --from=builder /usr/src/oarchat/THIRD_PARTY_NOTICES /app/THIRD_PARTY_NOTICES
 
+USER oarchat-agent
 ENTRYPOINT ["/usr/local/bin/oarchat-agent"]

@@ -222,22 +222,34 @@ try {
       $userStore.Close()
     }
 
-    # Sign OarChat.exe in place using store thumbprint (/s My /sha1) so both the setup installer
-    # and the updater .zip share byte-identical signed binaries with zero secrets in process argv.
+    # Sign OarChat.exe in place using store thumbprint (/s My /sha1) when producing a fresh
+    # release alongside -UpdaterZipPath so both the setup installer and updater .zip share
+    # byte-identical signed binaries. When -UpdaterZipPath is omitted (re-packaging an existing
+    # signed release .zip), preserve an already-valid Authenticode signature on OarChat.exe
+    # byte-for-byte so nsh-updater zstd delta SHA-256 base hashes match the published release,
+    # and fail closed if OarChat.exe is unsigned or invalidly signed.
     $appExe = Join-Path $AppDirFull 'OarChat.exe'
-    Write-Host "Signing $appExe with signtool.exe (thumbprint $certThumbprint) ..."
-    & $SignTool sign /fd SHA256 /s My /sha1 $certThumbprint /tr $TimestampUrl /td SHA256 /d 'OarChat' $appExe
-    if ($LASTEXITCODE -ne 0) { throw "signtool failed signing OarChat.exe (exit $LASTEXITCODE)" }
+    if ([string]::IsNullOrWhiteSpace($UpdaterZipPath)) {
+      $existingSig = Get-AuthenticodeSignature -FilePath $appExe
+      if ($existingSig.Status -ne 'Valid') {
+        throw "Refusing to re-sign $appExe without -UpdaterZipPath (Status=$($existingSig.Status): $($existingSig.StatusMessage)); re-signing would break nsh-updater delta SHA-256 base parity with the published release archive."
+      }
+      Write-Host "Preserving existing valid Authenticode signature on $appExe (thumbprint $($existingSig.SignerCertificate.Thumbprint)) for nsh-updater delta parity."
+    } else {
+      Write-Host "Signing $appExe with signtool.exe (thumbprint $certThumbprint) ..."
+      & $SignTool sign /fd SHA256 /s My /sha1 $certThumbprint /tr $TimestampUrl /td SHA256 /d 'OarChat' $appExe
+      if ($LASTEXITCODE -ne 0) { throw "signtool failed signing OarChat.exe (exit $LASTEXITCODE)" }
 
-    $appSig = Get-AuthenticodeSignature -FilePath $appExe
-    if ($appSig.Status -ne 'Valid') {
-      throw "Authenticode signature verification failed on $appExe (Status=$($appSig.Status): $($appSig.StatusMessage))"
-    }
+      $appSig = Get-AuthenticodeSignature -FilePath $appExe
+      if ($appSig.Status -ne 'Valid') {
+        throw "Authenticode signature verification failed on $appExe (Status=$($appSig.Status): $($appSig.StatusMessage))"
+      }
 
-    if ($UpdaterZipPath -and (Test-Path $UpdaterZipPath)) {
-      Write-Host "Repackaging signed updater archive $UpdaterZipPath ..."
-      Remove-Item -Force $UpdaterZipPath
-      Compress-Archive -Path $AppDirFull -DestinationPath $UpdaterZipPath -CompressionLevel Optimal
+      if (Test-Path $UpdaterZipPath) {
+        Write-Host "Repackaging signed updater archive $UpdaterZipPath ..."
+        Remove-Item -Force $UpdaterZipPath
+        Compress-Archive -Path $AppDirFull -DestinationPath $UpdaterZipPath -CompressionLevel Optimal
+      }
     }
 
     $signSpec = "`"$SignTool`" sign /fd SHA256 /s My /sha1 $certThumbprint /tr $TimestampUrl /td SHA256 /d `"OarChat Setup`" `$f"

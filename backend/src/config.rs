@@ -129,9 +129,19 @@ pub fn parse_trusted_proxy_cidrs_for_env(
         Some(list) => {
             let mut out = Vec::new();
             for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                crate::dynamic_config::parse_cidr_or_ip(item).map_err(|msg| {
+                let net = crate::dynamic_config::parse_cidr_or_ip(item).map_err(|msg| {
                     anyhow::anyhow!("invalid TRUSTED_PROXY_CIDRS entry `{item}`: {msg}")
                 })?;
+                if trust_proxy_headers
+                    && is_deployed_env(app_env)
+                    && net.is_overly_broad_proxy_cidr()
+                {
+                    tracing::warn!(
+                        cidr = %item,
+                        app_env = %app_env,
+                        "TRUSTED_PROXY_CIDRS contains an overly broad supernet in a deployed environment; pin exact reverse-proxy /32 (or isolated /24+) CIDRs to prevent X-Forwarded-For spoofing from sibling containers"
+                    );
+                }
                 out.push(item.to_owned());
             }
             ensure!(
@@ -695,6 +705,35 @@ mod tests {
             parse_trusted_proxy_cidrs_for_env(None, true, "development").unwrap(),
             default_trusted_proxy_cidrs()
         );
+        // S7-3: overly broad supernet detection (< /16 IPv4 or < /24 non-CGNAT IPv4)
+        for broad in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "10.20.0.0/20",
+            "::/0",
+        ] {
+            let net = crate::dynamic_config::parse_cidr_or_ip(broad).unwrap();
+            assert!(
+                net.is_overly_broad_proxy_cidr(),
+                "expected `{broad}` to trigger broad proxy CIDR warning"
+            );
+        }
+        for narrow in [
+            "127.0.0.1/32",
+            "172.18.0.1/32",
+            "172.30.240.0/28",
+            "10.0.1.0/24",
+            "100.64.1.0/16",
+            "::1/128",
+        ] {
+            let net = crate::dynamic_config::parse_cidr_or_ip(narrow).unwrap();
+            assert!(
+                !net.is_overly_broad_proxy_cidr(),
+                "expected `{narrow}` to be accepted without broad supernet warning"
+            );
+        }
     }
 
     #[test]
