@@ -27,9 +27,9 @@ spec:
     Open **Command** / **Terminal** on the `OarChat` service in Zeabur and create your first Zero-Peek Ops Console owner:
 
     ```bash
-    oarchat-server --create-admin \
+    printf '%s\n' '<strong-password>' | oarchat-server --create-admin \
       --email ops@yourcompany.com \
-      --password "<strong-password>" \
+      --password-stdin \
       --name "Official Owner" \
       --role owner
     ```
@@ -107,10 +107,12 @@ spec:
             default: https://${PUBLIC_DOMAIN}
           OARCHAT_ADMIN_BIND:
             default: 127.0.0.1:9091
+          # Proxy-header isolation: keep OarChat in a dedicated Zeabur project without untrusted
+          # sibling services sharing the private network, or set TRUST_PROXY_HEADERS=false.
           TRUST_PROXY_HEADERS:
             default: "true"
           TRUSTED_PROXY_CIDRS:
-            default: 100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
+            default: 100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,127.0.0.1/32
           STORAGE_BACKEND:
             default: local
           FILES_DIR:
@@ -121,4 +123,4 @@ spec:
             content: https://${PUBLIC_DOMAIN}
           - type: TEXT
             title: Create First Ops Console Owner
-            content: oarchat-server --create-admin --email ops@yourcompany.com --password "<strong-password>" --name "Official Owner" --role owner
+            content: printf '%s\n' '<strong-password>' | oarchat-server --create-admin --email ops@yourcompany.com --password-stdin --name "Official Owner" --role owner

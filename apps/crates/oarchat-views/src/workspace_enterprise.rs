@@ -1264,11 +1264,19 @@ fn workspace_scim_form_body(store: ClientStore, vp: ViewportProfile, touch: bool
     let scim_create_btn = dynamic(move || {
         let enabled =
             workspace_can_manage_scim(store) && !store.scim_busy.get() && !at_token_cap.get();
+        let btn_var = if store
+            .overlay
+            .with(|ov| ov.is_some() && !matches!(ov, Some(Ov::WorkspaceScimTokens)))
+        {
+            BVar::Secondary
+        } else {
+            BVar::Primary
+        };
         oarchat_action_button(
             "scim-create-token-btn",
             Some(I::KeyRound),
             store.t("settingsScimCreateTokenBtn"),
-            BVar::Primary,
+            btn_var,
             ViewportProfile {
                 is_touch: touch,
                 ..vp
@@ -1731,7 +1739,14 @@ pub(crate) fn overlay_workspace_sso(store: ClientStore, vp: ViewportProfile) -> 
                 "sso-save-btn",
                 None,
                 store.t("settingsSsoSaveBtn"),
-                BVar::Primary,
+                if store
+                    .overlay
+                    .with(|ov| ov.is_some() && !matches!(ov, Some(Ov::WorkspaceSsoConfig)))
+                {
+                    BVar::Secondary
+                } else {
+                    BVar::Primary
+                },
                 vp,
                 can_save,
                 false,
@@ -1833,7 +1848,14 @@ pub(crate) fn overlay_workspace_white_label(store: ClientStore, vp: ViewportProf
                 "sso-wl-save-btn",
                 None,
                 store.t("settingsSsoWhiteLabelSaveBtn"),
-                BVar::Primary,
+                if store
+                    .overlay
+                    .with(|ov| ov.is_some() && !matches!(ov, Some(Ov::WorkspaceWhiteLabel)))
+                {
+                    BVar::Secondary
+                } else {
+                    BVar::Primary
+                },
                 vp,
                 can_save,
                 false,
@@ -1942,7 +1964,11 @@ pub fn mobile_workspace_subview(store: ClientStore) -> View {
                 btn_id,
                 None,
                 store.t(lbl_key),
-                BVar::Primary,
+                if store.overlay.get().is_some() {
+                    BVar::Secondary
+                } else {
+                    BVar::Primary
+                },
                 ViewportProfile {
                     is_touch: true,
                     ..vp

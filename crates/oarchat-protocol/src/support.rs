@@ -5,10 +5,11 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportRoutingMode {
-    #[default]
-    Single,
     RoundRobin,
     Pool,
+    #[default]
+    #[serde(other)]
+    Single,
 }
 
 impl SupportRoutingMode {
@@ -32,9 +33,10 @@ impl SupportRoutingMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportWidgetPosition {
-    #[default]
-    Right,
     Left,
+    #[default]
+    #[serde(other)]
+    Right,
 }
 
 impl SupportWidgetPosition {
@@ -57,9 +59,10 @@ impl SupportWidgetPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportSessionStatus {
-    #[default]
-    Open,
     Resolved,
+    #[default]
+    #[serde(other)]
+    Open,
 }
 
 impl SupportSessionStatus {
@@ -82,10 +85,11 @@ impl SupportSessionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportSenderKind {
-    #[default]
-    Visitor,
     Agent,
     Internal,
+    #[default]
+    #[serde(other)]
+    Visitor,
 }
 
 impl SupportSenderKind {
@@ -676,5 +680,41 @@ mod tests {
                 assert!(css.contains(var), "preset {preset} missing {var}");
             }
         }
+    }
+
+    #[test]
+    fn support_enums_fallback_forward_compatibly_on_unknown_variants() {
+        assert_eq!(
+            serde_json::from_str::<SupportRoutingMode>("\"weighted_future\"").unwrap(),
+            SupportRoutingMode::Single
+        );
+        assert_eq!(
+            serde_json::to_string(&SupportRoutingMode::Single).unwrap(),
+            "\"single\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SupportWidgetPosition>("\"center_future\"").unwrap(),
+            SupportWidgetPosition::Right
+        );
+        assert_eq!(
+            serde_json::to_string(&SupportWidgetPosition::Right).unwrap(),
+            "\"right\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SupportSessionStatus>("\"snoozed_future\"").unwrap(),
+            SupportSessionStatus::Open
+        );
+        assert_eq!(
+            serde_json::to_string(&SupportSessionStatus::Open).unwrap(),
+            "\"open\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SupportSenderKind>("\"bot_future\"").unwrap(),
+            SupportSenderKind::Visitor
+        );
+        assert_eq!(
+            serde_json::to_string(&SupportSenderKind::Visitor).unwrap(),
+            "\"visitor\""
+        );
     }
 }

@@ -142,5 +142,15 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
+REMAP_FLAGS="--remap-path-prefix=${HOME}=/build --remap-path-prefix=${REPO_ROOT}=/workspace"
+case " ${CARGO_BUILD_RUSTFLAGS:-} " in
+  *"--remap-path-prefix=${REPO_ROOT}=/workspace"*) ;;
+  *) export CARGO_BUILD_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS:+${CARGO_BUILD_RUSTFLAGS} }${REMAP_FLAGS}" ;;
+esac
+case " ${RUSTFLAGS:-} " in
+  *"--remap-path-prefix=${REPO_ROOT}=/workspace"*) ;;
+  *) export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}" ;;
+esac
+
 cd "${APP_DIR}"
 nsh package "${ARGS[@]}" .

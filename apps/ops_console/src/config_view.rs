@@ -2137,24 +2137,39 @@ pub fn render_revisions_drawer(state: OpsConsoleState, dom: String) -> View {
                         if state.mutation_busy.get_untracked() {
                             return;
                         }
+                        let raw_tid = state.config_ticket_id.get_untracked();
+                        let tid = if raw_tid.trim().is_empty() {
+                            "OPS-CONFIG-ROLLBACK".to_string()
+                        } else {
+                            raw_tid.trim().to_string()
+                        };
+                        let unsaved_n = compute_domain_diffs(state, &dom_c).len();
                         let pl = serde_json::to_value(OpsRollbackConfigRequest {
                             expected_version: Some(cur_ver),
                             target_version: Some(target_v),
-                            ticket_id: state.config_ticket_id.get_untracked(),
+                            ticket_id: tid.clone(),
                             reason: format!("从运维后台回滚配置域 {dom_c} 至 v{target_v}"),
                         })
                         .unwrap_or_else(|_| json!({}));
+                        let mut body = format!(
+                            "将创建新版本快照恢复 {dom_c} 的 v{target_v} 配置与密文（工单 [{tid}]），并实时热生效至全集群。"
+                        );
+                        if unsaved_n > 0 {
+                            body.push_str(&format!(
+                                "\n注意：当前配置域存在 {unsaved_n} 项未保存的本地草稿修改，回滚后将被覆盖或失效。"
+                            ));
+                        }
                         state.active_drawer.set(None);
                         state.pending_confirm.set(Some(PendingConfirm::new(
                             [
                                 format!("确认回滚 {dom_c} 至 v{target_v}？"),
-                                format!("将创建新版本快照恢复 v{target_v} 的配置与密文，并实时热生效至全集群。"),
+                                body,
                                 "确认回滚".into(),
                                 "POST".into(),
                                 format!("/ops/v1/config/{dom_c}/rollback"),
                                 format!("已将配置域 {dom_c} 回滚至 v{target_v}"),
                             ],
-                            false,
+                            true,
                             pl,
                         )));
                     },

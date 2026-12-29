@@ -109,6 +109,19 @@ impl IpNet {
                 _ => false,
             }
         }
+        /// Returns `true` when the CIDR covers an overly broad supernet for a
+        /// trusted reverse-proxy allowlist (`< /16` IPv4, `< /24` non-CGNAT IPv4,
+        /// or `< /64` IPv6) where sibling workloads could spoof `X-Forwarded-For`.
+        pub fn is_overly_broad_proxy_cidr(self) -> bool => {
+            match self {
+                Self::V4 { network, mask } => {
+                    let prefix = mask.count_ones();
+                    let is_cgnat = prefix >= 10 && (network & 0xFFC0_0000) == 0x6440_0000;
+                    prefix < 16 || (!is_cgnat && prefix < 24)
+                }
+                Self::V6 { mask, .. } => mask.count_ones() < 64,
+            }
+        }
     }
 }
 
@@ -635,7 +648,6 @@ impl AbuseTracker {
 async_fn_defs! {
     pub async fn seed_and_load_runtime(pool: &PgPool, crypto: &ConfigCrypto, seed: &BootstrapSeed) -> Result<RuntimeSnapshot> => {
         seed_missing_domains(pool, crypto, seed).await?;
-        backfill_missing_push_vapid_keypair(pool, crypto).await?;
         backfill_self_hosted_push_relay_defaults(pool, crypto).await?;
         backfill_coolify_sslip_release_upgrade(pool, seed).await?;
         backfill_legacy_file_storage_locations(pool, seed).await?;
@@ -753,6 +765,21 @@ async_fn_defs! {
 
         let mut changed = false;
         let mut secrets_changed = false;
+        if env_nonempty("VAPID_PRIVATE_KEY_PKCS8").is_none()
+            && push_cfg.vapid_enabled
+            && push_cfg.vapid_public_key.trim().is_empty()
+            && sec_str(&secrets, "vapid_private_key_pkcs8").is_empty()
+        {
+            let (priv_b64, pub_b64) =
+                crate::push::generate_vapid_keypair_b64().map_err(|e| anyhow!(e))?;
+            push_cfg.vapid_public_key = pub_b64;
+            secrets.insert(
+                "vapid_private_key_pkcs8".to_string(),
+                Value::String(priv_b64),
+            );
+            secrets_changed = true;
+            changed = true;
+        }
         if self_hosted
             && !push_cfg.apns_enabled
             && !push_cfg.fcm_enabled
@@ -762,13 +789,30 @@ async_fn_defs! {
             push_cfg.delivery_mode = "relay".into();
             changed = true;
         }
+        let env_inst = env_nonempty("PUSH_RELAY_INSTANCE_ID");
+        // Ensure every self-hosted instance (`!billing_enabled`) has a non-empty persistent
+        // instance identity even when push delivery is `direct` or commercial licensing is used,
+        // so fail-closed `.oar-license` `instance_id` verification always has a bound local ID.
+        if !billing_enabled && push_cfg.relay_instance_id.trim().is_empty() {
+            if let Some(id) = env_inst.clone() {
+                push_cfg.relay_instance_id = id;
+            } else if let Ok((pkcs8_b64, ed_inst_id)) =
+                crate::push::generate_push_relay_ed25519_keypair()
+            {
+                push_cfg.relay_instance_id = ed_inst_id;
+                secrets.insert("relay_ed25519_pkcs8".to_string(), Value::String(pkcs8_b64));
+                secrets_changed = true;
+            } else {
+                push_cfg.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+            }
+            changed = true;
+        }
         if push_cfg.delivery_mode == "relay" {
             if push_cfg.relay_url.trim().is_empty() {
                 push_cfg.relay_url = env_nonempty("PUSH_RELAY_URL")
                     .unwrap_or_else(|| "https://push.oarchat.com".into());
                 changed = true;
             }
-            let env_inst = env_nonempty("PUSH_RELAY_INSTANCE_ID");
             let has_auth_secret = !sec_str(&secrets, "relay_auth_secret").is_empty()
                 || env_nonempty("PUSH_RELAY_AUTH_SECRET").is_some();
             let has_ed_key = !sec_str(&secrets, "relay_ed25519_pkcs8").is_empty();
@@ -976,57 +1020,6 @@ async_fn_defs! {
         tx.commit().await?;
         let _ = reload_runtime_serialized(pool, crypto, app_env, fallback_jwt_secret, runtime, reload_lock).await?;
         Ok(true)
-    }
-    async fn backfill_missing_push_vapid_keypair(pool: &PgPool, crypto: &ConfigCrypto) -> Result<()> => {
-        if env_nonempty("VAPID_PRIVATE_KEY_PKCS8").is_some() {
-            return Ok(());
-        }
-        let mut tx = pool.begin().await?;
-        let Some(row) = sqlx::query(
-            "SELECT config_public, secrets_enc, version FROM platform_settings WHERE domain = 'push' FOR UPDATE",
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(());
-        };
-        let pub_val: Value = row.get("config_public");
-        let enc: Option<Vec<u8>> = row.get("secrets_enc");
-        let version: i64 = row.get("version");
-        let mut push_cfg: PushDomainConfig = serde_json::from_value(pub_val)
-            .context("invalid config_public JSON for domain `push` during VAPID backfill")?;
-        if !push_cfg.vapid_enabled || !push_cfg.vapid_public_key.trim().is_empty() {
-            return Ok(());
-        }
-        let mut secrets = match enc.as_deref() {
-            Some(b) if !b.is_empty() => crypto
-                .decrypt_json("push", b)
-                .context("failed to decrypt secrets_enc for domain `push` during VAPID backfill")?,
-            _ => Map::new(),
-        };
-        if !sec_str(&secrets, "vapid_private_key_pkcs8").is_empty() {
-            return Ok(());
-        }
-        let (priv_b64, pub_b64) =
-            crate::push::generate_vapid_keypair_b64().map_err(|e| anyhow!(e))?;
-        push_cfg.vapid_public_key = pub_b64;
-        secrets.insert("vapid_private_key_pkcs8".to_string(), Value::String(priv_b64));
-        let new_pub = serde_json::to_value(&push_cfg)?;
-        let masked = build_masked_map(&secrets);
-        let new_enc = Some(crypto.encrypt_json("push", &secrets)?);
-        let next_version = version + 1;
-        q_exec! {
-            &mut *tx,
-            "UPDATE platform_settings SET config_public = $1, secrets_enc = $2, secrets_masked = $3, version = $4, updated_at = now() WHERE domain = 'push'",
-            &new_pub, &new_enc, &masked, next_version
-        }?;
-        q_exec! {
-            &mut *tx,
-            "INSERT INTO platform_setting_revisions (domain, version, config_public, secrets_enc, secrets_masked, change_note) VALUES ('push', $1, $2, $3, $4, 'Auto-persist VAPID keypair on upgrade') ON CONFLICT (domain, version) DO NOTHING",
-            next_version, &new_pub, &new_enc, &masked
-        }?;
-        tx.commit().await?;
-        Ok(())
     }
     async fn backfill_legacy_file_storage_locations(pool: &PgPool, seed: &BootstrapSeed) -> Result<()> => {
         let any_null: Option<i32> = sc_opt! { pool, "SELECT 1 FROM files WHERE storage_backend IS NULL LIMIT 1" }?;

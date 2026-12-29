@@ -471,7 +471,7 @@ pub async fn list_scheduled_messages(
            AND ($3::uuid IS NULL OR s.channel_id = $3)
            AND (
                s.author_id = $2
-               OR ($4::bool AND s.target_ephemeral_user_id IS NULL)
+               OR ($4::bool AND s.target_ephemeral_user_id IS NULL AND c.kind <> 'direct')
            )
          ORDER BY s.next_run_at ASC
          LIMIT 200",
@@ -518,6 +518,12 @@ pub async fn create_scheduled_message(
                 "普通用户定时消息不允许设置卡片回调 URL",
             ));
         }
+        if card.resolved.is_some() {
+            return Err(ApiError::bad_request(
+                "card_resolved_forbidden",
+                "新发送的卡片不能预置已完成状态",
+            ));
+        }
         card.validate()
             .map_err(|(code, msg)| ApiError::bad_request(code, msg))?;
         Some(serde_json::to_value(card).unwrap_or(Value::Null))
@@ -545,6 +551,20 @@ pub async fn create_scheduled_message(
 
     let mut tx = pool.begin().await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    // Serialize concurrent creates/resumes per `(workspace_id, author_id)` under canonical
+    // lock order (`workspaces -> memberships -> scheduled_messages`).
+    let active_mem: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM memberships
+         WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(actor_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if active_mem.is_none() {
+        return Err(ApiError::Forbidden);
+    }
     if let Some(pid) = req.parent_id {
         let valid_parent: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -638,36 +658,58 @@ pub async fn update_scheduled_message(
     req: &UpdateScheduledMessageRequest,
     max_message_chars: usize,
 ) -> ApiResult<ScheduledMessageDto> {
+    let peek_ws: Option<Uuid> = sqlx::query_scalar(
+        "SELECT workspace_id FROM scheduled_messages
+         WHERE id = $1 AND status IN ('pending', 'paused', 'failed')",
+    )
+    .bind(schedule_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(peek_ws_id) = peek_ws else {
+        return Err(ApiError::NotFound);
+    };
+
     let mut tx = pool.begin().await?;
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, peek_ws_id).await?;
+    let active_mem: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM memberships
+         WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(peek_ws_id)
+    .bind(actor_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if active_mem.is_none() {
+        return Err(ApiError::NotFound);
+    }
     let row = sqlx::query(
         "SELECT s.id, s.workspace_id, s.channel_id, c.name AS channel_name, s.parent_id,
                 s.author_id, s.target_ephemeral_user_id, s.text, s.card_json,
                 s.recurrence, s.timezone, s.next_run_at, s.last_run_at, s.status,
-                s.last_error, s.created_at, wm.role AS actor_role
+                s.last_error, s.created_at
          FROM scheduled_messages s
          JOIN workspaces w ON w.id = s.workspace_id AND w.suspended_at IS NULL
          JOIN channels c ON c.id = s.channel_id
          JOIN channel_members cm ON cm.channel_id = s.channel_id AND cm.user_id = $2
-         JOIN memberships wm ON wm.workspace_id = s.workspace_id AND wm.user_id = $2 AND wm.deactivated_at IS NULL
-         WHERE s.id = $1 AND s.status IN ('pending', 'paused', 'failed')
+         WHERE s.id = $1 AND s.workspace_id = $3 AND s.status IN ('pending', 'paused', 'failed')
          FOR UPDATE OF s",
     )
     .bind(schedule_id)
     .bind(actor_id)
+    .bind(peek_ws_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
 
     let author_id: Uuid = row.get("author_id");
-    let actor_role: String = row.get("actor_role");
     let target_eph: Option<Uuid> = row.get("target_ephemeral_user_id");
-    let is_admin = matches!(actor_role.as_str(), "owner" | "admin");
-    if author_id != actor_id && !(is_admin && target_eph.is_none()) {
+    if author_id != actor_id {
         return Err(ApiError::Forbidden);
     }
 
     let workspace_id: Uuid = row.get("workspace_id");
-    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    let old_status: String = row.get("status");
 
     let text: String = match req.text.as_deref() {
         Some(t) => {
@@ -724,8 +766,26 @@ pub async fn update_scheduled_message(
                 format!("定时任务状态仅支持 pending / paused（收到 {other}）"),
             ));
         }
-        None => row.get("status"),
+        None => old_status.clone(),
     };
+    if old_status == "failed" && matches!(status.as_str(), "pending" | "paused") {
+        let pending_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scheduled_messages
+             WHERE workspace_id = $1 AND author_id = $2 AND status IN ('pending', 'paused')",
+        )
+        .bind(workspace_id)
+        .bind(author_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending_count >= MAX_PENDING_PER_USER_PER_WORKSPACE {
+            return Err(ApiError::bad_request(
+                "scheduled_message_limit",
+                format!(
+                    "每位成员在同一工作区最多保留 {MAX_PENDING_PER_USER_PER_WORKSPACE} 条待发送定时任务"
+                ),
+            ));
+        }
+    }
 
     sqlx::query(
         "UPDATE scheduled_messages
@@ -772,9 +832,10 @@ pub async fn cancel_scheduled_message(
 ) -> ApiResult<()> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT s.author_id, s.target_ephemeral_user_id, wm.role AS actor_role
+        "SELECT s.author_id, s.target_ephemeral_user_id, wm.role AS actor_role, c.kind AS channel_kind
          FROM scheduled_messages s
          JOIN workspaces w ON w.id = s.workspace_id AND w.suspended_at IS NULL
+         JOIN channels c ON c.id = s.channel_id
          JOIN channel_members cm ON cm.channel_id = s.channel_id AND cm.user_id = $2
          JOIN memberships wm ON wm.workspace_id = s.workspace_id AND wm.user_id = $2 AND wm.deactivated_at IS NULL
          WHERE s.id = $1 AND s.status IN ('pending', 'paused', 'failed')
@@ -788,9 +849,10 @@ pub async fn cancel_scheduled_message(
 
     let author_id: Uuid = row.get("author_id");
     let actor_role: String = row.get("actor_role");
+    let channel_kind: String = row.get("channel_kind");
     let target_eph: Option<Uuid> = row.get("target_ephemeral_user_id");
     let is_admin = matches!(actor_role.as_str(), "owner" | "admin");
-    if author_id != actor_id && !(is_admin && target_eph.is_none()) {
+    if author_id != actor_id && !(is_admin && target_eph.is_none() && channel_kind != "direct") {
         return Err(ApiError::Forbidden);
     }
 
@@ -804,6 +866,95 @@ pub async fn cancel_scheduled_message(
     Ok(())
 }
 
+pub(crate) async fn scheduled_message_channel_id(
+    pool: &PgPool,
+    schedule_id: Uuid,
+    actor_id: Uuid,
+) -> ApiResult<Uuid> {
+    let cid: Option<Uuid> = sqlx::query_scalar(
+        "SELECT s.channel_id
+         FROM scheduled_messages s
+         JOIN workspaces w ON w.id = s.workspace_id AND w.suspended_at IS NULL
+         JOIN channel_members cm ON cm.channel_id = s.channel_id AND cm.user_id = $2
+         JOIN memberships wm ON wm.workspace_id = s.workspace_id AND wm.user_id = $2 AND wm.deactivated_at IS NULL
+         WHERE s.id = $1 AND s.author_id = $2 AND s.status IN ('pending', 'paused', 'failed')",
+    )
+    .bind(schedule_id)
+    .bind(actor_id)
+    .fetch_optional(pool)
+    .await?;
+    cid.ok_or(ApiError::NotFound)
+}
+
+pub(crate) async fn cancel_user_scheduled_messages_in_workspace_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    user_id: Uuid,
+    reason: &str,
+) -> ApiResult<u64> {
+    let res = sqlx::query(
+        "UPDATE scheduled_messages
+         SET status = 'cancelled',
+             last_error = COALESCE(last_error, $3),
+             updated_at = now()
+         WHERE workspace_id = $1
+           AND (author_id = $2 OR target_ephemeral_user_id = $2)
+           AND status IN ('pending', 'paused', 'failed')",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn cancel_user_scheduled_messages_in_channels_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    channel_ids: &[Uuid],
+    reason: &str,
+) -> ApiResult<u64> {
+    if channel_ids.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE scheduled_messages
+         SET status = 'cancelled',
+             last_error = COALESCE(last_error, $3),
+             updated_at = now()
+         WHERE channel_id = ANY($1)
+           AND (author_id = $2 OR target_ephemeral_user_id = $2)
+           AND status IN ('pending', 'paused', 'failed')",
+    )
+    .bind(channel_ids)
+    .bind(user_id)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn cancel_all_user_scheduled_messages_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    reason: &str,
+) -> ApiResult<u64> {
+    let res = sqlx::query(
+        "UPDATE scheduled_messages
+         SET status = 'cancelled',
+             last_error = COALESCE(last_error, $2),
+             updated_at = now()
+         WHERE (author_id = $1 OR target_ephemeral_user_id = $1)
+           AND status IN ('pending', 'paused', 'failed')",
+    )
+    .bind(user_id)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Immediately delivers a scheduled message (either channel message or personal reminder) and
 /// advances/completes it atomically inside a single DB transaction before publishing realtime events.
 pub async fn send_scheduled_message_now(
@@ -815,7 +966,7 @@ pub async fn send_scheduled_message_now(
     let row = sqlx::query(
         "SELECT s.id, s.workspace_id, s.channel_id, s.parent_id, s.author_id,
                 s.target_ephemeral_user_id, s.text, s.card_json, s.recurrence, s.timezone,
-                s.next_run_at, wm.role AS actor_role
+                s.next_run_at
          FROM scheduled_messages s
          JOIN workspaces w ON w.id = s.workspace_id AND w.suspended_at IS NULL
          JOIN channel_members cm ON cm.channel_id = s.channel_id AND cm.user_id = $2
@@ -831,10 +982,8 @@ pub async fn send_scheduled_message_now(
 
     let workspace_id: Uuid = row.get("workspace_id");
     let author_id: Uuid = row.get("author_id");
-    let actor_role: String = row.get("actor_role");
     let target_eph: Option<Uuid> = row.get("target_ephemeral_user_id");
-    let is_admin = matches!(actor_role.as_str(), "owner" | "admin");
-    if author_id != actor_id && !(is_admin && target_eph.is_none()) {
+    if author_id != actor_id {
         return Err(ApiError::Forbidden);
     }
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
@@ -1109,9 +1258,37 @@ async fn deliver_scheduled_row_in_tx(
     let snap = state.runtime.load();
     let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
     let allow_http_local = !state.is_deployed_env();
-    let card: Option<StructuredCardDto> =
+    let mut card: Option<StructuredCardDto> =
         card_json.and_then(|v| serde_json::from_value(v.clone()).ok());
+    if let Some(ref mut c) = card {
+        c.resolved = None;
+    }
     if let Some(target_uid) = target_ephemeral_user_id {
+        if let Some(pid) = parent_id {
+            let parent_check: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT COALESCE((m.body ->> 'internal_only')::boolean, false),
+                        COALESCE((
+                            SELECT wm.role = 'guest'
+                            FROM memberships wm
+                            JOIN channels c ON c.workspace_id = wm.workspace_id
+                            WHERE c.id = m.channel_id
+                              AND wm.user_id = $3
+                              AND wm.deactivated_at IS NULL
+                        ), true)
+                 FROM messages m
+                 WHERE m.id = $1 AND m.channel_id = $2 AND m.deleted_at IS NULL",
+            )
+            .bind(pid)
+            .bind(channel_id)
+            .bind(target_uid)
+            .fetch_optional(&mut **tx)
+            .await?;
+            match parent_check {
+                None => return Err(ApiError::NotFound),
+                Some((true, true)) => return Err(ApiError::Forbidden),
+                Some(_) => {}
+            }
+        }
         // Persist personal `/remind` strictly scoped to `target_uid` so offline users NEVER lose
         // reminders and native APNs/FCM/WebPush alerts fire via `push_message_intents`.
         let mut body = crate::models::normalize_body_full_with_limits_and_card(
@@ -1124,6 +1301,9 @@ async fn deliver_scheduled_row_in_tx(
         )?;
         if let Some(ref c) = card {
             crate::models::attach_structured_card_with_opts(&mut body, c, allow_http_local)?;
+            if let Some(card_obj) = body.get_mut("card").and_then(Value::as_object_mut) {
+                card_obj.remove("resolved");
+            }
         }
         body["sender_name"] = Value::String("Reminder".to_string());
         body["icon_emoji"] = Value::String("⏰".to_string());
@@ -1170,6 +1350,9 @@ async fn deliver_scheduled_row_in_tx(
     )?;
     if let Some(ref c) = card {
         crate::models::attach_structured_card_with_opts(&mut body, c, allow_http_local)?;
+        if let Some(card_obj) = body.get_mut("card").and_then(Value::as_object_mut) {
+            card_obj.remove("resolved");
+        }
     }
     let outcome = crate::messages::create_message_detailed_in_tx(
         tx,

@@ -977,7 +977,9 @@ async fn accept_or_defer_by_lookup_in_tx(
     // Security (X-0f68ec87af): Never allow non-SSO invite acceptance, registration-with-invite,
     // login-with-invite, or pending-invite redemption to bypass workspace enforced SSO.
     if let Some((_, domain)) = user_state.email_lower.split_once('@') {
-        let require_verified = crate::sso::requires_dns_domain_verification_in_tx(tx).await?;
+        let require_verified =
+            crate::sso::requires_dns_domain_verification_for_workspace_in_tx(tx, workspace_id)
+                .await?;
         let target_ws_enforces_sso: bool = if require_verified {
             sqlx::query_scalar(
                 "SELECT EXISTS (

@@ -123,6 +123,40 @@ fn score_member(
     Some((base + bonus, py_hit))
 }
 
+/// Resolves the target channel ID for mention scoping: when replying inside a
+/// Thread (including from `RailView::Threads` where `active_channel_id` points
+/// elsewhere), uses the active thread root's `channel_id` rather than
+/// `active_channel_id` (S5A2-1).
+pub(crate) fn resolve_mention_channel_id(store: ClientStore, for_thread: bool) -> Uuid {
+    if for_thread && let Some(root_id) = store.active_thread_root_id.get() {
+        if let Some(cid) = store
+            .threads_list
+            .with(|list| list.iter().find(|m| m.id == root_id).map(|m| m.channel_id))
+        {
+            return cid;
+        }
+        if let Some(cid) = store
+            .messages
+            .with(|list| list.iter().find(|m| m.id == root_id).map(|m| m.channel_id))
+        {
+            return cid;
+        }
+        for sig in [
+            store.mentions_list,
+            store.saved_items,
+            store.later_items,
+            store.pinned_items,
+        ] {
+            if let Some(cid) =
+                sig.with(|list| list.iter().find(|m| m.id == root_id).map(|m| m.channel_id))
+            {
+                return cid;
+            }
+        }
+    }
+    store.active_channel_id.get()
+}
+
 /// Collects ranked, grouped mention matches supporting Chinese names, Mandarin Pinyin
 /// full spellings & initials (e.g. `xxf`, `gt`), role titles, emails, online filtering,
 /// and non-channel workspace member discovery.
@@ -131,23 +165,42 @@ pub fn collect_mention_results(
     raw_query: &str,
     online_only: bool,
 ) -> MentionQueryResult {
+    collect_mention_results_for_target(store, raw_query, online_only, false)
+}
+
+pub fn collect_mention_results_for_target(
+    store: ClientStore,
+    raw_query: &str,
+    online_only: bool,
+    for_thread: bool,
+) -> MentionQueryResult {
+    let ch_id = resolve_mention_channel_id(store, for_thread);
+    collect_mention_results_for_channel(store, raw_query, online_only, ch_id)
+}
+
+pub fn collect_mention_results_for_channel(
+    store: ClientStore,
+    raw_query: &str,
+    online_only: bool,
+    ch_id: Uuid,
+) -> MentionQueryResult {
     let ql = raw_query.trim().to_lowercase();
-    let ch_id = store.active_channel_id.get();
-    let (is_dm, is_group_dm, participant_ids): (bool, bool, HashSet<Uuid>) =
+    let (is_dm, is_group_dm, is_private, participant_ids): (bool, bool, bool, HashSet<Uuid>) =
         store.channels.with(|list| {
             list.iter()
                 .find(|c| c.id == ch_id)
                 .map(|ch| {
                     let dm = ch.kind == "dm" || ch.kind == "direct";
                     let group = ch.is_group_direct();
+                    let priv_ch = ch.kind == "private";
                     let ids: HashSet<Uuid> = ch.participants.iter().map(|p| p.id).collect();
-                    (dm, group, ids)
+                    (dm, group, priv_ch, ids)
                 })
-                .unwrap_or_else(|| (false, false, HashSet::new()))
+                .unwrap_or_else(|| (false, false, false, HashSet::new()))
         });
 
     let me_id = store.effective_current_user_id();
-    let has_scoped_participants = !participant_ids.is_empty();
+    let is_scoped_channel = is_dm || is_private || !participant_ids.is_empty();
 
     let mut total_channel_members = 0usize;
     let mut online_channel_members = 0usize;
@@ -157,7 +210,14 @@ pub fn collect_mention_results(
     store.members.with(|list| {
         store.online_user_ids.with(|on| {
             for m in list.iter().filter(|m| !m.deactivated) {
-                let in_ch = !has_scoped_participants || participant_ids.contains(&m.id);
+                let in_ch = if is_scoped_channel {
+                    !participant_ids.is_empty() && participant_ids.contains(&m.id)
+                } else {
+                    // Public channel without an explicit participant roster: regular
+                    // workspace members are in-channel; channel-scoped Guests are never
+                    // classified as "In this channel" unless explicitly listed.
+                    !m.role.eq_ignore_ascii_case("guest")
+                };
                 let is_online = on.contains(&m.id);
                 if in_ch {
                     total_channel_members += 1;
@@ -396,6 +456,7 @@ pub fn desktop_mention_popover_surface(
     store: ClientStore,
     profile: ViewportProfile,
     ids: DesktopMentionIds,
+    for_thread: bool,
     query_sig: Signal<String>,
     online_only_sig: Signal<bool>,
     sel_idx: LinkedSignal<usize>,
@@ -407,7 +468,7 @@ pub fn desktop_mention_popover_surface(
     let res_memo = computed(move || {
         let q = query_sig.get();
         let online_only = online_only_sig.get();
-        collect_mention_results(store, &q, online_only)
+        collect_mention_results_for_target(store, &q, online_only, for_thread)
     });
 
     // Header: title + count pill + All / Online micro-filter
@@ -1098,7 +1159,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
     let res_memo = computed(move || {
         let q = store.mention_picker_query.get();
         let online_only = store.mention_picker_online_only.get();
-        collect_mention_results(store, &q, online_only)
+        collect_mention_results_for_target(store, &q, online_only, for_thread)
     });
 
     let grab = view()
@@ -1929,5 +1990,103 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start U1MentionRankingFixture");
         app.wait_for("text:u1-mention-ranking-ok")
             .expect("U1 mention ranking assertions must pass");
+    }
+
+    #[test]
+    fn s5a2_1_private_channel_scoping_and_thread_channel_resolution() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn S5a21ScopeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let ch_pub = store.active_channel_id.get_untracked();
+            let ch_priv = uuid::Uuid::new_v4();
+            let alice = test_member("Alice");
+            let bob_outside = test_member("BobOutside");
+            let mut guest_outside = test_member("GuestExternal");
+            guest_outside.role = "guest".to_string();
+            let alice_id = alice.id;
+            let bob_id = bob_outside.id;
+            let guest_id = guest_outside.id;
+            store.members.set(vec![alice, bob_outside, guest_outside]);
+
+            let mut priv_ch =
+                crate::state::ChannelItem::new_basic(ch_priv, "secret-ops", "", "private");
+            priv_ch.participants = vec![crate::state::ChannelParticipantItem {
+                id: alice_id,
+                display_name: "Alice".into(),
+                online: true,
+                avatar_url: None,
+                title: None,
+                status_emoji: None,
+                status_text: None,
+                status_expires_at: None,
+            }];
+            store.channels.update(|chs| chs.push(priv_ch));
+
+            // Private channel scoped results: with empty query, ONLY Alice is in_channel
+            // (Bob and external Guest are excluded from in_channel).
+            let res = collect_mention_results_for_channel(store, "", false, ch_priv);
+            let in_ids: Vec<uuid::Uuid> = res
+                .in_channel
+                .iter()
+                .filter_map(|e| match e.choice {
+                    MentionChoice::Member { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(in_ids, vec![alice_id]);
+
+            // Searching for non-member Bob or external Guest classifies them as outside_channel.
+            let res_bob = collect_mention_results_for_channel(store, "bob", false, ch_priv);
+            assert!(res_bob.in_channel.is_empty());
+            assert!(res_bob.outside_channel.iter().any(|e| matches!(
+                e.choice,
+                MentionChoice::Member { id, .. } if id == bob_id
+            )));
+            let res_guest = collect_mention_results_for_channel(store, "guest", false, ch_priv);
+            assert!(res_guest.in_channel.is_empty());
+            assert!(res_guest.outside_channel.iter().any(|e| matches!(
+                e.choice,
+                MentionChoice::Member { id, .. } if id == guest_id
+            )));
+
+            // Thread reply in RailView::Threads uses thread's actual channel_id (ch_priv), not active_channel_id (ch_pub).
+            let thread_root_id = uuid::Uuid::new_v4();
+            store.rail_view.set(crate::state::RailView::Threads);
+            store.active_channel_id.set(ch_pub);
+            store.active_thread_root_id.set(Some(thread_root_id));
+            store
+                .threads_list
+                .set(vec![crate::state::ChatMessageItem::new_base(
+                    thread_root_id,
+                    ch_priv,
+                    None,
+                    "Alice",
+                    "Private thread",
+                    chrono::Utc::now(),
+                    "now",
+                )]);
+            assert_eq!(
+                resolve_mention_channel_id(store, true),
+                ch_priv,
+                "S5A2-1: thread mention target must resolve thread's own channel_id"
+            );
+            let thr_res = collect_mention_results_for_target(store, "", false, true);
+            assert_eq!(thr_res.in_channel.len(), 1);
+            assert!(matches!(
+                thr_res.in_channel[0].choice,
+                MentionChoice::Member { id, .. } if id == alice_id
+            ));
+
+            view().child(text("s5a21-scope-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<S5a21ScopeFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start S5a21ScopeFixture");
+        app.wait_for("text:s5a21-scope-ok")
+            .expect("S5A2-1 private channel & thread mention scoping must pass");
     }
 }

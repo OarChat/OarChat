@@ -314,7 +314,9 @@ fn channel_dto_from_metrics_row(
     let (kind, name, created_by, role) = row_tuple! { row => "kind": String, "name": String, "created_by": Uuid, "viewer_role": String };
     let is_direct = kind == "direct";
     let (can_manage, is_default) = (
-        !is_direct && (role == "owner" || role == "admin" || created_by == user_id),
+        !is_direct
+            && role != "guest"
+            && (role == "owner" || role == "admin" || created_by == user_id),
         !is_direct && is_default_channel_name(&name, default_channel_name),
     );
     from_row! { row => ChannelDto {
@@ -342,12 +344,44 @@ pub async fn channels_for_user_with_default(
             .iter()
             .map(|r| channel_dto_from_metrics_row(r, user_id, default_channel_name))
             .collect();
-    for ch in &mut channels {
-        if ch.kind == "direct" {
-            ch.participants = channel_participants(pool, ch.id).await?;
+    let participant_channel_ids: Vec<Uuid> = channels
+        .iter()
+        .filter(|ch| ch.kind == "direct" || ch.kind == "private")
+        .map(|ch| ch.id)
+        .collect();
+    if !participant_channel_ids.is_empty() {
+        let mut by_channel = channels_participants_batch(pool, &participant_channel_ids).await?;
+        for ch in &mut channels {
+            if let Some(parts) = by_channel.remove(&ch.id) {
+                ch.participants = parts;
+            }
         }
     }
     Ok(channels)
+}
+
+async fn channels_participants_batch(
+    pool: &PgPool,
+    channel_ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, Vec<ChannelParticipantDto>>> {
+    let rows = q_all! {
+        pool,
+        "SELECT cm.channel_id, u.id, u.display_name, u.avatar_file_id, u.title, u.profile_version,
+                (SELECT up.data->'status' FROM user_preferences up WHERE up.user_id = u.id) AS status
+         FROM channel_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.channel_id = ANY($1)
+         ORDER BY cm.channel_id ASC, u.display_name ASC, u.id ASC",
+        channel_ids
+    }?;
+    let mut map: HashMap<Uuid, Vec<ChannelParticipantDto>> =
+        HashMap::with_capacity(channel_ids.len());
+    for r in rows {
+        let cid: Uuid = r.get("channel_id");
+        let dto = from_row! { r => ChannelParticipantDto { id, display_name, avatar_file_id, title, status, profile_version; online = false } };
+        map.entry(cid).or_default().push(dto);
+    }
+    Ok(map)
 }
 
 pub(crate) fn channel_display_name_sql(channel_alias: &str, viewer_param: &str) -> String {
@@ -431,7 +465,23 @@ pub async fn delete_channel_row_with_default(
         cur_kind == "direct" => ("direct_channel_immutable", "私信频道不可删除");
         is_default_channel_name(&cur_name, default_channel_name) => ("cannot_delete_general", "默认频道不可删除");
     }
+    let candidate_file_ids: Vec<Uuid> = sc_all! {
+        &mut *tx,
+        "SELECT DISTINCT (att->>'file_id')::uuid
+         FROM messages m,
+              LATERAL jsonb_array_elements(COALESCE(m.body->'attachments', '[]'::jsonb)) AS att
+         WHERE m.channel_id = $1
+           AND jsonb_typeof(m.body->'attachments') = 'array'
+           AND (att->>'file_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+        channel_id
+    }?;
     q_exec! { &mut *tx, "DELETE FROM channels WHERE id = $1", channel_id }?;
+    crate::files::reclaim_unreferenced_attachment_files_in_tx(
+        &mut tx,
+        Some(brief.workspace_id),
+        &candidate_file_ids,
+    )
+    .await?;
     tx.commit().await?;
     Ok(former)
 }
@@ -642,6 +692,13 @@ pub async fn remove_workspace_member_with_outcome(
         crate::files::reclaim_superseded_avatar_in_tx(&mut tx, old_av, target_user_id).await?;
         updated_user = Some(user_dto(&r));
     }
+    crate::schedules::cancel_user_scheduled_messages_in_workspace_in_tx(
+        &mut tx,
+        workspace_id,
+        target_user_id,
+        "membership_revoked",
+    )
+    .await?;
     q_exec! { &mut *tx, "DELETE FROM memberships WHERE workspace_id = $1 AND user_id = $2", workspace_id, target_user_id }?;
     q_exec! { &mut *tx, "INSERT INTO workspace_member_removals (workspace_id, user_id, removed_at, removed_by) VALUES ($1, $2, now(), $3) ON CONFLICT (workspace_id, user_id) DO UPDATE SET removed_at = now(), removed_by = EXCLUDED.removed_by", workspace_id, target_user_id, actor_id }?;
     tx.commit().await?;
@@ -667,6 +724,12 @@ pub async fn set_workspace_role(
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
     let target_role = &roles.get(&target_user_id).ok_or(ApiError::NotFound)?.name;
     bad_if! { target_user_id == actor_id => ("cannot_change_own_role", "不能修改自己的角色"); }
+    if target_role == "guest" {
+        return Err(ApiError::bad_request(
+            "cannot_change_guest_role",
+            "外部访客不能通过成员角色接口变更角色，请使用访客管理操作",
+        ));
+    }
     if actor_role == "admin" && target_role != "member" {
         return Err(ApiError::Forbidden);
     }
@@ -738,7 +801,7 @@ pub(crate) async fn lock_channel_manager(
     brief: &ChannelBrief,
     actor_id: Uuid,
     active_target_id: Option<Uuid>,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     let roles = lock_workspace_roles(
         tx,
         brief.workspace_id,
@@ -747,10 +810,19 @@ pub(crate) async fn lock_channel_manager(
     )
     .await?;
     let role = roles.get(&actor_id).ok_or(ApiError::Forbidden)?;
-    if role.deactivated {
+    if role.deactivated || role.name == "guest" {
         return Err(ApiError::Forbidden);
     }
-    if role.name != "owner" && role.name != "admin" {
+    if role.name == "owner" {
+        // Owner break-glass retains workspace-wide channel management rights.
+    } else if role.name == "admin" {
+        if brief.kind == "private" {
+            let is_member: bool = sc_one! { &mut **tx, "SELECT EXISTS (SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)", brief.id, actor_id }?;
+            if !is_member {
+                return Err(ApiError::Forbidden);
+            }
+        }
+    } else {
         let ok: bool = actor_id == brief.created_by
             && sc_one! { &mut **tx, "SELECT EXISTS (SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)", brief.id, actor_id }?;
         if !ok {
@@ -758,7 +830,7 @@ pub(crate) async fn lock_channel_manager(
         }
     }
     bad_if! { active_target_id.is_some_and(|tid| !roles.get(&tid).is_some_and(|r| !r.deactivated)) => ("not_workspace_member", "该用户不在工作区"); }
-    Ok(())
+    Ok(role.name.clone())
 }
 
 pub(crate) async fn lock_workspace_memberships(
@@ -824,10 +896,98 @@ pub async fn add_channel_member_with_analytics_unlinks(
     target_user_id: Uuid,
     actor_id: Uuid,
 ) -> ApiResult<(bool, Vec<String>)> {
+    add_channel_member_with_analytics_unlinks_for_snap(
+        pool,
+        channel_id,
+        target_user_id,
+        actor_id,
+        None,
+    )
+    .await
+}
+
+pub async fn add_channel_member_with_analytics_unlinks_for_snap(
+    pool: &PgPool,
+    channel_id: Uuid,
+    target_user_id: Uuid,
+    actor_id: Uuid,
+    snap: Option<&crate::dynamic_config::RuntimeSnapshot>,
+) -> ApiResult<(bool, Vec<String>)> {
     let brief = channel_brief(pool, channel_id).await?;
     bad_if! { brief.kind == "direct" => ("direct_channel_membership_immutable", "私信参与者不能通过频道成员接口修改"); }
+    // Pre-fetch live workspace capabilities outside the write transaction when adding a guest
+    // so downgraded Guest entitlements cannot be bypassed via channel membership APIs.
+    let target_is_guest_hint: bool = sc_one! {
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND role = 'guest')",
+        brief.workspace_id,
+        target_user_id
+    }?;
+    let guest_caps = if target_is_guest_hint {
+        let caps = match snap {
+            Some(s) => {
+                crate::ee::effective_workspace_capabilities_for_snap(
+                    pool,
+                    brief.workspace_id,
+                    s,
+                    None,
+                )
+                .await?
+            }
+            None => {
+                let billing_val: Option<Value> = sc_opt! { pool, "SELECT config_public FROM platform_settings WHERE domain = 'billing'" }?;
+                let billing_enabled = billing_val
+                    .as_ref()
+                    .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let plans_val: Option<Value> = sc_opt! { pool, "SELECT config_public FROM platform_settings WHERE domain = 'plans'" }?;
+                let plans = plans_val
+                    .as_ref()
+                    .and_then(|v| {
+                        crate::dynamic_config::PlansDomainConfig::from_json_with_env_overrides(v)
+                            .ok()
+                    })
+                    .unwrap_or_else(
+                        crate::dynamic_config::PlansDomainConfig::default_with_env_overrides,
+                    );
+                if plans.is_self_hosted_unrestricted(billing_enabled) {
+                    crate::ee::EffectiveWorkspaceCapabilities::unrestricted_self_hosted()
+                } else if billing_enabled {
+                    let ent =
+                        crate::billing::workspace_entitlements(pool, brief.workspace_id).await?;
+                    crate::ee::EffectiveWorkspaceCapabilities {
+                        single_channel_guests: ent.single_channel_guests,
+                        multi_channel_guests: ent.multi_channel_guests,
+                        guest_hide_branding: ent.multi_channel_guests,
+                        official_integrations: ent.managed_integrations,
+                        sso_scim: ent.sso_oidc_saml,
+                        white_label_login: false,
+                    }
+                } else {
+                    let inst_id: Option<String> = sc_opt! {
+                        pool,
+                        "SELECT config_public->>'relay_instance_id' FROM platform_settings WHERE domain = 'push'"
+                    }?
+                    .flatten()
+                    .map(|s: String| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                    crate::ee::effective_workspace_capabilities(
+                        pool,
+                        brief.workspace_id,
+                        inst_id.as_deref(),
+                        None,
+                    )
+                    .await?
+                }
+            }
+        };
+        Some(caps)
+    } else {
+        None
+    };
+
     let mut tx = pool.begin().await?;
-    lock_channel_manager(&mut tx, &brief, actor_id, Some(target_user_id)).await?;
+    let actor_role = lock_channel_manager(&mut tx, &brief, actor_id, Some(target_user_id)).await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, brief.workspace_id).await?;
     let target_role: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT role, guest_kind FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL",
@@ -842,14 +1002,31 @@ pub async fn add_channel_member_with_analytics_unlinks(
     if let Some((role, guest_kind)) = target_role
         && role == "guest"
     {
+        if !matches!(actor_role.as_str(), "owner" | "admin") {
+            return Err(ApiError::Forbidden);
+        }
+        let Some(caps) = guest_caps else {
+            return Err(ApiError::conflict(
+                "guest_role_changed",
+                "成员角色发生并发变更，请重试",
+            ));
+        };
+        if !caps.single_channel_guests {
+            return Err(ApiError::forbidden(
+                "guest_plan_required",
+                "外部访客功能需要 Cloud Team / Self-Hosted Pro 或更高方案",
+            ));
+        }
         let existing_cnt: i64 = sc_one! {
             &mut *tx,
-            "SELECT count(*) FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2 AND cm.channel_id <> $3",
+            "SELECT count(*) FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2 AND cm.channel_id <> $3 AND c.kind IN ('public', 'private')",
             brief.workspace_id,
             target_user_id,
             channel_id
         }?;
-        if existing_cnt >= 1 && guest_kind.as_deref() != Some("multi_channel") {
+        if existing_cnt >= 1
+            && (!caps.multi_channel_guests || guest_kind.as_deref() != Some("multi_channel"))
+        {
             return Err(ApiError::forbidden(
                 "multi_channel_guest_requires_business",
                 "单频道外部访客不能加入多个频道，请升级至 Business 方案并通过访客管理调整频道权限",
@@ -897,8 +1074,18 @@ pub async fn remove_channel_member(
     if sc_opt! { &mut *tx, "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1 FOR UPDATE", brief.workspace_id }?.unwrap_or(true) {
         return Err(ApiError::Forbidden);
     }
-    lock_channel_manager(&mut tx, &brief, actor_id, None).await?;
+    let actor_role = lock_channel_manager(&mut tx, &brief, actor_id, None).await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, brief.workspace_id).await?;
+    let target_role: Option<String> = sc_opt! {
+        &mut *tx,
+        "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 FOR SHARE",
+        brief.workspace_id,
+        target_user_id
+    }?;
+    if target_role.as_deref() == Some("guest") && !matches!(actor_role.as_str(), "owner" | "admin")
+    {
+        return Err(ApiError::Forbidden);
+    }
     // Lock the `channel_members` row `FOR UPDATE` before deletion so concurrent message writes
     // holding `FOR KEY SHARE OF cm` serialize cleanly (X-091fc55854).
     let locked_cm = sc_opt! { &mut *tx, "SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 FOR UPDATE", channel_id, target_user_id }?
@@ -910,6 +1097,13 @@ pub async fn remove_channel_member(
     if del == 0 {
         return Err(ApiError::NotFound);
     }
+    crate::schedules::cancel_user_scheduled_messages_in_channels_in_tx(
+        &mut tx,
+        target_user_id,
+        &[channel_id],
+        "channel_membership_revoked",
+    )
+    .await?;
     // Security (X-14e35be84e): Revoke unconsumed guest magic links for this user in this workspace
     // so a stale link cannot restore membership to the revoked channel.
     let target_email_lower: Option<String> =
@@ -1842,6 +2036,7 @@ async fn change_password_inner(
     q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'reset_otp', 'recovery', 'password_change') AND used_at IS NULL", user_id }?;
     q_exec! { &mut *tx, "DELETE FROM oauth_identities WHERE user_id = $1", user_id }?;
     q_exec! { &mut *tx, "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &email_lower }?;
+    q_exec! { &mut *tx, "DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1", &email_lower }?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
     let issued = crate::auth::create_session_in_tx(
         &mut tx,
@@ -1909,6 +2104,7 @@ pub(crate) async fn set_recovery_email_in_tx(
     q_exec! { &mut **tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'verify_otp', 'reset', 'reset_otp', 'recovery', 'password_change') AND used_at IS NULL", user_id }?;
     q_exec! { &mut **tx, "DELETE FROM oauth_identities WHERE user_id = $1", user_id }?;
     q_exec! { &mut **tx, "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') IN ($1, $2)", &cur.email_lower, &cand_lower }?;
+    q_exec! { &mut **tx, "DELETE FROM sso_auth_attempts WHERE lower(verified_email) IN ($1, $2)", &cur.email_lower, &cand_lower }?;
     crate::auth::revoke_all_user_sessions_in_tx(tx, user_id).await?;
     q_exec! { &mut **tx, "DELETE FROM push_devices WHERE user_id = $1", user_id }?;
     let (email_lower, email_version) =
@@ -2019,6 +2215,23 @@ pub async fn create_workspace_for_user(
     let name = normalize_workspace_name(raw_name)?;
     let mut tx = pool.begin().await?;
     let st = lock_active_user_auth_state(&mut tx, user_id).await?;
+    let guest_only: bool = sc_one! {
+        &mut *tx,
+        "SELECT EXISTS (
+             SELECT 1 FROM memberships
+             WHERE user_id = $1 AND role = 'guest' AND deactivated_at IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM memberships
+             WHERE user_id = $1 AND role <> 'guest' AND deactivated_at IS NULL
+         )",
+        user_id
+    }?;
+    if guest_only {
+        return Err(ApiError::forbidden(
+            "guest_workspace_create_forbidden",
+            "外部访客账号无法创建新工作区",
+        ));
+    }
     bad_if! { require_verify_for_create_ws && !st.email_verified => ("email_not_verified", "创建工作区前请先完成邮箱验证"); }
     // Prevent an SSO-enforced single-workspace user/owner from creating a second workspace,
     // which would immediately trigger cross-workspace SSO blocking on their next SSO login.
@@ -2163,6 +2376,13 @@ pub async fn leave_channel_detailed_with_default(
         }
         q_exec! { &mut *tx, "DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2", channel_id, user_id }?;
         q_exec! { &mut *tx, "DELETE FROM drafts WHERE user_id = $1 AND channel_id = $2", user_id, channel_id }?;
+        crate::schedules::cancel_user_scheduled_messages_in_channels_in_tx(
+            &mut tx,
+            user_id,
+            &[channel_id],
+            "channel_left",
+        )
+        .await?;
         tx.commit().await?;
         let remaining_dm_members = members.into_iter().filter(|id| *id != user_id).collect();
         return Ok(LeaveChannelOutcome {
@@ -2179,6 +2399,13 @@ pub async fn leave_channel_detailed_with_default(
         return Err(ApiError::NotChannelMember);
     }
     q_exec! { &mut *tx, "DELETE FROM drafts WHERE user_id = $1 AND channel_id = $2", user_id, channel_id }?;
+    crate::schedules::cancel_user_scheduled_messages_in_channels_in_tx(
+        &mut tx,
+        user_id,
+        &[channel_id],
+        "channel_left",
+    )
+    .await?;
     tx.commit().await?;
     Ok(LeaveChannelOutcome {
         workspace_id: brief.workspace_id,
@@ -2321,6 +2548,13 @@ pub async fn deactivate_workspace_member(
         workspace_id,
         target_user_id
     }?;
+    crate::schedules::cancel_user_scheduled_messages_in_workspace_in_tx(
+        &mut tx,
+        workspace_id,
+        target_user_id,
+        "member_deactivated",
+    )
+    .await?;
     lock_account_status(&mut tx, target_user_id).await?;
     let cids = sc_all! { &mut *tx, "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2", workspace_id, target_user_id }?;
     q_exec! { &mut *tx, "UPDATE memberships SET deactivated_at = COALESCE(deactivated_at, now()) WHERE workspace_id = $1 AND user_id = $2", workspace_id, target_user_id }?;
@@ -2340,6 +2574,7 @@ pub async fn deactivate_workspace_member(
     let bumped_tv = if let Some((tv, locked_email)) = global_deactivation {
         q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", target_user_id }?;
         q_exec! { &mut *tx, "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &locked_email }?;
+        q_exec! { &mut *tx, "DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1", &locked_email }?;
         crate::auth::revoke_all_user_sessions_in_tx(&mut tx, target_user_id).await?;
         Some(tv)
     } else {
@@ -2468,6 +2703,19 @@ pub async fn purge_soft_deleted_messages(pool: &PgPool, retention_days: i32) -> 
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
+    let candidate_file_ids: Vec<Uuid> = sc_all! {
+        &mut *tx,
+        "WITH RECURSIVE to_purge AS (
+             SELECT id, body FROM messages WHERE deleted_at IS NOT NULL AND deleted_at < now() - make_interval(days => $1)
+             UNION SELECT child.id, child.body FROM messages child INNER JOIN to_purge parent ON child.parent_id = parent.id
+         )
+         SELECT DISTINCT (att->>'file_id')::uuid
+         FROM to_purge p,
+              LATERAL jsonb_array_elements(COALESCE(p.body->'attachments', '[]'::jsonb)) AS att
+         WHERE jsonb_typeof(p.body->'attachments') = 'array'
+           AND (att->>'file_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+        retention_days
+    }?;
     let purged: i64 = sc_one! {
         &mut *tx,
         "WITH RECURSIVE to_purge AS (
@@ -2482,6 +2730,8 @@ pub async fn purge_soft_deleted_messages(pool: &PgPool, retention_days: i32) -> 
          SELECT COUNT(*)::bigint FROM to_purge",
         retention_days
     }?;
+    crate::files::reclaim_unreferenced_attachment_files_in_tx(&mut tx, None, &candidate_file_ids)
+        .await?;
     tx.commit().await?;
     Ok(u64::try_from(purged).unwrap_or(0))
 }

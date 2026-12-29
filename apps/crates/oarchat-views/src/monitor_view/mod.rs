@@ -657,11 +657,16 @@ pub fn monitor_mobile_node_screen(store: ClientStore) -> View {
                 .flex_1(),
             );
         }
+        let share_var = if mon.modal.get() != MonitorModal::None || store.overlay.get().is_some() {
+            V::Secondary
+        } else {
+            V::Primary
+        };
         thumb_bar = thumb_bar.child(
             oarchat_button(
                 "beacon-mobile-thumb-share",
                 store.tr("beaconShareToChannel"),
-                V::Primary,
+                share_var,
                 vp,
                 move || {
                     open_share_modal(store, (!nid_share.is_empty()).then_some(nid_share.clone()))
@@ -926,10 +931,16 @@ fn render_header(
                         move || mon.open_edit_node_modal(&node_edit),
                     ));
             }
+            let detail_share_var =
+                if mon.modal.get() != MonitorModal::None || store.overlay.get().is_some() {
+                    V::Secondary
+                } else {
+                    V::Primary
+                };
             right_row = right_row.child(oarchat_button(
                 "beacon-detail-share",
                 store.tr("beaconShareToChannel"),
-                V::Primary,
+                detail_share_var,
                 vp,
                 move || open_share_modal(store, Some(nid_s.clone())),
             ));
@@ -988,17 +999,27 @@ fn render_header(
                         .child(tide_icon(I::Plus, 20.0, P::accent())),
                 );
             } else if is_desktop_alerts {
+                let rule_var =
+                    if mon.modal.get() != MonitorModal::None || store.overlay.get().is_some() {
+                        V::Secondary
+                    } else {
+                        V::Primary
+                    };
                 right_row = right_row.child(oarchat_button(
                     "beacon-add-rule-btn",
                     store.tr("beaconAddRule"),
-                    V::Primary,
+                    rule_var,
                     vp,
                     move || mon.open_add_rule_modal(),
                 ));
             } else {
                 // Reserve `V::Primary` for at most one CTA per viewport: when the 0-node empty state
-                // renders `beacon-empty-add-btn` as `V::Primary`, step the header button down to Secondary.
-                let add_var = if empty_fleet_primary_in_body {
+                // renders `beacon-empty-add-btn` as `V::Primary`, or when a modal/overlay is open,
+                // step the header button down to Secondary.
+                let add_var = if empty_fleet_primary_in_body
+                    || mon.modal.get() != MonitorModal::None
+                    || store.overlay.get().is_some()
+                {
                     V::Secondary
                 } else {
                     V::Primary
@@ -1559,10 +1580,16 @@ fn render_empty_state(store: ClientStore, vp: ViewportProfile, is_admin: bool) -
             P::ink2(),
         ));
     if is_admin {
+        let empty_var =
+            if store.monitor.modal.get() != MonitorModal::None || store.overlay.get().is_some() {
+                V::Secondary
+            } else {
+                V::Primary
+            };
         col = col.child(oarchat_button(
             "beacon-empty-add-btn",
             store.tr("beaconAddNode"),
-            V::Primary,
+            empty_var,
             vp,
             move || open_add_node_modal(store),
         ));

@@ -249,17 +249,24 @@ pub(super) fn render_vault_gate_surface(
             .child(when(
                 move || store.notebook.error_text.with(Option::is_some),
                 move || {
-                    oarchat_button(
-                        "notebook-loading-retry",
-                        store.tr("updaterActionRetry"),
-                        OarChatButtonVariant::Primary,
-                        vp,
-                        move || {
-                            store.notebook.error_text.set(None);
-                            notebook_api::hydrate_notebook(store);
-                        },
-                    )
-                    .w_full()
+                    dynamic(move || {
+                        let retry_var = if store.overlay.get().is_some() {
+                            OarChatButtonVariant::Secondary
+                        } else {
+                            OarChatButtonVariant::Primary
+                        };
+                        oarchat_button(
+                            "notebook-loading-retry",
+                            store.tr("updaterActionRetry"),
+                            retry_var,
+                            vp,
+                            move || {
+                                store.notebook.error_text.set(None);
+                                notebook_api::hydrate_notebook(store);
+                            },
+                        )
+                        .w_full()
+                    })
                 },
             )),
 
@@ -490,17 +497,16 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
         } else {
             store.tr("notebookPasswordSubmit")
         };
-        oarchat_button(
-            "notebook-setup-submit",
-            lbl,
-            OarChatButtonVariant::Primary,
-            vp,
-            move || {
-                if ok {
-                    notebook_api::submit_vault_setup(store);
-                }
-            },
-        )
+        let submit_var = if store.overlay.get().is_some() {
+            OarChatButtonVariant::Secondary
+        } else {
+            OarChatButtonVariant::Primary
+        };
+        oarchat_button("notebook-setup-submit", lbl, submit_var, vp, move || {
+            if ok {
+                notebook_api::submit_vault_setup(store);
+            }
+        })
         .w_full()
         .opacity(if ok { 1.0 } else { 0.48 })
     });
@@ -595,10 +601,15 @@ pub(super) fn render_optional_recovery_card(store: ClientStore) -> View {
     let finish_btn = dynamic(move || {
         let busy = nb.busy.get();
         let enabled = nb.rec_ack.get() && !busy;
+        let finish_var = if store.overlay.get().is_some() {
+            OarChatButtonVariant::Secondary
+        } else {
+            OarChatButtonVariant::Primary
+        };
         oarchat_button(
             "notebook-recovery-finish",
             store.tr("notebookRecoveryFinish"),
-            OarChatButtonVariant::Primary,
+            finish_var,
             vp,
             move || {
                 if enabled {
@@ -741,17 +752,24 @@ pub(super) fn render_unlock_vault_card(store: ClientStore, biometric_ready: bool
         .child(nb_inline_error_row("nb-vault-err-banner", nb.error_text));
 
     let primary_action = if biometric_ready {
-        oarchat_action_button(
-            "notebook-bio-unlock-btn",
-            Some(I::Fingerprint),
-            store.tr("notebookUnlockBioBtn"),
-            OarChatButtonVariant::Primary,
-            vp,
-            true,
-            true,
-            false,
-            move || notebook_api::trigger_biometric_vault_unlock(store),
-        )
+        view().w_full().child(dynamic(move || {
+            let bio_var = if store.overlay.get().is_some() {
+                OarChatButtonVariant::Secondary
+            } else {
+                OarChatButtonVariant::Primary
+            };
+            oarchat_action_button(
+                "notebook-bio-unlock-btn",
+                Some(I::Fingerprint),
+                store.tr("notebookUnlockBioBtn"),
+                bio_var,
+                vp,
+                true,
+                true,
+                false,
+                move || notebook_api::trigger_biometric_vault_unlock(store),
+            )
+        }))
     } else {
         view().w_full().child(dynamic(move || {
             let busy = nb.busy.get();
@@ -760,14 +778,12 @@ pub(super) fn render_unlock_vault_card(store: ClientStore, biometric_ready: bool
             } else {
                 store.tr("notebookUnlockSubmit")
             };
-            oarchat_button(
-                "notebook-unlock-submit",
-                lbl,
-                OarChatButtonVariant::Primary,
-                vp,
-                submit_pw,
-            )
-            .w_full()
+            let unlock_var = if store.overlay.get().is_some() {
+                OarChatButtonVariant::Secondary
+            } else {
+                OarChatButtonVariant::Primary
+            };
+            oarchat_button("notebook-unlock-submit", lbl, unlock_var, vp, submit_pw).w_full()
         }))
     };
 

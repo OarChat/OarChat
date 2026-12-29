@@ -2433,6 +2433,7 @@
   "composerConfirmLocalFileTitle": "确认上传本地文件？",
   "composerConfirmLocalFileBody": "仅在确认以下本地文件由你主动粘贴或拖入时继续：\n{files}",
   "composerConfirmLocalFileCta": "确认上传",
+  "notebookConfirmLocalFileSharedWarning": "此笔记已共享至 #{channel}。确认后，拖入的文件将加密上传并对频道成员可见。",
   "toastLogoutServerWarning": "已清除本地会话，但未能确认服务端会话撤销，请稍后检查已登录设备。",
   "dmDetailsTitle": "私信详情",
   "groupDmSettingsTitle": "群聊设置",

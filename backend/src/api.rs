@@ -342,7 +342,7 @@ pub fn router(state: AppState) -> Router {
         "/v1/workspaces/{workspace_id}/support/agents/{user_id}" => put(set_workspace_support_agent_ep),
         "/v1/workspaces/{workspace_id}/support/duty" => patch(update_workspace_support_duty_ep),
         "/v1/workspaces/{workspace_id}/support/sessions" => get(list_workspace_support_sessions_ep),
-        "/v1/workspaces/{workspace_id}/support/sessions/{session_id}" => patch(update_workspace_support_session_ep),
+        "/v1/workspaces/{workspace_id}/support/sessions/{session_id}" => patch(update_workspace_support_session_ep).delete(delete_workspace_support_session_ep),
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/messages" => get(get_workspace_support_messages_ep).post(send_workspace_support_message_ep),
         // OarChat Pulse Native Web Analytics (Strict 4-Role RBAC; Guests blocked with 403)
         "/v1/workspaces/{workspace_id}/analytics/sites" => get(crate::analytics::api::list_workspace_sites).post(crate::analytics::api::create_workspace_site),
@@ -929,10 +929,23 @@ pub(crate) async fn ensure_channel_manager(
     let Some(role) = db::workspace_role(pool, brief.workspace_id, actor_id).await? else {
         return Err(ApiError::Forbidden);
     };
-    if role == "owner"
-        || role == "admin"
-        || (brief.created_by == actor_id && db::is_channel_member(pool, brief.id, actor_id).await?)
-    {
+    if role == "guest" {
+        return Err(ApiError::Forbidden);
+    }
+    let allowed = match role.as_str() {
+        "owner" => true,
+        "admin" => {
+            if brief.kind == "private" {
+                db::is_channel_member(pool, brief.id, actor_id).await?
+            } else {
+                true
+            }
+        }
+        _ => {
+            brief.created_by == actor_id && db::is_channel_member(pool, brief.id, actor_id).await?
+        }
+    };
+    if allowed {
         Ok(())
     } else {
         Err(ApiError::Forbidden)
@@ -1171,13 +1184,23 @@ async fn http_metrics(State(state): St, req: axum::extract::Request, next: axum:
     resp
 }
 
+const INTERNAL_UNRESOLVED_FORWARDED_HDR: &str = "x-oarchat-unresolved-forwarded";
+const INTERNAL_PEER_IP_HDR: &str = "x-oarchat-peer-ip";
+
 #[derive(Clone, Debug)]
 struct ResolvedClientIp(String);
+
+#[derive(Clone, Copy, Debug)]
+struct UnresolvedForwardedIp;
 
 #[derive(Clone, Copy, Debug)]
 struct HadProxyHopHeader(bool);
 
 pub(crate) async fn strip_untrusted_forwarded_headers(State(state): St, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    req.headers_mut().remove(INTERNAL_UNRESOLVED_FORWARDED_HDR);
+    req.headers_mut().remove(INTERNAL_PEER_IP_HDR);
+    let had_forwarded_ip =
+        req.headers().contains_key("x-forwarded-for") || req.headers().contains_key("x-real-ip");
     let had_proxy_hop = ["forwarded", "via", "x-forwarded-host", "x-forwarded-proto"]
         .iter()
         .any(|h| req.headers().contains_key(*h));
@@ -1189,8 +1212,21 @@ pub(crate) async fn strip_untrusted_forwarded_headers(State(state): St, mut req:
         state.trust_proxy_headers,
         &state.trusted_proxy_cidrs,
     );
-    if let Some(ip) = audit::client_ip(req.headers()).or_else(|| peer_ip.map(|ip| ip.to_string())) {
+    if let Some(ip) = audit::client_ip(req.headers()) {
         req.extensions_mut().insert(ResolvedClientIp(ip));
+    } else {
+        if had_forwarded_ip {
+            req.extensions_mut().insert(UnresolvedForwardedIp);
+            req.headers_mut().insert(
+                INTERNAL_UNRESOLVED_FORWARDED_HDR,
+                HeaderValue::from_static("1"),
+            );
+        }
+        if let Some(p) = peer_ip
+            && let Ok(v) = HeaderValue::from_str(&p.to_string())
+        {
+            req.headers_mut().insert(INTERNAL_PEER_IP_HDR, v);
+        }
     }
     next.run(req).await
 }
@@ -1199,7 +1235,22 @@ pub(crate) async fn enforce_global_ip_blacklist(State(state): St, req: axum::ext
     if matches!(req.uri().path(), "/healthz" | "/readyz" | "/metrics") {
         return next.run(req).await;
     }
-    let ip = audit::client_ip(req.headers()).or_else(|| req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| a.ip().to_string()));
+    if req.extensions().get::<UnresolvedForwardedIp>().is_some() {
+        if let Err(err) = check_ip_blacklist(&state, "unresolved") {
+            return err.into_response();
+        }
+        return next.run(req).await;
+    }
+    let ip = req
+        .extensions()
+        .get::<ResolvedClientIp>()
+        .map(|ResolvedClientIp(ip)| ip.clone())
+        .or_else(|| audit::client_ip(req.headers()))
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(a)| a.ip().to_string())
+        });
     if let Some(ip_str) = ip.as_deref()
         && let Err(err) = check_ip_blacklist(&state, ip_str)
     {
@@ -1209,14 +1260,27 @@ pub(crate) async fn enforce_global_ip_blacklist(State(state): St, req: axum::ext
 }
 
 fn request_ip(headers: &HeaderMap) -> String {
-    audit::client_ip(headers).unwrap_or_else(|| "unknown".to_string())
+    audit::client_ip(headers)
+        .or_else(|| {
+            headers
+                .get(INTERNAL_PEER_IP_HDR)
+                .and_then(|v| v.to_str().ok())
+                .map(|p| format!("unresolved:{p}"))
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 pub(crate) fn check_ip_blacklist(state: &AppState, ip: &str) -> ApiResult<()> {
-    if ip == "unknown" || ip.is_empty() {
-        return Ok(());
-    }
     let snap = state.runtime.load();
+    if ip.is_empty() || ip == "unknown" || ip.starts_with("unresolved") {
+        if snap.ratelimit.ip_blacklist.is_empty() {
+            return Ok(());
+        }
+        return Err(ApiError::forbidden(
+            "ip_blocked",
+            "当前网络地址已被限制访问",
+        ));
+    }
     if crate::dynamic_config::ip_matches_any_cidr(ip, &snap.ratelimit.ip_whitelist) {
         return Ok(());
     }
@@ -2214,9 +2278,11 @@ user_ep! { create_workspace(st, uid, headers; Json(body): Json<CreateWorkspaceRe
     } else {
         snap.auth.max_free_workspaces_per_user
     };
+    let require_verify = snap.auth.require_verify_for_create_ws
+        || (st.is_deployed_env() && !snap.billing.enabled);
     let ws = db::create_workspace_for_user(
         &st.db, uid, &body.name, &snap.auth.default_channel_name,
-        snap.auth.require_verify_for_create_ws, max_free_ws,
+        require_verify, max_free_ws,
     ).await?;
     broadcast_invite_grant(&st, ws.id, uid).await;
     audit_log!(&st, &headers, Some(ws.id), Some(uid), "workspace.create", "workspace", ws.id, json!({ "name": ws.name, "slug": ws.slug }));
@@ -2684,7 +2750,30 @@ user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uui
         None
     };
 
-    if let Err(err) = files::finish_upload_with_image_meta(&state.db, file_id, user_id, body.lease, file.size, &file.checksum, image_meta.as_ref()).await {
+    let finish_snap = state.runtime.load();
+    let mut finish_plans = finish_snap.plans.clone();
+    finish_plans.self_hosted_unrestricted = finish_snap
+        .plans
+        .is_self_hosted_unrestricted(finish_snap.billing.enabled);
+    let finish_gmax = finish_snap.storage.max_file_size_mb * 1024 * 1024;
+    if let Err(err) = files::finish_upload_with_image_meta_and_quota(
+        &state.db,
+        file_id,
+        user_id,
+        body.lease,
+        file.size,
+        &file.checksum,
+        image_meta.as_ref(),
+        Some(&finish_plans),
+        finish_gmax,
+        finish_snap.billing.extra_storage_pack_gb,
+    )
+    .await
+    {
+        if err.code() == "storage_quota_exceeded" {
+            files::spawn_deleted_storage_object_flush(state.clone());
+            return Err(err);
+        }
         if let Ok(files::DirectCompleteFile::AlreadyCompleted { file: c, width, height, thumbhash }) =
             files::get_file_for_direct_complete(&state.db, file_id, user_id, body.lease).await
         {
@@ -2696,7 +2785,7 @@ user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uui
     if is_raster && file.size > 0 && file.size <= 64 * 1024 * 1024 {
         spawn_raster_thumbnail_prewarm(state.clone(), storage.clone(), file_id, file.object_key.clone(), file.storage_location.clone(), prefetched_small);
     }
-    audit_log!(&state, &headers, Some(file.workspace_id), Some(user_id), "file.upload", "file", file_id, jmap! { "name": file.name, "mime": file.mime, "size": file.size, "direct": true });
+    audit_log!(&state, &headers, Some(file.workspace_id), Some(user_id), "file.upload", "file", file_id, jmap! { "mime": file.mime, "size": file.size, "direct": true });
 
     let (width, height, thumbhash) = match image_meta {
         Some(m) => {
@@ -2880,11 +2969,35 @@ user_ep! { upload_file(state, user_id, headers; Path(file_id): Path<Uuid>, reque
             None => header_dims,
         };
 
-        files::finish_upload_with_image_meta(&state.db, file_id, user_id, lease, received, &checksum, image_meta.as_ref()).await?;
+        let finish_snap = state.runtime.load();
+        let mut finish_plans = finish_snap.plans.clone();
+        finish_plans.self_hosted_unrestricted = finish_snap
+            .plans
+            .is_self_hosted_unrestricted(finish_snap.billing.enabled);
+        let finish_gmax = finish_snap.storage.max_file_size_mb * 1024 * 1024;
+        if let Err(err) = files::finish_upload_with_image_meta_and_quota(
+            &state.db,
+            file_id,
+            user_id,
+            lease,
+            received,
+            &checksum,
+            image_meta.as_ref(),
+            Some(&finish_plans),
+            finish_gmax,
+            finish_snap.billing.extra_storage_pack_gb,
+        )
+        .await
+        {
+            if err.code() == "storage_quota_exceeded" {
+                files::spawn_deleted_storage_object_flush(state.clone());
+            }
+            return Err(err);
+        }
         if is_raster {
             spawn_raster_thumbnail_prewarm(state.clone(), storage.clone(), file_id, file.object_key.clone(), file.storage_location.clone(), small_source);
         }
-        audit_log!(&state, &headers, Some(file.workspace_id), Some(user_id), "file.upload", "file", file_id, jmap! { "name": file.name, "mime": file.mime, "size": received });
+        audit_log!(&state, &headers, Some(file.workspace_id), Some(user_id), "file.upload", "file", file_id, jmap! { "mime": file.mime, "size": received });
 
         let mut resp = Map::with_capacity(7);
         resp.insert("ok".to_string(), json!(true));
@@ -3063,7 +3176,7 @@ user_ep! { get_file_download_url(state, user_id, headers; Path(file_id): Path<Uu
 user_ep! { delete_file(st, uid, headers; Path(file_id): Path<Uuid>) -> Json<Value> {
     let file = files::delete_file(&st.db, file_id, uid).await?;
     files::spawn_deleted_storage_object_flush(st.clone());
-    audit_log!(&st, &headers, Some(file.workspace_id), Some(uid), "file.delete", "file", file_id, json!({ "name": file.name, "size": file.size }));
+    audit_log!(&st, &headers, Some(file.workspace_id), Some(uid), "file.delete", "file", file_id, json!({ "size": file.size }));
     ok_json()
 } }
 
@@ -3505,7 +3618,7 @@ user_ep! { update_channel(state, user_id, headers; Path(channel_id): Path<Uuid>,
         for pid in db::update_group_direct_title(&state.db, channel_id, user_id, title).await? {
             publish_event(&state, json!({ "type": "channels.sync", "workspace_id": brief.workspace_id, "target_user_id": pid })).await;
         }
-        audit_log!(&state, &headers, Some(brief.workspace_id), Some(user_id), "channel.group_dm_renamed", "channel", channel_id, json!({ "title": title.trim() }));
+        // Zero-Peek privacy: never write plaintext group DM titles into workspace audit logs.
         return ok_json();
     }
     if let Some(kind) = body.kind.as_deref()
@@ -3551,6 +3664,7 @@ user_ep! { delete_channel(st, uid, headers; Path(channel_id): Path<Uuid>) -> Jso
     for mid in db::delete_channel_row_with_default(&st.db, channel_id, uid, &default_chan).await? {
         publish_event(&st, json!({ "type": "channel.revoked", "channel_id": channel_id, "user_id": mid, "target_user_id": mid })).await;
     }
+    files::spawn_deleted_storage_object_flush(st.clone());
     audit_log!(&st, &headers, Some(brief.workspace_id), Some(uid), "channel.delete", "channel", channel_id, json!({ "name": brief.name, "kind": brief.kind }));
     ok_json()
 } }
@@ -4200,8 +4314,9 @@ user_ep! { channel_members(st, actor_id; Path(channel_id): Path<Uuid>) -> Json<V
 } }
 
 user_ep! { add_channel_member(st, actor_id, headers; Path((cid, target_uid)): Path<(Uuid, Uuid)>) -> Json<Value> {
+    let snap = st.runtime.load();
     let (added, unlinked_sites) =
-        db::add_channel_member_with_analytics_unlinks(&st.db, cid, target_uid, actor_id).await?;
+        db::add_channel_member_with_analytics_unlinks_for_snap(&st.db, cid, target_uid, actor_id, Some(&snap)).await?;
     for sid in &unlinked_sites {
         st.analytics.invalidate_site_cache(sid);
     }
@@ -4338,7 +4453,14 @@ raw_ep! { ws_handler(state, headers; resolved_ip: Option<Extension<ResolvedClien
         .ok_or(ApiError::Unauthorized)?;
     let (user_id, token_version, session_id) = require_ws_session(&token, &state).await?;
     let supports_direct_mentions = query.v.unwrap_or(1) >= 2;
-    let socket_ip = resolved_ip.map(|Extension(ResolvedClientIp(ip))| ip).or_else(|| audit::client_ip(&headers));
+    let socket_ip = resolved_ip
+        .map(|Extension(ResolvedClientIp(ip))| ip)
+        .or_else(|| audit::client_ip(&headers))
+        .or_else(|| {
+            headers
+                .contains_key(INTERNAL_UNRESOLVED_FORWARDED_HDR)
+                .then(|| request_ip(&headers))
+        });
     let mut upgraded = ws.max_message_size(128 * 1024).max_frame_size(64 * 1024);
     if used_subprotocol {
         upgraded = upgraded.protocols(["oarchat.v2"]);
@@ -4372,6 +4494,7 @@ impl ChannelAccess {
     }
 
     fn invalidate(&mut self) {
+        self.channels.clear();
         self.version = self.version.wrapping_add(1);
     }
 }
@@ -4727,14 +4850,22 @@ async fn evaluate_ws_broadcast_event(
         return WsBroadcastDecision::Continue;
     }
 
-    let mut redact_analytics_for_guest = false;
-    if event
+    let is_internal_only_msg = event
         .get("message")
         .and_then(|m| m.get("body"))
-        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some())
+        .or_else(|| event.get("body"))
+        .and_then(|b| b.get("internal_only"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let has_analytics_or_monitor_card = event
+        .get("message")
+        .and_then(|m| m.get("body"))
+        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
+    let mut redact_analytics_for_guest = false;
+    if (is_internal_only_msg || has_analytics_or_monitor_card)
         && let Some(cid) = realtime::event_channel_id(&event)
     {
-        redact_analytics_for_guest = sqlx::query_scalar::<_, bool>(
+        let viewer_is_guest = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
                 SELECT 1 FROM channels c
                 JOIN memberships m ON m.workspace_id = c.workspace_id
@@ -4745,7 +4876,11 @@ async fn evaluate_ws_broadcast_event(
         .bind(user_id)
         .fetch_one(&state.db)
         .await
-        .unwrap_or(true); // Fail closed to redacted if role lookup fails!
+        .unwrap_or(true); // Fail closed to guest if role lookup fails!
+        if is_internal_only_msg && viewer_is_guest {
+            return WsBroadcastDecision::Continue;
+        }
+        redact_analytics_for_guest = has_analytics_or_monitor_card && viewer_is_guest;
     }
 
     WsBroadcastDecision::Send(project_event_for_ws_client_with_role(
@@ -7315,6 +7450,13 @@ user_ep! { update_workspace_support_session_ep(st, uid; Path((workspace_id, sess
     Ok(Json(support::update_session(&st, workspace_id, session_id, uid, req).await?))
 } }
 
+user_ep! { delete_workspace_support_session_ep(st, uid, headers; Path((workspace_id, session_id)): Path<(Uuid, Uuid)>) -> Json<Value> {
+    enforce_rate(&st, "support_write", &uid.to_string(), 60, 60).await?;
+    let purged_attachments = support::delete_session(&st, workspace_id, session_id, uid).await?;
+    audit_log!(&st, &headers, Some(workspace_id), Some(uid), "support.session.deleted", "support_session", session_id, json!({ "purged_attachments": purged_attachments }));
+    Ok(Json(json!({ "ok": true, "purged_attachments": purged_attachments })))
+} }
+
 async fn support_widget_loader_js_ep() -> Response {
     support_widget::serve_widget_loader_js()
 }
@@ -8643,7 +8785,10 @@ async fn store_server_side_file_bytes(
         } else {
             None
         };
-    files::finish_upload_with_image_meta(
+    let mut finish_plans = snap.plans.clone();
+    finish_plans.self_hosted_unrestricted =
+        snap.plans.is_self_hosted_unrestricted(snap.billing.enabled);
+    if let Err(err) = files::finish_upload_with_image_meta_and_quota(
         &state.db,
         file.id,
         uploader_id,
@@ -8651,14 +8796,41 @@ async fn store_server_side_file_bytes(
         size,
         &checksum,
         image_meta.as_ref(),
+        Some(&finish_plans),
+        global_max,
+        snap.billing.extra_storage_pack_gb,
     )
-    .await?;
+    .await
+    {
+        if err.code() == "storage_quota_exceeded" {
+            files::spawn_deleted_storage_object_flush(state.clone());
+        }
+        return Err(err);
+    }
     Ok(AttachmentRequest {
         file_id: file.id,
         name: file.name,
         mime: norm_mime,
         size,
     })
+}
+
+async fn cleanup_orphan_server_side_files(state: &AppState, workspace_id: Uuid, file_ids: &[Uuid]) {
+    if file_ids.is_empty() {
+        return;
+    }
+    if let Ok(mut tx) = state.db.begin().await
+        && let Ok(reclaimed) = files::reclaim_unreferenced_attachment_files_in_tx(
+            &mut tx,
+            Some(workspace_id),
+            file_ids,
+        )
+        .await
+        && tx.commit().await.is_ok()
+        && reclaimed > 0
+    {
+        files::spawn_deleted_storage_object_flush(state.clone());
+    }
 }
 
 user_ep! { test_channel_webhook(st, actor_id, headers; Path(webhook_id): Path<Uuid>) -> Json<TestWebhookResponse> {
@@ -9103,6 +9275,28 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
     if file_slice.is_empty() {
         return Err(bad_req("empty_file", "上传的文件内容不能为空"));
     }
+    let snap = state.runtime.load();
+    if parsed.text.trim().chars().count() > snap.messaging.max_message_chars.clamp(1, 100_000) {
+        return Err(bad_req("message_too_long", "消息长度超过上限"));
+    }
+    if snap.messaging.max_attachments_per_msg < 1 {
+        return Err(bad_req("too_many_attachments", "当前配置不允许发送附件"));
+    }
+    if let Some(pid) = parsed.parent_id {
+        let valid_parent: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM messages
+                 WHERE id = $1 AND channel_id = $2 AND deleted_at IS NULL AND parent_id IS NULL
+             )",
+        )
+        .bind(pid)
+        .bind(channel_id)
+        .fetch_one(&state.db)
+        .await?;
+        if !valid_parent {
+            return Err(ApiError::NotFound);
+        }
+    }
     let filename = parsed.filename.as_deref().unwrap_or("attachment.bin");
     let mime = parsed.content_type.as_deref().unwrap_or("application/octet-stream");
     let att = store_server_side_file_bytes(
@@ -9116,18 +9310,24 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
         file_slice,
     )
     .await?;
+    let stored_file_id = att.file_id;
     drop(raw_buf);
     drop(spool_res);
 
-    let snap = state.runtime.load();
-    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+    let mut content = match crate::models::normalize_body_full_with_limits_and_card(
         &parsed.text,
         &[att],
         None,
         false,
         snap.messaging.max_message_chars,
         snap.messaging.max_attachments_per_msg,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup_orphan_server_side_files(&state, bot.workspace_id, &[stored_file_id]).await;
+            return Err(err);
+        }
+    };
     content["sender_name"] = Value::String(bot.name.clone());
     content["bot_id"] = Value::String(bot.id.to_string());
     if let Some(ref emoji) = bot.icon_emoji {
@@ -9136,7 +9336,7 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
     if let Some(av_fid) = bot.avatar_file_id {
         content["avatar_file_id"] = Value::String(av_fid.to_string());
     }
-    let outcome = messages::create_integration_message_detailed(
+    let outcome = match messages::create_integration_message_detailed(
         &state.db,
         channel_id,
         bot.created_by,
@@ -9145,7 +9345,14 @@ raw_ep! { bot_upload_file(state, headers; request_body: Body) -> (StatusCode, Js
         content,
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            cleanup_orphan_server_side_files(&state, bot.workspace_id, &[stored_file_id]).await;
+            return Err(err);
+        }
+    };
     bots::touch_bot_last_used(&state.db, bot.id).await;
     if outcome.created {
         publish_message(
@@ -9204,13 +9411,33 @@ raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, bo
     if !email_inboxes::sender_domain_allowed(&parsed.from_email, &inbox.allowed_sender_domains) {
         return Ok((StatusCode::OK, Json(json!({ "ok": true, "ignored": "sender_domain_blocked" }))));
     }
+    if !inbox.allowed_sender_domains.is_empty()
+        && !email_inboxes::sender_auth_aligned_with_from(&parsed.from_email, &parsed.sender_auth)
+    {
+        return Ok((StatusCode::OK, Json(json!({ "ok": true, "ignored": "sender_auth_failed" }))));
+    }
     let parent_id = match parsed.in_reply_to.as_deref() {
         Some(irt) => email_inboxes::find_parent_message_for_in_reply_to(&state.db, inbox.channel_id, irt).await?,
         None => None,
     };
+    let snap = state.runtime.load();
+    let effective_text = if parsed.cleaned_text.is_empty() {
+        parsed.subject.clone()
+    } else {
+        parsed.cleaned_text.clone()
+    };
+    let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
+    if effective_text.trim().chars().count() > max_chars {
+        return Err(bad_req("message_too_long", "邮件正文超过消息长度上限"));
+    }
     let mut attachments = Vec::new();
+    let mut stored_file_ids = Vec::new();
     if !state.demo_sandbox_mode {
-        for att in &parsed.attachments {
+        for att in parsed
+            .attachments
+            .iter()
+            .take(snap.messaging.max_attachments_per_msg)
+        {
             if let Ok(stored) = store_server_side_file_bytes(
                 &state,
                 &headers,
@@ -9223,24 +9450,25 @@ raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, bo
             )
             .await
             {
+                stored_file_ids.push(stored.file_id);
                 attachments.push(stored);
             }
         }
     }
-    let snap = state.runtime.load();
-    let effective_text = if parsed.cleaned_text.is_empty() {
-        parsed.subject.clone()
-    } else {
-        parsed.cleaned_text.clone()
-    };
-    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+    let mut content = match crate::models::normalize_body_full_with_limits_and_card(
         &effective_text,
         &attachments,
         None,
         true,
-        snap.messaging.max_message_chars,
+        max_chars,
         snap.messaging.max_attachments_per_msg,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup_orphan_server_side_files(&state, inbox.workspace_id, &stored_file_ids).await;
+            return Err(err);
+        }
+    };
     let display_sender = parsed
         .from_name
         .as_deref()
@@ -9259,7 +9487,7 @@ raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, bo
         can_reply: inbox.allow_outbound_reply,
     };
     crate::models::attach_email_meta(&mut content, &email_meta);
-    let outcome = messages::create_integration_message_detailed(
+    let outcome = match messages::create_integration_message_detailed(
         &state.db,
         inbox.channel_id,
         inbox.created_by,
@@ -9268,7 +9496,14 @@ raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, bo
         content,
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            cleanup_orphan_server_side_files(&state, inbox.workspace_id, &stored_file_ids).await;
+            return Err(err);
+        }
+    };
     email_inboxes::touch_inbox_received(&state.db, inbox.id).await;
     let _ = email_inboxes::record_email_thread_mapping(
         &state.db,
@@ -9291,7 +9526,7 @@ raw_ep! { receive_inbound_email(state, headers; Path(provider): Path<String>, bo
             outcome.workspace_id,
             &outcome.channel_kind,
             &[],
-            &[],
+            &outcome.suppressed_user_ids,
         )
         .await;
     }
@@ -9443,6 +9678,8 @@ user_ep! { delete_scheduled_message(st, actor_id; Path(schedule_id): Path<Uuid>)
 
 user_ep! { send_scheduled_message_now(st, actor_id; Path(schedule_id): Path<Uuid>) -> Json<Value> {
     enforce_rate(&st, "schedule_send_now", &actor_id.to_string(), 20, 60).await?;
+    let channel_id = schedules::scheduled_message_channel_id(&st.db, schedule_id, actor_id).await?;
+    enforce_message_rate(&st, actor_id, channel_id).await?;
     let msg = schedules::send_scheduled_message_now(&st, schedule_id, actor_id).await?;
     Ok(Json(json!({ "ok": true, "message": msg })))
 } }
@@ -11335,5 +11572,54 @@ mod tests {
         )
         .await;
         assert!(matches!(dec_ok, WsBroadcastDecision::Send(_)));
+    }
+
+    #[tokio::test]
+    async fn check_ip_blacklist_fails_closed_for_unresolved_and_unknown_when_non_empty() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:oarchat@127.0.0.1:1/oarchat")
+            .unwrap();
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "http://127.0.0.1:8091".to_string(),
+            false,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        );
+
+        // With empty blacklist, unresolved/unknown IPs are allowed (preserving normal proxy traffic).
+        assert!(check_ip_blacklist(&st, "unknown").is_ok());
+        assert!(check_ip_blacklist(&st, "unresolved").is_ok());
+        assert!(check_ip_blacklist(&st, "unresolved:10.0.0.2").is_ok());
+
+        // Partitioned rate-limit key uses INTERNAL_PEER_IP_HDR without polluting audit::client_ip.
+        let mut unresolved_hdrs = HeaderMap::new();
+        unresolved_hdrs.insert(INTERNAL_PEER_IP_HDR, HeaderValue::from_static("10.0.0.2"));
+        assert_eq!(audit::client_ip(&unresolved_hdrs), None);
+        assert_eq!(request_ip(&unresolved_hdrs), "unresolved:10.0.0.2");
+
+        // Once ip_blacklist is non-empty, unresolved/unknown IPs MUST fail closed with ip_blocked.
+        let mut next_snap = (*st.runtime.load_full()).clone();
+        next_snap.ratelimit.ip_blacklist = vec!["203.0.113.0/24".to_string()];
+        st.runtime.store(Arc::new(next_snap));
+
+        for candidate in ["unknown", "unresolved", "unresolved:127.0.0.1", ""] {
+            let err = check_ip_blacklist(&st, candidate).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "ip_blocked",
+                "candidate `{candidate}` must fail closed"
+            );
+        }
+        assert!(check_ip_blacklist(&st, "198.51.100.7").is_ok());
+        assert!(check_ip_blacklist(&st, "203.0.113.99").is_err());
     }
 }

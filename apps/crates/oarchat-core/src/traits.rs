@@ -109,7 +109,12 @@ pub trait LocalStore {
     fn checkpoint_wal(&self, _truncate: bool) -> CoreResult<()> {
         Ok(())
     }
-    fn search_local_messages(&self, query: &str, limit: usize) -> CoreResult<Vec<MessageDto>>;
+    fn search_local_messages(
+        &self,
+        workspace_id: Option<Uuid>,
+        query: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<MessageDto>>;
     fn prune_channel_messages(&self, _ch: Uuid, _keep: usize) -> CoreResult<usize> {
         Ok(0)
     }

@@ -1543,9 +1543,123 @@ fn find_backend_prod_code_violations(rel: &str, code: &str) -> Vec<String> {
     violations
 }
 
+fn has_raw_password_cli_flag(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(pos) = rest.find("--password") {
+        let after = &rest[pos + "--password".len()..];
+        let next = after.as_bytes().first().copied();
+        if matches!(next, None | Some(b' ' | b'\t' | b'=')) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn find_create_admin_password_arg_violations(rel: &str, text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.contains("--create-admin") {
+            continue;
+        }
+        let mut cursor = idx;
+        while cursor < lines.len() && cursor <= idx + 8 {
+            let cur = lines[cursor];
+            let trimmed = cur.trim();
+            if cursor > idx && (trimmed.is_empty() || trimmed.starts_with("```")) {
+                break;
+            }
+            if has_raw_password_cli_flag(cur) {
+                violations.push(format!(
+                    "{rel}:{}: `--create-admin` snippet must not pass `--password` on the command line (use `--password-stdin` or `ADMIN_BOOTSTRAP_PASSWORD`)",
+                    cursor + 1
+                ));
+                break;
+            }
+            if cursor > idx && !lines[cursor - 1].trim_end().ends_with('\\') {
+                break;
+            }
+            cursor += 1;
+        }
+    }
+    violations
+}
+
+fn find_ci_guards_filter_violations(ci_yml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut in_guards = false;
+    let mut guards_indent = 0usize;
+    let mut saw_guards = false;
+    let mut saw_apps_glob = false;
+    for (idx, line) in ci_yml.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if !in_guards {
+            if trimmed == "guards:" {
+                in_guards = true;
+                saw_guards = true;
+                guards_indent = indent;
+            }
+            continue;
+        }
+        if indent <= guards_indent {
+            break;
+        }
+        if trimmed.contains("!apps/site/**") {
+            violations.push(format!(
+                ".github/workflows/ci.yml:{}: `guards` paths-filter must never exclude `!apps/site/**` (design-guard inspects site files)",
+                idx + 1
+            ));
+        }
+        if trimmed.contains("'apps/**'")
+            || trimmed.contains("\"apps/**\"")
+            || trimmed == "- apps/**"
+        {
+            saw_apps_glob = true;
+        }
+    }
+    if !saw_guards || !saw_apps_glob {
+        violations.push(
+            ".github/workflows/ci.yml: `guards` paths-filter must exist and include `apps/**`"
+                .into(),
+        );
+    }
+    violations
+}
+
+pub fn check_deploy_and_ci_security_hygiene(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut files = Vec::new();
+    for dir in ["deploy", "apps/site", "docs"]
+        .into_iter()
+        .map(|d| repo_root.join(d))
+        .filter(|p| p.is_dir())
+    {
+        walk_repo_text_files(&dir, &mut files);
+    }
+    for f in files {
+        if let Ok(text) = fs::read_to_string(&f) {
+            let rel = rel_slash(&f, repo_root);
+            violations.extend(find_create_admin_password_arg_violations(&rel, &text));
+        }
+    }
+    let ci_path = repo_root.join(".github/workflows/ci.yml");
+    match fs::read_to_string(&ci_path) {
+        Ok(ci_yml) => violations.extend(find_ci_guards_filter_violations(&ci_yml)),
+        Err(_) => violations.push(".github/workflows/ci.yml: missing CI workflow".into()),
+    }
+    violations
+}
+
 pub fn check_backend_security_and_error_hygiene(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    for (rel, code) in scan_prod_sources(repo_root, ["backend/src"]) {
+    for (rel, code) in
+        scan_prod_sources(repo_root, ["backend/src", "crates/oarchat-push-relay/src"])
+    {
         if rel == "backend/src/integration_tests.rs" {
             continue;
         }
@@ -2303,6 +2417,42 @@ fn multi_stmt(items: Arc<Vec<usize>>) {
             .len(),
             2
         );
+        assert_eq!(
+            find_backend_prod_code_violations(
+                "crates/oarchat-push-relay/src/demo.rs",
+                r#"let c = reqwest::Client::new(); let _ = reqwest::get("https://example.com");"#
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn enforces_deploy_create_admin_no_password_arg_and_ci_guards_site_coverage() {
+        let violations = check_deploy_and_ci_security_hygiene(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "Deploy & CI security hygiene violations:\n{}",
+            violations.join("\n")
+        );
+
+        let bad_multiline = "oarchat-server --create-admin \\\n  --email ops@example.com \\\n  --password \"secret\" \\\n  --role owner\n";
+        assert_eq!(
+            find_create_admin_password_arg_violations("deploy/demo.md", bad_multiline).len(),
+            1
+        );
+        let bad_inline = "oarchat-server --create-admin --email ops@example.com --password=secret";
+        assert_eq!(
+            find_create_admin_password_arg_violations("docs/demo.md", bad_inline).len(),
+            1
+        );
+        let good_stdin = "printf '%s\\n' 'secret' | oarchat-server --create-admin \\\n  --email ops@example.com \\\n  --password-stdin \\\n  --role owner\n";
+        assert!(find_create_admin_password_arg_violations("deploy/demo.md", good_stdin).is_empty());
+
+        let bad_ci = "          filters: |\n            guards:\n              - 'apps/**'\n              - '!apps/site/**'\n            apps:\n              - 'apps/**'\n";
+        assert_eq!(find_ci_guards_filter_violations(bad_ci).len(), 1);
+        let good_ci = "          filters: |\n            guards:\n              - 'apps/**'\n            apps:\n              - 'apps/**'\n              - '!apps/site/**'\n";
+        assert!(find_ci_guards_filter_violations(good_ci).is_empty());
     }
 
     #[test]

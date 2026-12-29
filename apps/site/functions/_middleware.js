@@ -141,8 +141,12 @@ export function resolveZhRedirect(url) {
   if (pathname !== '/zh' && !pathname.startsWith('/zh/')) {
     return null;
   }
-  const stripped = pathname === '/zh' || pathname === '/zh/' ? '/' : pathname.slice(3);
-  const target = new URL(stripped || '/', url.origin);
+  const rawRest = pathname === '/zh' || pathname === '/zh/' ? '' : pathname.slice(3);
+  const cleanPath = `/${rawRest.replace(/^[/\\]+/, '')}`;
+  const target = new URL(cleanPath, url.origin);
+  if (target.origin !== url.origin) {
+    return null;
+  }
   target.search = url.search;
   return target.toString();
 }

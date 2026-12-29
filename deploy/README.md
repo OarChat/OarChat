@@ -36,9 +36,9 @@ gh attestation verify oci://ghcr.io/oarchat/oarchat:latest --owner OarChat
 After any deployment turns healthy on `GET /readyz`, create your initial Zero-Peek Ops Console owner inside the running server container:
 
 ```bash
-oarchat-server --create-admin \
+printf '%s\n' '<strong-password>' | oarchat-server --create-admin \
   --email ops@yourcompany.com \
-  --password "<strong-password>" \
+  --password-stdin \
   --name "Official Owner" \
   --role owner
 ```

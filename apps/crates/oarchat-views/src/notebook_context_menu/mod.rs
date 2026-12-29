@@ -228,6 +228,7 @@ pub(super) fn block_display_title(store: ClientStore, block: &NoteBlock) -> Stri
         NoteBlock::Quote { .. } => "notebookInsertQuote",
         NoteBlock::Images { .. } => "notebookInsertImage",
         NoteBlock::Divider { .. } => "notebookInsertDivider",
+        NoteBlock::Unknown(_) => "notebookInsertParagraph",
     });
     let snippet = notebook_api::block_plain_text(block)
         .unwrap_or_default()

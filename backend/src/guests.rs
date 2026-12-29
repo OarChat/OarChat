@@ -185,26 +185,34 @@ async fn require_workspace_admin(
     pool: &PgPool,
     workspace_id: Uuid,
     actor_id: Uuid,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     let role = db::workspace_role(pool, workspace_id, actor_id).await?;
-    if !matches!(role.as_deref(), Some("owner" | "admin")) {
-        return Err(ApiError::Forbidden);
+    match role.as_deref() {
+        Some("owner" | "admin") => Ok(role.unwrap_or_default()),
+        _ => Err(ApiError::Forbidden),
     }
-    Ok(())
 }
 
 async fn validate_workspace_guest_channels_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
+    actor_id: Uuid,
+    actor_role: &str,
     channel_ids: &[Uuid],
 ) -> ApiResult<Vec<GuestChannelSummaryDto>> {
     let rows = sqlx::query(
-        "SELECT id, name, kind FROM channels
-         WHERE workspace_id = $1 AND id = ANY($2) AND kind IN ('public', 'private')
-         ORDER BY name ASC",
+        "SELECT c.id, c.name, c.kind,
+                EXISTS (
+                    SELECT 1 FROM channel_members cm
+                    WHERE cm.channel_id = c.id AND cm.user_id = $3
+                ) AS actor_is_member
+         FROM channels c
+         WHERE c.workspace_id = $1 AND c.id = ANY($2) AND c.kind IN ('public', 'private')
+         ORDER BY c.name ASC",
     )
     .bind(workspace_id)
     .bind(channel_ids)
+    .bind(actor_id)
     .fetch_all(&mut **tx)
     .await?;
     if rows.len() != channel_ids.len() {
@@ -213,20 +221,28 @@ async fn validate_workspace_guest_channels_in_tx(
             "所选频道不存在、不属于当前工作区或不支持外部访客",
         ));
     }
-    Ok(rows
-        .into_iter()
-        .map(|r| GuestChannelSummaryDto {
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let kind: String = r.get("kind");
+        let actor_is_member: bool = r.get("actor_is_member");
+        if actor_role != "owner" && kind == "private" && !actor_is_member {
+            return Err(ApiError::Forbidden);
+        }
+        out.push(GuestChannelSummaryDto {
             id: r.get("id"),
             name: r.get("name"),
-            kind: r.get("kind"),
-        })
-        .collect())
+            kind,
+        });
+    }
+    Ok(out)
 }
 
 async fn load_guest_dto(
     pool: &PgPool,
     workspace_id: Uuid,
     user_id: Uuid,
+    actor_id: Uuid,
+    actor_role: &str,
 ) -> ApiResult<WorkspaceGuestDto> {
     let row = sqlx::query(
         "SELECT u.id, u.email, u.display_name, COALESCE(m.guest_kind, 'single_channel') AS guest_kind,
@@ -245,7 +261,11 @@ async fn load_guest_dto(
     .ok_or(ApiError::NotFound)?;
 
     let ch_rows = sqlx::query(
-        "SELECT c.id, c.name, c.kind
+        "SELECT c.id, c.name, c.kind,
+                EXISTS (
+                    SELECT 1 FROM channel_members actor_cm
+                    WHERE actor_cm.channel_id = c.id AND actor_cm.user_id = $3
+                ) AS actor_is_member
          FROM channel_members cm
          JOIN channels c ON c.id = cm.channel_id
          WHERE c.workspace_id = $1 AND cm.user_id = $2 AND c.kind IN ('public', 'private')
@@ -253,6 +273,7 @@ async fn load_guest_dto(
     )
     .bind(workspace_id)
     .bind(user_id)
+    .bind(actor_id)
     .fetch_all(pool)
     .await?;
 
@@ -263,10 +284,19 @@ async fn load_guest_dto(
         guest_kind: row.get("guest_kind"),
         channels: ch_rows
             .into_iter()
-            .map(|r| GuestChannelSummaryDto {
-                id: r.get("id"),
-                name: r.get("name"),
-                kind: r.get("kind"),
+            .map(|r| {
+                let kind: String = r.get("kind");
+                let actor_is_member: bool = r.get("actor_is_member");
+                let name = if actor_role != "owner" && kind == "private" && !actor_is_member {
+                    "[private]".to_string()
+                } else {
+                    r.get("name")
+                };
+                GuestChannelSummaryDto {
+                    id: r.get("id"),
+                    name,
+                    kind,
+                }
             })
             .collect(),
         joined_at: row.get("joined_at"),
@@ -281,7 +311,7 @@ pub async fn list_workspace_guests(
     workspace_id: Uuid,
     actor_id: Uuid,
 ) -> ApiResult<Vec<WorkspaceGuestDto>> {
-    require_workspace_admin(pool, workspace_id, actor_id).await?;
+    let actor_role = require_workspace_admin(pool, workspace_id, actor_id).await?;
     let rows = sqlx::query(
         "SELECT u.id, u.email, u.display_name, COALESCE(m.guest_kind, 'single_channel') AS guest_kind,
                 m.joined_at, (m.deactivated_at IS NOT NULL OR u.deactivated_at IS NOT NULL) AS deactivated,
@@ -308,7 +338,11 @@ pub async fn list_workspace_guests(
             active_emails.insert(email.to_ascii_lowercase());
         }
         let ch_rows = sqlx::query(
-            "SELECT c.id, c.name, c.kind
+            "SELECT c.id, c.name, c.kind,
+                    EXISTS (
+                        SELECT 1 FROM channel_members actor_cm
+                        WHERE actor_cm.channel_id = c.id AND actor_cm.user_id = $3
+                    ) AS actor_is_member
              FROM channel_members cm
              JOIN channels c ON c.id = cm.channel_id
              WHERE c.workspace_id = $1 AND cm.user_id = $2 AND c.kind IN ('public', 'private')
@@ -316,6 +350,7 @@ pub async fn list_workspace_guests(
         )
         .bind(workspace_id)
         .bind(uid)
+        .bind(actor_id)
         .fetch_all(pool)
         .await?;
         out.push(WorkspaceGuestDto {
@@ -325,10 +360,19 @@ pub async fn list_workspace_guests(
             guest_kind: row.get("guest_kind"),
             channels: ch_rows
                 .into_iter()
-                .map(|r| GuestChannelSummaryDto {
-                    id: r.get("id"),
-                    name: r.get("name"),
-                    kind: r.get("kind"),
+                .map(|r| {
+                    let kind: String = r.get("kind");
+                    let actor_is_member: bool = r.get("actor_is_member");
+                    let name = if actor_role != "owner" && kind == "private" && !actor_is_member {
+                        "[private]".to_string()
+                    } else {
+                        r.get("name")
+                    };
+                    GuestChannelSummaryDto {
+                        id: r.get("id"),
+                        name,
+                        kind,
+                    }
                 })
                 .collect(),
             joined_at: row.get("joined_at"),
@@ -361,12 +405,18 @@ pub async fn list_workspace_guests(
         }
         let ch_ids: Vec<Uuid> = prow.get("channel_ids");
         let ch_rows = sqlx::query(
-            "SELECT id, name, kind FROM channels
-             WHERE workspace_id = $1 AND id = ANY($2) AND kind IN ('public', 'private')
-             ORDER BY name ASC",
+            "SELECT c.id, c.name, c.kind,
+                    EXISTS (
+                        SELECT 1 FROM channel_members actor_cm
+                        WHERE actor_cm.channel_id = c.id AND actor_cm.user_id = $3
+                    ) AS actor_is_member
+             FROM channels c
+             WHERE c.workspace_id = $1 AND c.id = ANY($2) AND c.kind IN ('public', 'private')
+             ORDER BY c.name ASC",
         )
         .bind(workspace_id)
         .bind(&ch_ids)
+        .bind(actor_id)
         .fetch_all(pool)
         .await?;
         out.push(WorkspaceGuestDto {
@@ -376,10 +426,19 @@ pub async fn list_workspace_guests(
             guest_kind: prow.get("guest_kind"),
             channels: ch_rows
                 .into_iter()
-                .map(|r| GuestChannelSummaryDto {
-                    id: r.get("id"),
-                    name: r.get("name"),
-                    kind: r.get("kind"),
+                .map(|r| {
+                    let kind: String = r.get("kind");
+                    let actor_is_member: bool = r.get("actor_is_member");
+                    let name = if actor_role != "owner" && kind == "private" && !actor_is_member {
+                        "[private]".to_string()
+                    } else {
+                        r.get("name")
+                    };
+                    GuestChannelSummaryDto {
+                        id: r.get("id"),
+                        name,
+                        kind,
+                    }
                 })
                 .collect(),
             joined_at: prow.get("created_at"),
@@ -398,7 +457,7 @@ pub async fn create_or_invite_guest(
     req: &CreateGuestRequest,
     app_base_url: &str,
 ) -> ApiResult<(CreatedGuestResponse, Vec<Uuid>)> {
-    require_workspace_admin(&st.db, workspace_id, actor_id).await?;
+    let actor_role = require_workspace_admin(&st.db, workspace_id, actor_id).await?;
     let email = normalize_email(&req.email)?;
     let channel_ids = dedup_channel_ids(&req.channel_ids)?;
     let guest_kind = if channel_ids.len() > 1 {
@@ -449,8 +508,14 @@ pub async fn create_or_invite_guest(
     let ws_name: String = ws_row.get("name");
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
 
-    let channels =
-        validate_workspace_guest_channels_in_tx(&mut tx, workspace_id, &channel_ids).await?;
+    let channels = validate_workspace_guest_channels_in_tx(
+        &mut tx,
+        workspace_id,
+        actor_id,
+        &actor_role,
+        &channel_ids,
+    )
+    .await?;
 
     // Strict global lock order (P1-2): `workspaces -> guest_magic_links -> memberships -> users`.
     // 1. Supersede any previous unconsumed pending invites for this email in this workspace first
@@ -669,7 +734,7 @@ pub async fn create_or_invite_guest(
     }
     let (guest, granted_channels) = if let Some(uid) = active_existing_guest_uid {
         (
-            load_guest_dto(&st.db, workspace_id, uid).await?,
+            load_guest_dto(&st.db, workspace_id, uid, actor_id, &actor_role).await?,
             channel_ids,
         )
     } else {
@@ -709,7 +774,7 @@ pub async fn update_guest_channels(
     actor_id: Uuid,
     req: &UpdateGuestChannelsRequest,
 ) -> ApiResult<(WorkspaceGuestDto, Vec<Uuid>, Vec<Uuid>)> {
-    require_workspace_admin(&st.db, workspace_id, actor_id).await?;
+    let actor_role = require_workspace_admin(&st.db, workspace_id, actor_id).await?;
     let channel_ids = dedup_channel_ids(&req.channel_ids)?;
     let guest_kind = if channel_ids.len() > 1 {
         "multi_channel"
@@ -746,8 +811,14 @@ pub async fn update_guest_channels(
         Some(None) => {}
     }
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
-    let channels =
-        validate_workspace_guest_channels_in_tx(&mut tx, workspace_id, &channel_ids).await?;
+    let channels = validate_workspace_guest_channels_in_tx(
+        &mut tx,
+        workspace_id,
+        actor_id,
+        &actor_role,
+        &channel_ids,
+    )
+    .await?;
 
     // Check/update pending guest magic link FIRST (before locking `memberships`).
     if let Some(pending) = sqlx::query(
@@ -859,6 +930,13 @@ pub async fn update_guest_channels(
             .bind(&removed)
             .execute(&mut *tx)
             .await?;
+        crate::schedules::cancel_user_scheduled_messages_in_channels_in_tx(
+            &mut tx,
+            guest_user_id,
+            &removed,
+            "guest_channel_revoked",
+        )
+        .await?;
     }
 
     sqlx::query(
@@ -895,7 +973,7 @@ pub async fn update_guest_channels(
     for sid in &unlinked_analytics_sites {
         st.analytics.invalidate_site_cache(sid);
     }
-    let dto = load_guest_dto(&st.db, workspace_id, guest_user_id).await?;
+    let dto = load_guest_dto(&st.db, workspace_id, guest_user_id, actor_id, &actor_role).await?;
     Ok((dto, added, removed))
 }
 
@@ -981,6 +1059,14 @@ pub async fn revoke_guest(
     .bind(workspace_id)
     .bind(guest_user_id)
     .execute(&mut *tx)
+    .await?;
+
+    crate::schedules::cancel_user_scheduled_messages_in_workspace_in_tx(
+        &mut tx,
+        workspace_id,
+        guest_user_id,
+        "guest_revoked",
+    )
     .await?;
 
     let has_other_active_ws: bool = sqlx::query_scalar(

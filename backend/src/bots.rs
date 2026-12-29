@@ -308,18 +308,40 @@ pub async fn create_workspace_bot(
     }
 
     if !channel_ids.is_empty() {
-        let valid_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM channels WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind <> 'direct'",
+        let actor_role: String = sqlx::query_scalar(
+            "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL",
+        )
+        .bind(workspace_id)
+        .bind(actor_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ApiError::Forbidden)?;
+        let rows = sqlx::query(
+            "SELECT c.id, c.kind,
+                    EXISTS (
+                        SELECT 1 FROM channel_members cm
+                        WHERE cm.channel_id = c.id AND cm.user_id = $3
+                    ) AS actor_is_member
+             FROM channels c
+             WHERE c.workspace_id = $1 AND c.id = ANY($2::uuid[]) AND c.kind <> 'direct'",
         )
         .bind(workspace_id)
         .bind(&channel_ids)
-        .fetch_one(&mut *tx)
+        .bind(actor_id)
+        .fetch_all(&mut *tx)
         .await?;
-        if valid_count != channel_ids.len() as i64 {
+        if rows.len() != channel_ids.len() {
             return Err(ApiError::bad_request(
                 "invalid_bot_channels",
                 "授权频道列表中包含无效频道或私信频道",
             ));
+        }
+        if actor_role != "owner"
+            && rows.iter().any(|r| {
+                r.get::<String, _>("kind") == "private" && !r.get::<bool, _>("actor_is_member")
+            })
+        {
+            return Err(ApiError::Forbidden);
         }
     }
 
@@ -472,18 +494,40 @@ pub async fn update_workspace_bot(
     let channel_ids = if let Some(ref cids) = req.channel_ids {
         let deduped = dedup_channel_ids(cids)?;
         if !deduped.is_empty() {
-            let valid_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM channels WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND kind <> 'direct'",
+            let actor_role: String = sqlx::query_scalar(
+                "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 AND deactivated_at IS NULL",
+            )
+            .bind(workspace_id)
+            .bind(actor_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::Forbidden)?;
+            let rows = sqlx::query(
+                "SELECT c.id, c.kind,
+                        EXISTS (
+                            SELECT 1 FROM channel_members cm
+                            WHERE cm.channel_id = c.id AND cm.user_id = $3
+                        ) AS actor_is_member
+                 FROM channels c
+                 WHERE c.workspace_id = $1 AND c.id = ANY($2::uuid[]) AND c.kind <> 'direct'",
             )
             .bind(workspace_id)
             .bind(&deduped)
-            .fetch_one(&mut *tx)
+            .bind(actor_id)
+            .fetch_all(&mut *tx)
             .await?;
-            if valid_count != deduped.len() as i64 {
+            if rows.len() != deduped.len() {
                 return Err(ApiError::bad_request(
                     "invalid_bot_channels",
                     "授权频道列表中包含无效频道或私信频道",
                 ));
+            }
+            if actor_role != "owner"
+                && rows.iter().any(|r| {
+                    r.get::<String, _>("kind") == "private" && !r.get::<bool, _>("actor_is_member")
+                })
+            {
+                return Err(ApiError::Forbidden);
             }
         }
         sqlx::query("DELETE FROM bot_channel_scopes WHERE bot_id = $1")

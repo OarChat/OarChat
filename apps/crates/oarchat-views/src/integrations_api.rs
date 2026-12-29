@@ -1233,7 +1233,10 @@ pub fn load_workspace_bots(store: ClientStore) {
 }
 
 pub fn create_workspace_bot(store: ClientStore) {
-    if store.bot_form_busy.get_untracked() || store.bot_form_avatar_uploading.get_untracked() {
+    if store.bot_form_busy.get_untracked()
+        || store.bot_form_avatar_uploading.get_untracked()
+        || store.is_one_time_secret_overlay_open_untracked()
+    {
         return;
     }
     let ws_id = active_ws(store);
@@ -1283,11 +1286,11 @@ pub fn create_workspace_bot(store: ClientStore) {
         };
         store.workspace_bots.update(|list| list.insert(0, dto));
         store.bot_emoji_picker_open.set(false);
-        store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
+        store.present_one_time_secret_overlay(ActiveOverlay::BotTokenOnce {
             name,
             token,
             signing_secret: Some(signing_secret),
-        }));
+        });
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1322,11 +1325,11 @@ pub fn create_workspace_bot(store: ClientStore) {
                     .workspace_bots
                     .update(|list| list.insert(0, created.bot));
                 store.bot_emoji_picker_open.set(false);
-                store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
+                store.present_one_time_secret_overlay(ActiveOverlay::BotTokenOnce {
                     name: bot_name,
                     token: created.token,
                     signing_secret: created.signing_secret,
-                }));
+                });
             }
             Err(err) => {
                 let msg = err.localized(store.locale.get_untracked());
@@ -1436,6 +1439,9 @@ pub fn update_workspace_bot(store: ClientStore, bot_id: Uuid) {
 }
 
 pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
+    if store.is_one_time_secret_overlay_open_untracked() {
+        return;
+    }
     let ws_id = active_ws(store);
     if !store.is_live_connected() {
         let new_tok = format!("oar_bot_live_{}", Uuid::new_v4().simple());
@@ -1449,11 +1455,14 @@ pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
                 name = b.name.clone();
             }
         });
-        store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
+        store.present_one_time_secret_overlay(ActiveOverlay::BotTokenOnce {
             name,
             token: new_tok,
             signing_secret: Some(new_sec),
-        }));
+        });
+        return;
+    }
+    if !store.bot_rotate_inflight.with(|s| s.insert(bot_id)) {
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1468,6 +1477,9 @@ pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
         if !is_same_ws_ctx(store, sgen, wgen, ws_id) {
             return;
         }
+        store.bot_rotate_inflight.with(|s| {
+            s.remove(&bot_id);
+        });
         match res {
             Ok(rot) => {
                 let name = rot.bot.name.clone();
@@ -1476,11 +1488,11 @@ pub fn rotate_workspace_bot_token(store: ClientStore, bot_id: Uuid) {
                         *slot = rot.bot;
                     }
                 });
-                store.overlay.set(Some(ActiveOverlay::BotTokenOnce {
+                store.present_one_time_secret_overlay(ActiveOverlay::BotTokenOnce {
                     name,
                     token: rot.token,
                     signing_secret: rot.signing_secret,
-                }));
+                });
             }
             Err(err) => show_api_err(store, &err.code, &err.message),
         }
@@ -1611,9 +1623,10 @@ pub fn create_custom_slash_command(store: ClientStore) {
             list.push(dto);
             list.sort_by(|a, b| a.command.cmp(&b.command));
         });
-        store
-            .overlay
-            .set(Some(ActiveOverlay::SlashSecretOnce { command, secret }));
+        store.present_one_time_secret_overlay(ActiveOverlay::SlashSecretOnce { command, secret });
+        return;
+    }
+    if store.is_one_time_secret_overlay_open_untracked() {
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1644,10 +1657,10 @@ pub fn create_custom_slash_command(store: ClientStore) {
                     list.push(created.command);
                     list.sort_by(|a, b| a.command.cmp(&b.command));
                 });
-                store.overlay.set(Some(ActiveOverlay::SlashSecretOnce {
+                store.present_one_time_secret_overlay(ActiveOverlay::SlashSecretOnce {
                     command: cmd,
                     secret: created.signing_secret,
-                }));
+                });
             }
             Err(err) => {
                 let msg = err.localized(store.locale.get_untracked());
@@ -1735,6 +1748,9 @@ pub fn update_custom_slash_command(store: ClientStore, command_id: Uuid) {
 }
 
 pub fn rotate_slash_command_secret(store: ClientStore, command_id: Uuid) {
+    if store.is_one_time_secret_overlay_open_untracked() {
+        return;
+    }
     let ws_id = active_ws(store);
     if !store.is_live_connected() {
         let secret = format!("oar_whsec_{}", Uuid::new_v4().simple());
@@ -1744,10 +1760,13 @@ pub fn rotate_slash_command_secret(store: ClientStore, command_id: Uuid) {
                 .map(|x| x.command.clone())
                 .unwrap_or_else(|| "cmd".to_string())
         });
-        store.overlay.set(Some(ActiveOverlay::SlashSecretOnce {
+        store.present_one_time_secret_overlay(ActiveOverlay::SlashSecretOnce {
             command: cmd,
             secret,
-        }));
+        });
+        return;
+    }
+    if !store.slash_rotate_inflight.with(|s| s.insert(command_id)) {
         return;
     }
     let (sgen, wgen, _) = capture_ws_ctx(store);
@@ -1762,6 +1781,9 @@ pub fn rotate_slash_command_secret(store: ClientStore, command_id: Uuid) {
         if !is_same_ws_ctx(store, sgen, wgen, ws_id) {
             return;
         }
+        store.slash_rotate_inflight.with(|s| {
+            s.remove(&command_id);
+        });
         match res {
             Ok(rot) => {
                 let cmd_name = rot.command.command.clone();
@@ -1770,10 +1792,10 @@ pub fn rotate_slash_command_secret(store: ClientStore, command_id: Uuid) {
                         *slot = rot.command;
                     }
                 });
-                store.overlay.set(Some(ActiveOverlay::SlashSecretOnce {
+                store.present_one_time_secret_overlay(ActiveOverlay::SlashSecretOnce {
                     command: cmd_name,
                     secret: rot.signing_secret,
-                }));
+                });
             }
             Err(err) => show_api_err(store, &err.code, &err.message),
         }

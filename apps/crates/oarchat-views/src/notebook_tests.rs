@@ -1344,6 +1344,7 @@ mod cases {
                                     NoteBlock::Quote { text, .. } => format!("Q({text})"),
                                     NoteBlock::Divider { .. } => "D".to_string(),
                                     NoteBlock::Images { .. } => "I".to_string(),
+                                    NoteBlock::Unknown(_) => "U".to_string(),
                                 })
                                 .collect();
                             format!(
@@ -6290,7 +6291,53 @@ mod cases {
                     },
                 );
             });
+            // First verify S5B-4: a remote WS delete arriving while the note is
+            // locally dirty (with an unlocked vault) rescues unsynced edits into
+            // a local Conflict Copy instead of silently destroying them.
             crate::notebook_api::handle_ws_note_deleted(store, ws_id, conflict_note_id);
+            let rescued_id = nb
+                .active_note_id
+                .get_untracked()
+                .expect("S5B-4: remote WS delete on dirty unlocked note must fork a Conflict Copy");
+            assert_ne!(
+                rescued_id, conflict_note_id,
+                "S5B-4: rescued Conflict Copy must have a new note ID while original tombstone is removed"
+            );
+            assert!(
+                nb.find_any_note(conflict_note_id).is_none(),
+                "original deleted note must be removed after Conflict Copy fork"
+            );
+
+            // Now simulate a local user deletion of the sole remaining note in
+            // `sole_folder` (`pending_offline_deletes` contains `rescued_id`):
+            // WS tombstone MUST remove the last visible note and clear
+            // `md_source_draft`, `md_source_dirty_note`, and `md_preserved_images` (W2b-22).
+            nb.md_source_draft.set("SENSITIVE_LAST_NOTE_MD".into());
+            nb.md_source_dirty_note.replace(Some(rescued_id));
+            nb.md_preserved_images.with(|m| {
+                m.insert(
+                    "im-secret-2".into(),
+                    NoteImageItem {
+                        id: "im-secret-2".into(),
+                        blob_id: Uuid::new_v4(),
+                        thumb_blob_id: None,
+                        nonce_b64: "n".into(),
+                        thumb_nonce_b64: None,
+                        dek_b64: "TOP_SECRET_DEK".into(),
+                        caption: String::new(),
+                        width: 10,
+                        height: 10,
+                        size_bytes: 10,
+                        mime: "image/png".into(),
+                        local_preview_b64: None,
+                        owner_note_id: None,
+                    },
+                );
+            });
+            nb.pending_offline_deletes.with(|s| {
+                s.insert(rescued_id);
+            });
+            crate::notebook_api::handle_ws_note_deleted(store, ws_id, rescued_id);
             assert!(nb.active_note_id.get_untracked().is_none());
             assert!(
                 nb.md_source_draft.get_untracked().is_empty(),

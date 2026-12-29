@@ -2433,6 +2433,7 @@
   "composerConfirmLocalFileTitle": "Upload local files?",
   "composerConfirmLocalFileBody": "Only confirm if you intentionally pasted or dropped these local files:\n{files}",
   "composerConfirmLocalFileCta": "Upload",
+  "notebookConfirmLocalFileSharedWarning": "This note is shared with #{channel}. Confirmed files will be encrypted and uploaded for all channel members.",
   "toastLogoutServerWarning": "Signed out locally, but server session revocation could not be confirmed.",
   "dmDetailsTitle": "DM details",
   "groupDmSettingsTitle": "Group DM settings",

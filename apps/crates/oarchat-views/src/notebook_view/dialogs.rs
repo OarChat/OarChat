@@ -1627,8 +1627,10 @@ pub(super) fn render_share_dialog(
         let is_ch = nb.share_selected_scope.get() == "channel";
         let sel_cid = nb.share_selected_channel_id.get();
         let want_send = nb.share_send_card.get();
+        let members_loading = nb.channel_member_keys_loading.get();
         let cname = channel_name_of(sel_cid);
-        let can_save = !is_ch || (has_avail_channels && sel_cid.is_some() && !cname.is_empty());
+        let can_save = !is_ch
+            || (has_avail_channels && sel_cid.is_some() && !cname.is_empty() && !members_loading);
         let primary_label = if is_ch {
             if want_send && !cname.is_empty() {
                 store.tr_args("notebookShareSendCard", &[("channel", &cname)])

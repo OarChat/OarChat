@@ -445,6 +445,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             scope: "channel".into(),
             channel_id: Some(ch_id),
             key_epoch: 2,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"opaque_ciphertext_shared_v2"),
             ciphertext_nonce_b64: B64.encode([0x78; 24]),
             envelopes: vec![
@@ -482,6 +483,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             is_pinned: None,
             is_starred: None,
             is_locked: Some(true),
+            cipher_alg: None,
             ciphertext_b64: None,
             ciphertext_nonce_b64: None,
             key_epoch: None,
@@ -500,6 +502,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             is_pinned: None,
             is_starred: None,
             is_locked: None,
+            cipher_alg: None,
             ciphertext_b64: None,
             ciphertext_nonce_b64: None,
             key_epoch: Some(3),
@@ -525,6 +528,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             scope: "channel".into(),
             channel_id: Some(ch_id),
             key_epoch: 3,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"opaque_ciphertext_stranger"),
             ciphertext_nonce_b64: B64.encode([0x7a; 24]),
             envelopes: vec![
@@ -558,6 +562,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             scope: "private".into(),
             channel_id: None,
             key_epoch: 1,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"opaque_ciphertext_downgrade"),
             ciphertext_nonce_b64: B64.encode([0x7b; 24]),
             envelopes: vec![NotebookNoteEnvelopeDto {
@@ -654,6 +659,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
             is_pinned: Some(false),
             is_starred: Some(true),
             is_locked: Some(true),
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"opaque_ciphertext_v3")),
             ciphertext_nonce_b64: Some(B64.encode([0x79; 24])),
             key_epoch: None,
@@ -1305,6 +1311,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&bob_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: shared_note.version,
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"hijack_valid_aead_ciphertext_tag")),
             ciphertext_nonce_b64: Some(B64.encode([0x58; 24])),
             key_epoch: Some(2),
@@ -1329,6 +1336,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&bob_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: shared_note.version,
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"lock_attempt_valid_aead_ciphertext_tag")),
             ciphertext_nonce_b64: Some(B64.encode([0x5C; 24])),
             key_epoch: None,
@@ -1348,6 +1356,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&bob_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: shared_note.version,
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"collab_edit_ok_valid_aead_ciphertext_tag")),
             ciphertext_nonce_b64: Some(B64.encode([0x5D; 24])),
             key_epoch: None,
@@ -1463,6 +1472,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&alice_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: priv_note.version,
+            cipher_alg: None,
             ciphertext_b64: None,
             ciphertext_nonce_b64: None,
             key_epoch: None,
@@ -1485,6 +1495,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
             scope: "private".into(),
             channel_id: None,
             key_epoch: 1,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"unshare_without_epoch_bump_valid_tag"),
             ciphertext_nonce_b64: B64.encode([0x66; 24]),
             envelopes: vec![NotebookNoteEnvelopeDto {
@@ -1691,6 +1702,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&alice_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: shared_note.version + 1,
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"kicked_owner_overwrite_valid_tag")),
             ciphertext_nonce_b64: Some(B64.encode([0x73; 24])),
             key_epoch: None,
@@ -1712,6 +1724,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
             scope: "private".into(),
             channel_id: None,
             key_epoch: 2,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"kicked_owner_steal_back_valid_tag"),
             ciphertext_nonce_b64: B64.encode([0x74; 24]),
             envelopes: vec![NotebookNoteEnvelopeDto {
@@ -1841,6 +1854,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .bearer_auth(&bob_tok)
         .json(&UpdateNotebookNoteRequest {
             expected_version: cur_shared_ver,
+            cipher_alg: None,
             ciphertext_b64: Some(B64.encode(b"unkeyed_member_overwrite_attempt_tag")),
             ciphertext_nonce_b64: Some(B64.encode([0x77; 24])),
             key_epoch: None,
@@ -1911,6 +1925,7 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
             scope: "private".into(),
             channel_id: None,
             key_epoch: 3,
+            cipher_alg: None,
             ciphertext_b64: B64.encode(b"unshared_private_valid_aead_ciphertext_tag"),
             ciphertext_nonce_b64: B64.encode([0x79; 24]),
             envelopes: vec![NotebookNoteEnvelopeDto {

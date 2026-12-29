@@ -58,7 +58,21 @@ use oarchat_ui::WindowChromeInsets;
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static IN_MEMORY_CREDENTIAL_TEST_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Forces `PlatformCredentialStore` and `notebook_vault_key` to stay strictly in-memory
+/// (never reading, writing, or deleting host OS Keychain entries). Call from downstream
+/// crate test suites where `oarchat-nshm` itself is compiled without `#[cfg(test)]`.
+pub fn enable_in_memory_credential_test_mode() {
+    IN_MEMORY_CREDENTIAL_TEST_MODE.store(true, Ordering::SeqCst);
+}
+
+pub fn is_in_memory_credential_test_mode() -> bool {
+    cfg!(test) || IN_MEMORY_CREDENTIAL_TEST_MODE.load(Ordering::SeqCst)
+}
 
 pub struct LegacyUpgradeIdentifiers;
 #[allow(dead_code)]
@@ -1012,19 +1026,29 @@ impl PlatformCredentialStore {
         Self::default()
     }
     fn os_keychain_enabled() -> bool {
+        let enabled = !crate::is_in_memory_credential_test_mode();
         #[cfg(all(target_os = "macos", debug_assertions))]
-        return std::env::var("OARCHAT_FORCE_OS_KEYCHAIN")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        {
+            enabled
+                && std::env::var("OARCHAT_FORCE_OS_KEYCHAIN")
+                    .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        }
         #[cfg(target_os = "linux")]
-        return linux_libsecret::is_available();
+        {
+            enabled && linux_libsecret::is_available()
+        }
         #[cfg(target_os = "android")]
-        return android_keystore::is_available();
+        {
+            enabled && android_keystore::is_available()
+        }
         #[cfg(not(any(
             all(target_os = "macos", debug_assertions),
             target_os = "linux",
             target_os = "android"
         )))]
-        true
+        {
+            enabled
+        }
     }
     fn normalize_legacy_api_base_url(raw: Option<&str>) -> String {
         let c = raw.map(|s| s.trim().trim_end_matches('/')).unwrap_or("");
@@ -2595,15 +2619,19 @@ impl PlatformCredentialStore {
 
 impl CredentialStore for PlatformCredentialStore {
     fn is_persistent(&self) -> bool {
+        if crate::is_in_memory_credential_test_mode() {
+            return false;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
         return Self::os_keychain_enabled();
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
         cfg!(any(target_os = "ios", target_os = "windows"))
     }
     fn load(&self) -> CoreResult<Option<StoredCredentials>> {
-        if !cfg!(test) && Self::os_keychain_enabled() {
+        let test_mode = crate::is_in_memory_credential_test_mode();
+        if !test_mode && Self::os_keychain_enabled() {
             self.load_with_reader(Self::load_os_keychain)
-        } else if cfg!(test) {
+        } else if test_mode {
             self.load_with_reader(|| Ok(None))
         } else {
             // Native OS credential store is temporarily unavailable (e.g. Linux
@@ -2615,7 +2643,7 @@ impl CredentialStore for PlatformCredentialStore {
     }
     fn save(&self, creds: &StoredCredentials) -> CoreResult<()> {
         self.save_with_writer(creds, |c| {
-            if !cfg!(test) && Self::os_keychain_enabled() {
+            if !crate::is_in_memory_credential_test_mode() && Self::os_keychain_enabled() {
                 Self::save_os_keychain(c)
             } else {
                 Ok(())
@@ -2624,7 +2652,7 @@ impl CredentialStore for PlatformCredentialStore {
     }
     fn clear(&self) -> CoreResult<()> {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (true, None);
-        if cfg!(test) || !Self::os_keychain_enabled() {
+        if crate::is_in_memory_credential_test_mode() || !Self::os_keychain_enabled() {
             Ok(())
         } else {
             Self::clear_os_keychain()

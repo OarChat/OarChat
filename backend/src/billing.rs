@@ -520,10 +520,49 @@ fn_defs! {
         matches!((refunded, original), (Some(r), Some(orig)) if orig > 0.0 && r + 0.005 < orig)
     }
 
-    fn is_stale_sub_row(r: &PgRow, event_at: DateTime<Utc>) -> bool => {
-        matches!(r.get::<String, _>("status").as_str(), "canceled" | "replaced")
-            || r.get::<Option<String>, _>("superseded_by_order_id").is_some()
-            || r.get::<Option<DateTime<Utc>>, _>("last_event_at").is_some_and(|prev| event_at < prev)
+    fn is_stale_sub_row(r: &PgRow, event_at: DateTime<Utc>, event_type: &str) -> bool => {
+        let status = r.get::<String, _>("status");
+        let last_event_at = r.get::<Option<DateTime<Utc>>, _>("last_event_at");
+        is_stale_sub_state(
+            &status,
+            last_event_at,
+            r.get::<Option<String>, _>("superseded_by_order_id").is_some(),
+            event_at,
+            event_type,
+        )
+    }
+
+    fn is_stale_sub_state(
+        status: &str,
+        last_event_at: Option<DateTime<Utc>>,
+        superseded: bool,
+        event_at: DateTime<Utc>,
+        event_type: &str,
+    ) -> bool => {
+        if status == "replaced" || superseded {
+            return true;
+        }
+        if last_event_at.is_some_and(|prev| event_at < prev) {
+            return true;
+        }
+        if status == "canceled" {
+            // Allow a strictly newer reactivation/refund/chargeback event (`event_at > prev`)
+            // to update a canceled subscription, while ignoring older/equal-timestamp events
+            // and never downgrading `canceled` back into `canceling`/`past_due`.
+            if last_event_at.is_some_and(|prev| event_at <= prev) {
+                return true;
+            }
+            if matches!(
+                event_type,
+                "subscription.canceling"
+                    | "subscription.past_due"
+                    | "subscription.plan_change_scheduled"
+            ) {
+                return true;
+            }
+            return false;
+        }
+        false
     }
 }
 
@@ -1635,7 +1674,7 @@ async_fn_defs! {
 
         let ws_id = ctx.workspace_id;
         if let Some(ex) = q_opt! { &mut **tx, "SELECT status, last_event_at, superseded_by_order_id FROM workspace_subscriptions WHERE provider = 'waffo' AND environment = $1 AND waffo_order_id = $2 FOR UPDATE", live_env, oid }?
-            && is_stale_sub_row(&ex, event_at)
+            && is_stale_sub_row(&ex, event_at, event_type)
         {
             return Ok((Some(ws_id), "ignored"));
         }
@@ -1929,7 +1968,7 @@ async_fn_defs! {
                     "provider": "waffo", "environment": live_env, "kind": sub_kind, "plan_tier": sub_tier,
                     "revoked": false, "refunded_amount": refunded_amt, "original_amount": original_amt,
                 })).await?;
-            } else if is_stale_sub_row(&sub, event_at) {
+            } else if is_stale_sub_row(&sub, event_at, last_evt) {
                 return Ok((Some(ws_id), "ignored", revoked_jtis, freeze_reason));
             } else {
                 q_exec! { &mut **tx, "UPDATE workspace_subscriptions SET status = 'canceled', canceled_at = COALESCE(canceled_at, $3), last_event_at = GREATEST(COALESCE(last_event_at, $3), $3), last_event_type = $4, pending_plan_tier = NULL, pending_plan_effective_at = NULL, updated_at = now() WHERE provider = 'waffo' AND environment = $1 AND waffo_order_id = $2", live_env, oid, event_at, last_evt }?;
@@ -2207,12 +2246,14 @@ async_fn_defs! {
     pub fn run_billing_lifecycle_sweep(
         pool: &PgPool,
         plans: &PlansDomainConfig,
+        billing_env: &str,
         app_base_url: &str,
         max_pending_mail: i64,
     ) -> ApiResult<BillingLifecycleSweepOutcome> => {
         if plans.self_hosted_unrestricted {
             return Ok(BillingLifecycleSweepOutcome::default());
         }
+        let live_env = norm_env(billing_env);
         let mut out = BillingLifecycleSweepOutcome::default();
         let warn_days = plans.frozen_cleanup_warn_days.clamp(1, 365);
         let purge_days = plans.frozen_cleanup_purge_days.clamp(warn_days + 1, 730);
@@ -2247,8 +2288,9 @@ async_fn_defs! {
             }
             let has_paid: bool = sc_one! {
                 &mut *tx,
-                "SELECT EXISTS(SELECT 1 FROM workspace_subscriptions WHERE workspace_id = $1 AND provider = 'waffo' AND kind = 'plan' AND status IN ('active', 'canceling'))",
-                ws_id
+                "SELECT EXISTS(SELECT 1 FROM workspace_subscriptions WHERE workspace_id = $1 AND provider = 'waffo' AND environment = $2 AND kind = 'plan' AND status IN ('active', 'canceling'))",
+                ws_id,
+                live_env
             }?;
             if has_paid {
                 q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', trial_ends_at = NULL, storage_cleaned_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
@@ -2337,8 +2379,9 @@ async_fn_defs! {
             }
             let has_paid: bool = sc_one! {
                 &mut *tx,
-                "SELECT EXISTS(SELECT 1 FROM workspace_subscriptions WHERE workspace_id = $1 AND provider = 'waffo' AND kind = 'plan' AND status IN ('active', 'canceling'))",
-                ws_id
+                "SELECT EXISTS(SELECT 1 FROM workspace_subscriptions WHERE workspace_id = $1 AND provider = 'waffo' AND environment = $2 AND kind = 'plan' AND status IN ('active', 'canceling'))",
+                ws_id,
+                live_env
             }?;
             if has_paid {
                 q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', grace_ends_at = NULL, storage_cleaned_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
@@ -2568,7 +2611,14 @@ async_fn_defs! {
         } else {
             snap.release.app_base_url.as_str()
         };
-        let out = run_billing_lifecycle_sweep(&state.db, &snap.plans, base_url, snap.mail.max_pending_jobs).await?;
+        let out = run_billing_lifecycle_sweep(
+            &state.db,
+            &snap.plans,
+            &snap.billing.environment,
+            base_url,
+            snap.mail.max_pending_jobs,
+        )
+        .await?;
         if out.files_queued_for_deletion > 0 {
             let _ = crate::files::flush_deleted_storage_objects(state, 256).await;
         }
@@ -2845,5 +2895,98 @@ mod tests {
         );
         assert!(custom.custom_domain);
         assert!(custom.sso_oidc_saml);
+    }
+
+    #[test]
+    fn is_stale_sub_state_allows_newer_reactivation_and_blocks_downgrade_ties() {
+        let t0 = Utc::now();
+        let t_old = t0 - chrono::Duration::seconds(10);
+        let t_new = t0 + chrono::Duration::seconds(10);
+
+        // `replaced` and superseded rows stay strictly terminal.
+        assert!(is_stale_sub_state(
+            "replaced",
+            Some(t0),
+            false,
+            t_new,
+            "subscription.recovered"
+        ));
+        assert!(is_stale_sub_state(
+            "active",
+            Some(t0),
+            true,
+            t_new,
+            "subscription.renewed"
+        ));
+
+        // `canceled` rejects older/equal events and non-reactivating downgrades,
+        // but allows strictly newer reactivation events.
+        assert!(is_stale_sub_state(
+            "canceled",
+            Some(t0),
+            false,
+            t0,
+            "subscription.recovered"
+        ));
+        assert!(is_stale_sub_state(
+            "canceled",
+            Some(t0),
+            false,
+            t_old,
+            "subscription.uncanceled"
+        ));
+        assert!(is_stale_sub_state(
+            "canceled",
+            Some(t0),
+            false,
+            t_new,
+            "subscription.past_due"
+        ));
+        assert!(!is_stale_sub_state(
+            "canceled",
+            Some(t0),
+            false,
+            t_new,
+            "subscription.recovered"
+        ));
+        assert!(!is_stale_sub_state(
+            "canceled",
+            Some(t0),
+            false,
+            t_new,
+            "subscription.uncanceled"
+        ));
+
+        // Sequential same-second webhooks after `active` (e.g. `subscription.canceling`
+        // or `subscription.past_due` with `event_at == prev`) are accepted, while older
+        // out-of-order events (`event_at < prev`) are rejected.
+        assert!(!is_stale_sub_state(
+            "active",
+            Some(t0),
+            false,
+            t0,
+            "subscription.past_due"
+        ));
+        assert!(!is_stale_sub_state(
+            "active",
+            Some(t0),
+            false,
+            t0,
+            "subscription.canceling"
+        ));
+        assert!(is_stale_sub_state(
+            "active",
+            Some(t0),
+            false,
+            t_old,
+            "subscription.past_due"
+        ));
+        assert!(!is_stale_sub_state(
+            "active",
+            Some(t0),
+            false,
+            t_new,
+            "subscription.past_due"
+        ));
     }
 }

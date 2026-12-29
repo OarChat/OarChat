@@ -59,21 +59,60 @@ pub use media_pipeline::*;
 pub use sync::*;
 pub use vault::*;
 
+#[inline]
+pub(super) fn ensure_notebook_keychain_test_isolation() {
+    #[cfg(test)]
+    oarchat_nshm::enable_in_memory_credential_test_mode();
+}
+
 pub(crate) fn keychain_scope_for_account(uid: Uuid, origin: &str) -> String {
     let norm = crate::state::normalize_api_origin(origin);
     let src = if norm.is_empty() {
-        origin
+        origin.trim().trim_end_matches('/')
     } else {
         norm.as_str()
     };
-    let host = src
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .filter(|h| !h.is_empty())
-        .unwrap_or("local");
-    format!("{uid}.{host}")
+    let (scheme, rest) = if let Some(r) = src.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = src.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        ("local", src)
+    };
+    let cleaned: String = rest
+        .trim_end_matches('/')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(54)
+        .collect();
+    let suffix = if cleaned.is_empty() {
+        "local".to_string()
+    } else {
+        cleaned
+    };
+    format!("{uid}.{scheme}_{suffix}")
+}
+
+/// Legacy v1 scope format (`"{uid}.{host}"`) used only for root `https://{host}`
+/// origins so existing biometric setups migrate seamlessly on read/has/clear (`S5B-5`).
+pub(crate) fn legacy_keychain_scope_for_account(uid: Uuid, origin: &str) -> Option<String> {
+    let norm = crate::state::normalize_api_origin(origin);
+    let src = if norm.is_empty() {
+        origin.trim().trim_end_matches('/')
+    } else {
+        norm.as_str()
+    };
+    let rest = src.strip_prefix("https://")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(format!("{uid}.{}", rest.to_ascii_lowercase()))
 }
 
 pub(super) fn keychain_scope_for(store: ClientStore) -> Option<String> {
@@ -83,6 +122,43 @@ pub(super) fn keychain_scope_for(store: ClientStore) -> Option<String> {
         .filter(|u| !u.is_nil())?;
     let origin = store.api_base_url.get_untracked();
     Some(keychain_scope_for_account(uid, &origin))
+}
+
+pub(super) fn legacy_keychain_scope_for(store: ClientStore) -> Option<String> {
+    let uid = store
+        .current_user_id
+        .get_untracked()
+        .filter(|u| !u.is_nil())?;
+    let origin = store.api_base_url.get_untracked();
+    legacy_keychain_scope_for_account(uid, &origin)
+}
+
+pub(super) fn has_saved_keychain_key_with_legacy(scope: &str, legacy: Option<&str>) -> bool {
+    ensure_notebook_keychain_test_isolation();
+    if oarchat_nshm::has_saved_notebook_master_key(scope) {
+        return true;
+    }
+    if let Some(leg) = legacy
+        && leg != scope
+    {
+        return oarchat_nshm::has_saved_notebook_master_key(leg);
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn load_keychain_key_with_legacy(scope: &str, legacy: Option<&str>) -> Option<[u8; 32]> {
+    ensure_notebook_keychain_test_isolation();
+    if let Ok(Some(mk)) = oarchat_nshm::load_notebook_master_key(scope) {
+        return Some(mk);
+    }
+    if let Some(leg) = legacy
+        && leg != scope
+        && let Ok(Some(mk)) = oarchat_nshm::load_notebook_master_key(leg)
+    {
+        return Some(mk);
+    }
+    None
 }
 
 pub(super) fn notebook_owner_uid(store: ClientStore) -> Uuid {
@@ -188,10 +264,15 @@ fn keychain_op_lock() -> &'static std::sync::Mutex<()> {
 /// Probes hardware biometric availability off the UI thread and updates
 /// `nb.biometric_available` + `nb.touch_id_enabled` without blocking UI IPC.
 pub fn probe_biometric_availability_async(store: ClientStore) {
+    ensure_notebook_keychain_test_isolation();
     let nb = store.notebook;
     let sgen = store.session_generation.get_untracked();
     spawn_app(async move {
-        let avail = run_cpu_task(oarchat_nshm::is_biometric_available).await;
+        let avail = run_cpu_task(|| {
+            ensure_notebook_keychain_test_isolation();
+            oarchat_nshm::is_biometric_available()
+        })
+        .await;
         if store.session_generation.get_untracked() != sgen {
             return;
         }
@@ -211,9 +292,11 @@ pub fn probe_biometric_availability_async(store: ClientStore) {
 /// monotonic sequence numbers checked under `keychain_op_lock()`, preventing an
 /// out-of-order earlier clear from deleting a newer saved Master Key (#050).
 pub(super) fn clear_keychain_key_serialized_async(scope: String) {
+    ensure_notebook_keychain_test_isolation();
     let op_seq = next_keychain_scope_seq(&scope);
     spawn_app(async move {
         let _ = run_cpu_task(move || {
+            ensure_notebook_keychain_test_isolation();
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = keychain_op_lock().lock().unwrap_or_else(|e| e.into_inner());
             if is_keychain_scope_seq_latest(&scope, op_seq) {
@@ -225,6 +308,7 @@ pub(super) fn clear_keychain_key_serialized_async(scope: String) {
 }
 
 pub(super) fn save_keychain_key_async(scope: Option<String>, mut mk: [u8; 32]) {
+    ensure_notebook_keychain_test_isolation();
     let Some(sc) = scope else {
         zeroize::Zeroize::zeroize(&mut mk);
         return;
@@ -237,6 +321,7 @@ pub(super) fn save_keychain_key_async(scope: Option<String>, mut mk: [u8; 32]) {
     zeroize::Zeroize::zeroize(&mut mk);
     spawn_app(async move {
         let _ = run_cpu_task(move || {
+            ensure_notebook_keychain_test_isolation();
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = keychain_op_lock().lock().unwrap_or_else(|e| e.into_inner());
             if is_keychain_scope_seq_latest(&sc, op_seq) && oarchat_nshm::is_biometric_available() {
@@ -258,6 +343,7 @@ pub(super) fn snapshot_offline_queue(nb: NotebookClientState) -> NotebookOffline
         pending_folder_updates: nb.pending_folder_updates.with(|s| s.clone()),
         pending_folder_deletes: nb.pending_folder_deletes.with(|s| s.clone()),
         pending_note_folder_moves: nb.pending_note_folder_moves.with(|m| m.clone()),
+        pending_blob_deletes: nb.pending_blob_deletes.with(|m| m.clone()),
     }
 }
 
@@ -303,6 +389,14 @@ pub(super) fn persist_offline_queue(store: ClientStore, ws_id: Uuid) {
     for (k, v) in q.pending_note_folder_moves {
         merged.pending_note_folder_moves.insert(k, v);
     }
+    for (k, bids) in q.pending_blob_deletes {
+        let entry = merged.pending_blob_deletes.entry(k).or_default();
+        for bid in bids {
+            if !entry.contains(&bid) {
+                entry.push(bid);
+            }
+        }
+    }
     save_persisted_notebook_offline_queue(uid, &origin, ws_id, &merged);
 }
 
@@ -316,6 +410,7 @@ pub(super) fn clear_offline_queue_for_workspace(store: ClientStore, ws_id: Uuid)
     nb.pending_folder_updates.with(|s| s.clear());
     nb.pending_folder_deletes.with(|s| s.clear());
     nb.pending_note_folder_moves.with(|m| m.clear());
+    nb.pending_blob_deletes.with(|m| m.clear());
     if let Some(uid) = store
         .current_user_id
         .get_untracked()
@@ -478,42 +573,47 @@ pub(super) fn build_locked_placeholder_note(dto: &NotebookNoteDto) -> DecryptedN
     }
 }
 
-pub(super) fn decrypt_single_note_dto(
+pub(super) fn decrypt_single_note_dto_with_status(
     dto: &NotebookNoteDto,
     secrets: &VaultSecrets,
     current_uid: Uuid,
     unlocked_in_session: bool,
-) -> Option<DecryptedNotebookNote> {
+) -> Option<(DecryptedNotebookNote, bool)> {
     if dto.is_locked && !unlocked_in_session {
         // Keep single-locked notes cryptographically undecrypted in RAM until
         // the user authenticates specifically for that note.
-        return Some(build_locked_placeholder_note(dto));
+        let needs_rot = dto.scope == "private" && dto.archived_channel_id.is_some();
+        return Some((build_locked_placeholder_note(dto), needs_rot));
     }
-    let (payload, dek) = notebook_crypto::decrypt_note_payload(dto, secrets, current_uid).ok()?;
-    Some(DecryptedNotebookNote {
-        id: dto.id,
-        workspace_id: dto.workspace_id,
-        owner_id: dto.owner_id,
-        scope: dto.scope.clone(),
-        channel_id: dto.channel_id,
-        archived_channel_id: dto.archived_channel_id,
-        folder_id: dto.folder_id,
-        is_pinned: dto.is_pinned,
-        is_starred: dto.is_starred,
-        is_locked: dto.is_locked,
-        // Only record `unlocked_in_session` for notes that are actually locked;
-        // ordinary unlocked notes must stay `false` so enabling single-note lock
-        // on another device always prompts for re-authentication here (M1).
-        unlocked_in_session: dto.is_locked && unlocked_in_session,
-        key_epoch: dto.key_epoch,
-        version: dto.version,
-        trashed_at: dto.trashed_at,
-        created_at: dto.created_at,
-        updated_at: dto.updated_at,
-        member_count: dto.member_count,
-        payload,
-        dek: Some(dek),
-    })
+    let out = notebook_crypto::decrypt_note_payload_checked(dto, secrets, current_uid).ok()?;
+    let needs_rot = out.needs_dek_rotation;
+    Some((
+        DecryptedNotebookNote {
+            id: dto.id,
+            workspace_id: dto.workspace_id,
+            owner_id: dto.owner_id,
+            scope: dto.scope.clone(),
+            channel_id: dto.channel_id,
+            archived_channel_id: dto.archived_channel_id,
+            folder_id: dto.folder_id,
+            is_pinned: dto.is_pinned,
+            is_starred: dto.is_starred,
+            is_locked: dto.is_locked,
+            // Only record `unlocked_in_session` for notes that are actually locked;
+            // ordinary unlocked notes must stay `false` so enabling single-note lock
+            // on another device always prompts for re-authentication here (M1).
+            unlocked_in_session: dto.is_locked && unlocked_in_session,
+            key_epoch: dto.key_epoch,
+            version: dto.version,
+            trashed_at: dto.trashed_at,
+            created_at: dto.created_at,
+            updated_at: dto.updated_at,
+            member_count: dto.member_count,
+            payload: out.payload.clone(),
+            dek: Some(out.dek),
+        },
+        needs_rot,
+    ))
 }
 
 /// Offloads full decryption & FTS5 reindexing of notes and folders off the
@@ -586,7 +686,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let raw_folders_c = raw_folders.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (decrypted, decrypted_folders, indexed_ok) = {
+        let (decrypted, decrypted_folders, indexed_ok, rotation_needed_ids) = {
             let idx_c = idx.clone();
             run_cpu_task(move || {
                 let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
@@ -617,9 +717,15 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 
                 let mut dec_notes = Vec::with_capacity(raw_notes_c.len());
                 let mut index_items = Vec::with_capacity(raw_notes_c.len());
+                let mut rot_ids = std::collections::HashSet::new();
                 for dto in &raw_notes_c {
                     let unlocked = !dto.is_locked || prev_unlocked.contains(&dto.id);
-                    if let Some(n) = decrypt_single_note_dto(dto, &secrets, current_uid, unlocked) {
+                    if let Some((n, needs_rot)) =
+                        decrypt_single_note_dto_with_status(dto, &secrets, current_uid, unlocked)
+                    {
+                        if needs_rot {
+                            rot_ids.insert(n.id);
+                        }
                         if !n.is_trashed() && !n.is_locked_hidden() {
                             let fname = n.folder_id.and_then(|fid| fnames.get(&fid).cloned());
                             index_items.push((n.id, n.payload.clone(), fname));
@@ -634,13 +740,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                         .cmp(&a.is_pinned)
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                 });
-                (dec_notes, dec_folders, indexed_ok)
+                (dec_notes, dec_folders, indexed_ok, rot_ids)
             })
             .await
         };
 
         #[cfg(target_arch = "wasm32")]
-        let (decrypted, decrypted_folders, indexed_ok) = {
+        let (decrypted, decrypted_folders, indexed_ok, rotation_needed_ids) = {
             let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
             let mut slice_start = js_sys::Date::now();
             for fdto in &raw_folders_c {
@@ -681,6 +787,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 
             let mut dec_notes = Vec::with_capacity(raw_notes_c.len());
             let mut index_items = Vec::with_capacity(raw_notes_c.len());
+            let mut rot_ids = std::collections::HashSet::new();
             for dto in &raw_notes_c {
                 if js_sys::Date::now() - slice_start >= 3.5 {
                     nsh_core::prelude::next_frame().await;
@@ -694,7 +801,12 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     slice_start = js_sys::Date::now();
                 }
                 let unlocked = dto.is_locked && prev_unlocked.contains(&dto.id);
-                if let Some(n) = decrypt_single_note_dto(dto, &secrets, current_uid, unlocked) {
+                if let Some((n, needs_rot)) =
+                    decrypt_single_note_dto_with_status(dto, &secrets, current_uid, unlocked)
+                {
+                    if needs_rot {
+                        rot_ids.insert(n.id);
+                    }
                     if !n.is_trashed() && !n.is_locked_hidden() {
                         let fname = n.folder_id.and_then(|fid| fnames.get(&fid).cloned());
                         index_items.push((n.id, n.payload.clone(), fname));
@@ -741,7 +853,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     .cmp(&a.is_pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
-            (dec_notes, dec_folders, indexed_ok)
+            (dec_notes, dec_folders, indexed_ok, rot_ids)
         };
 
         if store.session_generation.get_untracked() != sgen || nb.secrets.with(|s| s.is_none()) {
@@ -888,51 +1000,58 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 let mut out = Vec::with_capacity(redecrypt_newer_raws.len());
                 for dto in redecrypt_newer_raws {
                     if dto.is_locked {
-                        out.push(DecryptedNotebookNote {
-                            id: dto.id,
-                            workspace_id: dto.workspace_id,
-                            owner_id: dto.owner_id,
-                            scope: dto.scope,
-                            channel_id: dto.channel_id,
-                            archived_channel_id: dto.archived_channel_id,
-                            folder_id: dto.folder_id,
-                            is_pinned: dto.is_pinned,
-                            is_starred: dto.is_starred,
-                            is_locked: true,
-                            unlocked_in_session: false,
-                            key_epoch: dto.key_epoch,
-                            version: dto.version,
-                            trashed_at: dto.trashed_at,
-                            created_at: dto.created_at,
-                            updated_at: dto.updated_at,
-                            member_count: dto.member_count,
-                            payload: NotePlaintextPayload::default(),
-                            dek: None,
-                        });
-                    } else if let Ok((payload, dek)) =
-                        notebook_crypto::decrypt_note_payload(&dto, &sec_now, current_uid)
+                        let needs_rot = dto.scope == "private" && dto.archived_channel_id.is_some();
+                        out.push((
+                            DecryptedNotebookNote {
+                                id: dto.id,
+                                workspace_id: dto.workspace_id,
+                                owner_id: dto.owner_id,
+                                scope: dto.scope,
+                                channel_id: dto.channel_id,
+                                archived_channel_id: dto.archived_channel_id,
+                                folder_id: dto.folder_id,
+                                is_pinned: dto.is_pinned,
+                                is_starred: dto.is_starred,
+                                is_locked: true,
+                                unlocked_in_session: false,
+                                key_epoch: dto.key_epoch,
+                                version: dto.version,
+                                trashed_at: dto.trashed_at,
+                                created_at: dto.created_at,
+                                updated_at: dto.updated_at,
+                                member_count: dto.member_count,
+                                payload: NotePlaintextPayload::default(),
+                                dek: None,
+                            },
+                            needs_rot,
+                        ));
+                    } else if let Ok(dec_out) =
+                        notebook_crypto::decrypt_note_payload_checked(&dto, &sec_now, current_uid)
                     {
-                        out.push(DecryptedNotebookNote {
-                            id: dto.id,
-                            workspace_id: dto.workspace_id,
-                            owner_id: dto.owner_id,
-                            scope: dto.scope,
-                            channel_id: dto.channel_id,
-                            archived_channel_id: dto.archived_channel_id,
-                            folder_id: dto.folder_id,
-                            is_pinned: dto.is_pinned,
-                            is_starred: dto.is_starred,
-                            is_locked: false,
-                            unlocked_in_session: false,
-                            key_epoch: dto.key_epoch,
-                            version: dto.version,
-                            trashed_at: dto.trashed_at,
-                            created_at: dto.created_at,
-                            updated_at: dto.updated_at,
-                            member_count: dto.member_count,
-                            payload,
-                            dek: Some(dek),
-                        });
+                        out.push((
+                            DecryptedNotebookNote {
+                                id: dto.id,
+                                workspace_id: dto.workspace_id,
+                                owner_id: dto.owner_id,
+                                scope: dto.scope,
+                                channel_id: dto.channel_id,
+                                archived_channel_id: dto.archived_channel_id,
+                                folder_id: dto.folder_id,
+                                is_pinned: dto.is_pinned,
+                                is_starred: dto.is_starred,
+                                is_locked: false,
+                                unlocked_in_session: false,
+                                key_epoch: dto.key_epoch,
+                                version: dto.version,
+                                trashed_at: dto.trashed_at,
+                                created_at: dto.created_at,
+                                updated_at: dto.updated_at,
+                                member_count: dto.member_count,
+                                payload: dec_out.payload.clone(),
+                                dek: Some(dec_out.dek),
+                            },
+                            dec_out.needs_dek_rotation,
+                        ));
                     }
                 }
                 out
@@ -945,7 +1064,17 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             {
                 return;
             }
-            for n in redec {
+            nb.notes_needing_dek_rotation.with(|s| {
+                s.extend(rotation_needed_ids.iter().copied());
+            });
+            for (n, needs_rot) in redec {
+                nb.notes_needing_dek_rotation.with(|s| {
+                    if needs_rot {
+                        s.insert(n.id);
+                    } else {
+                        s.remove(&n.id);
+                    }
+                });
                 nb.index_decrypted_note_async(&n);
                 if let Some(slot) = decrypted.iter_mut().find(|x| x.id == n.id) {
                     *slot = n;
@@ -953,6 +1082,10 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     decrypted.push(n);
                 }
             }
+        } else {
+            nb.notes_needing_dek_rotation.with(|s| {
+                s.extend(rotation_needed_ids.iter().copied());
+            });
         }
         if !deleting_notes.is_empty() {
             decrypted.retain(|n| !deleting_notes.contains(&n.id));
@@ -1152,19 +1285,31 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn decode_file_uri_handles_utf8_spaces_and_windows_drive_paths() {
+    fn decode_file_uri_handles_utf8_spaces_and_rejects_unsafe_uris() {
         assert_eq!(
             decode_file_uri_to_path("file:///tmp/%E7%AC%94%E8%AE%B0%202026.md"),
-            "/tmp/笔记 2026.md"
+            Some(std::path::PathBuf::from("/tmp/笔记 2026.md"))
         );
         assert_eq!(
-            decode_file_uri_to_path("file:///C:/Users/alice/My%20Notes/spec.md"),
-            "C:/Users/alice/My Notes/spec.md"
+            decode_file_uri_to_path("file://localhost/tmp/ok.png"),
+            Some(std::path::PathBuf::from("/tmp/ok.png"))
         );
         assert_eq!(
             decode_file_uri_to_path("/plain/path/no-scheme.png"),
-            "/plain/path/no-scheme.png"
+            None,
+            "bare paths without file:// must be rejected"
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file://attacker.example/share/secret.png"),
+            None,
+            "non-empty / UNC authorities must be rejected"
+        );
+        assert_eq!(
+            decode_file_uri_to_path("file:///tmp/../etc/passwd"),
+            None,
+            "parent-dir traversal must be rejected"
         );
     }
 
@@ -1174,9 +1319,19 @@ mod tests {
         let s1 = keychain_scope_for_account(uid, "https://chat.acme.dev/");
         let s2 = keychain_scope_for_account(uid, "https://chat.acme.dev");
         let s3 = keychain_scope_for_account(uid, "https://other.acme.dev");
+        let s_http = keychain_scope_for_account(uid, "http://chat.acme.dev");
+        let s_sub = keychain_scope_for_account(uid, "https://chat.acme.dev/tenant-b");
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
+        assert_ne!(s1, s_http);
+        assert_ne!(s1, s_sub);
         assert!(s1.contains(&uid.to_string()));
+        assert_eq!(
+            legacy_keychain_scope_for_account(uid, "https://chat.acme.dev/").as_deref(),
+            Some(format!("{uid}.chat.acme.dev").as_str())
+        );
+        assert!(legacy_keychain_scope_for_account(uid, "http://chat.acme.dev").is_none());
+        assert!(legacy_keychain_scope_for_account(uid, "https://chat.acme.dev/sub").is_none());
     }
 
     #[test]

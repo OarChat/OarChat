@@ -168,6 +168,8 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_locked: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cipher_alg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ciphertext_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ciphertext_nonce_b64: Option<String>,
@@ -183,6 +185,8 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel_id: Option<Uuid>,
         key_epoch: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cipher_alg: Option<String>,
         ciphertext_b64: String,
         ciphertext_nonce_b64: String,
         envelopes: Vec<NotebookNoteEnvelopeDto>,

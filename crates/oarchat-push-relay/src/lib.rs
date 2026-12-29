@@ -338,6 +338,247 @@ pub struct HttpWakeupForwarder {
     allow_dry_run_noop: bool,
 }
 
+fn relay_canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn relay_is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match relay_canonicalize_ip(ip) {
+        IpAddr::V4(v4) => matches!(
+            v4.octets(),
+            [169, 254, 169, 254]
+                | [169, 254, 170, 2]
+                | [169, 254, 169, 253]
+                | [169, 254, 169, 123]
+                | [100, 100, 100, 200]
+                | [192, 0, 0, 192]
+        ),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd00 && s[1] == 0x0ec2
+        }
+    }
+}
+
+fn relay_is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && matches!(b, 18 | 19)))
+}
+
+fn relay_is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return relay_is_public_ipv4(v4);
+    }
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let s = ip.segments();
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    let is_special = s[0] == 0x2002
+        || (s[0] == 0x2001 && (s[1] & 0xfe00) == 0x0000)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000);
+    !is_special
+}
+
+fn relay_ip_allowed(ip: IpAddr, allow_local_dev: bool) -> bool {
+    if relay_is_cloud_metadata_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => relay_is_public_ipv4(v4) || (allow_local_dev && v4.is_loopback()),
+        IpAddr::V6(v6) => {
+            relay_is_public_ipv6(v6)
+                || (allow_local_dev && relay_canonicalize_ip(IpAddr::V6(v6)).is_loopback())
+        }
+    }
+}
+
+fn relay_normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn relay_is_cloud_metadata_hostname(host: &str) -> bool {
+    let h = relay_normalize_host(host);
+    matches!(
+        h.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+            | "metadata.tencentyun.com"
+            | "metadata.aliyun.com"
+            | "metadata.nic.internal"
+            | "metadata.packet.net"
+            | "metadata.platformequinix.com"
+    ) || h.ends_with(".metadata.google.internal")
+        || h.ends_with(".metadata.goog")
+        || h.ends_with(".metadata.azure.internal")
+        || h.ends_with(".instance-data.ec2.internal")
+        || (h.starts_with("metadata.") && h.ends_with(".internal"))
+}
+
+fn relay_hostname_allowed(host: &str, allow_local_dev: bool) -> bool {
+    let h = relay_normalize_host(host);
+    if h.is_empty() || relay_is_cloud_metadata_hostname(&h) {
+        return false;
+    }
+    let is_local_name = h == "localhost" || h.ends_with(".localhost");
+    if is_local_name {
+        return allow_local_dev;
+    }
+    ![".local", ".internal", ".home.arpa"]
+        .iter()
+        .any(|suffix| h.ends_with(suffix))
+}
+
+pub fn validate_upstream_wakeup_url(
+    raw_url: &str,
+    allow_local_dev: bool,
+) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| format!("invalid upstream wakeup URL `{raw_url}`: {e}"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_local_dev => {}
+        other => {
+            return Err(format!(
+                "upstream wakeup URL scheme `{other}` is forbidden (https required)"
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("upstream wakeup URL must not embed credentials".to_string());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "upstream wakeup URL is missing host".to_string())?;
+    let trimmed = raw_host.trim();
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("malformed bracketed host `{trimmed}`"))?;
+        let ip = inner
+            .parse::<IpAddr>()
+            .map_err(|_| format!("malformed IPv6 literal `{trimmed}`"))?;
+        if !relay_ip_allowed(ip, allow_local_dev) {
+            return Err(format!(
+                "blocked non-public upstream IP literal `{ip}` by SSRF policy"
+            ));
+        }
+        return Ok(parsed);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !relay_ip_allowed(ip, allow_local_dev) {
+            return Err(format!(
+                "blocked non-public upstream IP literal `{ip}` by SSRF policy"
+            ));
+        }
+        return Ok(parsed);
+    }
+    let host_norm = relay_normalize_host(trimmed);
+    if trimmed.starts_with('.')
+        || trimmed.ends_with("..")
+        || host_norm.is_empty()
+        || host_norm.split('.').any(str::is_empty)
+    {
+        return Err(format!("malformed upstream hostname `{trimmed}`"));
+    }
+    if !relay_hostname_allowed(&host_norm, allow_local_dev) {
+        return Err(format!(
+            "blocked internal upstream hostname `{host_norm}` by SSRF policy"
+        ));
+    }
+    Ok(parsed)
+}
+
+struct RelaySsrfDnsResolver {
+    allow_local_dev: bool,
+}
+
+impl reqwest::dns::Resolve for RelaySsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_local_dev = self.allow_local_dev;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let trimmed = host.trim_matches(['[', ']']);
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                if !relay_ip_allowed(ip, allow_local_dev) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("blocked non-public upstream IP `{ip}` by SSRF policy"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            if !relay_hostname_allowed(trimmed, allow_local_dev) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked internal upstream hostname `{trimmed}` by SSRF policy"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let resolved = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::net::lookup_host((trimmed, 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS resolution timed out for `{trimmed}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut safe_addrs = Vec::new();
+            for addr in resolved {
+                if !relay_ip_allowed(addr.ip(), allow_local_dev) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "blocked resolved non-public upstream IP `{}` for `{trimmed}` by SSRF policy",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe_addrs.push(addr);
+            }
+            if safe_addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for `{trimmed}`"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(safe_addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 impl HttpWakeupForwarder {
     pub fn new(
         upstream_apns_url: Option<String>,
@@ -355,7 +596,13 @@ impl HttpWakeupForwarder {
     ) -> Self {
         Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
                 .timeout(std::time::Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(Arc::new(RelaySsrfDnsResolver {
+                    allow_local_dev: allow_dry_run_noop,
+                }))
                 .build()
                 .expect("reqwest client build"),
             upstream_apns_url: upstream_apns_url.filter(|s| !s.trim().is_empty()),
@@ -386,6 +633,9 @@ impl RelayForwarder for HttpWakeupForwarder {
             )));
         };
 
+        let validated_url = validate_upstream_wakeup_url(url, self.allow_dry_run_noop)
+            .map_err(ForwardError::Upstream)?;
+
         let payload = serde_json::json!({
             "type": "oarchat.wake",
             "id_only": true,
@@ -397,7 +647,7 @@ impl RelayForwarder for HttpWakeupForwarder {
             "message_id": req.message_id,
             "badge": req.badge.unwrap_or(1),
         });
-        let mut builder = self.http.post(url).json(&payload);
+        let mut builder = self.http.post(validated_url).json(&payload);
         if let Some(bearer) = self.upstream_bearer.as_deref() {
             builder = builder.bearer_auth(bearer);
         }
@@ -4961,5 +5211,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn validate_upstream_wakeup_url_blocks_non_https_and_ssrf_targets() {
+        // Production mode (`allow_local_dev = false`) requires https and public hosts.
+        assert!(validate_upstream_wakeup_url("https://gateway.example.com/wake", false).is_ok());
+        assert!(validate_upstream_wakeup_url("http://gateway.example.com/wake", false).is_err());
+        assert!(validate_upstream_wakeup_url("https://127.0.0.1/wake", false).is_err());
+        assert!(validate_upstream_wakeup_url("https://[::1]/wake", false).is_err());
+        assert!(validate_upstream_wakeup_url("https://10.0.0.5/wake", false).is_err());
+        assert!(validate_upstream_wakeup_url("https://169.254.169.254/latest", false).is_err());
+        assert!(
+            validate_upstream_wakeup_url("https://metadata.google.internal/v1", false).is_err()
+        );
+        assert!(validate_upstream_wakeup_url("https://localhost:8443/wake", false).is_err());
+
+        // Local dev dry-run mode allows loopback HTTP, but STILL blocks cloud metadata & private LAN.
+        assert!(validate_upstream_wakeup_url("http://127.0.0.1:9999/wake", true).is_ok());
+        assert!(validate_upstream_wakeup_url("http://localhost:9999/wake", true).is_ok());
+        assert!(validate_upstream_wakeup_url("http://169.254.169.254/latest", true).is_err());
+        assert!(validate_upstream_wakeup_url("https://10.0.0.5/wake", true).is_err());
     }
 }

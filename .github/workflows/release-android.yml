@@ -127,6 +127,9 @@ jobs:
 
           # Package signed APK (automatically bundles Firebase Cloud Messaging when
           # ANDROID_GOOGLE_SERVICES_JSON_BASE64 is configured in repository secrets).
+          REMAP_FLAGS="--remap-path-prefix=${HOME}=/build --remap-path-prefix=${GITHUB_WORKSPACE}=/workspace"
+          export CARGO_BUILD_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS:+${CARGO_BUILD_RUSTFLAGS} }${REMAP_FLAGS}"
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}"
           bash scripts/android/package_android.sh \
             --format apk \
             --id com.omachat.omachat_app \

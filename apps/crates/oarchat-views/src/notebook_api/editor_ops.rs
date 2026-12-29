@@ -215,6 +215,7 @@ pub fn remove_block_from_note(store: ClientStore, note_id: Uuid, block_id: &str)
                     }
                 }
             });
+            persist_offline_queue(store, store.active_workspace_id.get_untracked());
         }
         nb.bump_structure();
         schedule_note_save(store, note_id);
@@ -1463,7 +1464,7 @@ pub fn block_editable_text(block: &NoteBlock) -> Option<&str> {
         | NoteBlock::Callout { text, .. }
         | NoteBlock::Quote { text, .. } => Some(text.as_str()),
         NoteBlock::Code { code, .. } => Some(code.as_str()),
-        NoteBlock::Images { .. } | NoteBlock::Divider { .. } => None,
+        NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_) => None,
     }
 }
 
@@ -1484,7 +1485,7 @@ pub fn block_plain_text(block: &NoteBlock) -> Option<String> {
             }
         }
         NoteBlock::Code { code, .. } => Some(code.clone()),
-        NoteBlock::Images { .. } | NoteBlock::Divider { .. } => None,
+        NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_) => None,
     }
 }
 
@@ -1521,6 +1522,7 @@ pub fn block_markdown_text(block: &NoteBlock) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         NoteBlock::Divider { .. } => "---".to_string(),
+        NoteBlock::Unknown(_) => String::new(),
     }
 }
 
@@ -1599,6 +1601,7 @@ pub fn block_kind_tag(block: &NoteBlock) -> &'static str {
         NoteBlock::Code { .. } => "code",
         NoteBlock::Images { .. } => "images",
         NoteBlock::Divider { .. } => "divider",
+        NoteBlock::Unknown(_) => "unknown",
     }
 }
 
@@ -1701,6 +1704,11 @@ pub fn duplicate_block(store: ClientStore, note_id: Uuid, block_id: &str) {
                     *id = new_id.clone();
                     for im in items.iter_mut() {
                         im.id = format!("im_{}", Uuid::new_v4().simple());
+                    }
+                }
+                NoteBlock::Unknown(raw) => {
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("id".to_string(), serde_json::Value::String(new_id.clone()));
                     }
                 }
             }
@@ -1828,7 +1836,7 @@ pub(super) fn mutate_block_editable_text(
             f(code);
             true
         }
-        NoteBlock::Images { .. } | NoteBlock::Divider { .. } => false,
+        NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_) => false,
     }
 }
 

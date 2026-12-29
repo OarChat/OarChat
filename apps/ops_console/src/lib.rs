@@ -111,12 +111,20 @@ pub enum ConfirmClearField {
     BlockIp,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirmAction {
+    RunStorageGc,
+    CloseMaintenanceDrain,
+    ResetWorkspaceQuota { ws_id: String },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingConfirm {
     pub meta: [String; 6],
     pub destructive: bool,
     pub payload: Value,
     pub clear_fields: Vec<ConfirmClearField>,
+    pub custom_action: Option<PendingConfirmAction>,
 }
 
 impl PendingConfirm {
@@ -126,6 +134,7 @@ impl PendingConfirm {
             destructive,
             payload,
             clear_fields: Vec::new(),
+            custom_action: None,
         }
     }
 
@@ -140,6 +149,30 @@ impl PendingConfirm {
             destructive,
             payload,
             clear_fields,
+            custom_action: None,
+        }
+    }
+
+    pub fn custom(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        cta: impl Into<String>,
+        destructive: bool,
+        action: PendingConfirmAction,
+    ) -> Self {
+        Self {
+            meta: [
+                title.into(),
+                body.into(),
+                cta.into(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            destructive,
+            payload: Value::Null,
+            clear_fields: Vec::new(),
+            custom_action: Some(action),
         }
     }
 }
@@ -1532,6 +1565,38 @@ impl OpsConsoleState {
         views::run_gc_request(self);
     }
 
+    pub(crate) fn queue_storage_gc_confirm(self) {
+        if !self.has_perm("security") {
+            return self.show_toast("当前角色缺少 security 运维权限", OpsToastTone::Error);
+        }
+        if self.mutation_busy.get_untracked() {
+            return;
+        }
+        self.pending_confirm.set(Some(PendingConfirm::custom(
+            "确认执行存储孤儿租约 GC？",
+            "将扫描并物理清理已过期的孤儿对象存储文件与租约记录，此操作不可撤销。",
+            "确认执行 GC",
+            true,
+            PendingConfirmAction::RunStorageGc,
+        )));
+    }
+
+    pub(crate) fn queue_close_maintenance_confirm(self) {
+        if !self.has_perm("drain") && !self.has_perm("cfg_trust") {
+            return self.show_toast("当前角色缺少 drain 维护排空权限", OpsToastTone::Error);
+        }
+        if self.mutation_busy.get_untracked() {
+            return;
+        }
+        self.pending_confirm.set(Some(PendingConfirm::custom(
+            "确认关闭全站维护排空广播？",
+            "关闭后将立即撤下客户端维护横幅并恢复全集群正常对外流量状态。",
+            "确认关闭广播",
+            false,
+            PendingConfirmAction::CloseMaintenanceDrain,
+        )));
+    }
+
     pub fn run_mutation(self, m: &str, ep: &str, body: Value, ok: &str, tone: OpsToastTone) {
         self.mutate_on_ok(m, ep, body, ok, tone, Vec::new(), None);
     }
@@ -1640,7 +1705,7 @@ fn render_drain_banner(state: OpsConsoleState) -> View {
             "关闭中…",
             V::Secondary,
             state.mutation_busy,
-            move || state.set_maintenance_drain_mode(false),
+            move || state.queue_close_maintenance_confirm(),
         )
     };
     ui_row(10.0)
@@ -2242,9 +2307,26 @@ fn render_confirm_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
                 meta: [_, _, _, m, ep, ok],
                 payload: pl,
                 clear_fields,
+                custom_action,
                 ..
             }) = s.pending_confirm.get_untracked()
             {
+                if let Some(action) = custom_action {
+                    match action {
+                        PendingConfirmAction::RunStorageGc => {
+                            s.pending_confirm.set(None);
+                            views::run_gc_request(s);
+                        }
+                        PendingConfirmAction::CloseMaintenanceDrain => {
+                            s.pending_confirm.set(None);
+                            s.set_maintenance_drain_mode(false);
+                        }
+                        PendingConfirmAction::ResetWorkspaceQuota { ws_id } => {
+                            views::execute_confirmed_workspace_quota_reset(s, &ws_id);
+                        }
+                    }
+                    return;
+                }
                 let mut clr: Vec<Signal<String>> = Vec::new();
                 for f in clear_fields {
                     match f {
@@ -3297,6 +3379,10 @@ mod tests {
         app.wait_for("待回收租约")
             .expect("stale lease badge rendered in storage tab");
         app.press("id:btnRunGc").expect("press btnRunGc");
+        app.wait_for("id:ops-confirm-dialog-confirm")
+            .expect("storage GC confirmation dialog rendered");
+        app.press("id:ops-confirm-dialog-confirm")
+            .expect("confirm storage GC");
         app.wait_for("存储 GC 部分完成：已清理 4，失败 1")
             .expect("partial GC failure toast rendered");
 

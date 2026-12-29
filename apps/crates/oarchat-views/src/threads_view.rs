@@ -249,7 +249,7 @@ fn filter_threads(
     ch_filter: Option<Uuid>,
     query: &str,
 ) -> Vec<ResolvedThreadSummary> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     all.iter()
         .filter(|item| {
             if filter == TF::Unread && item.unread_reply_count == 0 {
@@ -272,7 +272,7 @@ fn filter_threads(
                     item.channel_name.as_str(),
                 ]
                 .iter()
-                .any(|s| s.to_ascii_lowercase().contains(&q));
+                .any(|s| s.to_lowercase().contains(&q));
                 if !hit {
                     return false;
                 }

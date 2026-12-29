@@ -428,15 +428,7 @@ fn parse_strict_https_url(url: &str) -> Option<(String, &str)> {
 /// `/...`, or path-relative) against `cur_url`, rejecting scheme-relative `//`, non-HTTPS
 /// schemes, backslashes, control/whitespace chars, and dot-segment traversal. Callers must
 /// still validate the returned absolute URL with `is_trusted_updater_url`.
-#[cfg_attr(
-    not(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(target_os = "linux", not(target_env = "ohos")),
-        all(test, not(target_arch = "wasm32"))
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn resolve_updater_redirect_url(cur_url: &str, location: &str) -> Option<String> {
     let loc = location.trim();
     if loc.is_empty()
@@ -519,27 +511,64 @@ pub fn is_trusted_github_asset_url(url: &str) -> bool {
     )
 }
 
-/// Rejects loopback, link-local, RFC1918/CGNAT private IPv4s, `.localhost`/`.local`
-/// names, and raw IPv6 literals so custom signed channel redirects cannot hit local/LAN targets.
+/// Rejects loopback, link-local, RFC1918/CGNAT/reserved IPv4s (including non-canonical
+/// hex/octal/integer/shorthand IPv4 encodings), `.localhost`/`.local`/`.internal`/`.home.arpa`
+/// names, single-label intranet hostnames, and raw IPv6 literals so custom signed channel
+/// redirects cannot hit local/LAN/metadata targets (S5C-2).
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
 fn is_public_https_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.');
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty()
         || h == "localhost"
         || h.ends_with(".localhost")
         || h.ends_with(".local")
+        || h.ends_with(".localdomain")
+        || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".lan")
+        || h.ends_with(".home")
+        || h.ends_with(".corp")
         || h.starts_with('[')
         || h.contains(':')
+        || !h.contains('.')
     {
         return false;
     }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    // Reject any numeric-looking host (integer IPv4 like `2130706433`, hex `0x7f000001`,
+    // octal `0177.0.0.1`, shorthand `127.1`) unless it is a strict canonical 4-octet decimal
+    // IPv4 address with no leading zeros AND is globally routable.
+    let all_numeric_like = labels.iter().all(|l| {
+        l.bytes().all(|b| b.is_ascii_digit())
+            || l.strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    if all_numeric_like {
+        if labels.len() != 4
+            || labels.iter().any(|l| {
+                !l.bytes().all(|b| b.is_ascii_digit()) || (l.len() > 1 && l.starts_with('0'))
+            })
+        {
+            return false;
+        }
+        let Ok(ip) = h.parse::<std::net::Ipv4Addr>() else {
+            return false;
+        };
         let oct = ip.octets();
         let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+        let is_this_network = oct[0] == 0;
+        let is_benchmark = oct[0] == 198 && matches!(oct[1], 18 | 19);
+        let is_doc = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+            || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+            || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+        let is_reserved = oct[0] >= 240;
         if ip.is_loopback()
             || ip.is_private()
             || ip.is_link_local()
@@ -547,6 +576,10 @@ fn is_public_https_host(host: &str) -> bool {
             || ip.is_broadcast()
             || ip.is_multicast()
             || is_cgnat
+            || is_this_network
+            || is_benchmark
+            || is_doc
+            || is_reserved
         {
             return false;
         }
@@ -1544,22 +1577,45 @@ mod engine {
                 Ok(Some(Err(BoundedUreqErr::Transport))) | Ok(None) => {}
             }
         }
-        let req = fetch(HttpRequest {
-            method: "GET".to_string(),
-            url: url.to_string(),
-            headers: vec![
-                ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
-                ("Range".to_string(), format!("bytes=0-{max_bytes}")),
-            ],
-            body: HttpBody::Empty,
-            follow_redirects: true,
-            cache: HttpCache::NoStore,
-        });
-        let resp = match with_timeout(timeout, req).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => return Err(e),
-            Err(()) => return Err(timeout_msg.to_string()),
-        };
+        let mut cur_url = url.to_string();
+        let mut final_resp = None;
+        for _ in 0..=10 {
+            let req = fetch(HttpRequest {
+                method: "GET".to_string(),
+                url: cur_url.clone(),
+                headers: vec![
+                    ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
+                    ("Range".to_string(), format!("bytes=0-{max_bytes}")),
+                ],
+                body: HttpBody::Empty,
+                follow_redirects: false,
+                cache: HttpCache::NoStore,
+            });
+            let r = match with_timeout(timeout, req).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(e),
+                Err(()) => return Err(timeout_msg.to_string()),
+            };
+            if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+                let loc = r
+                    .head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                let next = resolve_updater_redirect_url(&cur_url, &loc)
+                    .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                if !is_trusted_updater_url(&next, allow_signed_custom_https) {
+                    return Err("i18n:updaterErrorInvalidUrl".to_string());
+                }
+                cur_url = next;
+                continue;
+            }
+            final_resp = Some(r);
+            break;
+        }
+        let resp = final_resp.ok_or_else(|| "i18n:updaterErrorTooManyRedirects".to_string())?;
         if !resp.head.url.trim().is_empty()
             && !is_trusted_updater_url(&resp.head.url, allow_signed_custom_https)
         {
@@ -2028,31 +2084,54 @@ mod engine {
             if expected_sz.is_some_and(|sz| sz > MAX_NATIVE_FETCH_FALLBACK_BYTES as u64) {
                 return Err("i18n:updaterErrorTooLarge".to_string());
             }
-            let req = fetch(HttpRequest {
-                method: "GET".to_string(),
-                url,
-                headers: vec![
-                    ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
-                    ("Accept-Encoding".to_string(), "identity".to_string()),
-                    (
-                        "Range".to_string(),
-                        format!("bytes=0-{MAX_NATIVE_FETCH_FALLBACK_BYTES}"),
-                    ),
-                ],
-                body: HttpBody::Empty,
-                follow_redirects: true,
-                cache: HttpCache::NoStore,
-            });
-            let resp = match with_timeout(
-                Duration::from_secs(UPDATE_DOWNLOAD_FALLBACK_TIMEOUT_SECS),
-                req,
-            )
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(e),
-                Err(()) => return Err(tmsg),
-            };
+            let mut cur_url = url;
+            let mut final_resp = None;
+            for _ in 0..=10 {
+                let req = fetch(HttpRequest {
+                    method: "GET".to_string(),
+                    url: cur_url.clone(),
+                    headers: vec![
+                        ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
+                        ("Accept-Encoding".to_string(), "identity".to_string()),
+                        (
+                            "Range".to_string(),
+                            format!("bytes=0-{MAX_NATIVE_FETCH_FALLBACK_BYTES}"),
+                        ),
+                    ],
+                    body: HttpBody::Empty,
+                    follow_redirects: false,
+                    cache: HttpCache::NoStore,
+                });
+                let r = match with_timeout(
+                    Duration::from_secs(UPDATE_DOWNLOAD_FALLBACK_TIMEOUT_SECS),
+                    req,
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(e),
+                    Err(()) => return Err(tmsg.clone()),
+                };
+                if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+                    let loc = r
+                        .head
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                    let next = resolve_updater_redirect_url(&cur_url, &loc)
+                        .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                    if !is_trusted_updater_url(&next, allow_signed_custom_https) {
+                        return Err("i18n:updaterErrorInvalidUrl".to_string());
+                    }
+                    cur_url = next;
+                    continue;
+                }
+                final_resp = Some(r);
+                break;
+            }
+            let resp = final_resp.ok_or_else(|| "i18n:updaterErrorTooManyRedirects".to_string())?;
             if !resp.head.url.trim().is_empty()
                 && !is_trusted_updater_url(&resp.head.url, allow_signed_custom_https)
             {
@@ -3436,19 +3515,42 @@ mod mobile_engine {
         if method.eq_ignore_ascii_case("GET") && max_bytes > 0 {
             headers.push(("Range".to_string(), format!("bytes=0-{max_bytes}")));
         }
-        let req = fetch(HttpRequest {
-            method: method.to_string(),
-            url: url.to_string(),
-            headers,
-            body: HttpBody::Empty,
-            follow_redirects: true,
-            cache: HttpCache::NoStore,
-        });
-        let resp = match with_timeout_shared(timeout, req).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(e),
-            Err(()) => return Err(timeout_msg.to_string()),
-        };
+        let mut cur_url = url.to_string();
+        let mut final_resp = None;
+        for _ in 0..=10 {
+            let req = fetch(HttpRequest {
+                method: method.to_string(),
+                url: cur_url.clone(),
+                headers: headers.clone(),
+                body: HttpBody::Empty,
+                follow_redirects: false,
+                cache: HttpCache::NoStore,
+            });
+            let r = match with_timeout_shared(timeout, req).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(e),
+                Err(()) => return Err(timeout_msg.to_string()),
+            };
+            if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+                let loc = r
+                    .head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                let next = resolve_updater_redirect_url(&cur_url, &loc)
+                    .ok_or_else(|| "i18n:updaterErrorInvalidUrl".to_string())?;
+                if !is_trusted_github_asset_url(&next) {
+                    return Err("i18n:updaterErrorInvalidUrl".to_string());
+                }
+                cur_url = next;
+                continue;
+            }
+            final_resp = Some(r);
+            break;
+        }
+        let resp = final_resp.ok_or_else(|| "i18n:updaterErrorTooManyRedirects".to_string())?;
         if !resp.head.url.trim().is_empty() && !is_trusted_github_asset_url(&resp.head.url) {
             return Err("i18n:updaterErrorInvalidUrl".to_string());
         }
@@ -4000,12 +4102,15 @@ mod mobile_engine {
                     .ok_or_else(|| {
                         ApkStreamErr::Fatal("i18n:updaterErrorInvalidUrl".to_string())
                     })?;
-                if !is_trusted_github_asset_url(&loc) {
+                let next = resolve_updater_redirect_url(&cur_url, &loc).ok_or_else(|| {
+                    ApkStreamErr::Fatal("i18n:updaterErrorInvalidUrl".to_string())
+                })?;
+                if !is_trusted_github_asset_url(&next) {
                     return Err(ApkStreamErr::Fatal(
                         "i18n:updaterErrorInvalidUrl".to_string(),
                     ));
                 }
-                cur_url = loc;
+                cur_url = next;
                 continue;
             }
             if st >= 500 || st == 408 || st == 429 {
@@ -5141,8 +5246,12 @@ pub fn desktop_updater_sidebar_card(store: ClientStore, lpad: f32, rpad: f32) ->
         };
         let sidebar_pri_var = if store.overlay.get().is_some()
             || store.inline_editing_message_id.get().is_some()
-            || store.right_panel.get() == crate::state::RightPanel::ChannelSettings
-        {
+            || store.email_reply_open_msg.get().is_some()
+            || matches!(
+                store.right_panel.get(),
+                crate::state::RightPanel::ChannelSettings
+                    | crate::state::RightPanel::ChannelNotebook
+            ) {
             BVar::Secondary
         } else {
             BVar::Primary
@@ -8438,5 +8547,33 @@ mod tests {
                 .any(|t| t.contains("官网下载") || t.contains("GitHub")),
             "iOS Failed card must not display external download copy, got: {ios_texts:?}"
         );
+    }
+
+    #[test]
+    fn s5c2_updater_host_hardening_rejects_obfuscated_ips_and_internal_tlds() {
+        for bad in [
+            "0x7f000001",
+            "2130706433",
+            "0177.0.0.1",
+            "127.1",
+            "0x7f.0.0.1",
+            "metadata.internal",
+            "router.home.arpa",
+            "intranet.corp",
+            "printer.lan",
+            "169.254.169.254",
+            "localhost",
+        ] {
+            assert!(
+                !is_public_https_host(bad),
+                "S5C-2: is_public_https_host must reject {bad}"
+            );
+        }
+        for good in ["oarchat.com", "releases.oarchat.com", "github.com"] {
+            assert!(
+                is_public_https_host(good),
+                "S5C-2: is_public_https_host must allow public host {good}"
+            );
+        }
     }
 }

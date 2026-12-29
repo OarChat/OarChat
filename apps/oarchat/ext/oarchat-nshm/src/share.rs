@@ -124,9 +124,7 @@ where
     #[cfg(target_os = "ios")]
     {
         let _ = mime;
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            on_done(ios_impl::present_share_sheet(&path));
-        });
+        ios_impl::present_share_sheet_with_retry(path, true, on_done);
     }
     #[cfg(target_os = "macos")]
     {
@@ -320,6 +318,40 @@ pub fn detect_verified_gallery_media_from_bytes(bytes: &[u8]) -> Option<Verified
         });
     }
     None
+}
+
+/// Strips ASCII/Unicode control chars, Bidi override controls, path separators,
+/// and traversal segments from a user-visible download filename (S6-5).
+pub fn sanitize_public_download_display_name(raw: &str) -> String {
+    let no_ctrl: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    let leaf = no_ctrl
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut cleaned = leaf.to_string();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_' || c == '.') {
+        return String::new();
+    }
+    cleaned.chars().take(180).collect()
 }
 
 /// Probes a local file before MediaStore/Photos insertion: rejects symlinks, non-regular
@@ -518,9 +550,7 @@ where
     #[cfg(target_os = "ios")]
     {
         let _ = (display_name, mime);
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            on_done(ios_impl::present_document_export_picker(&path));
-        });
+        ios_impl::present_document_export_picker_with_retry(path, true, on_done);
     }
     #[cfg(target_os = "android")]
     {
@@ -673,21 +703,63 @@ pub(crate) mod ios_impl {
         Some(top)
     }
 
-    pub(super) fn present_share_sheet(path: &Path) -> NativeShareResult {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PresentationReadiness {
+        Ready,
+        Busy,
+    }
+
+    unsafe fn check_vc_ready_to_present(vc: &AnyObject) -> PresentationReadiness {
+        let existing_presented: Option<Retained<AnyObject>> =
+            unsafe { msg_send![vc, presentedViewController] };
+        let being_dismissed: Bool = unsafe { msg_send![vc, isBeingDismissed] };
+        if existing_presented.is_some() || being_dismissed.as_bool() {
+            PresentationReadiness::Busy
+        } else {
+            PresentationReadiness::Ready
+        }
+    }
+
+    pub(super) fn present_share_sheet_with_retry<F>(path: PathBuf, allow_retry: bool, on_done: F)
+    where
+        F: FnOnce(NativeShareResult) + Send + 'static,
+    {
+        dispatch2::DispatchQueue::main().exec_async(move || match try_present_share_sheet(&path) {
+            Ok(res) => on_done(res),
+            Err(()) if allow_retry => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                    present_share_sheet_with_retry(path, false, on_done);
+                });
+            }
+            Err(()) => on_done(NativeShareResult::Failed(
+                "view controller busy presenting or dismissing".into(),
+            )),
+        });
+    }
+
+    fn try_present_share_sheet(path: &Path) -> Result<NativeShareResult, ()> {
         if !path.exists() {
-            return NativeShareResult::Failed("share file missing on disk".into());
+            return Ok(NativeShareResult::Failed(
+                "share file missing on disk".into(),
+            ));
         }
         let Some(top_vc) = (unsafe { top_presented_vc() }) else {
-            return NativeShareResult::Unavailable;
+            return Ok(NativeShareResult::Unavailable);
         };
+        if unsafe { check_vc_ready_to_present(&top_vc) } == PresentationReadiness::Busy {
+            return Err(());
+        }
         let Some(url) = (unsafe { apple_helpers::nsurl_file_url(path) }) else {
-            return NativeShareResult::Failed("invalid file URL".into());
+            return Ok(NativeShareResult::Failed("invalid file URL".into()));
         };
         let Some(items) = (unsafe { apple_helpers::nsarray_single(&url) }) else {
-            return NativeShareResult::Failed("failed to construct NSArray".into());
+            return Ok(NativeShareResult::Failed(
+                "failed to construct NSArray".into(),
+            ));
         };
         let Some(avc_cls) = AnyClass::get(c"UIActivityViewController") else {
-            return NativeShareResult::Unavailable;
+            return Ok(NativeShareResult::Unavailable);
         };
         let alloc: Allocated<AnyObject> = unsafe { msg_send![avc_cls, alloc] };
         let null_acts: *const AnyObject = std::ptr::null();
@@ -695,7 +767,9 @@ pub(crate) mod ios_impl {
             msg_send![alloc, initWithActivityItems: &*items, applicationActivities: null_acts]
         };
         let Some(avc) = avc else {
-            return NativeShareResult::Failed("UIActivityViewController init returned nil".into());
+            return Ok(NativeShareResult::Failed(
+                "UIActivityViewController init returned nil".into(),
+            ));
         };
 
         // Configure popover anchor for iPadOS so presentation never raises NSGenericException.
@@ -724,32 +798,62 @@ pub(crate) mod ios_impl {
                 completion: nil_completion
             ]
         };
-        NativeShareResult::Presented
+        Ok(NativeShareResult::Presented)
     }
 
-    pub(super) fn present_document_export_picker(path: &Path) -> NativeShareResult {
+    pub(super) fn present_document_export_picker_with_retry<F>(
+        path: PathBuf,
+        allow_retry: bool,
+        on_done: F,
+    ) where
+        F: FnOnce(NativeShareResult) + Send + 'static,
+    {
+        dispatch2::DispatchQueue::main().exec_async(
+            move || match try_present_document_export_picker(&path) {
+                Ok(res) => on_done(res),
+                Err(()) if allow_retry => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                        present_document_export_picker_with_retry(path, false, on_done);
+                    });
+                }
+                Err(()) => on_done(NativeShareResult::Failed(
+                    "view controller busy presenting or dismissing".into(),
+                )),
+            },
+        );
+    }
+
+    fn try_present_document_export_picker(path: &Path) -> Result<NativeShareResult, ()> {
         if !path.exists() {
-            return NativeShareResult::Failed("export file missing on disk".into());
+            return Ok(NativeShareResult::Failed(
+                "export file missing on disk".into(),
+            ));
         }
         let Some(top_vc) = (unsafe { top_presented_vc() }) else {
-            return NativeShareResult::Unavailable;
+            return Ok(NativeShareResult::Unavailable);
         };
+        if unsafe { check_vc_ready_to_present(&top_vc) } == PresentationReadiness::Busy {
+            return Err(());
+        }
         let Some(url) = (unsafe { apple_helpers::nsurl_file_url(path) }) else {
-            return NativeShareResult::Failed("invalid file URL".into());
+            return Ok(NativeShareResult::Failed("invalid file URL".into()));
         };
         let Some(urls) = (unsafe { apple_helpers::nsarray_single(&url) }) else {
-            return NativeShareResult::Failed("failed to construct NSArray".into());
+            return Ok(NativeShareResult::Failed(
+                "failed to construct NSArray".into(),
+            ));
         };
         let Some(picker_cls) = AnyClass::get(c"UIDocumentPickerViewController") else {
-            return NativeShareResult::Unavailable;
+            return Ok(NativeShareResult::Unavailable);
         };
         let alloc: Allocated<AnyObject> = unsafe { msg_send![picker_cls, alloc] };
         let picker: Option<Retained<AnyObject>> =
             unsafe { msg_send![alloc, initForExportingURLs: &*urls, asCopy: Bool::YES] };
         let Some(picker) = picker else {
-            return NativeShareResult::Failed(
+            return Ok(NativeShareResult::Failed(
                 "UIDocumentPickerViewController initForExportingURLs returned nil".into(),
-            );
+            ));
         };
 
         let popover: Option<Retained<AnyObject>> =
@@ -777,7 +881,7 @@ pub(crate) mod ios_impl {
                 completion: nil_completion
             ]
         };
-        NativeShareResult::Presented
+        Ok(NativeShareResult::Presented)
     }
 
     pub(super) fn save_to_photo_library<F>(path: PathBuf, is_video: bool, on_done: F)
@@ -791,8 +895,8 @@ pub(crate) mod ios_impl {
             }
         };
 
-        if !path.exists() {
-            finish(NativeShareResult::Failed("media file missing".into()));
+        if let Err(reason) = crate::share::probe_verified_gallery_media_file(&path, is_video) {
+            finish(NativeShareResult::Failed(reason));
             return;
         }
         let Some(ph_lib_cls) = AnyClass::get(c"PHPhotoLibrary") else {
@@ -1791,18 +1895,32 @@ mod android_impl {
         display_name: &str,
         mime: &str,
     ) -> NativeShareResult {
+        // S6-5: Reject symlinks/non-regular files and strip Bidi overrides, control
+        // chars, and path separators from `display_name` before MediaStore insertion.
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return NativeShareResult::Failed("failed to stat local download file".into());
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return NativeShareResult::Failed("refusing to export non-regular file".into());
+        }
         let mut file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(_) => {
                 return NativeShareResult::Failed("failed to open local download file".into());
             }
         };
-        let eff_name = if display_name.trim().is_empty() {
+        let raw_name = if display_name.trim().is_empty() {
             path.file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("oarchat-file")
         } else {
             display_name
+        };
+        let sanitized = crate::share::sanitize_public_download_display_name(raw_name);
+        let eff_name = if sanitized.is_empty() {
+            "oarchat-file"
+        } else {
+            sanitized.as_str()
         };
         let eff_mime = if mime.trim().is_empty() {
             "application/octet-stream"
@@ -2282,5 +2400,20 @@ mod gallery_media_validation_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s6_5_sanitize_public_download_display_name_strips_bidi_and_traversal() {
+        let spoof = sanitize_public_download_display_name("invoice\u{202E}gpj.exe");
+        assert!(!spoof.contains('\u{202E}'));
+        assert_eq!(spoof, "invoicegpj.exe");
+
+        let trav = sanitize_public_download_display_name("../../etc/passwd\0.txt");
+        assert!(!trav.contains('/'));
+        assert!(!trav.contains('\\'));
+        assert!(!trav.contains('\0'));
+
+        assert_eq!(sanitize_public_download_display_name(".."), "");
+        assert_eq!(sanitize_public_download_display_name("   "), "");
     }
 }

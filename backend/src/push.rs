@@ -1828,6 +1828,161 @@ afns! {
         if enq > 0 { state.push_wakeup.notify_one(); }
         Ok(enq)
     };
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_and_lock_support_push_device_for_send_in_tx(
+        tx: &mut PgTx<'_>,
+        workspace_id: Uuid,
+        session_id: Uuid,
+        dev_id: Uuid,
+        uid: Uuid,
+        tok: &str,
+        env: &str,
+        bid: &str,
+        provider: &str,
+        endpoint_opt: Option<&str>,
+        claimed_session_id: Option<Uuid>,
+        include_mentioned_non_agents: bool,
+        snap: &RuntimeSnapshot,
+    ) -> Res<bool> => {
+        let now = Utc::now();
+        let kids = valid_jwt_kids(snap);
+
+        let ws_ok: bool = qs1!(
+            &mut **tx,
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1 AND suspended_at IS NULL FOR SHARE)",
+            workspace_id
+        )?;
+        if !ws_ok {
+            return Ok(false);
+        }
+        let mem_ok: bool = qs1!(
+            &mut **tx,
+            "SELECT EXISTS(
+                 SELECT 1 FROM memberships
+                 WHERE workspace_id = $1 AND user_id = $2
+                   AND deactivated_at IS NULL AND role <> 'guest'
+                 FOR SHARE
+             )",
+            workspace_id,
+            uid
+        )?;
+        if !mem_ok {
+            return Ok(false);
+        }
+        let sess_exists: Option<i32> = qso!(
+            &mut **tx,
+            "SELECT 1 FROM support_sessions WHERE id = $1 AND workspace_id = $2 FOR SHARE",
+            session_id,
+            workspace_id
+        )?;
+        if sess_exists.is_none() {
+            return Ok(false);
+        }
+        if !include_mentioned_non_agents {
+            let duty_ok: Option<i32> = qso!(
+                &mut **tx,
+                "SELECT 1 FROM workspace_support_agents
+                 WHERE workspace_id = $1 AND user_id = $2 AND duty_online = TRUE
+                 FOR SHARE",
+                workspace_id,
+                uid
+            )?;
+            if duty_ok.is_none() {
+                return Ok(false);
+            }
+        }
+
+        let urow: Option<(i32, Option<UtcDt>)> = sqlx::query_as(
+            "SELECT token_version, deactivated_at FROM users WHERE id = $1 FOR SHARE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((user_tv, None)) = urow else {
+            return Ok(false);
+        };
+
+        if let Some(sid) = claimed_session_id {
+            let srow: Option<(i32, UtcDt, Option<UtcDt>, Option<UtcDt>)> = sqlx::query_as(
+                "SELECT token_version, expires_at, absolute_expires_at, revoked_at
+                 FROM user_sessions
+                 WHERE id = $1 AND user_id = $2
+                 FOR SHARE",
+            )
+            .bind(sid)
+            .bind(uid)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let valid_sess = matches!(
+                srow,
+                Some((tv, exp, abs, None))
+                    if tv == user_tv && exp > now && abs.is_none_or(|a| a > now)
+            );
+            if !valid_sess {
+                return Ok(false);
+            }
+        }
+
+        let Some(pd_row) = qo!(
+            &mut **tx,
+            "SELECT user_id, token, environment, bundle_id, provider, endpoint,
+                    session_id, refresh_bound, session_expires_at, session_token_version,
+                    session_jwt_kid, session_token_hash
+             FROM push_devices
+             WHERE id = $1
+             FOR SHARE",
+            dev_id
+        )?
+        else {
+            return Ok(false);
+        };
+        let pd_uid: Uuid = pd_row.get("user_id");
+        let pd_tok: String = pd_row.get("token");
+        let pd_env: String = pd_row.get("environment");
+        let pd_bid: String = pd_row.get("bundle_id");
+        let pd_prov: String = pd_row.get("provider");
+        let pd_ep: Option<String> = pd_row.get("endpoint");
+        let pd_sid: Option<Uuid> = pd_row.get("session_id");
+        let pd_refresh_bound: bool = pd_row.get("refresh_bound");
+        let pd_sess_exp: Option<UtcDt> = pd_row.get("session_expires_at");
+        let pd_sess_tv: Option<i32> = pd_row.get("session_token_version");
+        let pd_kid: Option<String> = pd_row.get("session_jwt_kid");
+        let pd_tok_hash: Option<String> = pd_row.get("session_token_hash");
+
+        if pd_uid != uid
+            || pd_tok != tok
+            || pd_env != env
+            || pd_bid != bid
+            || pd_prov != provider
+            || pd_ep.as_deref() != endpoint_opt
+            || pd_sid != claimed_session_id
+        {
+            return Ok(false);
+        }
+        if pd_sid.is_none() || !pd_refresh_bound {
+            if pd_sess_exp.is_none_or(|e| e <= now) {
+                return Ok(false);
+            }
+            if pd_sid.is_none() && pd_sess_tv != Some(user_tv) {
+                return Ok(false);
+            }
+            if pd_kid.as_deref().is_none_or(|k| !kids.iter().any(|vk| vk == k)) {
+                return Ok(false);
+            }
+            let Some(ref th) = pd_tok_hash else {
+                return Ok(false);
+            };
+            let revoked: bool = qs1!(
+                &mut **tx,
+                "SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE token_hash = $1 AND expires_at > now())",
+                th
+            )?;
+            if revoked {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
     /// Sends immediate wake/alert pushes for a Live Support visitor message or internal
     /// `@mention` to active devices owned by designated on-duty agents (or `@mentioned`
     /// workspace teammates when `include_mentioned_non_agents` is true), honoring APNs,
@@ -1868,6 +2023,8 @@ afns! {
         let kids = valid_jwt_kids(&snap);
         let q_devices = format!(
             "SELECT pd.id, pd.user_id, pd.token, pd.environment, pd.bundle_id, pd.provider, pd.endpoint,
+                    pd.updated_at AS device_updated_at,
+                    pd.session_id AS device_session_id,
                     COALESCE(pd.locale, 'zh') AS locale,
                     pd.timezone_offset_minutes,
                     COALESCE(up.data, '{{}}'::jsonb) AS preferences_data
@@ -1949,6 +2106,8 @@ afns! {
             let env: String = row.get("environment");
             let bundle_id: String = row.get("bundle_id");
             let endpoint_opt: Option<String> = row.get("endpoint");
+            let device_updated_at: UtcDt = row.get("device_updated_at");
+            let device_session_id: Option<Uuid> = row.get("device_session_id");
             let locale: String = row.get("locale");
             let tz_min: i32 = row.get("timezone_offset_minutes");
             let prefs: Value = row.get("preferences_data");
@@ -2008,6 +2167,33 @@ afns! {
             };
             let payload =
                 build_support_apns_payload(&title, &alert, None, workspace_id, session_id, message_id);
+
+            let hold_lock_across_plaintext_send =
+                matches!(provider.as_str(), "apns" | "fcm") && !use_official_relay;
+            let mut held_lock_tx = Some(state.db.begin().await?);
+            let device_still_valid = verify_and_lock_support_push_device_for_send_in_tx(
+                held_lock_tx.as_mut().unwrap(),
+                workspace_id,
+                session_id,
+                dev_id,
+                uid,
+                &token,
+                &env,
+                &bundle_id,
+                &provider,
+                endpoint_opt.as_deref(),
+                device_session_id,
+                include_mentioned_non_agents,
+                &send_snap,
+            )
+            .await?;
+            if !device_still_valid {
+                let _ = held_lock_tx.take().unwrap().rollback().await;
+                continue;
+            }
+            if !hold_lock_across_plaintext_send {
+                let _ = held_lock_tx.take().unwrap().commit().await;
+            }
 
             let outcome: ApnsDeliveryResult = match provider.as_str() {
                 "webpush" => {
@@ -2197,17 +2383,22 @@ afns! {
                 _ => perr(400, "unsupported_provider"),
             };
 
+            if let Some(lock_tx) = held_lock_tx.take() {
+                let _ = lock_tx.commit().await;
+            }
+
             match outcome {
                 ApnsDeliveryResult::Delivered { .. } => {
                     sent += 1;
                 }
                 ApnsDeliveryResult::InvalidToken { .. } => {
                     if let Err(e) = sqlx::query(
-                        "DELETE FROM push_devices WHERE id = $1 AND user_id = $2 AND token = $3",
+                        "DELETE FROM push_devices WHERE id = $1 AND user_id = $2 AND token = $3 AND updated_at = $4",
                     )
                     .bind(dev_id)
                     .bind(uid)
                     .bind(&token)
+                    .bind(device_updated_at)
                     .execute(&state.db)
                     .await
                     {

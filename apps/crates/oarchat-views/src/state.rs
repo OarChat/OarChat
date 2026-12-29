@@ -412,6 +412,12 @@ define_types! {
                 paths: Vec<(String, String)>,
                 file_sizes: Vec<u64>,
             },
+            ConfirmNotebookLocalFileDrop {
+                note_id: Uuid,
+                paths: Vec<(String, String)>,
+                file_sizes: Vec<u64>,
+                shared_channel_name: Option<String>,
+            },
             UploadQuotaBlocked(Box<UploadQuotaBlockState>),
             DesktopUpdateDialog,
             NotebookSecurity,
@@ -2183,6 +2189,9 @@ define_client_store! {
         pub unfurl_negative_cache: Stored<TtlKeySet<String>> = stored(TtlKeySet::new(MAX_UNFURL_NEGATIVE_CACHE)),
         pub unfurl_image_backoff: Stored<TtlKeySet<String>> = stored(TtlKeySet::new(MAX_UNFURL_NEGATIVE_CACHE)),
         pub recently_deleted_message_ids: Stored<FifoSet<Uuid>> = stored(FifoSet::new(256)),
+        pub bot_rotate_inflight: Stored<HashSet<Uuid>> = stored(HashSet::new()),
+        pub slash_rotate_inflight: Stored<HashSet<Uuid>> = stored(HashSet::new()),
+        pub pending_secret_overlays: Stored<VecDeque<ActiveOverlay>> = stored(VecDeque::new()),
         pub parsed_markdown_cache: PerKeyLru<(u64, u64), CachedMarkdownEntry> = PerKeyLru::from_lru(c.initial_md_cache),
         pub collapsed_category_ids: Signal<HashSet<Uuid>> = signal(load_persisted_collapsed_categories()),
         pub screen_capture_protection: Signal<bool> = signal(load_persisted_screen_capture_protection()),
@@ -6266,6 +6275,8 @@ compact_items! {
 
     impl ClientStore {
         pub(crate) fn build_base(scenario: Option<&str>, live_mode: bool) -> Self {
+            #[cfg(test)]
+            oarchat_nshm::enable_in_memory_credential_test_mode();
             let (initial_locale_pref, initial_locale) = if matches!(scenario, Some("chat_en" | "auth_en")) {
                 (LocalePreference::En, Locale::En)
             } else if scenario.is_some() {
@@ -7049,6 +7060,7 @@ compact_items! {
                     }
                 }
                 ActiveOverlay::ConfirmLocalFileUpload { .. }
+                | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
                 | ActiveOverlay::UploadQuotaBlocked(_) => {
                     self.close_overlay();
                 }
@@ -7381,8 +7393,28 @@ compact_items! {
                     | ActiveOverlay::ConfirmDestroyNotebookNote(_)
                     | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
                     | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
+                    | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
                     | ActiveOverlay::ConfirmResetNotebookVault
             )
+        }
+        pub fn is_one_time_secret_overlay_open_untracked(self) -> bool {
+            self.overlay.with_untracked(|ov| {
+                matches!(
+                    ov,
+                    Some(ActiveOverlay::BotTokenOnce { .. } | ActiveOverlay::SlashSecretOnce { .. })
+                )
+            })
+        }
+        pub fn present_one_time_secret_overlay(self, next: ActiveOverlay) {
+            if self.is_one_time_secret_overlay_open_untracked() {
+                self.pending_secret_overlays.with(|q| q.push_back(next));
+            } else {
+                self.overlay.set(Some(next));
+            }
+        }
+        pub fn dismiss_one_time_secret_overlay(self) {
+            let queued = self.pending_secret_overlays.with(VecDeque::pop_front);
+            self.overlay.set(queued);
         }
         pub fn close_notebook_overlays(self) {
             self.close_overlay_if(Self::is_notebook_overlay);
@@ -7418,6 +7450,113 @@ compact_items! {
                             || m.channel_id == active_channel_id
                             || root_ch == Some(m.channel_id)
                     });
+                });
+            }
+        }
+        fn collect_retained_secondary_msg_keys(self) -> HashSet<Uuid> {
+            let mut keep = HashSet::new();
+            for sig in [
+                self.pinned_items,
+                self.saved_items,
+                self.later_items,
+                self.mentions_list,
+                self.threads_list,
+                self.search_results,
+            ] {
+                sig.with_untracked(|list| {
+                    for m in list {
+                        keep.insert(m.id);
+                        keep.insert(m.stable_key());
+                        if let Some(ck) = m.client_key {
+                            keep.insert(ck);
+                        }
+                    }
+                });
+            }
+            keep
+        }
+        pub(crate) fn prune_message_metadata_maps(self, keys: &HashSet<Uuid>) {
+            if keys.is_empty() {
+                return;
+            }
+            if self
+                .meeting_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.meeting_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .notebook_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.notebook_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .structured_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.structured_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .analytics_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.analytics_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .monitor_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.monitor_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .email_metas
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.email_metas.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .internal_only_msg_ids
+                .with_untracked(|s| keys.iter().any(|k| s.contains(k)))
+            {
+                self.internal_only_msg_ids.update(|s| {
+                    for k in keys {
+                        s.remove(k);
+                    }
+                });
+            }
+            if self
+                .message_icon_emojis
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.message_icon_emojis.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
                 });
             }
         }
@@ -7458,8 +7597,19 @@ compact_items! {
                 })
             });
             if needs_evict {
+                let mut evicted_keys = HashSet::new();
                 self.messages.update(|all| {
-                    all.retain(|m| m.pending_outbox || keep_set.contains(&m.channel_id));
+                    all.retain(|m| {
+                        let keep_ch = m.pending_outbox || keep_set.contains(&m.channel_id);
+                        if !keep_ch {
+                            evicted_keys.insert(m.id);
+                            evicted_keys.insert(m.stable_key());
+                            if let Some(ck) = m.client_key {
+                                evicted_keys.insert(ck);
+                            }
+                        }
+                        keep_ch
+                    });
                     let (mut root_counts, mut reply_counts, mut active_thread_replies, mut keep) = (
                         HashMap::<Uuid, usize>::new(),
                         HashMap::<Uuid, usize>::new(),
@@ -7482,8 +7632,23 @@ compact_items! {
                         }
                     }
                     let mut it = keep.into_iter();
-                    all.retain(|_| it.next().unwrap_or(true));
+                    all.retain(|m| {
+                        let k = it.next().unwrap_or(true);
+                        if !k {
+                            evicted_keys.insert(m.id);
+                            evicted_keys.insert(m.stable_key());
+                            if let Some(ck) = m.client_key {
+                                evicted_keys.insert(ck);
+                            }
+                        }
+                        k
+                    });
                 });
+                if !evicted_keys.is_empty() {
+                    let secondary = self.collect_retained_secondary_msg_keys();
+                    evicted_keys.retain(|k| !secondary.contains(k));
+                    self.prune_message_metadata_maps(&evicted_keys);
+                }
             }
         }
         pub(crate) fn enforce_channel_ram_cap(self, channel_id: Uuid) {
@@ -7505,6 +7670,7 @@ compact_items! {
                 MAX_MESSAGES_PER_CHANNEL_IN_RAM
             };
             let active_thread_cap = MAX_MESSAGES_PER_CHANNEL_IN_RAM * 2;
+            let mut evicted_keys = HashSet::new();
             self.messages.update(|all| {
                 let (mut roots, mut replies, mut active_thread_replies) = (0usize, 0usize, 0usize);
                 let mut keep = vec![true; all.len()];
@@ -7541,9 +7707,24 @@ compact_items! {
                 }
                 if trimmed {
                     let mut it = keep.into_iter();
-                    all.retain(|_| it.next().unwrap_or(true));
+                    all.retain(|m| {
+                        let k = it.next().unwrap_or(true);
+                        if !k {
+                            evicted_keys.insert(m.id);
+                            evicted_keys.insert(m.stable_key());
+                            if let Some(ck) = m.client_key {
+                                evicted_keys.insert(ck);
+                            }
+                        }
+                        k
+                    });
                 }
             });
+            if !evicted_keys.is_empty() {
+                let secondary = self.collect_retained_secondary_msg_keys();
+                evicted_keys.retain(|k| !secondary.contains(k));
+                self.prune_message_metadata_maps(&evicted_keys);
+            }
         }
         fn apply_effective_locale_local(self, locale: Locale) {
             let prev = self.locale.get_untracked();
@@ -7760,6 +7941,9 @@ compact_items! {
             self.reset_command_palette(false);
             self.email_inbox_sync
                 .with(crate::integrations_api::EmailInboxSyncStore::clear_channels);
+            self.bot_rotate_inflight.with(HashSet::clear);
+            self.slash_rotate_inflight.with(HashSet::clear);
+            self.pending_secret_overlays.with(VecDeque::clear);
             self.bump_cache_generation();
             if let Some(keep_fid) = preserve_own_avatar {
                 self.resolved_file_urls.retain_with(|(fid, _), _| *fid == keep_fid, |u| revoke_blob_url_if_needed(u.as_str()));
@@ -7963,6 +8147,22 @@ compact_items! {
             touch_disk_caches: bool,
             purge_disk_media_cache: bool,
         ) {
+            self.wipe_user_scoped_memory_for_account_opts(
+                prev_keychain_account,
+                preserve_deep_link_auth,
+                touch_disk_caches,
+                purge_disk_media_cache,
+                purge_disk_media_cache,
+            );
+        }
+        fn wipe_user_scoped_memory_for_account_opts(
+            self,
+            prev_keychain_account: Option<(Uuid, String)>,
+            preserve_deep_link_auth: bool,
+            touch_disk_caches: bool,
+            purge_disk_media_cache: bool,
+            clear_notebook_queues: bool,
+        ) {
             self.release_upload_item_previews(ComposerScope::Main, false);
             self.release_upload_item_previews(ComposerScope::Thread, false);
             self.discard_all_stashed_attachment_drafts(false);
@@ -7973,7 +8173,7 @@ compact_items! {
                 && let Some((uid, origin)) = prev_keychain_account
                 && !uid.is_nil()
             {
-                if purge_disk_media_cache {
+                if clear_notebook_queues {
                     crate::notebook_api::clear_keychain_for_account(uid, &origin);
                 } else {
                     crate::notebook_api::clear_keychain_only_for_account(uid, &origin);
@@ -8725,7 +8925,7 @@ compact_items! {
                 crate::local_cache::clear_unsynced_credential_write_marker();
                 nsh_core::storage::Storage::remove_item("oarchat.session.v1");
                 clear_all_boot_snapshots();
-                self.wipe_user_scoped_memory_for_account(prev_account.clone(), false, true, false);
+                self.wipe_user_scoped_memory_for_account_opts(prev_account.clone(), false, true, true, false);
                 self.auth_stage.set(AuthStage::SignIn);
             });
             if !reauth_notes.is_empty()
@@ -8846,20 +9046,22 @@ compact_items! {
             close_deleted_overlays: bool,
             persist_tombstone: bool,
         ) -> (Option<Uuid>, Vec<Uuid>) {
-            let (removed_ids, deleted_keys, existing_meta, deleted_msg_snap) = self.messages.with_untracked(|all| {
-                let (mut ids, mut keys, mut meta, mut snap) = (HashSet::from([message_id]), vec![message_id], None, None);
+            let (removed_ids, deleted_keys, existing_meta, deleted_msg_snap, mut deleted_att_file_ids) = self.messages.with_untracked(|all| {
+                let (mut ids, mut keys, mut meta, mut snap, mut fids) = (HashSet::from([message_id]), vec![message_id], None, None, HashSet::new());
                 for m in all {
                     if m.id == message_id {
                         meta = Some((m.channel_id, m.pinned, m.parent_id));
                         snap = Some((m.channel_id, m.seq, m.parent_id, m.sender_id, m.is_webhook));
                         if let Some(ck) = m.client_key { keys.push(ck); }
+                        for a in &m.attachments { fids.insert(a.id); }
                     } else if m.parent_id == Some(message_id) {
                         ids.insert(m.id);
                         keys.push(m.id);
                         if let Some(ck) = m.client_key { keys.push(ck); }
+                        for a in &m.attachments { fids.insert(a.id); }
                     }
                 }
-                (ids, keys, meta, snap)
+                (ids, keys, meta, snap, fids)
             });
             let eff_cid = channel_hint
                 .filter(|id| !id.is_nil())
@@ -9009,6 +9211,39 @@ compact_items! {
                     })
                 {
                     self.overlay.set(None);
+                }
+                deleted_att_file_ids.extend(removed_file_ids);
+            }
+            if !deleted_att_file_ids.is_empty() {
+                crate::live_api_ext::evict_cached_media_for_file_ids(
+                    deleted_att_file_ids.into_iter().collect(),
+                );
+            }
+            let prune_meta_keys: HashSet<Uuid> = deleted_keys.iter().copied().collect();
+            self.prune_message_metadata_maps(&prune_meta_keys);
+            if let Some((del_cid, del_seq, None, _, _)) = deleted_msg_snap
+                && del_seq > 0
+            {
+                let mut cleared_preview = false;
+                update_vec_item(self.channels, |c| c.id == del_cid, |ch| {
+                    if ch
+                        .last_message_preview
+                        .as_ref()
+                        .is_some_and(|p| p.seq == del_seq)
+                    {
+                        ch.last_message_preview = None;
+                        cleared_preview = true;
+                    }
+                });
+                let cur_ws = self.active_workspace_id.get_untracked();
+                scrub_channel_preview_in_persistent_snapshots(
+                    del_cid,
+                    None,
+                    Some(del_seq),
+                    (!cur_ws.is_nil()).then_some(cur_ws),
+                );
+                if cleared_preview {
+                    self.persist_boot_snapshot();
                 }
             }
             if let Some(cid) = was_pinned_ch {
@@ -9432,6 +9667,16 @@ compact_items! {
             }
             let (client_id, parent) = (message.client_msg_id, message.parent_id);
             let msg = live_api::message_from_dto(&message, locale);
+            let is_active_ch = msg.channel_id == self.active_channel_id.get_untracked();
+            let is_open_reply = parent.is_some() && self.active_thread_root_id.get_untracked() == parent;
+            let in_archive_gap = parent.is_none()
+                && self.channel_has_newer_gap.get_untracked() == Some(msg.channel_id);
+            let keep_in_ram = !in_archive_gap
+                && (is_active_ch || is_open_reply || self.recent_channel_lru.with(|lru| lru.contains(&msg.channel_id)));
+            let cur_uid = self.current_user_id.get_untracked();
+            let is_mine = !message.webhook && cur_uid.is_some() && msg.sender_id == cur_uid;
+            let is_mention = cur_uid.is_some_and(|uid| direct_mentions.contains(&uid) || message.mentions.contains(&uid));
+            let store_msg_meta = found_ch && (keep_in_ram || is_mention);
             let mut meeting_title: Option<String> = None;
             if let Some(meeting_val) = message.body.get("meeting")
                 && let Ok(card) =
@@ -9440,17 +9685,20 @@ compact_items! {
                 if !card.title.trim().is_empty() {
                     meeting_title = Some(card.title.clone());
                 }
-                let mkey = msg.stable_key();
-                let mid = msg.id;
-                self.meeting_cards.update(|m| {
-                    m.insert(mkey, card.clone());
-                    m.insert(mid, card.clone());
-                    if !client_id.is_nil() {
-                        m.insert(client_id, card);
-                    }
-                });
+                if store_msg_meta {
+                    let mkey = msg.stable_key();
+                    let mid = msg.id;
+                    self.meeting_cards.update(|m| {
+                        m.insert(mkey, card.clone());
+                        m.insert(mid, card.clone());
+                        if !client_id.is_nil() {
+                            m.insert(client_id, card);
+                        }
+                    });
+                }
             }
-            if let Some(nb_val) = message.body.get("notebook_card")
+            if store_msg_meta
+                && let Some(nb_val) = message.body.get("notebook_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::notebook::NotebookCardDto>(nb_val.clone())
             {
@@ -9464,7 +9712,9 @@ compact_items! {
                     }
                 });
             }
-            if let Some(card) = crate::live_api::extract_structured_card_from_body(&message.body) {
+            if store_msg_meta
+                && let Some(card) = crate::live_api::extract_structured_card_from_body(&message.body)
+            {
                 let mkey = msg.stable_key();
                 let mid = msg.id;
                 self.structured_cards.update(|m| {
@@ -9475,7 +9725,7 @@ compact_items! {
                     }
                 });
             }
-            if found_ch
+            if store_msg_meta
                 && let Some(an_val) = message.body.get("analytics_card")
                 && let Ok(card) =
                     serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
@@ -9505,16 +9755,18 @@ compact_items! {
                 } else {
                     card
                 };
-                let mkey = msg.stable_key();
-                let mid = msg.id;
                 let is_live_alert = !effective.redacted && effective.card_kind == "alert";
-                self.monitor_cards.update(|m| {
-                    m.insert(mkey, effective.clone());
-                    m.insert(mid, effective.clone());
-                    if !client_id.is_nil() {
-                        m.insert(client_id, effective);
-                    }
-                });
+                if store_msg_meta {
+                    let mkey = msg.stable_key();
+                    let mid = msg.id;
+                    self.monitor_cards.update(|m| {
+                        m.insert(mkey, effective.clone());
+                        m.insert(mid, effective.clone());
+                        if !client_id.is_nil() {
+                            m.insert(client_id, effective);
+                        }
+                    });
+                }
                 if is_live_alert {
                     self.monitor.last_synced_ms.set(0);
                     if self.live_mode.get_untracked()
@@ -9529,7 +9781,8 @@ compact_items! {
                     }
                 }
             }
-            if let Some(em_val) = message.body.get("email_meta")
+            if store_msg_meta
+                && let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
                     serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(em_val.clone())
             {
@@ -9543,8 +9796,9 @@ compact_items! {
                     }
                 });
             }
-            if message.body.get("internal_only").and_then(|v| v.as_bool()) == Some(true)
-                || message.body.get("only_visible_to_user_id").is_some()
+            if store_msg_meta
+                && (message.body.get("internal_only").and_then(|v| v.as_bool()) == Some(true)
+                    || message.body.get("only_visible_to_user_id").is_some())
             {
                 let mkey = msg.stable_key();
                 let mid = msg.id;
@@ -9556,7 +9810,9 @@ compact_items! {
                     }
                 });
             }
-            if let Some(emoji) = message.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if store_msg_meta
+                && let Some(emoji) = message.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            {
                 let mkey = msg.stable_key();
                 let mid = msg.id;
                 let em = emoji.to_string();
@@ -9568,16 +9824,7 @@ compact_items! {
                     }
                 });
             }
-            let is_active_ch = msg.channel_id == self.active_channel_id.get_untracked();
-            let is_open_reply = parent.is_some() && self.active_thread_root_id.get_untracked() == parent;
-            let in_archive_gap = parent.is_none()
-                && self.channel_has_newer_gap.get_untracked() == Some(msg.channel_id);
-            let keep_in_ram = !in_archive_gap
-                && (is_active_ch || is_open_reply || self.recent_channel_lru.with(|lru| lru.contains(&msg.channel_id)));
-            let cur_uid = self.current_user_id.get_untracked();
-            let is_mine = !message.webhook && cur_uid.is_some() && msg.sender_id == cur_uid;
-            let is_mention = cur_uid.is_some_and(|uid| direct_mentions.contains(&uid) || message.mentions.contains(&uid));
-            let mention_snap = (is_mention && !is_mine).then(|| msg.clone());
+            let mention_snap = (found_ch && is_mention && !is_mine).then(|| msg.clone());
             let reply_thread_snap = parent.map(|pid| {
                 let att_kind = msg.attachments.first().map(|a| {
                     let mime = a.mime.to_ascii_lowercase();
@@ -10631,6 +10878,7 @@ compact_items! {
                 WsServerEvent::WorkspaceRevoked { workspace_id, .. } => {
                     let seq = crate::local_cache::next_cache_op_seq();
                     self.mark_workspace_revoked(workspace_id, seq);
+                    crate::live_api_ext::purge_private_media_caches();
                     if let Some(revoked_cids) = self
                         .known_workspace_channels
                         .with(|m| m.remove(&workspace_id))
@@ -10835,6 +11083,7 @@ compact_items! {
                         self.toast_warn("toastSessionExpired");
                     }
                 }
+                WsServerEvent::Unknown => {}
             }
         }
         pub(crate) fn channel_attachment_kind(atts: &[AttachmentItem]) -> Option<String> {
@@ -12366,6 +12615,7 @@ compact_items! {
                     | ActiveOverlay::ConfirmDestroyNotebookNote(_)
                     | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
                     | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
+                    | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
                     | ActiveOverlay::ConfirmResetNotebookVault
                     | ActiveOverlay::CameraPermissionDenied { .. }
                     | ActiveOverlay::CreateBot
@@ -12552,12 +12802,18 @@ compact_items! {
         pub(crate) fn purge_channel_data(self, channel_id: Uuid) {
             batch(|| {
                 let mut removed_ids = HashSet::new();
+                let mut removed_meta_keys = HashSet::new();
                 let mut removed_file_ids = HashSet::new();
                 for sig in [self.messages, self.pinned_items, self.saved_items, self.later_items, self.mentions_list, self.threads_list, self.search_results] {
                     if sig.with_untracked(|list| {
                         let mut found = false;
                         for m in list.iter().filter(|m| m.channel_id == channel_id) {
                             removed_ids.insert(m.id);
+                            removed_meta_keys.insert(m.id);
+                            removed_meta_keys.insert(m.stable_key());
+                            if let Some(ck) = m.client_key {
+                                removed_meta_keys.insert(ck);
+                            }
                             for a in &m.attachments {
                                 removed_file_ids.insert(a.id);
                             }
@@ -12579,6 +12835,9 @@ compact_items! {
                 // from `file_url_inflight` / `thumbhash_inflight` below makes the
                 // workers discard late results (L5).
                 if !removed_file_ids.is_empty() {
+                    crate::live_api_ext::evict_cached_media_for_file_ids(
+                        removed_file_ids.iter().copied().collect(),
+                    );
                     // Evict channel-scoped media caches, blob URLs, thumbhashes, inflight queues,
                     // and active text previews immediately on channel purge (L5).
                     self.resolved_file_urls.retain_with(
@@ -12638,6 +12897,7 @@ compact_items! {
                             m.remove(id);
                         }
                     });
+                    self.prune_message_metadata_maps(&removed_meta_keys);
                 }
                 if self.channel_categories.with_untracked(|cats| cats.iter().any(|c| c.channel_ids.contains(&channel_id))) {
                     self.channel_categories.update(|cats| { for cat in cats { cat.channel_ids.retain(|id| *id != channel_id); } });
@@ -12859,6 +13119,7 @@ compact_items! {
             }
             batch(|| {
                 let mut removed_ids = HashSet::new();
+                let mut removed_meta_keys = HashSet::new();
                 let mut removed_file_ids = HashSet::new();
                 for sig in [
                     self.messages,
@@ -12877,6 +13138,11 @@ compact_items! {
                                 && m.seq <= cleared_before_seq
                         }) {
                             removed_ids.insert(m.id);
+                            removed_meta_keys.insert(m.id);
+                            removed_meta_keys.insert(m.stable_key());
+                            if let Some(ck) = m.client_key {
+                                removed_meta_keys.insert(ck);
+                            }
                             for a in &m.attachments {
                                 removed_file_ids.insert(a.id);
                             }
@@ -12960,8 +13226,21 @@ compact_items! {
                         self.scroll_to_message_request.set(None);
                     }
                     self.close_channel_scoped_overlay(None, &removed_ids, &removed_file_ids, false);
+                    self.prune_message_metadata_maps(&removed_meta_keys);
+                    if !removed_file_ids.is_empty() {
+                        crate::live_api_ext::evict_cached_media_for_file_ids(
+                            removed_file_ids.into_iter().collect(),
+                        );
+                    }
                 }
                 self.reset_cleared_channel_view_state(channel_id);
+                let cur_ws = self.active_workspace_id.get_untracked();
+                scrub_channel_preview_in_persistent_snapshots(
+                    channel_id,
+                    Some(cleared_before_seq),
+                    None,
+                    (!cur_ws.is_nil()).then_some(cur_ws),
+                );
                 crate::local_cache::clear_cached_channel_messages_up_to(channel_id, cleared_before_seq);
             });
         }
@@ -14387,6 +14666,7 @@ compact_items! {
             self.thumbhash_srcs.retain_with(|fid, _| *fid != file_id, |_| {});
             self.resolved_media_dimensions.retain_with(|fid, _| *fid != file_id, |_| {});
             self.video_poster_settled.retain_with(|fid, _| *fid != file_id, |_| {});
+            crate::live_api_ext::evict_cached_media_for_file_ids(vec![file_id]);
         }
     }
 
@@ -15031,6 +15311,11 @@ compact_items! {
     enum PendingSidebarOp {
         Patch(SidebarSnapPatch),
         PurgeChannel(Uuid),
+        ScrubChannelPreview {
+            channel_id: Uuid,
+            cleared_before_seq: Option<i64>,
+            deleted_seq: Option<i64>,
+        },
     }
     #[derive(Default)]
     struct SidebarSnapMem {
@@ -15055,6 +15340,20 @@ compact_items! {
                 PendingSidebarOp::PurgeChannel(cid) => {
                     if let Some(ref mut snap) = cur {
                         remove_channel_from_sidebar_snap(snap, cid);
+                    }
+                }
+                PendingSidebarOp::ScrubChannelPreview {
+                    channel_id,
+                    cleared_before_seq,
+                    deleted_seq,
+                } => {
+                    if let Some(ref mut snap) = cur {
+                        scrub_channel_preview_in_sidebar_snap(
+                            snap,
+                            channel_id,
+                            cleared_before_seq,
+                            deleted_seq,
+                        );
                     }
                 }
             }
@@ -15227,6 +15526,186 @@ compact_items! {
             }
         }
         nsh_core::storage::Storage::remove_item(WS_NOTIFY_INDEX_KEY);
+    }
+    fn scrub_channel_preview_in_sidebar_snap(
+        snap: &mut WorkspaceSidebarSnapshot,
+        channel_id: Uuid,
+        cleared_before_seq: Option<i64>,
+        deleted_seq: Option<i64>,
+    ) -> bool {
+        let mut changed = false;
+        for ch in &mut snap.channels {
+            if ch.id != channel_id {
+                continue;
+            }
+            if let Some(max_seq) = cleared_before_seq
+                && max_seq > 0
+            {
+                if max_seq > ch.cleared_before_seq {
+                    ch.cleared_before_seq = max_seq;
+                    changed = true;
+                }
+                if ch.last_seq <= ch.cleared_before_seq {
+                    if ch.last_message_preview.is_some()
+                        || ch.last_message_at.is_some()
+                        || ch.unread_count != 0
+                        || ch.unread_mention_count != 0
+                    {
+                        ch.last_message_preview = None;
+                        ch.last_message_at = None;
+                        ch.unread_count = 0;
+                        ch.unread_mention_count = 0;
+                        changed = true;
+                    }
+                } else if ch
+                    .last_message_preview
+                    .as_ref()
+                    .is_some_and(|p| p.seq <= ch.cleared_before_seq)
+                {
+                    ch.last_message_preview = None;
+                    changed = true;
+                }
+            }
+            if let Some(del_seq) = deleted_seq
+                && del_seq > 0
+                && ch
+                    .last_message_preview
+                    .as_ref()
+                    .is_some_and(|p| p.seq == del_seq)
+            {
+                ch.last_message_preview = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+    fn filter_sidebar_snap_json_for_preview_scrub(
+        raw: &str,
+        channel_id: Uuid,
+        cleared_before_seq: Option<i64>,
+        deleted_seq: Option<i64>,
+    ) -> Option<String> {
+        let mut snap: WorkspaceSidebarSnapshot = serde_json::from_str(raw).ok()?;
+        scrub_channel_preview_in_sidebar_snap(&mut snap, channel_id, cleared_before_seq, deleted_seq)
+            .then(|| serde_json::to_string(&snap).ok())
+            .flatten()
+    }
+    pub(crate) fn scrub_channel_preview_in_persistent_snapshots(
+        channel_id: Uuid,
+        cleared_before_seq: Option<i64>,
+        deleted_seq: Option<i64>,
+        extra_workspace_id: Option<Uuid>,
+    ) {
+        if channel_id.is_nil() || (cleared_before_seq.is_none() && deleted_seq.is_none()) {
+            return;
+        }
+        let mut mem_updates: Vec<(Uuid, u64, u64, WorkspaceSidebarSnapshot)> = Vec::new();
+        let mut cached_wids: HashSet<Uuid> = HashSet::new();
+        let cgen = SIDEBAR_SNAP_MEM.with(|cell| {
+            let mut mem = cell.borrow_mut();
+            let cgen = mem.clear_gen;
+            let keys: Vec<Uuid> = mem.by_ws.keys().copied().collect();
+            for wid in keys {
+                cached_wids.insert(wid);
+                let changed = mem.by_ws.get_mut(&wid).is_some_and(|s| {
+                    scrub_channel_preview_in_sidebar_snap(
+                        s,
+                        channel_id,
+                        cleared_before_seq,
+                        deleted_seq,
+                    )
+                });
+                if changed && let Some(snap) = mem.by_ws.get(&wid).cloned() {
+                    let rev = mem.revs.entry(wid).or_insert(0);
+                    *rev = rev.wrapping_add(1);
+                    mem_updates.push((wid, cgen, *rev, snap));
+                }
+            }
+            for (_, ops) in mem.pending_loads.values_mut() {
+                ops.push(PendingSidebarOp::ScrubChannelPreview {
+                    channel_id,
+                    cleared_before_seq,
+                    deleted_seq,
+                });
+            }
+            cgen
+        });
+        for (wid, cgen_u, rev_u, snap) in mem_updates {
+            persist_sidebar_snap_versioned(wid, cgen_u, rev_u, snap);
+        }
+        let mut ws_ids: Vec<Uuid> = nsh_core::storage::Storage::get_item(WS_SIDEBAR_INDEX_KEY)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if let Some(wid) = extra_workspace_id
+            && !wid.is_nil()
+            && !ws_ids.contains(&wid)
+        {
+            ws_ids.push(wid);
+        }
+        let sidebar_raws: Vec<(Uuid, u64, String, String)> = ws_ids
+            .into_iter()
+            .filter(|wid| !cached_wids.contains(wid))
+            .filter_map(|wid| {
+                let key = format!("{WS_SIDEBAR_PREFIX}{wid}");
+                let rev = SIDEBAR_SNAP_MEM
+                    .with(|cell| cell.borrow().revs.get(&wid).copied().unwrap_or(0));
+                nsh_core::storage::Storage::get_item(&key).map(|raw| (wid, rev, key, raw))
+            })
+            .collect();
+        if sidebar_raws.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !cfg!(test) {
+            crate::live_api::spawn_app(async move {
+                let sb_updates = nsh_core::prelude::blocking(move || {
+                    let mut sb_out = Vec::new();
+                    for (wid, rev, key, raw) in sidebar_raws {
+                        if let Some(next) = filter_sidebar_snap_json_for_preview_scrub(
+                            &raw,
+                            channel_id,
+                            cleared_before_seq,
+                            deleted_seq,
+                        ) {
+                            sb_out.push((wid, rev, key, next));
+                        }
+                    }
+                    sb_out
+                })
+                .await
+                .unwrap_or_default();
+                for (wid, rev, key, json) in sb_updates {
+                    let still_ok = SIDEBAR_SNAP_MEM.with(|cell| {
+                        let mem = cell.borrow();
+                        mem.clear_gen == cgen
+                            && !mem.by_ws.contains_key(&wid)
+                            && mem.revs.get(&wid).copied().unwrap_or(0) == rev
+                    });
+                    if still_ok {
+                        let _ = nsh_core::storage::Storage::set_item(&key, &json);
+                    }
+                }
+            });
+            return;
+        }
+        for (wid, rev, key, raw) in sidebar_raws {
+            if let Some(next) = filter_sidebar_snap_json_for_preview_scrub(
+                &raw,
+                channel_id,
+                cleared_before_seq,
+                deleted_seq,
+            ) {
+                let still_ok = SIDEBAR_SNAP_MEM.with(|cell| {
+                    let mem = cell.borrow();
+                    mem.clear_gen == cgen
+                        && !mem.by_ws.contains_key(&wid)
+                        && mem.revs.get(&wid).copied().unwrap_or(0) == rev
+                });
+                if still_ok {
+                    let _ = nsh_core::storage::Storage::set_item(&key, &next);
+                }
+            }
+        }
     }
     fn remove_channel_from_sidebar_snap(
         snap: &mut WorkspaceSidebarSnapshot,

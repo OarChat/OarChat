@@ -8,6 +8,148 @@ fn is_version_conflict_error(err: &crate::live_api::ApiClientError) -> bool {
     err.status == 409 || err.code == "notebook_version_conflict"
 }
 
+/// Returns `true` when an incoming server `NotebookVaultDto` has the same
+/// identity key (`key_fingerprint`) as a locally cached vault but a strictly
+/// lower `vault_version` — indicating a server rollback attack (S4-2).
+pub(crate) fn is_vault_version_rollback(
+    cached: &NotebookVaultDto,
+    incoming: &NotebookVaultDto,
+) -> bool {
+    cached.key_fingerprint == incoming.key_fingerprint
+        && incoming.vault_version < cached.vault_version
+}
+
+/// Rejects server note DTOs whose `version` regressed below a cached DTO with
+/// the same `id` and `workspace_id`, preserving the higher-version local copy (S4-2).
+pub(crate) fn reject_note_version_regressions(
+    server_notes: &mut [NotebookNoteDto],
+    cached_notes: &[NotebookNoteDto],
+) {
+    if cached_notes.is_empty() || server_notes.is_empty() {
+        return;
+    }
+    let cached_by_id: std::collections::HashMap<Uuid, &NotebookNoteDto> =
+        cached_notes.iter().map(|n| (n.id, n)).collect();
+    for slot in server_notes.iter_mut() {
+        if let Some(cached) = cached_by_id.get(&slot.id)
+            && cached.workspace_id == slot.workspace_id
+            && slot.version < cached.version
+        {
+            *slot = (*cached).clone();
+        }
+    }
+}
+
+/// Rejects server folder DTOs whose `version` regressed below a cached DTO with
+/// the same `id` and `workspace_id`, preserving the higher-version local copy (S4-2).
+pub(crate) fn reject_folder_version_regressions(
+    server_folders: &mut [NotebookFolderDto],
+    cached_folders: &[NotebookFolderDto],
+) {
+    if cached_folders.is_empty() || server_folders.is_empty() {
+        return;
+    }
+    let cached_by_id: std::collections::HashMap<Uuid, &NotebookFolderDto> =
+        cached_folders.iter().map(|f| (f.id, f)).collect();
+    for slot in server_folders.iter_mut() {
+        if let Some(cached) = cached_by_id.get(&slot.id)
+            && cached.workspace_id == slot.workspace_id
+            && slot.version < cached.version
+        {
+            *slot = (*cached).clone();
+        }
+    }
+}
+
+/// Compares the active E2EE recipients (those with non-empty X25519 public
+/// keys) between the snapshot previewed in the Share dialog and a fresh
+/// `/member-keys` response so a TOCTOU recipient injection or key substitution
+/// aborts sharing and refreshes the UI before wrapping DEKs (S4-3).
+pub(crate) fn previewed_recipients_match(
+    previewed: &[NotebookMemberKeyDto],
+    fetched: &[NotebookMemberKeyDto],
+) -> bool {
+    let extract = |list: &[NotebookMemberKeyDto]| {
+        list.iter()
+            .filter(|m| !m.x25519_public_key_b64.trim().is_empty())
+            .map(|m| {
+                (
+                    m.user_id,
+                    m.x25519_public_key_b64.trim().to_string(),
+                    m.key_fingerprint.trim().to_string(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    extract(previewed) == extract(fetched)
+}
+
+fn note_needs_dek_rotation(nb: NotebookClientState, note: &DecryptedNotebookNote) -> bool {
+    note.needs_dek_rotation() || nb.notes_needing_dek_rotation.with(|s| s.contains(&note.id))
+}
+
+fn encrypt_and_persist_local_note_snapshot(
+    nb: NotebookClientState,
+    note: &DecryptedNotebookNote,
+    persist_disk: bool,
+) -> Option<NotebookNoteDto> {
+    if note_needs_dek_rotation(nb, note) {
+        let secrets = nb.secrets.with(|s| s.clone())?;
+        let next_epoch = note.key_epoch.saturating_add(1);
+        let nctx = NoteCryptoContext {
+            workspace_id: note.workspace_id,
+            note_id: note.id,
+            owner_id: note.owner_id,
+            scope: "private",
+            channel_id: None,
+            key_epoch: next_epoch,
+            is_locked: note.is_locked,
+        };
+        let enc =
+            notebook_crypto::encrypt_note_payload(&note.payload, &nctx, &secrets, &[]).ok()?;
+        let ct_len = enc.ciphertext_b64.len() as i64;
+        let dto = NotebookNoteDto {
+            id: note.id,
+            workspace_id: note.workspace_id,
+            owner_id: note.owner_id,
+            scope: "private".to_string(),
+            channel_id: None,
+            archived_channel_id: note.archived_channel_id,
+            folder_id: note.folder_id,
+            is_pinned: note.is_pinned,
+            is_starred: note.is_starred,
+            is_locked: note.is_locked,
+            key_epoch: next_epoch,
+            cipher_alg: notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string(),
+            ciphertext_b64: enc.ciphertext_b64.clone(),
+            ciphertext_nonce_b64: enc.ciphertext_nonce_b64.clone(),
+            content_size_bytes: ct_len,
+            version: note.version,
+            trashed_at: note.trashed_at,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+            envelope: enc.envelopes.first().cloned(),
+            member_count: 1,
+        };
+        upsert_raw_note_dto(nb, dto.clone());
+        if persist_disk {
+            crate::local_cache::upsert_notebook_notes_async(vec![dto.clone()]);
+        }
+        return Some(dto);
+    }
+    let dek = note.dek?;
+    let nctx = note_crypto_ctx(note);
+    let (ct, nonce) =
+        notebook_crypto::encrypt_note_with_existing_dek(&note.payload, &dek, &nctx).ok()?;
+    Some(persist_local_encrypted_note_snapshot(
+        nb,
+        note,
+        ct,
+        nonce,
+        persist_disk,
+    ))
+}
+
 fn is_note_locally_dirty(nb: NotebookClientState, note_id: Uuid) -> bool {
     nb.in_flight_creates.with(|s| s.contains(&note_id))
         || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
@@ -34,6 +176,7 @@ fn close_overlays_targeting_notes(store: ClientStore, del_set: &std::collections
                     | Ov::ConfirmDestroyNotebookNote(id)
                     | Ov::ConfirmDeleteNotebookBlock { note_id: id, .. }
                     | Ov::ConfirmDeleteNotebookImage { note_id: id, .. }
+                    | Ov::ConfirmNotebookLocalFileDrop { note_id: id, .. }
             ) if del_set.contains(id)
         )
     });
@@ -47,7 +190,54 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
         return;
     }
     let nb = store.notebook;
-    let del_set: std::collections::HashSet<Uuid> = deleted_ids.iter().copied().collect();
+    let mut del_set: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut preserved_any_conflict = false;
+    let mut deferred_any_locked = false;
+    for &id in deleted_ids {
+        let user_deleted_locally = nb.pending_offline_deletes.with(|s| s.contains(&id));
+        if is_note_locally_dirty(nb, id) && !user_deleted_locally {
+            let can_fork = nb.is_unlocked_untracked()
+                && nb.find_any_note(id).is_some_and(|n| !n.is_locked_hidden());
+            if can_fork {
+                if nb.md_source_dirty_note.get() == Some(id) {
+                    flush_markdown_source_if_active(store, Some(id));
+                }
+                if preserve_local_conflict_copy(store, id).is_some() {
+                    preserved_any_conflict = true;
+                    del_set.insert(id);
+                } else {
+                    // Vault secrets unavailable (e.g. locked mid-flight): defer
+                    // tombstone wipe so unlocking retries and forks safely (S5B-4).
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(id);
+                    });
+                    deferred_any_locked = true;
+                }
+            } else {
+                // Vault or note is locked (or conflict fork could not encrypt right now):
+                // defer tombstone wipe and keep `id` queued so unlocking retries and forks
+                // the Conflict Copy safely instead of destroying unsynced edits (S5B-4).
+                nb.pending_offline_saves.with(|s| {
+                    s.insert(id);
+                });
+                deferred_any_locked = true;
+            }
+        } else {
+            del_set.insert(id);
+        }
+    }
+    if deferred_any_locked {
+        persist_offline_queue(store, workspace_id);
+    }
+    if preserved_any_conflict {
+        store.show_toast(
+            store.tr("notebookConflictPreservedToast"),
+            OpsToastTone::Warning,
+        );
+    }
+    if del_set.is_empty() {
+        return;
+    }
     let mut active_removed = false;
     let mut changed = false;
     for &nid in &del_set {
@@ -210,12 +400,12 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
 /// workspaces), note-targeted overlays, and re-syncs `active_note_id` to the
 /// active filter instead of unfiltered notes.
 pub fn handle_ws_note_deleted(store: ClientStore, workspace_id: Uuid, note_id: Uuid) {
-    crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
     if store.active_workspace_id.get_untracked() == workspace_id {
-        // `apply_deleted_note_tombstones` guards `persist_offline_queue` on
-        // `nb.hydrated_workspace == Some(workspace_id)` and falls back to
-        // per-note `remove_note_from_persisted_notebook_offline_queue` when
-        // unhydrated so unrelated offline queue entries are never wiped (W6-03).
+        // `apply_deleted_note_tombstones` handles `delete_notebook_note_async`
+        // ONLY for IDs that actually enter `del_set` (skipping deferred dirty
+        // locked notes so unsynced local ciphertext is never wiped before
+        // unlock, S5B-4) and guards `persist_offline_queue` on
+        // `nb.hydrated_workspace == Some(workspace_id)` (W6-03).
         apply_deleted_note_tombstones(store, workspace_id, &[note_id]);
     } else if let Some(uid) = store
         .current_user_id
@@ -223,7 +413,16 @@ pub fn handle_ws_note_deleted(store: ClientStore, workspace_id: Uuid, note_id: U
         .filter(|u| !u.is_nil())
     {
         let origin = store.api_base_url.get_untracked();
-        remove_note_from_persisted_notebook_offline_queue(uid, &origin, workspace_id, note_id);
+        let persisted_q = load_persisted_notebook_offline_queue(uid, &origin, workspace_id);
+        let has_unsynced_local_edits = !persisted_q.pending_note_deletes.contains(&note_id)
+            && (persisted_q.pending_note_creates.contains(&note_id)
+                || persisted_q.pending_note_saves.contains(&note_id));
+        if !has_unsynced_local_edits {
+            crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
+            remove_note_from_persisted_notebook_offline_queue(uid, &origin, workspace_id, note_id);
+        }
+    } else {
+        crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
     }
 }
 
@@ -478,29 +677,56 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
             }
         };
 
-        // Detect cross-device vault reset / identity key rotation even when
-        // locked (`nb.secrets == None`) or on cold start by comparing against
-        // in-memory secrets, vault_dto, key_fingerprint, AND disk-cached vault
-        // BEFORE overwriting cached vault (W2b-11).
-        let mut prev_fp: Option<String> = nb
+        // Detect cross-device vault reset / identity key rotation AND guard
+        // against same-key `vault_version` rollback even when locked or on cold
+        // start by inspecting both in-memory and disk-cached vaults BEFORE
+        // overwriting cached state (W2b-11, S4-2).
+        let mem_vault = nb.vault_dto.get_untracked();
+        let disk_vault = if let Some(u) = uid {
+            let v = crate::local_cache::load_notebook_vault_async(u, base_url.clone()).await;
+            if !is_still_current() {
+                return;
+            }
+            v
+        } else {
+            None
+        };
+        let cached_vault: Option<NotebookVaultDto> = match (mem_vault, disk_vault) {
+            (Some(m), Some(d)) if m.key_fingerprint == d.key_fingerprint => {
+                if d.vault_version > m.vault_version {
+                    Some(d)
+                } else {
+                    Some(m)
+                }
+            }
+            (Some(m), _) => Some(m),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+        let prev_fp: Option<String> = nb
             .secrets
             .with(|s| s.as_ref().map(|sec| sec.key_fingerprint.clone()))
-            .or_else(|| nb.vault_dto.get_untracked().map(|v| v.key_fingerprint))
+            .or_else(|| cached_vault.as_ref().map(|v| v.key_fingerprint.clone()))
             .or_else(|| {
                 let kf = nb.key_fingerprint.get_untracked();
                 (!kf.is_empty()).then_some(kf)
             });
-        if prev_fp.is_none()
-            && let Some(u) = uid
-        {
-            prev_fp = crate::local_cache::load_notebook_vault_async(u, base_url.clone())
-                .await
-                .map(|v| v.key_fingerprint);
-            if !is_still_current() {
-                return;
-            }
-        }
         let fingerprint_rotated = prev_fp.is_some_and(|old| old != vault.key_fingerprint);
+        // Security (S4-2): Reject server vault rollback when the same identity
+        // key (`key_fingerprint`) is returned with a lower `vault_version`.
+        if !fingerprint_rotated
+            && let Some(ref cached_v) = cached_vault
+            && is_vault_version_rollback(cached_v, &vault)
+        {
+            batch(|| {
+                nb.has_recovery_code.set(cached_v.has_recovery_code);
+                nb.key_fingerprint.set(cached_v.key_fingerprint.clone());
+                nb.vault_dto.set(Some(cached_v.clone()));
+                nb.error_text.set(Some(store.tr("errNetwork")));
+                nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+            });
+            return;
+        }
         if fingerprint_rotated {
             clear_keychain_on_logout(store);
             if let Some(u) = uid {
@@ -582,6 +808,16 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                     m.entry(nid).or_insert(fid);
                 }
             });
+            nb.pending_blob_deletes.with(|m| {
+                for (nid, bids) in persisted_q.pending_blob_deletes {
+                    let entry = m.entry(nid).or_default();
+                    for bid in bids {
+                        if !entry.contains(&bid) {
+                            entry.push(bid);
+                        }
+                    }
+                }
+            });
         }
 
         let mut continuation_cursor: Option<i64> = None;
@@ -617,20 +853,8 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         for did in live_dirty_ids {
                             if let Some(note) = nb.find_active_note(did)
                                 && !note.is_locked_hidden()
-                                && let Some(dek) = note.dek
                             {
-                                let nctx = note_crypto_ctx(&note);
-                                if let Ok((ct, nonce)) =
-                                    notebook_crypto::encrypt_note_with_existing_dek(
-                                        &note.payload,
-                                        &dek,
-                                        &nctx,
-                                    )
-                                {
-                                    persist_local_encrypted_note_snapshot(
-                                        nb, &note, ct, nonce, true,
-                                    );
-                                }
+                                let _ = encrypt_and_persist_local_note_snapshot(nb, &note, true);
                             }
                         }
                     }
@@ -674,17 +898,18 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         || !active_deleting_notes.is_empty()
                         || !active_in_flight_folders.is_empty()
                         || !active_in_flight_folder_deletes.is_empty();
-                    if has_local_overrides {
-                        // Load folders first, then notes, so any concurrent PATCH
-                        // converging into local_cache during folder load is reflected
-                        // in `disk_notes` (W4a-F01).
-                        let disk_folders = crate::local_cache::load_notebook_folders_async(
+                    // Load cached disk folders & notes when identity key did not
+                    // rotate so we both preserve offline/dirty overrides AND
+                    // enforce monotonic version rollback defense across cold
+                    // starts (W4a-F01, S4-2).
+                    let (disk_folders, disk_notes) = if !fingerprint_rotated {
+                        let df = crate::local_cache::load_notebook_folders_async(
                             ws_id,
                             uid,
                             base_url.clone(),
                         )
                         .await;
-                        let disk_notes = crate::local_cache::load_notebook_notes_async(
+                        let dn = crate::local_cache::load_notebook_notes_async(
                             ws_id,
                             uid,
                             base_url.clone(),
@@ -693,6 +918,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         if !is_still_current() {
                             return;
                         }
+                        (df, dn)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if has_local_overrides {
                         // Re-read persisted queue AND live dirty set AFTER async disk
                         // loads so PATCHes that converged while loading are no longer
                         // treated as pending stale saves (W4a-F01, W5-02).
@@ -700,7 +930,7 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                             .map(|u| load_persisted_notebook_offline_queue(u, &base_url, ws_id))
                             .unwrap_or_default();
                         let fresh_active_dirty_notes = collect_active_dirty_notes();
-                        let mut local_raw_notes = disk_notes;
+                        let mut local_raw_notes = disk_notes.clone();
                         nb.raw_encrypted_notes.with(|ram| {
                             for n in ram {
                                 if let Some(slot) =
@@ -714,7 +944,7 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                                 }
                             }
                         });
-                        let mut local_raw_folders = disk_folders;
+                        let mut local_raw_folders = disk_folders.clone();
                         nb.raw_encrypted_folders.with(|ram| {
                             for f in ram {
                                 if let Some(slot) =
@@ -803,19 +1033,19 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                             server_folders.retain(|f| !deleting_folders.contains(&f.id));
                         }
                     }
-                    // Unconditionally merge any higher-version raw notes that converged
-                    // into RAM (e.g. via `converge_switched_workspace_note_save`) while
-                    // pagination or disk reads were in flight, so a stale GET response
-                    // never downgrades an already-committed save (W5-02).
-                    nb.raw_encrypted_notes.with(|ram| {
-                        for n in ram {
-                            if let Some(slot) = server_notes.iter_mut().find(|x| x.id == n.id)
-                                && n.version > slot.version
-                            {
-                                *slot = n.clone();
-                            }
-                        }
-                    });
+                    // Security (S4-2) + W5-02: Never let a rolled-back or stale
+                    // server response downgrade any note or folder below a
+                    // higher-version cached copy in disk cache or RAM.
+                    if !fingerprint_rotated {
+                        reject_note_version_regressions(&mut server_notes, &disk_notes);
+                        reject_folder_version_regressions(&mut server_folders, &disk_folders);
+                        nb.raw_encrypted_notes.with(|ram| {
+                            reject_note_version_regressions(&mut server_notes, ram);
+                        });
+                        nb.raw_encrypted_folders.with(|ram| {
+                            reject_folder_version_regressions(&mut server_folders, ram);
+                        });
+                    }
                     if has_more {
                         // Never replace the full local cache with a truncated page batch (#8).
                         crate::local_cache::upsert_notebook_notes_async(server_notes.clone());
@@ -874,7 +1104,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
         // Returning device: probe hardware biometrics off the UI thread and ONLY
         // offer BiometricLocked when real hardware biometrics are available,
         // enabled, and a Keychain entry exists. NEVER auto-unlock without explicit auth.
-        let bio_avail = run_cpu_task(oarchat_nshm::is_biometric_available).await;
+        let bio_avail = run_cpu_task(|| {
+            ensure_notebook_keychain_test_isolation();
+            oarchat_nshm::is_biometric_available()
+        })
+        .await;
         if !is_still_current() {
             return;
         }
@@ -888,8 +1122,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
             && touch_pref
             && let Some(scope) = key_scope
         {
-            let has_key =
-                run_cpu_task(move || oarchat_nshm::has_saved_notebook_master_key(&scope)).await;
+            let legacy_scope = legacy_keychain_scope_for(store);
+            let has_key = run_cpu_task(move || {
+                has_saved_keychain_key_with_legacy(&scope, legacy_scope.as_deref())
+            })
+            .await;
             if !is_still_current() {
                 return;
             }
@@ -953,12 +1190,16 @@ async fn merge_server_notes_into_store_async(
             }
         }
         let stale = !forced
-            && nb.notes.with_untracked(|all| {
+            && (nb.notes.with_untracked(|all| {
                 all.iter().find(|n| n.id == dto.id).is_some_and(|n| {
                     n.version > dto.version
                         || (n.version == dto.version && n.folder_id == dto.folder_id)
                 })
-            });
+            }) || nb.raw_encrypted_notes.with(|all| {
+                all.iter()
+                    .find(|n| n.id == dto.id)
+                    .is_some_and(|r| r.version > dto.version)
+            }));
         if stale {
             continue;
         }
@@ -986,8 +1227,9 @@ async fn merge_server_notes_into_store_async(
         eligible_notes,
         move |dto| {
             let unlocked = dto.is_locked && prev_unlocked.contains(&dto.id);
-            let dec = decrypt_single_note_dto(&dto, &secrets, current_uid, unlocked)?;
-            Some((dto, dec))
+            let (dec, needs_rot) =
+                decrypt_single_note_dto_with_status(&dto, &secrets, current_uid, unlocked)?;
+            Some((dto, dec, needs_rot))
         },
         move || {
             store.session_generation.get_untracked() == sgen
@@ -1009,7 +1251,7 @@ async fn merge_server_notes_into_store_async(
     let mut active_touched = false;
     let mut list_changed = false;
     let mut to_index = Vec::new();
-    for (mut dto, mut dec) in decrypted_delta {
+    for (mut dto, mut dec, needs_rot) in decrypted_delta {
         let forced = force_overwrite_note == Some(dto.id);
         if !forced
             && (nb.pending_offline_deletes.with(|s| s.contains(&dto.id))
@@ -1038,15 +1280,26 @@ async fn merge_server_notes_into_store_async(
             }
         }
         let skip = !forced
-            && nb.notes.with_untracked(|all| {
+            && (nb.notes.with_untracked(|all| {
                 all.iter().find(|n| n.id == dto.id).is_some_and(|n| {
                     n.version > dto.version
                         || (n.version == dto.version && n.folder_id == dto.folder_id)
                 })
-            });
+            }) || nb.raw_encrypted_notes.with(|all| {
+                all.iter()
+                    .find(|n| n.id == dto.id)
+                    .is_some_and(|r| r.version > dto.version)
+            }));
         if skip {
             continue;
         }
+        nb.notes_needing_dek_rotation.with(|s| {
+            if needs_rot {
+                s.insert(dec.id);
+            } else {
+                s.remove(&dec.id);
+            }
+        });
         upsert_raw_note_dto(nb, dto);
         if Some(dec.id) == active_id {
             active_touched = true;
@@ -1399,6 +1652,10 @@ pub fn handle_ws_folders_updated(store: ClientStore, workspace_id: Uuid) {
             }
         }
 
+        // Security (S4-2): Guard folder cache updates against server version regressions.
+        nb.raw_encrypted_folders.with(|ram| {
+            reject_folder_version_regressions(&mut raw_folders, ram);
+        });
         crate::local_cache::replace_notebook_folders_cache_async(workspace_id, raw_folders.clone());
         nb.raw_encrypted_folders.replace(raw_folders.clone());
 
@@ -2042,10 +2299,11 @@ pub(super) fn persist_local_encrypted_note_snapshot(
     nonce: String,
     persist_disk: bool,
 ) -> NotebookNoteDto {
-    let prev_env = nb.raw_encrypted_notes.with(|all| {
+    let (prev_env, prev_cipher_alg) = nb.raw_encrypted_notes.with(|all| {
         all.iter()
             .find(|n| n.id == note.id)
-            .and_then(|n| n.envelope.clone())
+            .map(|n| (n.envelope.clone(), n.cipher_alg.clone()))
+            .unwrap_or_else(|| (None, notebook_crypto::NOTEBOOK_CIPHER_ALG.to_string()))
     });
     let dto = NotebookNoteDto {
         id: note.id,
@@ -2059,7 +2317,7 @@ pub(super) fn persist_local_encrypted_note_snapshot(
         is_starred: note.is_starred,
         is_locked: note.is_locked,
         key_epoch: note.key_epoch,
-        cipher_alg: notebook_crypto::NOTEBOOK_CIPHER_ALG.to_string(),
+        cipher_alg: prev_cipher_alg,
         ciphertext_b64: ct,
         ciphertext_nonce_b64: nonce,
         content_size_bytes: 0,
@@ -2448,21 +2706,32 @@ fn retry_offline_delete(store: ClientStore, note_id: Uuid) {
 /// Drains deferred remote blob deletions for `note_id` ONLY after the note's
 /// `PATCH` / `POST` succeeded, double-checking across ALL loaded notes that no
 /// queued blob is still referenced by `note_id` or any sibling/original note
-/// (H4, W2b-10).
+/// (H4, W2b-10, S5B-6). Defers whenever any single-locked note is hidden so
+/// shared Conflict-Copy blobs referenced by a locked note are never deleted!
 pub(super) fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    if !nb.pending_blob_deletes.with(|m| m.contains_key(&note_id)) {
+        return;
+    }
+    let ws_id = store.active_workspace_id.get_untracked();
+    let has_locked_hidden = !nb.is_unlocked_untracked()
+        || nb
+            .notes
+            .with_untracked(|all| all.iter().any(|n| n.is_locked_hidden()));
+    if has_locked_hidden || !has_live_session(store) {
+        persist_offline_queue(store, ws_id);
+        return;
+    }
     let Some(queued) = nb.pending_blob_deletes.with(|m| m.remove(&note_id)) else {
         return;
     };
-    if queued.is_empty() || !has_live_session(store) {
+    persist_offline_queue(store, ws_id);
+    if queued.is_empty() {
         return;
     }
     let mut still_referenced = std::collections::HashSet::new();
     nb.notes.with_untracked(|all| {
         for note in all {
-            if note.is_locked_hidden() {
-                continue;
-            }
             for b in &note.payload.blocks {
                 if let NoteBlock::Images { items, .. } = b {
                     for im in items {
@@ -2499,6 +2768,34 @@ pub(super) fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id
     });
 }
 
+/// Drains all persisted/deferred blob deletions for notes that have no pending
+/// unsynced saves once all locked notes in the workspace are unlocked (S5B-6).
+pub(super) fn flush_all_deferred_blob_deletes_if_safe(store: ClientStore) {
+    let nb = store.notebook;
+    if !has_live_session(store)
+        || !nb.is_unlocked_untracked()
+        || nb
+            .notes
+            .with_untracked(|all| all.iter().any(|n| n.is_locked_hidden()))
+    {
+        return;
+    }
+    let eligible: Vec<Uuid> = nb.pending_blob_deletes.with(|m| {
+        m.keys()
+            .copied()
+            .filter(|nid| {
+                !nb.pending_offline_creates.with(|s| s.contains(nid))
+                    && !nb.pending_offline_saves.with(|s| s.contains(nid))
+                    && !nb.in_flight_creates.with(|s| s.contains(nid))
+                    && !nb.in_flight_saves.with(|m| m.contains_key(nid))
+            })
+            .collect()
+    });
+    for nid in eligible {
+        flush_deferred_blob_deletes_after_save(store, nid);
+    }
+}
+
 /// Synchronously encrypts and persists the latest snapshot of a single-locked
 /// note BEFORE `relock_single_note` wipes its plaintext and DEK from RAM (#3).
 pub(super) fn flush_single_note_before_relock(store: ClientStore, note_id: Uuid) {
@@ -2513,7 +2810,7 @@ pub(super) fn flush_single_note_before_relock(store: ClientStore, note_id: Uuid)
     if note.is_locked_hidden() {
         return;
     }
-    let Some(dek) = note.dek else {
+    let Some(_dek) = note.dek else {
         return;
     };
     let had_pending = nb.save_debounce_gen.with(|m| m.remove(&note_id).is_some())
@@ -2524,13 +2821,9 @@ pub(super) fn flush_single_note_before_relock(store: ClientStore, note_id: Uuid)
     let live = store.live_mode.get_untracked();
     let ws_id = note.workspace_id;
     let sgen = store.session_generation.get_untracked();
-    let nctx = note_crypto_ctx(&note);
-    let Ok((ct, nonce)) =
-        notebook_crypto::encrypt_note_with_existing_dek(&note.payload, &dek, &nctx)
-    else {
+    if encrypt_and_persist_local_note_snapshot(nb, &note, live).is_none() {
         return;
-    };
-    persist_local_encrypted_note_snapshot(nb, &note, ct, nonce, live);
+    }
     if !live || !had_pending {
         return;
     }
@@ -2602,17 +2895,15 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
         if note.is_locked_hidden() {
             continue;
         }
-        let Some(dek) = note.dek else {
+        let Some(_dek) = note.dek else {
             continue;
         };
-        let nctx = note_crypto_ctx(&note);
-        let Ok((ct, nonce)) =
-            notebook_crypto::encrypt_note_with_existing_dek(&note.payload, &dek, &nctx)
-        else {
+        let needs_rot = note_needs_dek_rotation(nb, &note);
+        let Some(snapshot_dto) = encrypt_and_persist_local_note_snapshot(nb, &note, live) else {
             continue;
         };
-        let snapshot_dto =
-            persist_local_encrypted_note_snapshot(nb, &note, ct.clone(), nonce.clone(), live);
+        let ct = snapshot_dto.ciphertext_b64.clone();
+        let nonce = snapshot_dto.ciphertext_nonce_b64.clone();
         flushed_any = true;
         if live && !nb.pending_offline_creates.with(|s| s.contains(&note_id)) {
             nb.pending_offline_saves.with(|s| {
@@ -2628,7 +2919,8 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
                 nb.lock_flushed_while_saving.with(|m| {
                     m.insert(note_id, snapshot_dto);
                 });
-            } else if has_live_session(store)
+            } else if !needs_rot
+                && has_live_session(store)
                 && !nb.in_flight_creates.with(|s| s.contains(&note_id))
                 && !nb.in_flight_shares.with(|s| s.contains(&note_id))
             {
@@ -2641,6 +2933,7 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
                         is_pinned: Some(note.is_pinned),
                         is_starred: Some(note.is_starred),
                         is_locked: is_owner.then_some(note.is_locked),
+                        cipher_alg: None,
                         ciphertext_b64: Some(ct),
                         ciphertext_nonce_b64: Some(nonce),
                         key_epoch: None,
@@ -2830,17 +3123,13 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
         if note.is_locked_hidden() {
             continue;
         }
-        let Some(dek) = note.dek else {
-            continue;
-        };
-        let nctx = note_crypto_ctx(&note);
-        let Ok((ct, nonce)) =
-            notebook_crypto::encrypt_note_with_existing_dek(&note.payload, &dek, &nctx)
-        else {
+        let Some(_dek) = note.dek else {
             continue;
         };
         // Persist in RAM now; defer disk upsert until after `bump_session_generation()`.
-        let dto = persist_local_encrypted_note_snapshot(nb, &note, ct, nonce, false);
+        let Some(dto) = encrypt_and_persist_local_note_snapshot(nb, &note, false) else {
+            continue;
+        };
         snapshots.push(dto);
         if live && !nb.pending_offline_creates.with(|s| s.contains(&note_id)) {
             nb.pending_offline_saves.with(|s| {
@@ -3183,8 +3472,10 @@ pub fn flush_pending_offline_saves(store: ClientStore) {
         retry_offline_trash_op(store, nid, true);
     }
 
-    // 7. Resume any interrupted conflict-copy image re-encryptions (W2b-09).
+    // 7. Resume any interrupted conflict-copy image re-encryptions (W2b-09)
+    //    and drain deferred blob deletions once all notes are unlocked (S5B-6).
     resume_pending_conflict_image_reencryptions(store);
+    flush_all_deferred_blob_deletes_if_safe(store);
 }
 
 /// 240Hz O(1) instant local mutation + debounced, per-note serialized
@@ -3266,10 +3557,111 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             nb.index_decrypted_note_async(&note);
         }
 
+        // Security (S4-1): If this private note was auto-demoted from a deleted
+        // channel (or decrypted via the `archived_channel_id` fallback), NEVER
+        // reuse the old shared channel DEK for new private edits. Generate a
+        // fresh random DEK (`key_epoch + 1`) wrapped exclusively for the owner
+        // under v2 scope-bound envelope AAD and rekey via `POST /share` so
+        // collaborator envelopes and `archived_channel_id` are cleared.
+        let current_uid = store.current_user_id.get_untracked();
+        let is_owner = current_uid == Some(note.owner_id) || !store.live_mode.get_untracked();
+        let rotate_demoted_dek = is_owner && note_needs_dek_rotation(nb, &note);
+        let mut rotated_rekey_materials: Option<(
+            i32,
+            Vec<oarchat_protocol::notebook::NotebookNoteEnvelopeDto>,
+            Option<[u8; 32]>,
+        )> = None;
+
         // If the note was locked offline (DEK already wiped from RAM), reuse the
         // pre-encrypted ciphertext/nonce snapshot saved before locking so offline
         // single-note locks still flush cleanly on reconnect.
-        let (ct, nonce) = if let Some(dek) = note.dek {
+        let (ct, nonce) = if rotate_demoted_dek {
+            if let Some(secrets) = nb.secrets.with(|s| s.clone())
+                && !note.is_locked_hidden()
+            {
+                let payload = note.payload.clone();
+                let ctx_ws = note.workspace_id;
+                let ctx_owner = note.owner_id;
+                let next_epoch = note.key_epoch.saturating_add(1);
+                let ctx_locked = note.is_locked;
+                let encrypted = run_cpu_task(move || {
+                    let nctx = NoteCryptoContext {
+                        workspace_id: ctx_ws,
+                        note_id,
+                        owner_id: ctx_owner,
+                        scope: "private",
+                        channel_id: None,
+                        key_epoch: next_epoch,
+                        is_locked: ctx_locked,
+                    };
+                    notebook_crypto::encrypt_note_payload(&payload, &nctx, &secrets, &[])
+                })
+                .await;
+                if store.session_generation.get_untracked() != sgen
+                    || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
+                {
+                    return;
+                }
+                let Ok(enc) = encrypted else {
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    return;
+                };
+                let live = store.live_mode.get_untracked();
+                let owner_env = enc.envelopes.first().cloned();
+                let mut local_dto = NotebookNoteDto {
+                    id: note.id,
+                    workspace_id: note.workspace_id,
+                    owner_id: note.owner_id,
+                    scope: "private".to_string(),
+                    channel_id: None,
+                    archived_channel_id: if live { note.archived_channel_id } else { None },
+                    folder_id: note.folder_id,
+                    is_pinned: note.is_pinned,
+                    is_starred: note.is_starred,
+                    is_locked: note.is_locked,
+                    key_epoch: next_epoch,
+                    cipher_alg: notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string(),
+                    ciphertext_b64: enc.ciphertext_b64.clone(),
+                    ciphertext_nonce_b64: enc.ciphertext_nonce_b64.clone(),
+                    content_size_bytes: enc.ciphertext_b64.len() as i64,
+                    version: note.version,
+                    trashed_at: note.trashed_at,
+                    created_at: note.created_at,
+                    updated_at: note.updated_at,
+                    envelope: owner_env,
+                    member_count: 1,
+                };
+                if !live {
+                    nb.notes_needing_dek_rotation.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.notes.update(|all| {
+                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                            n.archived_channel_id = None;
+                            n.key_epoch = next_epoch;
+                            n.dek = Some(enc.dek);
+                        }
+                    });
+                    local_dto.archived_channel_id = None;
+                }
+                upsert_raw_note_dto(nb, local_dto.clone());
+                if live {
+                    crate::local_cache::upsert_notebook_notes_async(vec![local_dto]);
+                }
+                rotated_rekey_materials = Some((next_epoch, enc.envelopes.clone(), Some(enc.dek)));
+                (enc.ciphertext_b64.clone(), enc.ciphertext_nonce_b64.clone())
+            } else if let Some(raw) = nb
+                .raw_encrypted_notes
+                .with(|all| all.iter().find(|r| r.id == note_id).cloned())
+                && raw.key_epoch > note.key_epoch
+                && let Some(owner_env) = raw.envelope.clone()
+            {
+                rotated_rekey_materials = Some((raw.key_epoch, vec![owner_env], None));
+                (raw.ciphertext_b64, raw.ciphertext_nonce_b64)
+            } else {
+                return;
+            }
+        } else if let Some(dek) = note.dek {
             let payload = note.payload.clone();
             let ctx_ws = note.workspace_id;
             let ctx_owner = note.owner_id;
@@ -3340,26 +3732,47 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             return;
         }
         let sent_ct = ct.clone();
-        let current_uid = store.current_user_id.get_untracked();
         let origin = store.api_base_url.get_untracked();
         let is_owner = current_uid == Some(note.owner_id);
-        let req = UpdateNotebookNoteRequest {
-            expected_version: note.version,
-            is_pinned: Some(note.is_pinned),
-            is_starred: Some(note.is_starred),
-            is_locked: is_owner.then_some(note.is_locked),
-            ciphertext_b64: Some(ct),
-            ciphertext_nonce_b64: Some(nonce),
-            key_epoch: None,
-            envelopes: None,
+        let rotated_dek_for_update = rotated_rekey_materials.as_ref().and_then(|(_, _, d)| *d);
+        let patch_res = if let Some((next_epoch, envelopes, _)) = rotated_rekey_materials {
+            let rekey_req = ShareNotebookNoteRequest {
+                expected_version: note.version,
+                scope: "private".to_string(),
+                channel_id: None,
+                key_epoch: next_epoch,
+                cipher_alg: Some(notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string()),
+                ciphertext_b64: ct,
+                ciphertext_nonce_b64: nonce,
+                envelopes,
+            };
+            authed_request_typed::<NotebookNoteDto>(
+                store,
+                "POST",
+                &format!("/v1/notebooks/{note_id}/share"),
+                Some(json!(rekey_req)),
+            )
+            .await
+        } else {
+            let req = UpdateNotebookNoteRequest {
+                expected_version: note.version,
+                is_pinned: Some(note.is_pinned),
+                is_starred: Some(note.is_starred),
+                is_locked: is_owner.then_some(note.is_locked),
+                cipher_alg: None,
+                ciphertext_b64: Some(ct),
+                ciphertext_nonce_b64: Some(nonce),
+                key_epoch: None,
+                envelopes: None,
+            };
+            authed_request_typed::<NotebookNoteDto>(
+                store,
+                "PATCH",
+                &format!("/v1/notebooks/{note_id}"),
+                Some(json!(req)),
+            )
+            .await
         };
-        let patch_res = authed_request_typed::<NotebookNoteDto>(
-            store,
-            "PATCH",
-            &format!("/v1/notebooks/{note_id}"),
-            Some(json!(req)),
-        )
-        .await;
         let in_hydrated_ws = store.session_generation.get_untracked() == sgen
             && store.active_workspace_id.get_untracked() == ws_id
             && nb.hydrated_workspace.get() == Some(ws_id);
@@ -3374,13 +3787,33 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                             .find(|n| n.id == note_id)
                             .is_some_and(|r| r.ciphertext_b64 != sent_ct)
                     });
+                let metadata_drift = rotate_demoted_dek
+                    && (saved.is_pinned != note.is_pinned
+                        || saved.is_starred != note.is_starred
+                        || saved.is_locked != note.is_locked);
+                if rotate_demoted_dek {
+                    nb.notes_needing_dek_rotation.with(|s| {
+                        s.remove(&note_id);
+                    });
+                }
                 nb.notes.update(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                         n.version = saved.version;
                         n.updated_at = saved.updated_at;
+                        if rotate_demoted_dek {
+                            n.archived_channel_id = saved.archived_channel_id;
+                            n.key_epoch = saved.key_epoch;
+                            n.member_count = saved.member_count;
+                            if let Some(new_dek) = rotated_dek_for_update
+                                && !n.is_locked_hidden()
+                            {
+                                n.dek = Some(new_dek);
+                            }
+                        }
                     }
                 });
-                let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
+                let needs_resave =
+                    nb.pending_resave_after_save.with(|s| s.remove(&note_id)) || metadata_drift;
                 let has_more_debounce = nb.save_debounce_gen.with(|m| m.contains_key(&note_id));
                 if lock_flushed.is_some() || newer_raw_exists {
                     // `flush_dirty_notes_before_lock` (or a newer local snapshot)
@@ -3464,32 +3897,54 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             }
             Ok(_) => {}
             Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
-                nb.lock_flushed_while_saving.with(|m| {
-                    m.remove(&note_id);
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 // Preserve local unsynced edits as a private Conflict Copy BEFORE
                 // pulling the authoritative server snapshot so multi-device edits
                 // are never silently overwritten (#4), and cancel deferred blob
                 // deletions so server-referenced blobs stay intact (H4).
                 let preserved = preserve_local_conflict_copy(store, note_id).is_some();
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_resave_after_save.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_blob_deletes.with(|m| {
-                    m.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = if preserved {
-                    store.tr("notebookConflictPreservedToast")
+                let locked_cant_preserve = !preserved
+                    && (!nb.is_unlocked_untracked()
+                        || nb
+                            .find_any_note(note_id)
+                            .is_some_and(|n| n.is_locked_hidden()));
+                if locked_cant_preserve {
+                    // Vault or single note locked while PATCH was in flight (`nb.secrets`
+                    // wiped): keep `note_id` queued (restoring any lock-flushed snapshot)
+                    // and skip server overwrite so the next unlock forks the Conflict Copy
+                    // safely (S5B-3).
+                    if let Some(dto) = lock_flushed {
+                        upsert_raw_note_dto(nb, dto.clone());
+                        crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                    }
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
-                    err.localized(store.locale.get_untracked())
-                };
-                store.show_toast(msg, OpsToastTone::Warning);
-                refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_resave_after_save.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = if preserved {
+                        store.tr("notebookConflictPreservedToast")
+                    } else {
+                        err.localized(store.locale.get_untracked())
+                    };
+                    store.show_toast(msg, OpsToastTone::Warning);
+                    refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                }
             }
             Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
@@ -3502,22 +3957,69 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
             Err(err) if in_hydrated_ws => {
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_resave_after_save.with(|s| {
-                    s.remove(&note_id);
-                });
-                nb.pending_blob_deletes.with(|m| {
-                    m.remove(&note_id);
-                });
-                nb.lock_flushed_while_saving.with(|s| {
-                    s.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = err.localized(store.locale.get_untracked());
-                store.show_toast(msg, OpsToastTone::Error);
+                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
+                let remote_gone_or_trashed = err.status == 404
+                    || err.status == 403
+                    || err.code == "notebook_trashed"
+                    || err.code == "note_not_found"
+                    || err.code == "not_found";
+                if remote_gone_or_trashed {
+                    let preserved = preserve_local_conflict_copy(store, note_id).is_some();
+                    let locked_cant_preserve = !preserved
+                        && (!nb.is_unlocked_untracked()
+                            || nb
+                                .find_any_note(note_id)
+                                .is_some_and(|n| n.is_locked_hidden()));
+                    if locked_cant_preserve {
+                        if let Some(dto) = lock_flushed {
+                            upsert_raw_note_dto(nb, dto.clone());
+                            crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                        }
+                        nb.pending_offline_saves.with(|s| {
+                            s.insert(note_id);
+                        });
+                        nb.pending_blob_deletes.with(|m| {
+                            m.remove(&note_id);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    } else {
+                        nb.pending_offline_saves.with(|s| {
+                            s.remove(&note_id);
+                        });
+                        nb.pending_resave_after_save.with(|s| {
+                            s.remove(&note_id);
+                        });
+                        nb.pending_blob_deletes.with(|m| {
+                            m.remove(&note_id);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        nb.sync_status.set(NotebookSyncStatus::Synced);
+                        if preserved {
+                            store.show_toast(
+                                store.tr("notebookConflictPreservedToast"),
+                                OpsToastTone::Warning,
+                            );
+                        } else {
+                            let msg = err.localized(store.locale.get_untracked());
+                            store.show_toast(msg, OpsToastTone::Error);
+                        }
+                    }
+                } else {
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_resave_after_save.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.pending_blob_deletes.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = err.localized(store.locale.get_untracked());
+                    store.show_toast(msg, OpsToastTone::Error);
+                }
             }
             Err(_) => {
                 if store.session_generation.get_untracked() == sgen {
@@ -3533,6 +4035,7 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
 pub fn fetch_channel_member_keys(store: ClientStore, channel_id: Uuid) {
     let nb = store.notebook;
     if channel_id.is_nil() {
+        nb.channel_member_keys_channel_id.replace(None);
         batch(|| {
             nb.channel_member_keys.set(Vec::new());
             nb.channel_member_keys_loading.set(false);
@@ -3561,6 +4064,7 @@ pub fn fetch_channel_member_keys(store: ClientStore, channel_id: Uuid) {
                 key_fingerprint: "E2EE · OK".to_string(),
             });
         }
+        nb.channel_member_keys_channel_id.replace(Some(channel_id));
         batch(|| {
             nb.channel_member_keys.set(members);
             nb.channel_member_keys_loading.set(false);
@@ -3568,10 +4072,12 @@ pub fn fetch_channel_member_keys(store: ClientStore, channel_id: Uuid) {
         return;
     }
     if !has_live_session(store) {
+        nb.channel_member_keys_channel_id.replace(None);
         nb.channel_member_keys_loading.set(false);
         return;
     }
     let sgen = store.session_generation.get_untracked();
+    nb.channel_member_keys_channel_id.replace(None);
     batch(|| {
         nb.channel_member_keys.set(Vec::new());
         nb.channel_member_keys_loading.set(true);
@@ -3591,6 +4097,7 @@ pub fn fetch_channel_member_keys(store: ClientStore, channel_id: Uuid) {
         }
         batch(|| {
             if let Ok(resp) = fetched {
+                nb.channel_member_keys_channel_id.replace(Some(channel_id));
                 nb.channel_member_keys.set(resp.members);
             }
             nb.channel_member_keys_loading.set(false);
@@ -3886,6 +4393,19 @@ pub fn share_note_and_send_card(
     nb.sync_status.set(NotebookSyncStatus::Syncing);
     let payload = note.payload.clone();
     let note_is_locked = note.is_locked;
+    // Security (S4-3): Pin the exact recipient snapshot previewed in the Share
+    // dialog for `target_ch` so a TOCTOU change between preview and click can
+    // never silently substitute keys or inject unexpected recipients.
+    let pinned_preview: Option<Vec<NotebookMemberKeyDto>> = if scope == "channel"
+        && target_ch.is_some()
+        && !nb.channel_member_keys_loading.get_untracked()
+        && nb.channel_member_keys_channel_id.get() == target_ch
+    {
+        let snap = nb.channel_member_keys.get_untracked();
+        (!snap.is_empty()).then_some(snap)
+    } else {
+        None
+    };
     spawn_app(async move {
         let mut share_guard = Some(share_guard);
         let mut recipients = Vec::new();
@@ -3900,7 +4420,38 @@ pub fn share_note_and_send_card(
             )
             .await
             {
-                Ok(resp) => recipients = resp.members,
+                Ok(resp) => {
+                    if let Some(previewed) = pinned_preview {
+                        if !previewed_recipients_match(&previewed, &resp.members) {
+                            drop(share_guard.take());
+                            if store.session_generation.get_untracked() == sgen
+                                && store.active_workspace_id.get_untracked() == ws_id
+                            {
+                                if nb.share_selected_channel_id.get_untracked() == Some(cid) {
+                                    nb.channel_member_keys_channel_id.replace(Some(cid));
+                                    nb.channel_member_keys.set(resp.members);
+                                    nb.channel_member_keys_loading.set(false);
+                                }
+                                store.show_toast(
+                                    store.tr("notebookConflictPreservedToast"),
+                                    OpsToastTone::Warning,
+                                );
+                                let needs_save =
+                                    nb.pending_resave_after_save.with(|s| s.remove(&note_id))
+                                        || had_debounce;
+                                if needs_save {
+                                    execute_note_save(store, note_id, sgen, ws_id);
+                                } else {
+                                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                                }
+                            }
+                            return;
+                        }
+                        recipients = previewed;
+                    } else {
+                        recipients = resp.members;
+                    }
+                }
                 Err(err) => {
                     drop(share_guard.take());
                     if store.session_generation.get_untracked() == sgen
@@ -3964,6 +4515,7 @@ pub fn share_note_and_send_card(
             scope: scope.clone(),
             channel_id: target_ch,
             key_epoch: next_epoch,
+            cipher_alg: Some(notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string()),
             ciphertext_b64: std::mem::take(&mut enc.ciphertext_b64),
             ciphertext_nonce_b64: std::mem::take(&mut enc.ciphertext_nonce_b64),
             envelopes: std::mem::take(&mut enc.envelopes),
@@ -3980,6 +4532,9 @@ pub fn share_note_and_send_card(
                 if store.session_generation.get_untracked() == sgen
                     && store.active_workspace_id.get_untracked() == ws_id =>
             {
+                nb.notes_needing_dek_rotation.with(|s| {
+                    s.remove(&note_id);
+                });
                 crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
                 upsert_raw_note_dto(nb, saved.clone());
                 apply_scope_update(
@@ -4782,24 +5337,117 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
     nb.bump_structure();
 
     nb.sync_status.set(NotebookSyncStatus::Syncing);
+    let rotate_demoted_dek = note_needs_dek_rotation(nb, &note);
+    let secrets_for_rot = if rotate_demoted_dek {
+        nb.secrets.with(|s| s.clone())
+    } else {
+        None
+    };
     spawn_app(async move {
         let mut lock_save_guard = lock_save_guard;
         let meta_for_task = updated_meta.clone();
-        let enc_res = run_cpu_task(move || {
-            let nctx = note_crypto_ctx(&meta_for_task);
-            notebook_crypto::encrypt_note_with_existing_dek(&payload, &dek, &nctx)
-        })
-        .await;
-        if store.session_generation.get_untracked() != sgen
-            || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
-        {
-            return;
-        }
-        let Ok((ct, nonce)) = enc_res else {
-            nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
-            return;
-        };
-        persist_local_encrypted_note_snapshot(nb, &updated_meta, ct.clone(), nonce.clone(), live);
+        let (ct, nonce, req_cipher_alg, req_epoch, req_envelopes, new_dek_opt) =
+            if rotate_demoted_dek && let Some(sec) = secrets_for_rot {
+                let next_epoch = meta_for_task.key_epoch.saturating_add(1);
+                let enc_res = run_cpu_task(move || {
+                    let nctx = NoteCryptoContext {
+                        workspace_id: meta_for_task.workspace_id,
+                        note_id: meta_for_task.id,
+                        owner_id: meta_for_task.owner_id,
+                        scope: "private",
+                        channel_id: None,
+                        key_epoch: next_epoch,
+                        is_locked: meta_for_task.is_locked,
+                    };
+                    notebook_crypto::encrypt_note_payload(&payload, &nctx, &sec, &[])
+                })
+                .await;
+                if store.session_generation.get_untracked() != sgen
+                    || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
+                {
+                    return;
+                }
+                let Ok(enc) = enc_res else {
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    return;
+                };
+                let owner_env = enc.envelopes.first().cloned();
+                let local_dto = NotebookNoteDto {
+                    id: updated_meta.id,
+                    workspace_id: updated_meta.workspace_id,
+                    owner_id: updated_meta.owner_id,
+                    scope: "private".to_string(),
+                    channel_id: None,
+                    archived_channel_id: if live {
+                        updated_meta.archived_channel_id
+                    } else {
+                        None
+                    },
+                    folder_id: updated_meta.folder_id,
+                    is_pinned: updated_meta.is_pinned,
+                    is_starred: updated_meta.is_starred,
+                    is_locked: updated_meta.is_locked,
+                    key_epoch: next_epoch,
+                    cipher_alg: notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string(),
+                    ciphertext_b64: enc.ciphertext_b64.clone(),
+                    ciphertext_nonce_b64: enc.ciphertext_nonce_b64.clone(),
+                    content_size_bytes: enc.ciphertext_b64.len() as i64,
+                    version: updated_meta.version,
+                    trashed_at: updated_meta.trashed_at,
+                    created_at: updated_meta.created_at,
+                    updated_at: updated_meta.updated_at,
+                    envelope: owner_env,
+                    member_count: 1,
+                };
+                upsert_raw_note_dto(nb, local_dto.clone());
+                if live {
+                    crate::local_cache::upsert_notebook_notes_async(vec![local_dto]);
+                } else {
+                    nb.notes_needing_dek_rotation.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    nb.notes.update(|all| {
+                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                            n.archived_channel_id = None;
+                            n.key_epoch = next_epoch;
+                            if !next_locked {
+                                n.dek = Some(enc.dek);
+                            }
+                        }
+                    });
+                }
+                (
+                    enc.ciphertext_b64.clone(),
+                    enc.ciphertext_nonce_b64.clone(),
+                    Some(notebook_crypto::NOTEBOOK_CIPHER_ALG_V2.to_string()),
+                    Some(next_epoch),
+                    Some(enc.envelopes.clone()),
+                    Some(enc.dek),
+                )
+            } else {
+                let enc_res = run_cpu_task(move || {
+                    let nctx = note_crypto_ctx(&meta_for_task);
+                    notebook_crypto::encrypt_note_with_existing_dek(&payload, &dek, &nctx)
+                })
+                .await;
+                if store.session_generation.get_untracked() != sgen
+                    || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
+                {
+                    return;
+                }
+                let Ok((ct, nonce)) = enc_res else {
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    return;
+                };
+                persist_local_encrypted_note_snapshot(
+                    nb,
+                    &updated_meta,
+                    ct.clone(),
+                    nonce.clone(),
+                    live,
+                );
+                (ct, nonce, None, None, None, None)
+            };
 
         if !live {
             nb.sync_status.set(NotebookSyncStatus::Synced);
@@ -4836,10 +5484,11 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
             is_pinned: Some(note.is_pinned),
             is_starred: Some(note.is_starred),
             is_locked: Some(next_locked),
+            cipher_alg: req_cipher_alg,
             ciphertext_b64: Some(ct),
             ciphertext_nonce_b64: Some(nonce),
-            key_epoch: None,
-            envelopes: None,
+            key_epoch: req_epoch,
+            envelopes: req_envelopes,
         };
         let patch_res = authed_request_typed::<NotebookNoteDto>(
             store,
@@ -4863,10 +5512,22 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                             .find(|n| n.id == note_id)
                             .is_some_and(|r| r.ciphertext_b64 != sent_ct)
                     });
+                if rotate_demoted_dek {
+                    nb.notes_needing_dek_rotation.with(|s| {
+                        s.remove(&note_id);
+                    });
+                }
                 nb.notes.update(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                         n.version = saved.version;
                         n.updated_at = saved.updated_at;
+                        if rotate_demoted_dek {
+                            n.archived_channel_id = saved.archived_channel_id;
+                            n.key_epoch = saved.key_epoch;
+                            if !next_locked && let Some(new_dek) = new_dek_opt {
+                                n.dek = Some(new_dek);
+                            }
+                        }
                     }
                 });
                 let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
@@ -4929,26 +5590,36 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
             }
             Ok(_) => {}
             Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
-                nb.lock_flushed_while_saving.with(|m| {
-                    m.remove(&note_id);
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 // Preserve local unsynced content from `original_note_snapshot`
                 // (since `nb.notes[note_id]` was already wiped on UI thread, #017).
                 let preserved =
                     preserve_local_conflict_copy_from_note(store, &original_note_snapshot)
                         .is_some();
-                nb.pending_offline_saves.with(|s| {
-                    s.remove(&note_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                let msg = if preserved {
-                    store.tr("notebookConflictPreservedToast")
+                if !preserved && !nb.is_unlocked_untracked() {
+                    if let Some(dto) = lock_flushed {
+                        upsert_raw_note_dto(nb, dto.clone());
+                        crate::local_cache::upsert_notebook_notes_async(vec![dto]);
+                    }
+                    nb.pending_offline_saves.with(|s| {
+                        s.insert(note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
-                    err.localized(store.locale.get_untracked())
-                };
-                store.show_toast(msg, OpsToastTone::Warning);
-                refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                    nb.pending_offline_saves.with(|s| {
+                        s.remove(&note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::Synced);
+                    let msg = if preserved {
+                        store.tr("notebookConflictPreservedToast")
+                    } else {
+                        err.localized(store.locale.get_untracked())
+                    };
+                    store.show_toast(msg, OpsToastTone::Warning);
+                    refresh_note_from_server_on_conflict(store, ws_id, note_id);
+                }
             }
             Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {

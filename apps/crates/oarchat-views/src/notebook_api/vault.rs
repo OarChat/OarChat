@@ -9,8 +9,14 @@ pub fn clear_keychain_only_for_account(uid: Uuid, origin: &str) {
         return;
     }
     let scope = keychain_scope_for_account(uid, origin);
+    let legacy_scope = legacy_keychain_scope_for_account(uid, origin);
     oarchat_nshm::clear_all_ram_notebook_keys();
-    clear_keychain_key_serialized_async(scope);
+    clear_keychain_key_serialized_async(scope.clone());
+    if let Some(leg) = legacy_scope
+        && leg != scope
+    {
+        clear_keychain_key_serialized_async(leg);
+    }
 }
 
 pub fn clear_keychain_for_account(uid: Uuid, origin: &str) {
@@ -106,12 +112,18 @@ pub fn set_touch_id_enabled(store: ClientStore, enabled: bool) {
     let effective = enabled && nb.biometric_available.get_untracked();
     nb.persist_touch_id_pref(effective);
     let scope = keychain_scope_for(store);
+    let legacy_scope = legacy_keychain_scope_for(store);
     if effective {
         if let Some(sec) = nb.secrets.with(|s| s.clone()) {
             save_keychain_key_async(scope, sec.master_key);
         }
     } else if let Some(sc) = scope {
-        clear_keychain_key_serialized_async(sc);
+        clear_keychain_key_serialized_async(sc.clone());
+        if let Some(leg) = legacy_scope
+            && leg != sc
+        {
+            clear_keychain_key_serialized_async(leg);
+        }
     }
 }
 
@@ -161,11 +173,14 @@ pub fn lock_vault_now(store: ClientStore) {
         && nb.touch_id_enabled.get_untracked()
         && let Some(scope) = keychain_scope_for(store)
     {
+        let legacy_scope = legacy_keychain_scope_for(store);
         let sgen = store.session_generation.get_untracked();
         let vgen = nb.vault_op_gen.get();
         spawn_app(async move {
-            let has_key =
-                run_cpu_task(move || oarchat_nshm::has_saved_notebook_master_key(&scope)).await;
+            let has_key = run_cpu_task(move || {
+                has_saved_keychain_key_with_legacy(&scope, legacy_scope.as_deref())
+            })
+            .await;
             if has_key
                 && store.session_generation.get_untracked() == sgen
                 && nb.vault_op_gen.get() == vgen
@@ -487,9 +502,15 @@ pub fn submit_vault_unlock_password(store: ClientStore) {
     let key_scope = keychain_scope_for(store);
     let ws_id = store.active_workspace_id.get_untracked();
     let sgen = store.session_generation.get_untracked();
+    let live = store.live_mode.get_untracked();
 
     spawn_app(async move {
-        let unlocked = match notebook_crypto::validate_vault_kdf_params(&vault) {
+        let kdf_res = if live {
+            notebook_crypto::validate_vault_kdf_params_production(&vault)
+        } else {
+            notebook_crypto::validate_vault_kdf_params(&vault)
+        };
+        let unlocked = match kdf_res {
             Ok((salt, params)) => {
                 match derive_password_kek_cooperative(pw, salt.clone(), params, move || {
                     store.session_generation.get_untracked() == sgen
@@ -559,6 +580,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let legacy_scope = legacy_keychain_scope_for(store);
         let sgen = store.session_generation.get_untracked();
         let ws_id = store.active_workspace_id.get_untracked();
         let vgen = bump_vault_op_gen(nb);
@@ -583,9 +605,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
                 return;
             }
             let mk_opt = run_cpu_task(move || {
-                oarchat_nshm::load_notebook_master_key(&key_scope)
-                    .ok()
-                    .flatten()
+                load_keychain_key_with_legacy(&key_scope, legacy_scope.as_deref())
             })
             .await;
             if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
@@ -684,11 +704,6 @@ pub fn submit_change_vault_password(store: ClientStore) {
     nb.error_text.set(None);
     let live = store.live_mode.get_untracked();
     let sgen = store.session_generation.get_untracked();
-    let params = if live {
-        KdfParams::platform_default()
-    } else {
-        KdfParams::TEST_FAST
-    };
 
     spawn_app(async move {
         let is_still_valid = move || {
@@ -697,7 +712,12 @@ pub fn submit_change_vault_password(store: ClientStore) {
                 && nb.is_unlocked_untracked()
                 && nb.secrets.with(|s| s.is_some())
         };
-        let old_ok = match notebook_crypto::validate_vault_kdf_params(&vault) {
+        let old_kdf_res = if live {
+            notebook_crypto::validate_vault_kdf_params_production(&vault)
+        } else {
+            notebook_crypto::validate_vault_kdf_params(&vault)
+        };
+        let (old_ok, old_params_opt) = match old_kdf_res {
             Ok((old_salt, old_params)) => {
                 match derive_password_kek_cooperative(
                     old_pw,
@@ -707,25 +727,36 @@ pub fn submit_change_vault_password(store: ClientStore) {
                 )
                 .await
                 {
-                    Ok(Some(old_kek)) => notebook_crypto::unlock_vault_with_kek(
-                        &vault, &old_salt, old_params, old_kek,
-                    )
-                    .is_ok(),
+                    Ok(Some(old_kek)) => (
+                        notebook_crypto::unlock_vault_with_kek(
+                            &vault, &old_salt, old_params, old_kek,
+                        )
+                        .is_ok(),
+                        Some(old_params),
+                    ),
                     Ok(None) => return,
-                    Err(_) => false,
+                    Err(_) => (false, None),
                 }
             }
-            Err(_) => false,
+            Err(_) => (false, None),
         };
         if !is_still_valid() {
             return;
         }
-        if !old_ok {
+        let Some(old_params) = old_params_opt.filter(|_| old_ok) else {
             nb.busy.set(false);
             nb.error_text
                 .set(Some(store.tr("notebookSecurityOldPwWrong")));
             return;
-        }
+        };
+
+        // Security (S4-4): Never downgrade Argon2id cost when rotating password
+        // on a weaker platform (e.g. rotating a Desktop-created vault on Web).
+        let params = if live {
+            KdfParams::for_password_rotation(old_params, KdfParams::platform_default())
+        } else {
+            KdfParams::TEST_FAST
+        };
 
         let Ok(new_salt) = notebook_crypto::generate_kdf_salt() else {
             nb.busy.set(false);
@@ -942,6 +973,7 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
     nb.single_note_unlock_busy.replace(true);
     nb.busy.set(true);
     nb.single_lock_error.set(None);
+    let live = store.live_mode.get_untracked();
 
     spawn_app(async move {
         let is_still_valid = move || {
@@ -952,7 +984,12 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
                 && nb.vault_op_gen.get() == vgen
                 && nb.secrets.with(|s| s.is_some())
         };
-        let ok = match notebook_crypto::validate_vault_kdf_params(&vault) {
+        let kdf_res = if live {
+            notebook_crypto::validate_vault_kdf_params_production(&vault)
+        } else {
+            notebook_crypto::validate_vault_kdf_params(&vault)
+        };
+        let ok = match kdf_res {
             Ok((salt, params)) => {
                 match derive_password_kek_cooperative(pw, salt.clone(), params, is_still_valid)
                     .await
@@ -1063,7 +1100,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
         nb.busy.set(true);
         spawn_app(async move {
             let dec = run_cpu_task(move || {
-                notebook_crypto::decrypt_note_payload(&dto, &secrets, current_uid)
+                notebook_crypto::decrypt_note_payload_checked(&dto, &secrets, current_uid)
             })
             .await;
             if store.session_generation.get_untracked() != sgen
@@ -1078,12 +1115,19 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
             nb.single_note_unlock_busy.replace(false);
             nb.busy.set(false);
             match dec {
-                Ok((payload, dek)) => {
+                Ok(out) => {
+                    nb.notes_needing_dek_rotation.with(|s| {
+                        if out.needs_dek_rotation {
+                            s.insert(note_id);
+                        } else {
+                            s.remove(&note_id);
+                        }
+                    });
                     let mut updated_note = None;
                     nb.notes.update(|all| {
                         if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
-                            n.payload = payload;
-                            n.dek = Some(dek);
+                            n.payload = out.payload.clone();
+                            n.dek = Some(out.dek);
                             n.unlocked_in_session = true;
                             updated_note = Some(n.clone());
                         }
@@ -1099,6 +1143,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
                         }
                         nb.bump_structure();
                     });
+                    flush_all_deferred_blob_deletes_if_safe(store);
                 }
                 Err(_) => {
                     nb.single_lock_error

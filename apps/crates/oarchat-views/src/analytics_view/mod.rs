@@ -563,7 +563,10 @@ fn render_desktop_header(
     // Quiet Precision v5.0: reserve Primary CTA for at most ONE button per viewport
     // (empty state renders `pulse-empty-add` Primary; AI tab renders `pulse-ai-generate` Primary).
     if is_admin && active_site.is_some() {
-        let header_add_variant = if an.section.get() == AnalyticsSection::Ai {
+        let header_add_variant = if an.section.get() == AnalyticsSection::Ai
+            || an.modal.get() != AnalyticsModal::None
+            || store.overlay.get().is_some()
+        {
             V::Secondary
         } else {
             V::Primary
@@ -1345,10 +1348,17 @@ fn render_empty_onboarding(store: ClientStore, vp: ViewportProfile, is_admin: bo
             P::ink3(),
         ));
     if is_admin {
+        let empty_add_var = if store.analytics.modal.get() != AnalyticsModal::None
+            || store.overlay.get().is_some()
+        {
+            V::Secondary
+        } else {
+            V::Primary
+        };
         card = card.child(oarchat_button(
             "pulse-empty-add",
             store.tr("pulseAddSite"),
-            V::Primary,
+            empty_add_var,
             vp,
             move || store.analytics.modal.set(AnalyticsModal::CreateSite),
         ));
@@ -3505,6 +3515,13 @@ fn render_ai_section(store: ClientStore, vp: ViewportProfile, is_admin: bool) ->
             P::ink3(),
         ));
     if is_admin {
+        let gen_var = if store.analytics.modal.get() != AnalyticsModal::None
+            || store.overlay.get().is_some()
+        {
+            V::Secondary
+        } else {
+            V::Primary
+        };
         hdr = hdr.child(oarchat_action_button(
             "pulse-ai-generate",
             None,
@@ -3513,7 +3530,7 @@ fn render_ai_section(store: ClientStore, vp: ViewportProfile, is_admin: bool) ->
             } else {
                 "pulseAiGenerate"
             }),
-            V::Primary,
+            gen_var,
             vp,
             !generating,
             false,

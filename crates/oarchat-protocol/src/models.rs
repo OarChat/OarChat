@@ -420,10 +420,19 @@ macro_rules! ws_server_events {
     (@pat $v:ident) => { Self::$v };
     ($( $tag:literal => $v:ident $( { $( $(#[$fm:meta])* $f:ident : $t:ty ),* $(,)? } )? ),* $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(tag = "type")]
-        pub enum WsServerEvent { $( #[serde(rename = $tag)] $v $( { $( $(#[$fm])* $f: $t, )* } )?, )* }
+        pub enum WsServerEvent {
+            $( #[serde(rename = $tag)] $v $( { $( $(#[$fm])* $f: $t, )* } )?, )*
+            #[serde(other)]
+            Unknown,
+        }
         impl WsServerEvent {
             pub const ALL_EVENT_TYPES: &'static [&'static str] = &[$($tag),*];
-            pub fn event_type(&self) -> &'static str { match self { $( ws_server_events!(@pat $v $( { $($f)* } )?) => $tag, )* } }
+            pub fn event_type(&self) -> &'static str {
+                match self {
+                    $( ws_server_events!(@pat $v $( { $($f)* } )?) => $tag, )*
+                    Self::Unknown => "unknown",
+                }
+            }
         }
     };
 }
@@ -526,5 +535,15 @@ mod tests {
         let roundtrip: CreateChannelRequest =
             serde_json::from_str(&encoded).expect("roundtrip member_ids");
         assert_eq!(roundtrip.member_ids, vec![u1, u2]);
+    }
+
+    #[test]
+    fn ws_server_event_deserializes_unknown_future_types_safely() {
+        let ev: WsServerEvent = serde_json::from_str(
+            r#"{"type":"future.event.v99","workspace_id":"00000000-0000-0000-0000-000000000001","extra":[1,2,3]}"#,
+        )
+        .expect("unknown future WS event must not fail deserialization");
+        assert_eq!(ev, WsServerEvent::Unknown);
+        assert_eq!(ev.event_type(), "unknown");
     }
 }

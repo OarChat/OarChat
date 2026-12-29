@@ -733,13 +733,38 @@ pub fn pick_and_upload_support_attachment(store: ClientStore) {
                 nsh_core::picker::PickedStatus::TooLarge => {
                     store.show_toast(store.tr("supportAttachmentTooLarge"), OpsToastTone::Error);
                 }
-                nsh_core::picker::PickedStatus::Read if !f.data.bytes().is_empty() => {
+                nsh_core::picker::PickedStatus::Read => {
+                    let raw_len = f.len.max(f.data.bytes().len() as u64);
+                    if raw_len > MAX_SUPPORT_ATTACHMENT_BYTES {
+                        store
+                            .show_toast(store.tr("supportAttachmentTooLarge"), OpsToastTone::Error);
+                        continue;
+                    }
+                    if f.data.bytes().is_empty() {
+                        continue;
+                    }
                     let mime = if f.mime.trim().is_empty() {
                         "application/octet-stream".to_string()
                     } else {
                         f.mime
                     };
-                    upload_support_attachment_bytes(store, f.name, mime, f.data.bytes().to_vec());
+                    let name = f.name;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bytes = {
+                        let data = f.data;
+                        match nsh_core::prelude::blocking(move || data.bytes().to_vec()).await {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        }
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let bytes = f.data.bytes().to_vec();
+                    if !is_still_current(store, sgen, ws_id)
+                        || sup.active_session_id.get_untracked() != Some(session_id)
+                    {
+                        return;
+                    }
+                    upload_support_attachment_bytes(store, name, mime, bytes);
                 }
                 _ => {}
             }
@@ -792,18 +817,23 @@ pub fn ensure_support_attachment_image_uri(store: ClientStore, att: SupportAttac
         if !is_still_current(store, sgen, ws_id) {
             return;
         }
-        let mime = att.content_type.clone();
+        let Some(safe_mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) else {
+            sup.in_flight_attachment_images.with(|s| {
+                s.remove(&att.id);
+            });
+            return;
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let uri_opt: Option<String> = nsh_core::prelude::blocking(move || {
             use base64::Engine as _;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            Some(format!("data:{mime};base64,{b64}"))
+            Some(format!("data:{safe_mime};base64,{b64}"))
         })
         .await
         .ok()
         .flatten();
         #[cfg(target_arch = "wasm32")]
-        let uri_opt: Option<String> = crate::live_api::bytes_to_blob_object_url(&mime, &bytes);
+        let uri_opt: Option<String> = crate::live_api::bytes_to_blob_object_url(safe_mime, &bytes);
 
         if !is_still_current(store, sgen, ws_id) {
             #[cfg(target_arch = "wasm32")]

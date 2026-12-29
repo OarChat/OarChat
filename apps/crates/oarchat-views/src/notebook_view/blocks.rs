@@ -102,11 +102,16 @@ pub(super) fn render_single_note_lock_gate(
         move || {
             dynamic(move || {
                 let busy = nb.busy.get();
+                let bio_var = if store.overlay.get().is_some() {
+                    OarChatButtonVariant::Secondary
+                } else {
+                    OarChatButtonVariant::Primary
+                };
                 oarchat_action_button(
                     "nb-single-unlock-bio",
                     Some(I::Fingerprint),
                     store.tr("notebookUnlockBioBtn"),
-                    OarChatButtonVariant::Primary,
+                    bio_var,
                     vp,
                     !busy,
                     true,
@@ -144,6 +149,11 @@ pub(super) fn render_single_note_lock_gate(
         .child(dynamic(move || {
             let can_bio = nb.biometric_available.get() && nb.touch_id_enabled.get();
             let busy = nb.busy.get();
+            let pw_var = if can_bio || store.overlay.get().is_some() {
+                OarChatButtonVariant::Secondary
+            } else {
+                OarChatButtonVariant::Primary
+            };
             oarchat_action_button(
                 "nb-single-unlock-pw-btn",
                 None,
@@ -152,11 +162,7 @@ pub(super) fn render_single_note_lock_gate(
                 } else {
                     "notebookSingleLockUnlockBtn"
                 }),
-                if can_bio {
-                    OarChatButtonVariant::Secondary
-                } else {
-                    OarChatButtonVariant::Primary
-                },
+                pw_var,
                 vp,
                 !busy,
                 false,
@@ -3066,6 +3072,10 @@ pub(super) fn render_note_block_inner(
                     .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(row_uid, hov));
             }
             attach_block_row_context(row, store, note_id, id, is_mobile)
+        }
+        NoteBlock::Unknown(raw) => {
+            let unknown_id = raw.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+            view().test_id(&format!("nb-row-unknown-{unknown_id}"))
         }
     }
 }

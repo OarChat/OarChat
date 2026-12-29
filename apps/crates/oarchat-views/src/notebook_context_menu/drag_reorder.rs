@@ -21,6 +21,7 @@ pub(crate) fn block_kind_icon(block: &NoteBlock) -> I {
         NoteBlock::Quote { .. } => I::Quote,
         NoteBlock::Images { .. } => I::Image,
         NoteBlock::Divider { .. } => I::Minus,
+        NoteBlock::Unknown(_) => I::FileText,
     }
 }
 

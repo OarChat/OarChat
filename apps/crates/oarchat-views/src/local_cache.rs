@@ -930,6 +930,301 @@ cfg_items! {
                 }
             }
         }
+        fn collect_native_summary_pref_keys<S: LocalStore>(
+            io: &LocalDbIoState,
+            db: &S,
+            extra_channel_id: Option<Uuid>,
+        ) -> BTreeSet<String> {
+            let mut keys: BTreeSet<String> = io.tracked_summary_pref_keys.clone();
+            if let Ok(Some(raw_idx)) = db.get_preference(SUMMARY_CACHE_KEYS_PREF_KEY)
+                && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw_idx)
+            {
+                for k in parsed {
+                    if is_clearable_summary_pref_key(&k) {
+                        keys.insert(k);
+                    }
+                }
+            }
+            for ws_id in io.workspace_channels_seq.keys() {
+                for prefix in ["threads", "mentions", "saved", "later", "files"] {
+                    keys.insert(format!("oarchat.{prefix}.{ws_id}"));
+                }
+            }
+            for cid in io.channel_live_seq.keys() {
+                keys.insert(format!("oarchat.pinned.{cid}"));
+            }
+            if let Some(cid) = extra_channel_id
+                && !cid.is_nil()
+            {
+                keys.insert(format!("oarchat.pinned.{cid}"));
+            }
+            keys
+        }
+        fn scrub_message_from_native_summary_prefs<S: LocalStore>(
+            io: &mut LocalDbIoState,
+            db: &S,
+            message_id: Uuid,
+        ) {
+            let keys = collect_native_summary_pref_keys(io, db, None);
+            for key in keys {
+                let Ok(Some(raw)) = db.get_preference(&key) else {
+                    continue;
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let updated: Option<String> = if key.starts_with("oarchat.pinned.") {
+                    serde_json::from_str::<Vec<PinnedMessageDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|p| {
+                                p.message.id != message_id && p.message.parent_id != Some(message_id)
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.threads.") {
+                    serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let mut changed = false;
+                            let before = list.len();
+                            list.retain(|d| d.parent.id != message_id);
+                            if list.len() != before {
+                                changed = true;
+                            }
+                            for d in &mut list {
+                                if d.last_reply_id == Some(message_id) {
+                                    d.last_reply_id = None;
+                                    d.last_reply_text.clear();
+                                    d.last_reply_attachment_kind = None;
+                                    changed = true;
+                                }
+                            }
+                            changed.then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.mentions.") {
+                    serde_json::from_str::<Vec<MentionDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.id != message_id && d.message.parent_id != Some(message_id)
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.saved.") {
+                    serde_json::from_str::<Vec<SavedItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.id != message_id && d.message.parent_id != Some(message_id)
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.later.") {
+                    serde_json::from_str::<Vec<LaterItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.id != message_id && d.message.parent_id != Some(message_id)
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.files.") {
+                    serde_json::from_str::<Vec<FileDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message_id != Some(message_id) && d.parent_id != Some(message_id)
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if let Some(next_json) = updated {
+                    let _ = db.set_preference(&key, &next_json);
+                    if next_json.is_empty() {
+                        io.tracked_summary_pref_keys.remove(&key);
+                    }
+                }
+            }
+        }
+        fn scrub_cleared_channel_from_native_summary_prefs<S: LocalStore>(
+            io: &mut LocalDbIoState,
+            db: &S,
+            channel_id: Uuid,
+            max_seq: i64,
+            cleared_ids: &HashSet<Uuid>,
+            any_newer_remaining: bool,
+        ) {
+            let keys = collect_native_summary_pref_keys(io, db, Some(channel_id));
+            let pinned_target = format!("oarchat.pinned.{channel_id}");
+            for key in keys {
+                if key.starts_with("oarchat.pinned.") && key != pinned_target {
+                    continue;
+                }
+                let Ok(Some(raw)) = db.get_preference(&key) else {
+                    continue;
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let updated: Option<String> = if key == pinned_target {
+                    serde_json::from_str::<Vec<PinnedMessageDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|p| {
+                                p.message.channel_id != channel_id || p.message.seq > max_seq
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.threads.") {
+                    serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.parent.channel_id != channel_id || d.parent.seq > max_seq
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.mentions.") {
+                    serde_json::from_str::<Vec<MentionDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.channel_id != channel_id || d.message.seq > max_seq
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.saved.") {
+                    serde_json::from_str::<Vec<SavedItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.channel_id != channel_id || d.message.seq > max_seq
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.later.") {
+                    serde_json::from_str::<Vec<LaterItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                d.message.channel_id != channel_id || d.message.seq > max_seq
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.files.") {
+                    serde_json::from_str::<Vec<FileDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| {
+                                if d.channel_id != Some(channel_id) {
+                                    return true;
+                                }
+                                if d.message_id.is_some_and(|id| cleared_ids.contains(&id))
+                                    || d.parent_id.is_some_and(|id| cleared_ids.contains(&id))
+                                {
+                                    return false;
+                                }
+                                any_newer_remaining || d.message_id.is_none()
+                            });
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if let Some(next_json) = updated {
+                    let _ = db.set_preference(&key, &next_json);
+                    if next_json.is_empty() {
+                        io.tracked_summary_pref_keys.remove(&key);
+                    }
+                }
+            }
+        }
         fn apply_native_workspace_purge<S: LocalStore>(
             io: &mut LocalDbIoState,
             db: &S,
@@ -1606,21 +1901,201 @@ cfg_items! {
                     self.thread_replies.remove(&oldest);
                 }
             }
-            fn delete_message(&mut self, message_id: Uuid) {
+            #[allow(clippy::type_complexity)]
+            fn delete_message(
+                &mut self,
+                message_id: Uuid,
+            ) -> (
+                WebChannelPurgeDelta,
+                Vec<(Uuid, Option<Vec<PinnedMessageDto>>)>,
+                Vec<(Uuid, Option<Vec<ChannelDto>>)>,
+                Vec<(Uuid, i64)>,
+            ) {
                 self.deleted_message_ids.insert(message_id);
+                let mut removed_thread_roots: HashSet<Uuid> = HashSet::from([message_id]);
                 self.thread_replies.remove(&message_id);
                 self.thread_lru.retain(|&id| id != message_id);
                 for replies in self.thread_replies.values_mut() {
                     replies.retain(|m| m.id != message_id && m.parent_id != Some(message_id));
                 }
-                for msgs in self.channels.values_mut() {
+                let mut deleted_root_seqs: Vec<(Uuid, i64)> = Vec::new();
+                for (&cid, msgs) in self.channels.iter_mut() {
                     for m in msgs.iter() {
+                        if m.id == message_id && m.parent_id.is_none() && m.seq > 0 {
+                            deleted_root_seqs.push((cid, m.seq));
+                        }
                         if m.parent_id == Some(message_id) {
                             self.deleted_message_ids.insert(m.id);
                         }
                     }
                     msgs.retain(|m| m.id != message_id && m.parent_id != Some(message_id));
                 }
+                for (&cid, dtos) in self.channel_dtos.iter() {
+                    for d in dtos {
+                        if d.id == message_id && d.parent_id.is_none() && d.seq > 0 {
+                            deleted_root_seqs.push((cid, d.seq));
+                        }
+                        if d.parent_id == Some(message_id) {
+                            self.deleted_message_ids.insert(d.id);
+                        }
+                    }
+                }
+                let mut updated_pinned = Vec::new();
+                let mut empty_pinned = Vec::new();
+                for (&cid, list) in self.channel_pinned.iter_mut() {
+                    let before = list.len();
+                    list.retain(|p| p.message.id != message_id && p.message.parent_id != Some(message_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_pinned.push(cid);
+                            updated_pinned.push((cid, None));
+                        } else {
+                            updated_pinned.push((cid, Some(list.clone())));
+                        }
+                    }
+                }
+                for cid in empty_pinned {
+                    self.channel_pinned.remove(&cid);
+                }
+                let mut updated_threads = Vec::new();
+                let mut empty_threads = Vec::new();
+                for (&ws_id, list) in self.workspace_threads.iter_mut() {
+                    let mut changed = false;
+                    let before = list.len();
+                    list.retain(|d| d.parent.id != message_id);
+                    if list.len() != before {
+                        changed = true;
+                        removed_thread_roots.insert(message_id);
+                    }
+                    for d in list.iter_mut() {
+                        if d.last_reply_id == Some(message_id) {
+                            d.last_reply_id = None;
+                            d.last_reply_text.clear();
+                            d.last_reply_attachment_kind = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if list.is_empty() {
+                            empty_threads.push(ws_id);
+                            updated_threads.push((ws_id, None));
+                        } else {
+                            updated_threads.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_threads {
+                    self.workspace_threads.remove(&ws_id);
+                }
+                let mut updated_mentions = Vec::new();
+                let mut empty_mentions = Vec::new();
+                for (&ws_id, list) in self.workspace_mentions.iter_mut() {
+                    let before = list.len();
+                    list.retain(|m| m.message.id != message_id && m.message.parent_id != Some(message_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_mentions.push(ws_id);
+                            updated_mentions.push((ws_id, None));
+                        } else {
+                            updated_mentions.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_mentions {
+                    self.workspace_mentions.remove(&ws_id);
+                }
+                let mut updated_saved = Vec::new();
+                let mut empty_saved = Vec::new();
+                for (&ws_id, list) in self.workspace_saved.iter_mut() {
+                    let before = list.len();
+                    list.retain(|s| s.message.id != message_id && s.message.parent_id != Some(message_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_saved.push(ws_id);
+                            updated_saved.push((ws_id, None));
+                        } else {
+                            updated_saved.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_saved {
+                    self.workspace_saved.remove(&ws_id);
+                }
+                let mut updated_later = Vec::new();
+                let mut empty_later = Vec::new();
+                for (&ws_id, list) in self.workspace_later.iter_mut() {
+                    let before = list.len();
+                    list.retain(|l| l.message.id != message_id && l.message.parent_id != Some(message_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_later.push(ws_id);
+                            updated_later.push((ws_id, None));
+                        } else {
+                            updated_later.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_later {
+                    self.workspace_later.remove(&ws_id);
+                }
+                let mut updated_files = Vec::new();
+                let mut empty_files = Vec::new();
+                for (&ws_id, list) in self.workspace_files.iter_mut() {
+                    let before = list.len();
+                    list.retain(|f| f.message_id != Some(message_id) && f.parent_id != Some(message_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_files.push(ws_id);
+                            updated_files.push((ws_id, None));
+                        } else {
+                            updated_files.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_files {
+                    self.workspace_files.remove(&ws_id);
+                }
+                let mut updated_ws_dtos = Vec::new();
+                if !deleted_root_seqs.is_empty() {
+                    for list in self.workspace_channels.values_mut() {
+                        for ch in list.iter_mut() {
+                            if deleted_root_seqs.iter().any(|&(cid, seq)| {
+                                ch.id == cid
+                                    && ch.last_message_preview.as_ref().is_some_and(|p| p.seq == seq)
+                            }) {
+                                ch.last_message_preview = None;
+                            }
+                        }
+                    }
+                    for (&ws_id, list) in self.workspace_channel_dtos.iter_mut() {
+                        let mut changed = false;
+                        for ch in list.iter_mut() {
+                            if deleted_root_seqs.iter().any(|&(cid, seq)| {
+                                ch.id == cid
+                                    && ch.last_message_preview.as_ref().is_some_and(|p| p.seq == seq)
+                            }) {
+                                ch.last_message_preview = None;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            updated_ws_dtos.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                (
+                    WebChannelPurgeDelta {
+                        removed_thread_roots: removed_thread_roots.into_iter().collect(),
+                        updated_threads,
+                        updated_mentions,
+                        updated_saved,
+                        updated_later,
+                        updated_files,
+                    },
+                    updated_pinned,
+                    updated_ws_dtos,
+                    deleted_root_seqs,
+                )
             }
             fn upsert_channel_dtos(&mut self, channel_id: Uuid, mut dtos: Vec<MessageDto>, seq: u64) -> Option<Vec<MessageDto>> {
                 if self.write_superseded(channel_id, seq) {
@@ -1663,13 +2138,248 @@ cfg_items! {
                 }
                 updated
             }
-            fn clear_channel_messages_up_to(&mut self, channel_id: Uuid, max_seq: i64) {
+            #[allow(clippy::type_complexity)]
+            fn clear_channel_messages_up_to(
+                &mut self,
+                channel_id: Uuid,
+                max_seq: i64,
+            ) -> (
+                WebChannelPurgeDelta,
+                Option<Option<Vec<PinnedMessageDto>>>,
+                Vec<(Uuid, Option<Vec<ChannelDto>>)>,
+                HashSet<Uuid>,
+                bool,
+            ) {
+                let mut cleared_ids: HashSet<Uuid> = HashSet::new();
+                let mut any_newer_remaining = false;
                 if let Some(list) = self.channels.get_mut(&channel_id) {
+                    for m in list.iter() {
+                        if !m.pending_outbox && m.seq <= max_seq {
+                            cleared_ids.insert(m.id);
+                        } else if !m.pending_outbox && m.seq > max_seq {
+                            any_newer_remaining = true;
+                        }
+                    }
                     list.retain(|m| m.pending_outbox || m.seq > max_seq);
                 }
                 if let Some(list) = self.channel_dtos.get_mut(&channel_id) {
+                    for d in list.iter() {
+                        if d.seq <= max_seq {
+                            cleared_ids.insert(d.id);
+                        } else {
+                            any_newer_remaining = true;
+                        }
+                    }
                     list.retain(|m| m.seq > max_seq);
                 }
+                let mut removed_thread_roots: HashSet<Uuid> = HashSet::new();
+                let mut empty_reply_roots: Vec<Uuid> = Vec::new();
+                for (&root_id, replies) in self.thread_replies.iter_mut() {
+                    let before = replies.len();
+                    for m in replies.iter() {
+                        if m.channel_id == channel_id && !m.pending_outbox && m.seq <= max_seq {
+                            cleared_ids.insert(m.id);
+                        }
+                    }
+                    replies.retain(|m| m.channel_id != channel_id || m.pending_outbox || m.seq > max_seq);
+                    if replies.len() != before && replies.is_empty() {
+                        empty_reply_roots.push(root_id);
+                        removed_thread_roots.insert(root_id);
+                    }
+                }
+                for root_id in empty_reply_roots {
+                    self.thread_replies.remove(&root_id);
+                }
+                let mut updated_pinned = None;
+                let mut remove_pinned = false;
+                if let Some(list) = self.channel_pinned.get_mut(&channel_id) {
+                    let before = list.len();
+                    list.retain(|p| p.message.channel_id != channel_id || p.message.seq > max_seq);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            remove_pinned = true;
+                            updated_pinned = Some(None);
+                        } else {
+                            updated_pinned = Some(Some(list.clone()));
+                        }
+                    }
+                }
+                if remove_pinned {
+                    self.channel_pinned.remove(&channel_id);
+                }
+                let mut updated_threads = Vec::new();
+                let mut empty_threads = Vec::new();
+                for (&ws_id, list) in self.workspace_threads.iter_mut() {
+                    let before = list.len();
+                    for t in list.iter() {
+                        if t.parent.channel_id == channel_id && t.parent.seq <= max_seq {
+                            cleared_ids.insert(t.parent.id);
+                            removed_thread_roots.insert(t.parent.id);
+                        }
+                    }
+                    list.retain(|t| t.parent.channel_id != channel_id || t.parent.seq > max_seq);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_threads.push(ws_id);
+                            updated_threads.push((ws_id, None));
+                        } else {
+                            updated_threads.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_threads {
+                    self.workspace_threads.remove(&ws_id);
+                }
+                for root_id in &removed_thread_roots {
+                    self.thread_replies.remove(root_id);
+                }
+                self.thread_lru.retain(|id| !removed_thread_roots.contains(id));
+                let mut updated_mentions = Vec::new();
+                let mut empty_mentions = Vec::new();
+                for (&ws_id, list) in self.workspace_mentions.iter_mut() {
+                    let before = list.len();
+                    list.retain(|m| m.message.channel_id != channel_id || m.message.seq > max_seq);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_mentions.push(ws_id);
+                            updated_mentions.push((ws_id, None));
+                        } else {
+                            updated_mentions.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_mentions {
+                    self.workspace_mentions.remove(&ws_id);
+                }
+                let mut updated_saved = Vec::new();
+                let mut empty_saved = Vec::new();
+                for (&ws_id, list) in self.workspace_saved.iter_mut() {
+                    let before = list.len();
+                    list.retain(|s| s.message.channel_id != channel_id || s.message.seq > max_seq);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_saved.push(ws_id);
+                            updated_saved.push((ws_id, None));
+                        } else {
+                            updated_saved.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_saved {
+                    self.workspace_saved.remove(&ws_id);
+                }
+                let mut updated_later = Vec::new();
+                let mut empty_later = Vec::new();
+                for (&ws_id, list) in self.workspace_later.iter_mut() {
+                    let before = list.len();
+                    list.retain(|l| l.message.channel_id != channel_id || l.message.seq > max_seq);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_later.push(ws_id);
+                            updated_later.push((ws_id, None));
+                        } else {
+                            updated_later.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_later {
+                    self.workspace_later.remove(&ws_id);
+                }
+                let mut updated_files = Vec::new();
+                let mut empty_files = Vec::new();
+                for (&ws_id, list) in self.workspace_files.iter_mut() {
+                    let before = list.len();
+                    list.retain(|f| {
+                        if f.channel_id != Some(channel_id) {
+                            return true;
+                        }
+                        if f.message_id.is_some_and(|id| cleared_ids.contains(&id))
+                            || f.parent_id.is_some_and(|id| cleared_ids.contains(&id))
+                        {
+                            return false;
+                        }
+                        any_newer_remaining || f.message_id.is_none()
+                    });
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_files.push(ws_id);
+                            updated_files.push((ws_id, None));
+                        } else {
+                            updated_files.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_files {
+                    self.workspace_files.remove(&ws_id);
+                }
+                for list in self.workspace_channels.values_mut() {
+                    for ch in list.iter_mut() {
+                        if ch.id == channel_id {
+                            ch.cleared_before_seq = ch.cleared_before_seq.max(max_seq);
+                            if ch.last_seq <= ch.cleared_before_seq {
+                                ch.last_message_preview = None;
+                                ch.last_message_at = None;
+                                ch.unread_count = 0;
+                                ch.mention_count = 0;
+                            } else if ch
+                                .last_message_preview
+                                .as_ref()
+                                .is_some_and(|p| p.seq <= ch.cleared_before_seq)
+                            {
+                                ch.last_message_preview = None;
+                            }
+                        }
+                    }
+                }
+                let mut updated_ws_dtos = Vec::new();
+                for (&ws_id, list) in self.workspace_channel_dtos.iter_mut() {
+                    let mut changed = false;
+                    for ch in list.iter_mut() {
+                        if ch.id == channel_id {
+                            if max_seq > ch.cleared_before_seq {
+                                ch.cleared_before_seq = max_seq;
+                                changed = true;
+                            }
+                            if ch.last_seq <= ch.cleared_before_seq {
+                                if ch.last_message_preview.is_some()
+                                    || ch.last_message_at.is_some()
+                                    || ch.unread_count != 0
+                                    || ch.unread_mention_count != 0
+                                {
+                                    ch.last_message_preview = None;
+                                    ch.last_message_at = None;
+                                    ch.unread_count = 0;
+                                    ch.unread_mention_count = 0;
+                                    changed = true;
+                                }
+                            } else if ch
+                                .last_message_preview
+                                .as_ref()
+                                .is_some_and(|p| p.seq <= ch.cleared_before_seq)
+                            {
+                                ch.last_message_preview = None;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        updated_ws_dtos.push((ws_id, Some(list.clone())));
+                    }
+                }
+                (
+                    WebChannelPurgeDelta {
+                        removed_thread_roots: removed_thread_roots.into_iter().collect(),
+                        updated_threads,
+                        updated_mentions,
+                        updated_saved,
+                        updated_later,
+                        updated_files,
+                    },
+                    updated_pinned,
+                    updated_ws_dtos,
+                    cleared_ids,
+                    any_newer_remaining,
+                )
             }
             fn purge_channel_entries(&mut self, channel_id: Uuid) -> WebChannelPurgeDelta {
                 let mut removed_thread_roots: HashSet<Uuid> = HashSet::new();
@@ -3171,6 +3881,482 @@ cfg_items! {
                         return;
                     }
                     if key_superseded(&dk) {
+                        continue;
+                    }
+                    let _ = idb_delete_for_owner(uid, &origin, &dk).await;
+                }
+            });
+        }
+
+        fn web_idb_apply_summary_delta(
+            delta: WebChannelPurgeDelta,
+            updated_pinned: Vec<(Uuid, Option<Vec<PinnedMessageDto>>)>,
+            updated_ws_dtos: Vec<(Uuid, Option<Vec<ChannelDto>>)>,
+        ) {
+            for root_id in delta.removed_thread_roots {
+                web_idb_spawn_delete(format!("thread_replies:{root_id}"));
+            }
+            for (cid, opt) in updated_pinned {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ch_pinned:{cid}"), v),
+                    None => web_idb_spawn_delete(format!("ch_pinned:{cid}")),
+                }
+            }
+            for (ws_id, opt) in updated_ws_dtos {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_channels:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_channels:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_threads {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_threads:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_threads:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_mentions {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_mentions:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_mentions:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_saved {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_saved:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_saved:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_later {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_later:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_later:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_files {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_files:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_files:{ws_id}")),
+                }
+            }
+        }
+
+        fn web_idb_spawn_scrub_deleted_message(
+            message_id: Uuid,
+            deleted_root_seqs: Vec<(Uuid, i64)>,
+        ) {
+            let scrub_gen = next_web_idb_mutation_gen();
+            let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
+            spawn_app(async move {
+                let Some((uid, origin)) = owner else { return };
+                let key_superseded = |k: &str| {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
+                    let dropped = WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
+                        should_drop_staged_web_idb_write_with_nb(
+                            k,
+                            scrub_gen,
+                            clear_gen,
+                            nb_clear_gen,
+                            &del_cell.borrow(),
+                        )
+                    });
+                    let flushed = WEB_IDB_FLUSHED_KEY_GENS
+                        .with(|cell| cell.borrow().get(k).copied().is_some_and(|fg| fg > scrub_gen));
+                    let pending = WEB_IDB_PENDING_PUTS
+                        .with(|cell| cell.borrow().get(k).is_some_and(|p| p.enqueued_gen > scrub_gen));
+                    dropped || flushed || pending
+                };
+                let _gate = acquire_idb_owner_gate().await;
+                if !web_apply_pending_wipe_under_gate().await || current_session_generation() != sgen {
+                    return;
+                }
+                let Some(db) = idb_open().await else { return };
+                let Ok(read_tx) = db.transaction_with_str_and_mode(
+                    WEB_IDB_STORE,
+                    web_sys::IdbTransactionMode::Readonly,
+                ) else {
+                    return;
+                };
+                let Ok(store) = read_tx.object_store(WEB_IDB_STORE) else { return };
+                let Ok(keys_req) = store.get_all_keys() else { return };
+                let Some(keys_val) = idb_await_request(keys_req).await else { return };
+                let arr = js_sys::Array::from(&keys_val);
+                let mut target_keys: Vec<String> = Vec::new();
+                for item in arr.iter() {
+                    if let Some(k) = item.as_string()
+                        && (k.starts_with("ch_pinned:")
+                            || k.starts_with("ws_threads:")
+                            || k.starts_with("ws_mentions:")
+                            || k.starts_with("ws_saved:")
+                            || k.starts_with("ws_later:")
+                            || k.starts_with("ws_files:")
+                            || k.starts_with("thread_replies:")
+                            || (!deleted_root_seqs.is_empty() && k.starts_with("ws_channels:")))
+                    {
+                        target_keys.push(k);
+                    }
+                }
+                let mut puts: Vec<(String, String)> = Vec::new();
+                let mut deletes: Vec<String> = Vec::new();
+                for k in target_keys {
+                    if current_session_generation() != sgen || key_superseded(&k) {
+                        continue;
+                    }
+                    let Some(raw) = idb_get_str_for_owner(uid, &origin, &k).await else {
+                        continue;
+                    };
+                    if current_session_generation() != sgen || key_superseded(&k) {
+                        continue;
+                    }
+                    if k.starts_with("thread_replies:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<MessageDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|m| m.id != message_id && m.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ch_pinned:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<PinnedMessageDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|p| p.message.id != message_id && p.message.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_threads:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw) {
+                            let mut changed = false;
+                            let before = list.len();
+                            list.retain(|d| d.parent.id != message_id);
+                            if list.len() != before {
+                                changed = true;
+                            }
+                            for d in &mut list {
+                                if d.last_reply_id == Some(message_id) {
+                                    d.last_reply_id = None;
+                                    d.last_reply_text.clear();
+                                    d.last_reply_attachment_kind = None;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_mentions:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<MentionDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.id != message_id && d.message.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_saved:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<SavedItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.id != message_id && d.message.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_later:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<LaterItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.id != message_id && d.message.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_files:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<FileDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message_id != Some(message_id) && d.parent_id != Some(message_id));
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_channels:")
+                        && let Ok(mut list) = serde_json::from_str::<Vec<ChannelDto>>(&raw)
+                    {
+                        let mut changed = false;
+                        for ch in &mut list {
+                            if deleted_root_seqs.iter().any(|&(cid, seq)| {
+                                ch.id == cid
+                                    && ch.last_message_preview.as_ref().is_some_and(|p| p.seq == seq)
+                            }) {
+                                ch.last_message_preview = None;
+                                changed = true;
+                            }
+                        }
+                        if changed && let Ok(json) = serde_json::to_string(&list) {
+                            puts.push((k, json));
+                        }
+                    }
+                }
+                if current_session_generation() != sgen {
+                    return;
+                }
+                let puts: Vec<(String, String)> = puts
+                    .into_iter()
+                    .filter(|(k, _)| !key_superseded(k))
+                    .collect();
+                if !puts.is_empty() {
+                    let _ = idb_put_batch_for_owner(uid, &origin, &puts).await;
+                }
+                for dk in deletes {
+                    if current_session_generation() != sgen || key_superseded(&dk) {
+                        continue;
+                    }
+                    let _ = idb_delete_for_owner(uid, &origin, &dk).await;
+                }
+            });
+        }
+
+        fn web_idb_spawn_scrub_cleared_channel(
+            channel_id: Uuid,
+            max_seq: i64,
+            cleared_ids: HashSet<Uuid>,
+            any_newer_remaining: bool,
+        ) {
+            let scrub_gen = next_web_idb_mutation_gen();
+            let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
+            spawn_app(async move {
+                let Some((uid, origin)) = owner else { return };
+                let key_superseded = |k: &str| {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
+                    let dropped = WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
+                        should_drop_staged_web_idb_write_with_nb(
+                            k,
+                            scrub_gen,
+                            clear_gen,
+                            nb_clear_gen,
+                            &del_cell.borrow(),
+                        )
+                    });
+                    let flushed = WEB_IDB_FLUSHED_KEY_GENS
+                        .with(|cell| cell.borrow().get(k).copied().is_some_and(|fg| fg > scrub_gen));
+                    let pending = WEB_IDB_PENDING_PUTS
+                        .with(|cell| cell.borrow().get(k).is_some_and(|p| p.enqueued_gen > scrub_gen));
+                    dropped || flushed || pending
+                };
+                let _gate = acquire_idb_owner_gate().await;
+                if !web_apply_pending_wipe_under_gate().await || current_session_generation() != sgen {
+                    return;
+                }
+                let Some(db) = idb_open().await else { return };
+                let Ok(read_tx) = db.transaction_with_str_and_mode(
+                    WEB_IDB_STORE,
+                    web_sys::IdbTransactionMode::Readonly,
+                ) else {
+                    return;
+                };
+                let Ok(store) = read_tx.object_store(WEB_IDB_STORE) else { return };
+                let Ok(keys_req) = store.get_all_keys() else { return };
+                let Some(keys_val) = idb_await_request(keys_req).await else { return };
+                let arr = js_sys::Array::from(&keys_val);
+                let pinned_target = format!("ch_pinned:{channel_id}");
+                let mut target_keys: Vec<String> = Vec::new();
+                for item in arr.iter() {
+                    if let Some(k) = item.as_string()
+                        && (k == pinned_target
+                            || k.starts_with("ws_threads:")
+                            || k.starts_with("ws_mentions:")
+                            || k.starts_with("ws_saved:")
+                            || k.starts_with("ws_later:")
+                            || k.starts_with("ws_files:")
+                            || k.starts_with("ws_channels:")
+                            || k.starts_with("thread_replies:"))
+                    {
+                        target_keys.push(k);
+                    }
+                }
+                let mut puts: Vec<(String, String)> = Vec::new();
+                let mut deletes: Vec<String> = Vec::new();
+                for k in target_keys {
+                    if current_session_generation() != sgen || key_superseded(&k) {
+                        continue;
+                    }
+                    let Some(raw) = idb_get_str_for_owner(uid, &origin, &k).await else {
+                        continue;
+                    };
+                    if current_session_generation() != sgen || key_superseded(&k) {
+                        continue;
+                    }
+                    if k.starts_with("thread_replies:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<MessageDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|m| m.channel_id != channel_id || m.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k == pinned_target {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<PinnedMessageDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|p| p.message.channel_id != channel_id || p.message.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_threads:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.parent.channel_id != channel_id || d.parent.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_mentions:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<MentionDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id || d.message.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_saved:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<SavedItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id || d.message.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_later:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<LaterItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id || d.message.seq > max_seq);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_files:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<FileDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| {
+                                if d.channel_id != Some(channel_id) {
+                                    return true;
+                                }
+                                if d.message_id.is_some_and(|id| cleared_ids.contains(&id))
+                                    || d.parent_id.is_some_and(|id| cleared_ids.contains(&id))
+                                {
+                                    return false;
+                                }
+                                any_newer_remaining || d.message_id.is_none()
+                            });
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_channels:")
+                        && let Ok(mut list) = serde_json::from_str::<Vec<ChannelDto>>(&raw)
+                    {
+                        let mut changed = false;
+                        for ch in &mut list {
+                            if ch.id == channel_id {
+                                if max_seq > ch.cleared_before_seq {
+                                    ch.cleared_before_seq = max_seq;
+                                    changed = true;
+                                }
+                                if ch.last_seq <= ch.cleared_before_seq {
+                                    if ch.last_message_preview.is_some()
+                                        || ch.last_message_at.is_some()
+                                        || ch.unread_count != 0
+                                        || ch.unread_mention_count != 0
+                                    {
+                                        ch.last_message_preview = None;
+                                        ch.last_message_at = None;
+                                        ch.unread_count = 0;
+                                        ch.unread_mention_count = 0;
+                                        changed = true;
+                                    }
+                                } else if ch
+                                    .last_message_preview
+                                    .as_ref()
+                                    .is_some_and(|p| p.seq <= ch.cleared_before_seq)
+                                {
+                                    ch.last_message_preview = None;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed && let Ok(json) = serde_json::to_string(&list) {
+                            puts.push((k, json));
+                        }
+                    }
+                }
+                if current_session_generation() != sgen {
+                    return;
+                }
+                let puts: Vec<(String, String)> = puts
+                    .into_iter()
+                    .filter(|(k, _)| !key_superseded(k))
+                    .collect();
+                if !puts.is_empty() {
+                    let _ = idb_put_batch_for_owner(uid, &origin, &puts).await;
+                }
+                for dk in deletes {
+                    if current_session_generation() != sgen || key_superseded(&dk) {
                         continue;
                     }
                     let _ = idb_delete_for_owner(uid, &origin, &dk).await;
@@ -5430,12 +6616,23 @@ pub fn hydrate_cached_thread_replies(store: ClientStore, root_id: Uuid, channel_
                 if has_confirmed {
                     return;
                 }
+                let cleared_before = if channel_id.is_nil() {
+                    0
+                } else {
+                    store.channels.with_untracked(|chs| {
+                        chs.iter()
+                            .find(|c| c.id == channel_id)
+                            .map_or(0, |c| c.cleared_before_seq)
+                    })
+                };
                 let mut seen: HashSet<Uuid> = existing.iter().map(|m| m.id).collect();
                 let mut added = false;
                 for item in replies {
-                    if store.recently_deleted_message_ids.with(|d| {
-                        d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
-                    }) {
+                    if (!item.pending_outbox && cleared_before > 0 && item.seq <= cleared_before)
+                        || store.recently_deleted_message_ids.with(|d| {
+                            d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
+                        })
+                    {
                         continue;
                     }
                     if seen.insert(item.id) {
@@ -5546,12 +6743,23 @@ pub fn hydrate_cached_thread_replies(store: ClientStore, root_id: Uuid, channel_
                 {
                     return;
                 }
+                let cleared_before = if channel_id.is_nil() {
+                    0
+                } else {
+                    store.channels.with_untracked(|chs| {
+                        chs.iter()
+                            .find(|c| c.id == channel_id)
+                            .map_or(0, |c| c.cleared_before_seq)
+                    })
+                };
                 let mut seen: HashSet<Uuid> = existing.iter().map(|m| m.id).collect();
                 let mut added = false;
                 for item in replies {
-                    if store.recently_deleted_message_ids.with(|d| {
-                        d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
-                    }) {
+                    if (!item.pending_outbox && cleared_before > 0 && item.seq <= cleared_before)
+                        || store.recently_deleted_message_ids.with(|d| {
+                            d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
+                        })
+                    {
                         continue;
                     }
                     if seen.insert(item.id) {
@@ -5638,14 +6846,46 @@ pub fn clear_cached_channel_messages_up_to(channel_id: Uuid, max_seq: i64) {
     }
     cache_write! {
         owner: None,
-        native |db, _io| { let _ = db.clear_channel_messages_up_to(channel_id, max_seq); },
+        native |db, io| {
+            let mut cleared_ids = HashSet::new();
+            let mut any_newer_remaining = false;
+            if let Ok(msgs) = db.list_all_channel_messages(channel_id) {
+                for m in msgs {
+                    if m.seq <= max_seq {
+                        cleared_ids.insert(m.id);
+                    } else {
+                        any_newer_remaining = true;
+                    }
+                }
+            }
+            let _ = db.clear_channel_messages_up_to(channel_id, max_seq);
+            scrub_cleared_channel_from_native_summary_prefs(
+                io,
+                db,
+                channel_id,
+                max_seq,
+                &cleared_ids,
+                any_newer_remaining,
+            );
+        },
         web |c| {
-            c.clear_channel_messages_up_to(channel_id, max_seq);
+            let (delta, updated_pinned, updated_ws_dtos, cleared_ids, any_newer_remaining) =
+                c.clear_channel_messages_up_to(channel_id, max_seq);
             if let Some(remaining) = c.channel_dtos.get(&channel_id).cloned() {
-                web_idb_spawn_put_json(format!("ch_msgs:{channel_id}"), remaining);
+                web_idb_spawn_put_json_superseding(format!("ch_msgs:{channel_id}"), remaining);
             } else {
                 web_idb_spawn_delete(format!("ch_msgs:{channel_id}"));
             }
+            let pinned_vec = updated_pinned
+                .map(|opt| vec![(channel_id, opt)])
+                .unwrap_or_default();
+            web_idb_apply_summary_delta(delta, pinned_vec, updated_ws_dtos);
+            web_idb_spawn_scrub_cleared_channel(
+                channel_id,
+                max_seq,
+                cleared_ids,
+                any_newer_remaining,
+            );
         }
     }
 }
@@ -5811,13 +7051,20 @@ compact_items! {
                     }
                 }
                 let mut added = false;
+                let cleared_before = store.channels.with_untracked(|chs| {
+                    chs.iter()
+                        .find(|c| c.id == channel_id)
+                        .map_or(0, |c| c.cleared_before_seq)
+                });
                 if !has_confirmed {
                     for item in cached_items {
-                        if store.recently_deleted_message_ids.with(|d| {
-                            d.contains(&item.id)
-                                || item.parent_id.is_some_and(|p| d.contains(&p))
-                                || item.client_key.is_some_and(|ck| d.contains(&ck))
-                        }) {
+                        if (!item.pending_outbox && cleared_before > 0 && item.seq <= cleared_before)
+                            || store.recently_deleted_message_ids.with(|d| {
+                                d.contains(&item.id)
+                                    || item.parent_id.is_some_and(|p| d.contains(&p))
+                                    || item.client_key.is_some_and(|ck| d.contains(&ck))
+                            })
+                        {
                             continue;
                         }
                         let already = seen.contains(&item.id)
@@ -6390,9 +7637,13 @@ compact_items! {
         }
         cache_write! {
             owner: None,
-            native |db, _io| { let _ = db.delete_message(message_id); },
+            native |db, io| {
+                let _ = db.delete_message(message_id);
+                scrub_message_from_native_summary_prefs(io, db, message_id);
+            },
             web |c| {
-                c.delete_message(message_id);
+                let (delta, updated_pinned, updated_ws_dtos, deleted_root_seqs) =
+                    c.delete_message(message_id);
                 let mut affected_chs = Vec::new();
                 for (cid, dtos) in c.channel_dtos.iter_mut() {
                     let before = dtos.len();
@@ -6402,11 +7653,13 @@ compact_items! {
                     }
                 }
                 for (cid, dtos) in affected_chs {
-                    web_idb_spawn_put_json(format!("ch_msgs:{cid}"), dtos);
+                    web_idb_spawn_put_json_superseding(format!("ch_msgs:{cid}"), dtos);
                 }
                 web_idb_spawn_delete(format!("thread_replies:{message_id}"));
                 let tombstones: Vec<Uuid> = c.deleted_message_ids.iter().copied().collect();
                 web_idb_spawn_put_json("deleted_tombstones".to_string(), tombstones);
+                web_idb_apply_summary_delta(delta, updated_pinned, updated_ws_dtos);
+                web_idb_spawn_scrub_deleted_message(message_id, deleted_root_seqs);
             }
         }
     }
@@ -6945,10 +8198,17 @@ compact_items! {
     /// returning `true` iff the write committed durably for `sgen`. On failure, keeps
     /// `dirty_creds` + retry backoff + `pending_refresh_attempt` intact so a subsequent
     /// retry or post-update boot can recover via backend idempotency replay.
+    #[inline]
+    fn ensure_credential_test_isolation() {
+        #[cfg(test)]
+        oarchat_nshm::enable_in_memory_credential_test_mode();
+    }
+
     pub async fn save_credentials_and_wait(
         sgen: u64,
         creds: oarchat_core::StoredCredentials,
     ) -> bool {
+        ensure_credential_test_isolation();
         let saved_rt = creds.refresh_token.clone();
         dual_target! {
             native => {
@@ -7002,6 +8262,7 @@ compact_items! {
     }
 
     pub fn save_credentials_async(creds: oarchat_core::StoredCredentials) {
+        ensure_credential_test_isolation();
         let sgen = current_session_generation();
         dual_target! {
             native => {
@@ -7085,6 +8346,7 @@ compact_items! {
     /// (`PRAGMA wal_checkpoint(TRUNCATE)`) before an in-place auto-update restart so
     /// zero cached state, drafts, or outbox entries can be lost across relaunch.
     pub async fn flush_for_app_restart_async() {
+        ensure_credential_test_isolation();
         dual_target! {
             native => {
                 let sgen = current_session_generation();
@@ -7118,6 +8380,7 @@ compact_items! {
         }
     }
     pub fn flush_pending_credential_save_if_needed() {
+        ensure_credential_test_isolation();
         dual_target! {
             native => {
                 let sgen = current_session_generation();
@@ -7151,6 +8414,7 @@ compact_items! {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_credentials_serialized() -> (bool, Result<Option<oarchat_core::StoredCredentials>, ()>) {
+        ensure_credential_test_isolation();
         let _guard = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
         if let Some(db) = native_store()
             && db_pref(&*db, KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY).as_deref() == Some("1")
@@ -7165,6 +8429,7 @@ compact_items! {
         }
     }
     pub fn clear_credentials_async() {
+        ensure_credential_test_isolation();
         clear_refresh_attempt_id();
         let sgen = current_session_generation();
         dual_target! {
@@ -7192,6 +8457,7 @@ compact_items! {
         }
     }
     pub async fn clear_credentials_and_wait(sgen: u64) -> bool {
+        ensure_credential_test_isolation();
         clear_refresh_attempt_id();
         dual_target! {
             native => {
@@ -8800,10 +10066,11 @@ mod tests {
             }
             fn search_local_messages(
                 &self,
+                workspace_id: Option<Uuid>,
                 query: &str,
                 limit: usize,
             ) -> CoreResult<Vec<MessageDto>> {
-                self.inner.search_local_messages(query, limit)
+                self.inner.search_local_messages(workspace_id, query, limit)
             }
             fn enqueue_outbox(&self, entry: &OutboxEntry) -> CoreResult<()> {
                 self.inner.enqueue_outbox(entry)
@@ -8998,10 +10265,11 @@ mod tests {
             }
             fn search_local_messages(
                 &self,
+                workspace_id: Option<Uuid>,
                 query: &str,
                 limit: usize,
             ) -> CoreResult<Vec<MessageDto>> {
-                self.inner.search_local_messages(query, limit)
+                self.inner.search_local_messages(workspace_id, query, limit)
             }
             fn enqueue_outbox(&self, entry: &OutboxEntry) -> CoreResult<()> {
                 self.inner.enqueue_outbox(entry)

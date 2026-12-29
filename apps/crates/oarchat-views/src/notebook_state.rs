@@ -30,7 +30,10 @@ pub const NB_FOCUS_QUICK_TODO: &str = "__nb_quick_todo__";
 pub const NB_FOCUS_MD_SOURCE: &str = "__nb_md_source__";
 
 pub fn is_focusable_notebook_block(block: &NoteBlock) -> bool {
-    !matches!(block, NoteBlock::Images { .. } | NoteBlock::Divider { .. })
+    !matches!(
+        block,
+        NoteBlock::Images { .. } | NoteBlock::Divider { .. } | NoteBlock::Unknown(_)
+    )
 }
 
 fn is_focus_sentinel(key: &str) -> bool {
@@ -236,6 +239,12 @@ impl DecryptedNotebookNote {
     pub fn is_locked_hidden(&self) -> bool {
         self.is_locked && !self.unlocked_in_session
     }
+
+    /// Returns `true` when this private note was auto-demoted from a deleted
+    /// channel and still shares the former channel DEK until rotated (S4-1).
+    pub fn needs_dek_rotation(&self) -> bool {
+        self.scope == "private" && self.archived_channel_id.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +319,8 @@ pub struct NotebookClientState {
     pub share_send_card: Signal<bool>,
     pub channel_member_keys: Signal<Vec<NotebookMemberKeyDto>>,
     pub channel_member_keys_loading: Signal<bool>,
+    pub channel_member_keys_channel_id: Stored<Option<Uuid>>,
+    pub notes_needing_dek_rotation: Stored<HashSet<Uuid>>,
     pub drag_hover: Signal<bool>,
     pub tag_draft_input: Signal<String>,
     pub tag_editor_note_id: Signal<Option<Uuid>>,
@@ -434,6 +445,8 @@ pub struct NotebookOfflineQueue {
     pub pending_folder_deletes: HashSet<Uuid>,
     #[serde(default)]
     pub pending_note_folder_moves: HashMap<Uuid, Option<Uuid>>,
+    #[serde(default)]
+    pub pending_blob_deletes: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl NotebookOfflineQueue {
@@ -446,6 +459,7 @@ impl NotebookOfflineQueue {
             && self.pending_folder_updates.is_empty()
             && self.pending_folder_deletes.is_empty()
             && self.pending_note_folder_moves.is_empty()
+            && self.pending_blob_deletes.is_empty()
     }
 }
 
@@ -768,6 +782,8 @@ impl NotebookClientState {
             share_send_card: signal(true),
             channel_member_keys: signal(Vec::new()),
             channel_member_keys_loading: signal(false),
+            channel_member_keys_channel_id: stored(None),
+            notes_needing_dek_rotation: stored(HashSet::new()),
             drag_hover: signal(false),
             tag_draft_input: signal(String::new()),
             tag_editor_note_id: signal(None),
@@ -2008,6 +2024,8 @@ impl NotebookClientState {
             self.share_send_card.set(true);
             self.channel_member_keys.set(Vec::new());
             self.channel_member_keys_loading.set(false);
+            self.channel_member_keys_channel_id.replace(None);
+            self.notes_needing_dek_rotation.with(|s| s.clear());
             self.tag_draft_input.set(String::new());
             self.tag_editor_note_id.set(None);
             self.md_source_draft.set(String::new());
@@ -2133,6 +2151,8 @@ impl NotebookClientState {
             self.focus_block_req.set(None);
             self.channel_member_keys.set(Vec::new());
             self.channel_member_keys_loading.set(false);
+            self.channel_member_keys_channel_id.replace(None);
+            self.notes_needing_dek_rotation.with(|s| s.clear());
             self.sync_status.set(NotebookSyncStatus::Synced);
             if matches!(
                 self.scope_filter.get_untracked(),

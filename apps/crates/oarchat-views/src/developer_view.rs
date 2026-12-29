@@ -1791,7 +1791,11 @@ fn render_docs_body_sections(store: ClientStore, vp: ViewportProfile, is_mobile:
                 .child(oarchat_button(
                     "dev-copy-ai-spec-btn",
                     store.t("devCopyAiSpecBtn"),
-                    V::Primary,
+                    if store.overlay.get().is_some() {
+                        V::Secondary
+                    } else {
+                        V::Primary
+                    },
                     vp,
                     move || copy_ai_spec(store, false),
                 ))
@@ -2708,6 +2712,11 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                     slash_cnt,
                 ));
 
+            let bg_pri_var = if store.developer_docs_open.get() || store.overlay.get().is_some() {
+                V::Secondary
+            } else {
+                V::Primary
+            };
             let toolbar = if single_col {
                 view()
                     .w_full()
@@ -2722,7 +2731,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                     oarchat_button(
                         "dev-create-bot-btn",
                         store.t("devCreateBotBtn"),
-                        V::Primary,
+                        bg_pri_var,
                         p,
                         move || open_create_bot_dialog(store),
                     )
@@ -2730,7 +2739,7 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                     oarchat_button(
                         "dev-create-slash-btn",
                         store.t("devCreateSlashBtn"),
-                        V::Primary,
+                        bg_pri_var,
                         p,
                         move || open_create_slash_dialog(store),
                     )
@@ -2786,11 +2795,11 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                 .line_height(px(18.0))
                                 .text_color(P::ink3()),
                         );
-                    if is_compact {
+                    if single_col {
                         empty_card = empty_card.child(oarchat_button(
                             "dev-create-bot-btn",
                             store.t("devCreateBotBtn"),
-                            V::Primary,
+                            bg_pri_var,
                             p,
                             move || open_create_bot_dialog(store),
                         ));
@@ -2948,11 +2957,11 @@ pub(crate) fn developer_section(store: ClientStore) -> View {
                                 .line_height(px(18.0))
                                 .text_color(P::ink3()),
                         );
-                    if is_compact {
+                    if single_col {
                         empty_card = empty_card.child(oarchat_button(
                             "dev-create-slash-btn",
                             store.t("devCreateSlashBtn"),
-                            V::Primary,
+                            bg_pri_var,
                             p,
                             move || open_create_slash_dialog(store),
                         ));
@@ -3471,7 +3480,7 @@ pub(crate) fn overlay_bot_token_once(
             store.t("devBotTokenDone"),
             V::Secondary,
             p,
-            move || store.overlay.set(None),
+            move || store.dismiss_one_time_secret_overlay(),
         ))
         .child(copy_tok_btn);
 
@@ -4075,7 +4084,7 @@ pub(crate) fn overlay_slash_secret_once(
             store.t("done"),
             V::Secondary,
             p,
-            move || store.overlay.set(None),
+            move || store.dismiss_one_time_secret_overlay(),
         ))
         .child(copy_btn);
     oarchat_dialog(

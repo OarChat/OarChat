@@ -2987,6 +2987,7 @@ ops_ep! { revoke_user_sessions(st, auth, POST, Some("user"); Path(user_id): Path
         return Err(ApiError::NotFound);
     };
     sql_q!("DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &email_lower).execute(&mut *tx).await?;
+    sql_q!("DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1", &email_lower).execute(&mut *tx).await?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
     op_audit!(&mut *tx, &auth, "SEC-SESS-REVOKE", "user.sessions.revoked_all", "user", &user_id.to_string(), "官方管理员强制吊销该用户全部已签发 JWT 并断开活跃 WebSocket", json!({ "new_token_version": next_ver }));
     tx.commit().await?;
@@ -3032,6 +3033,12 @@ ops_ep! { set_user_deactivation(st, auth, POST, Some("user"); Path(user_id): Pat
             "UPDATE data_import_jobs SET status = 'canceled', stage = 'failed', progress_detail = 'user_deactivated', completed_at = COALESCE(completed_at, now()) WHERE requested_by = $1 AND status IN ('previewed', 'queued', 'running')",
             user_id
         ).execute(&mut *tx).await?;
+        crate::schedules::cancel_all_user_scheduled_messages_in_tx(
+            &mut tx,
+            user_id,
+            "account_deactivated",
+        )
+        .await?;
         let Some((ver, locked_email)): Option<(i32, String)> = sqlx::query_as(
             "UPDATE users SET platform_deactivated_at = COALESCE(platform_deactivated_at, now()), deactivated_at = COALESCE(deactivated_at, now()), token_version = token_version + 1, auth_revoked_at = clock_timestamp() WHERE id = $1 RETURNING token_version, lower(email)",
         )
@@ -3048,6 +3055,7 @@ ops_ep! { set_user_deactivation(st, auth, POST, Some("user"); Path(user_id): Pat
         }
         sql_q!("UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", user_id).execute(&mut *tx).await?;
         sql_q!("DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &locked_email).execute(&mut *tx).await?;
+        sql_q!("DELETE FROM sso_auth_attempts WHERE lower(verified_email) = $1", &locked_email).execute(&mut *tx).await?;
         crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
         ver
     } else {

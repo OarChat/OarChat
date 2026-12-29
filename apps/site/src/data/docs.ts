@@ -123,9 +123,9 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       {
         name: '3. Bootstrap an Ops Console owner & connect native apps',
         text: 'Create your first official operator account inside the omachat container (embedded Pure Rust Zero-Peek Ops Console binds to 127.0.0.1:9091 by default) and sign in from macOS, Windows, Linux, iOS, Android, or Web.',
-        code: `docker compose exec omachat oarchat-server --create-admin \\
+        code: `printf '%s\\n' '<strong-password>' | docker compose exec -T omachat oarchat-server --create-admin \\
   --email ops@yourcompany.com \\
-  --password "<strong-password>" \\
+  --password-stdin \\
   --name "Official Owner" \\
   --role owner`,
       },
@@ -262,9 +262,9 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       {
         name: '3. 初始化零窥探运维管理员并连接原生客户端',
         text: '在 omachat 容器内创建首个官方管理员账号（隔离运维台默认仅监听 127.0.0.1:9091），随后用 macOS / Windows / Linux / iOS / Android / Web 客户端登录即可。',
-        code: `docker compose exec omachat oarchat-server --create-admin \\
+        code: `printf '%s\\n' '<strong-password>' | docker compose exec -T omachat oarchat-server --create-admin \\
   --email ops@yourcompany.com \\
-  --password "<strong-password>" \\
+  --password-stdin \\
   --name "Official Owner" \\
   --role owner`,
       },

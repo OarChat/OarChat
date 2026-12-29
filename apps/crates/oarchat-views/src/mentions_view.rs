@@ -776,8 +776,18 @@ fn collect_visible_mentions(
 ) -> VisibleMentionsSnapshot {
     let unread_only = store.mentions_unread_only.get();
     let _meta_watch = store.mentions_meta.get();
-    let _chs_watch = store.channels.get();
-    let all = store.mentions_list.get();
+    let chs = store.channels.get();
+    let allowed_ch: HashSet<Uuid> = chs.iter().map(|c| c.id).collect();
+    let filter_by_ws_channels = !allowed_ch.is_empty() || store.live_mode.get_untracked();
+    let all: Vec<ChatMessageItem> = store
+        .mentions_list
+        .get()
+        .into_iter()
+        .filter(|m| {
+            !store.is_channel_purged_untracked(m.channel_id)
+                && (!filter_by_ws_channels || allowed_ch.contains(&m.channel_id))
+        })
+        .collect();
     let total_count = all.len();
     let mut unread_count = 0usize;
     let mut visible = Vec::with_capacity(all.len());

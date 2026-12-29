@@ -19,7 +19,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NOTEBOOK_KDF_ALG: &str = "argon2id-v1";
-pub const NOTEBOOK_CIPHER_ALG: &str = "xchacha20poly1305-v1";
+pub const NOTEBOOK_CIPHER_ALG_V1: &str = "xchacha20poly1305-v1";
+pub const NOTEBOOK_CIPHER_ALG_V2: &str = "xchacha20poly1305-v2";
+pub const NOTEBOOK_CIPHER_ALG: &str = NOTEBOOK_CIPHER_ALG_V2;
 const RECOVERY_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const RECOVERY_CODE_LEN: usize = 24;
 const DEK_HKDF_INFO: &[u8] = b"oarchat-notebook-dek-v1";
@@ -27,11 +29,12 @@ const RECOVERY_HKDF_INFO: &[u8] = b"oarchat-notebook-recovery-v1";
 const FOLDER_HKDF_INFO: &[u8] = b"oarchat-notebook-folder-v1";
 
 pub const MIN_KDF_MEM_KIB: u32 = 4_096;
-#[cfg(target_arch = "wasm32")]
-pub const MAX_KDF_MEM_KIB: u32 = 65_536;
-#[cfg(not(target_arch = "wasm32"))]
+pub const MIN_PROD_KDF_MEM_KIB: u32 = 16_384;
+/// Unified upper bound across `wasm32`, native, and backend so a vault created
+/// on Desktop or accepted by the server can never lock out Web clients (S4-4).
 pub const MAX_KDF_MEM_KIB: u32 = 262_144;
 pub const MIN_KDF_ITERS: u32 = 1;
+pub const MIN_PROD_KDF_ITERS: u32 = 2;
 pub const MAX_KDF_ITERS: u32 = 10;
 pub const MIN_KDF_PARALLELISM: u32 = 1;
 pub const MAX_KDF_PARALLELISM: u32 = 4;
@@ -127,6 +130,46 @@ impl KdfParams {
             )));
         }
         Ok(())
+    }
+
+    /// Strict production KDF validation enforcing at least `WASM_DEFAULT`
+    /// strength (`>= 16_384 KiB`, `>= 2` iterations) so live vaults cannot be
+    /// initialized or downgraded to `TEST_FAST` parameters (S4-4).
+    pub fn validate_production(self) -> Result<(), NotebookCryptoError> {
+        self.validate()?;
+        if self.mem_kib < MIN_PROD_KDF_MEM_KIB {
+            return Err(NotebookCryptoError::InvalidKdfParams(format!(
+                "production kdf_mem_kib {} below minimum {MIN_PROD_KDF_MEM_KIB}",
+                self.mem_kib
+            )));
+        }
+        if self.iters < MIN_PROD_KDF_ITERS {
+            return Err(NotebookCryptoError::InvalidKdfParams(format!(
+                "production kdf_iters {} below minimum {MIN_PROD_KDF_ITERS}",
+                self.iters
+            )));
+        }
+        Ok(())
+    }
+
+    /// Computes password-rotation KDF parameters that never downgrade an
+    /// existing vault's Argon2id cost when rotating password on a weaker
+    /// platform (e.g. rotating a Desktop-created vault from Web) (S4-4).
+    pub fn for_password_rotation(old: Self, platform_default: Self) -> Self {
+        Self {
+            mem_kib: old
+                .mem_kib
+                .max(platform_default.mem_kib)
+                .clamp(MIN_PROD_KDF_MEM_KIB, MAX_KDF_MEM_KIB),
+            iters: old
+                .iters
+                .max(platform_default.iters)
+                .clamp(MIN_PROD_KDF_ITERS, MAX_KDF_ITERS),
+            parallelism: old
+                .parallelism
+                .max(platform_default.parallelism)
+                .clamp(MIN_KDF_PARALLELISM, MAX_KDF_PARALLELISM),
+        }
     }
 }
 
@@ -411,7 +454,7 @@ fn aad_vault_x25519_priv(user_id: Uuid, pub_key: &[u8; 32]) -> [u8; 77] {
     out
 }
 
-fn aad_note_envelope(ctx: &NoteCryptoContext<'_>, recipient_user_id: Uuid) -> [u8; 86] {
+fn aad_note_envelope_v1(ctx: &NoteCryptoContext<'_>, recipient_user_id: Uuid) -> [u8; 86] {
     let mut out = [0u8; 86];
     out[..18].copy_from_slice(b"oarchat-nb-v1:env:");
     out[18..34].copy_from_slice(ctx.workspace_id.as_bytes());
@@ -419,6 +462,29 @@ fn aad_note_envelope(ctx: &NoteCryptoContext<'_>, recipient_user_id: Uuid) -> [u
     out[50..66].copy_from_slice(ctx.owner_id.as_bytes());
     out[66..82].copy_from_slice(recipient_user_id.as_bytes());
     out[82..86].copy_from_slice(&ctx.key_epoch.to_be_bytes());
+    out
+}
+
+/// Version 2 envelope AAD (`xchacha20poly1305-v2`) binding `scope` and
+/// `channel_id` into every recipient DEK wrap so a compromised server cannot
+/// spoof a shared channel note envelope as private (S4-1).
+fn aad_note_envelope_v2(ctx: &NoteCryptoContext<'_>, recipient_user_id: Uuid) -> Vec<u8> {
+    let mut out = Vec::with_capacity(108 + ctx.scope.len());
+    out.extend_from_slice(b"oarchat-nb-v2:env:");
+    out.extend_from_slice(ctx.workspace_id.as_bytes());
+    out.extend_from_slice(ctx.note_id.as_bytes());
+    out.extend_from_slice(ctx.owner_id.as_bytes());
+    out.extend_from_slice(&(ctx.scope.len() as u32).to_be_bytes());
+    out.extend_from_slice(ctx.scope.as_bytes());
+    match ctx.channel_id {
+        Some(ch) => {
+            out.push(1);
+            out.extend_from_slice(ch.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(recipient_user_id.as_bytes());
+    out.extend_from_slice(&ctx.key_epoch.to_be_bytes());
     out
 }
 
@@ -975,6 +1041,14 @@ pub fn validate_vault_kdf_params(
     validate_vault_kdf(vault)
 }
 
+pub fn validate_vault_kdf_params_production(
+    vault: &NotebookVaultDto,
+) -> Result<(Vec<u8>, KdfParams), NotebookCryptoError> {
+    let (salt, params) = validate_vault_kdf(vault)?;
+    params.validate_production()?;
+    Ok((salt, params))
+}
+
 fn validate_vault_kdf(
     vault: &NotebookVaultDto,
 ) -> Result<(Vec<u8>, KdfParams), NotebookCryptoError> {
@@ -1294,7 +1368,7 @@ fn wrap_dek_for_recipient(
     let mut wrap_key = Zeroizing::new([0u8; 32]);
     hk.expand(DEK_HKDF_INFO, wrap_key.as_mut())
         .map_err(|_| NotebookCryptoError::Kdf("dek wrap hkdf".into()))?;
-    let env_aad = aad_note_envelope(ctx, recipient_user_id);
+    let env_aad = aad_note_envelope_v2(ctx, recipient_user_id);
     let (wrapped_dek, nonce) = aead_encrypt(&wrap_key, dek, &env_aad)?;
 
     Ok(NotebookNoteEnvelopeDto {
@@ -1306,9 +1380,9 @@ fn wrap_dek_for_recipient(
     })
 }
 
-fn unwrap_dek_from_envelope(
+fn unwrap_dek_from_envelope_with_aad(
     envelope: &NotebookNoteEnvelopeDto,
-    ctx: &NoteCryptoContext<'_>,
+    env_aad: &[u8],
     secrets: &VaultSecrets,
 ) -> Result<[u8; 32], NotebookCryptoError> {
     let eph_pub_bytes = decode_key32(&envelope.ephemeral_public_key_b64)?;
@@ -1332,9 +1406,30 @@ fn unwrap_dek_from_envelope(
     let mut wrap_key = Zeroizing::new([0u8; 32]);
     hk.expand(DEK_HKDF_INFO, wrap_key.as_mut())
         .map_err(|_| NotebookCryptoError::Kdf("dek unwrap hkdf".into()))?;
-    let env_aad = aad_note_envelope(ctx, envelope.recipient_user_id);
-    let dek_vec = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &ct, &env_aad)?);
+    let dek_vec = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &ct, env_aad)?);
     <[u8; 32]>::try_from(dek_vec.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DecryptedNoteOutcome {
+    #[zeroize(skip)]
+    pub payload: NotePlaintextPayload,
+    pub dek: [u8; 32],
+    /// `true` when the note was decrypted via the channel-to-private demotion
+    /// fallback or still carries `archived_channel_id` on a `"private"` note.
+    /// Callers MUST NOT reuse `dek` for subsequent private edits and MUST rotate
+    /// to a fresh random DEK (`key_epoch + 1`, owner-only envelope) on save (S4-1).
+    #[zeroize(skip)]
+    pub needs_dek_rotation: bool,
+}
+
+impl std::fmt::Debug for DecryptedNoteOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedNoteOutcome")
+            .field("needs_dek_rotation", &self.needs_dek_rotation)
+            .field("dek", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn generate_note_dek() -> Result<[u8; 32], NotebookCryptoError> {
@@ -1376,6 +1471,12 @@ pub fn encrypt_note_payload_with_dek(
         }
         if seen.insert(m.user_id) {
             let pub_bytes = decode_key32(&m.x25519_public_key_b64)?;
+            // Security (S4-3): Verify that the recipient's X25519 public key
+            // matches the displayed SHA-256 fingerprint before wrapping DEK.
+            let expected_fp = compute_key_fingerprint(&pub_bytes);
+            if m.key_fingerprint.trim() != expected_fp {
+                return Err(NotebookCryptoError::InvalidPublicKey);
+            }
             envelopes.push(wrap_dek_for_recipient(&dek, ctx, m.user_id, &pub_bytes)?);
         }
     }
@@ -1425,11 +1526,24 @@ pub fn decrypt_note_payload(
     secrets: &VaultSecrets,
     current_user_id: Uuid,
 ) -> Result<(NotePlaintextPayload, [u8; 32]), NotebookCryptoError> {
-    if note.cipher_alg != NOTEBOOK_CIPHER_ALG {
-        return Err(NotebookCryptoError::UnsupportedAlgorithm(
-            note.cipher_alg.clone(),
-        ));
-    }
+    let out = decrypt_note_payload_checked(note, secrets, current_user_id)?;
+    Ok((out.payload.clone(), out.dek))
+}
+
+pub fn decrypt_note_payload_checked(
+    note: &NotebookNoteDto,
+    secrets: &VaultSecrets,
+    current_user_id: Uuid,
+) -> Result<DecryptedNoteOutcome, NotebookCryptoError> {
+    let is_v2 = match note.cipher_alg.as_str() {
+        NOTEBOOK_CIPHER_ALG_V2 => true,
+        NOTEBOOK_CIPHER_ALG_V1 => false,
+        _ => {
+            return Err(NotebookCryptoError::UnsupportedAlgorithm(
+                note.cipher_alg.clone(),
+            ));
+        }
+    };
     if note.key_epoch < 1 {
         return Err(NotebookCryptoError::EpochMismatch);
     }
@@ -1446,34 +1560,80 @@ pub fn decrypt_note_payload(
     let ct = decode_b64(&note.ciphertext_b64)?;
     let nonce = decode_nonce(&note.ciphertext_nonce_b64)?;
     let ctx = NoteCryptoContext::from_dto(note);
-    let dek = Zeroizing::new(unwrap_dek_from_envelope(env, &ctx, secrets)?);
-    let primary_aad = aad_note_ciphertext(&ctx);
-    let plain = Zeroizing::new(match aead_decrypt(&dek, &nonce, &ct, &primary_aad) {
-        Ok(p) => p,
-        Err(err) => {
-            // Safe owner-only fallback for notes auto-demoted from a deleted channel
-            // (`scope == "private"`, `channel_id == None`, `archived_channel_id == Some(old_ch)`).
-            // Never allows escalating a private note to a channel or stripping `is_locked`.
-            if note.scope == "private"
-                && note.channel_id.is_none()
-                && note.owner_id == current_user_id
-                && let Some(old_ch) = note.archived_channel_id
-            {
+    let can_demoted_fallback = note.scope == "private"
+        && note.channel_id.is_none()
+        && note.owner_id == current_user_id
+        && note.archived_channel_id.is_some();
+
+    let (dek, plain, used_archived_fallback) = if is_v2 {
+        let primary_env_aad = aad_note_envelope_v2(&ctx, env.recipient_user_id);
+        let primary_res = unwrap_dek_from_envelope_with_aad(env, &primary_env_aad, secrets)
+            .and_then(|dek_raw| {
+                let dek = Zeroizing::new(dek_raw);
+                let primary_aad = aad_note_ciphertext(&ctx);
+                let plain = Zeroizing::new(aead_decrypt(&dek, &nonce, &ct, &primary_aad)?);
+                Ok((dek, plain))
+            });
+        match primary_res {
+            Ok((dek, plain)) => (dek, plain, false),
+            Err(_err) if can_demoted_fallback => {
+                // Safe owner-only fallback for v2 notes auto-demoted from a deleted
+                // channel (`scope == "private"`, `channel_id == None`,
+                // `archived_channel_id == Some(old_ch)`). Always flags
+                // `needs_dek_rotation = true` so the old shared DEK is NEVER reused (S4-1).
+                let old_ch = note.archived_channel_id.unwrap();
+                let archived_ctx = NoteCryptoContext {
+                    scope: "channel",
+                    channel_id: Some(old_ch),
+                    ..ctx
+                };
+                let archived_env_aad = aad_note_envelope_v2(&archived_ctx, env.recipient_user_id);
+                let dek = Zeroizing::new(unwrap_dek_from_envelope_with_aad(
+                    env,
+                    &archived_env_aad,
+                    secrets,
+                )?);
+                let archived_aad = aad_note_ciphertext(&archived_ctx);
+                let plain = Zeroizing::new(aead_decrypt(&dek, &nonce, &ct, &archived_aad)?);
+                (dek, plain, true)
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        // Legacy v1 read compatibility: envelope AAD did not bind `(scope, channel_id)`,
+        // while `aad_note_ciphertext` still binds both. Any private note carrying
+        // `archived_channel_id` (or decrypted via the archived fallback) forces
+        // `needs_dek_rotation = true` so a spoofed demotion can never induce reuse
+        // of a shared channel DEK (S4-1).
+        let env_aad = aad_note_envelope_v1(&ctx, env.recipient_user_id);
+        let dek = Zeroizing::new(unwrap_dek_from_envelope_with_aad(env, &env_aad, secrets)?);
+        let primary_aad = aad_note_ciphertext(&ctx);
+        match aead_decrypt(&dek, &nonce, &ct, &primary_aad) {
+            Ok(p) => (dek, Zeroizing::new(p), false),
+            Err(_err) if can_demoted_fallback => {
+                let old_ch = note.archived_channel_id.unwrap();
                 let archived_ctx = NoteCryptoContext {
                     scope: "channel",
                     channel_id: Some(old_ch),
                     ..ctx
                 };
                 let archived_aad = aad_note_ciphertext(&archived_ctx);
-                aead_decrypt(&dek, &nonce, &ct, &archived_aad)?
-            } else {
-                return Err(err);
+                let p = aead_decrypt(&dek, &nonce, &ct, &archived_aad)?;
+                (dek, Zeroizing::new(p), true)
             }
+            Err(err) => return Err(err),
         }
-    });
+    };
+
     let payload = serde_json::from_slice::<NotePlaintextPayload>(&plain)
         .map_err(|e| NotebookCryptoError::Encoding(e.to_string()))?;
-    Ok((payload, *dek))
+    let needs_dek_rotation =
+        used_archived_fallback || (note.scope == "private" && note.archived_channel_id.is_some());
+    Ok(DecryptedNoteOutcome {
+        payload,
+        dek: *dek,
+        needs_dek_rotation,
+    })
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -1574,7 +1734,10 @@ pub fn decrypt_folder_payload(
     dto: &NotebookFolderDto,
     secrets: &VaultSecrets,
 ) -> Result<FolderPlaintextPayload, NotebookCryptoError> {
-    if dto.cipher_alg != NOTEBOOK_CIPHER_ALG {
+    if !matches!(
+        dto.cipher_alg.as_str(),
+        NOTEBOOK_CIPHER_ALG_V1 | NOTEBOOK_CIPHER_ALG_V2
+    ) {
         return Err(NotebookCryptoError::UnsupportedAlgorithm(
             dto.cipher_alg.clone(),
         ));
@@ -1985,5 +2148,207 @@ mod tests {
                 "Argon2idStepper must match reference argon2 crate bit-for-bit for {params:?}"
             );
         }
+    }
+
+    #[test]
+    fn s4_1_v2_envelope_binds_scope_and_flags_demoted_rotation_and_keeps_v1_compat() {
+        let ws = Uuid::new_v4();
+        let ch = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let (alice_sec, _, _) =
+            setup_vault(alice, "AliceV2Envelope2026!", false, KdfParams::TEST_FAST).unwrap();
+        let (bob_sec, _, _) =
+            setup_vault(bob, "BobV2Envelope2026!", false, KdfParams::TEST_FAST).unwrap();
+
+        let payload = NotePlaintextPayload {
+            title: "Shared Channel Secret".into(),
+            tags: vec![],
+            blocks: vec![NoteBlock::Paragraph {
+                id: "p1".into(),
+                text: "v2 scope-bound envelope".into(),
+            }],
+        };
+        let ctx = NoteCryptoContext {
+            workspace_id: ws,
+            note_id,
+            owner_id: alice,
+            scope: "channel",
+            channel_id: Some(ch),
+            key_epoch: 1,
+            is_locked: false,
+        };
+        let members = vec![
+            alice_sec.self_member_key(alice, "Alice".into()),
+            bob_sec.self_member_key(bob, "Bob".into()),
+        ];
+        let enc = encrypt_note_payload(&payload, &ctx, &alice_sec, &members).unwrap();
+        let alice_env = enc
+            .envelopes
+            .iter()
+            .find(|e| e.recipient_user_id == alice)
+            .cloned()
+            .unwrap();
+        let bob_env = enc
+            .envelopes
+            .iter()
+            .find(|e| e.recipient_user_id == bob)
+            .cloned()
+            .unwrap();
+
+        let channel_dto = NotebookNoteDto {
+            id: note_id,
+            workspace_id: ws,
+            owner_id: alice,
+            scope: "channel".into(),
+            channel_id: Some(ch),
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: NOTEBOOK_CIPHER_ALG_V2.into(),
+            ciphertext_b64: enc.ciphertext_b64.clone(),
+            ciphertext_nonce_b64: enc.ciphertext_nonce_b64.clone(),
+            content_size_bytes: enc.ciphertext_b64.len() as i64,
+            version: 1,
+            trashed_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            envelope: Some(alice_env.clone()),
+            member_count: 2,
+        };
+        let ok = decrypt_note_payload_checked(&channel_dto, &alice_sec, alice).unwrap();
+        assert!(!ok.needs_dek_rotation);
+
+        // Spoofing channel -> private WITHOUT archived_channel_id fails v2 envelope AAD!
+        let mut spoofed_private = channel_dto.clone();
+        spoofed_private.scope = "private".into();
+        spoofed_private.channel_id = None;
+        assert!(decrypt_note_payload_checked(&spoofed_private, &alice_sec, alice).is_err());
+
+        // Demoted channel note (`archived_channel_id = Some(ch)`) decrypts for owner
+        // and MUST force `needs_dek_rotation = true`; non-owner Bob cannot decrypt it.
+        let mut demoted = spoofed_private.clone();
+        demoted.archived_channel_id = Some(ch);
+        let demoted_out = decrypt_note_payload_checked(&demoted, &alice_sec, alice).unwrap();
+        assert_eq!(demoted_out.payload, payload);
+        assert!(demoted_out.needs_dek_rotation);
+
+        let mut demoted_bob = demoted.clone();
+        demoted_bob.envelope = Some(bob_env);
+        assert!(decrypt_note_payload_checked(&demoted_bob, &bob_sec, bob).is_err());
+
+        // Legacy v1 compatibility: v1 envelope (without scope in envelope AAD) still
+        // decrypts cleanly for legitimate v1 channel & demoted notes, while flagging
+        // `needs_dek_rotation = true` whenever `scope == "private"` has `archived_channel_id`.
+        let v1_dek = generate_note_dek().unwrap();
+        let eph_sec_bytes = fill_random::<32>().unwrap();
+        let eph_sec = StaticSecret::from(eph_sec_bytes);
+        let eph_pub = PublicKey::from(&eph_sec).to_bytes();
+        let shared = eph_sec.diffie_hellman(&PublicKey::from(alice_sec.x25519_public));
+        let mut salt = [0u8; 64];
+        salt[..32].copy_from_slice(&eph_pub);
+        salt[32..].copy_from_slice(&alice_sec.x25519_public);
+        let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+        let mut wrap_key = [0u8; 32];
+        hk.expand(DEK_HKDF_INFO, &mut wrap_key).unwrap();
+        let v1_env_aad = aad_note_envelope_v1(&ctx, alice);
+        let (wrapped_v1, nonce_v1) = aead_encrypt(&wrap_key, &v1_dek, &v1_env_aad).unwrap();
+        let (ct_v1, ct_nonce_v1) = encrypt_note_with_existing_dek(&payload, &v1_dek, &ctx).unwrap();
+        let v1_demoted = NotebookNoteDto {
+            cipher_alg: NOTEBOOK_CIPHER_ALG_V1.into(),
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: Some(ch),
+            ciphertext_b64: ct_v1,
+            ciphertext_nonce_b64: ct_nonce_v1,
+            envelope: Some(NotebookNoteEnvelopeDto {
+                recipient_user_id: alice,
+                ephemeral_public_key_b64: B64.encode(eph_pub),
+                wrapped_dek_b64: B64.encode(wrapped_v1),
+                wrapped_dek_nonce_b64: B64.encode(nonce_v1),
+                key_epoch: 1,
+            }),
+            ..channel_dto
+        };
+        let v1_out = decrypt_note_payload_checked(&v1_demoted, &alice_sec, alice).unwrap();
+        assert_eq!(v1_out.payload, payload);
+        assert!(v1_out.needs_dek_rotation);
+    }
+
+    #[test]
+    fn s4_3_encrypt_note_rejects_mismatched_or_empty_recipient_fingerprint() {
+        let ws = Uuid::new_v4();
+        let ch = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let (alice_sec, _, _) =
+            setup_vault(alice, "AliceFpCheck2026!", false, KdfParams::TEST_FAST).unwrap();
+        let (bob_sec, _, _) =
+            setup_vault(bob, "BobFpCheck2026!", false, KdfParams::TEST_FAST).unwrap();
+        let payload = NotePlaintextPayload::default();
+        let ctx = NoteCryptoContext {
+            workspace_id: ws,
+            note_id,
+            owner_id: alice,
+            scope: "channel",
+            channel_id: Some(ch),
+            key_epoch: 1,
+            is_locked: false,
+        };
+
+        let mut wrong_fp = bob_sec.self_member_key(bob, "Bob".into());
+        wrong_fp.key_fingerprint = "DEAD · BEEF · 0000 · 1111".into();
+        assert!(matches!(
+            encrypt_note_payload(&payload, &ctx, &alice_sec, &[wrong_fp]),
+            Err(NotebookCryptoError::InvalidPublicKey)
+        ));
+
+        let mut empty_fp = bob_sec.self_member_key(bob, "Bob".into());
+        empty_fp.key_fingerprint.clear();
+        assert!(matches!(
+            encrypt_note_payload(&payload, &ctx, &alice_sec, &[empty_fp]),
+            Err(NotebookCryptoError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
+    fn s4_4_kdf_unified_bounds_production_floor_and_non_downgrade_rotation() {
+        assert_eq!(MAX_KDF_MEM_KIB, 262_144);
+        assert!(KdfParams::TEST_FAST.validate().is_ok());
+        assert!(matches!(
+            KdfParams::TEST_FAST.validate_production(),
+            Err(NotebookCryptoError::InvalidKdfParams(_))
+        ));
+        assert!(KdfParams::WASM_DEFAULT.validate_production().is_ok());
+        assert!(KdfParams::NATIVE_DEFAULT.validate_production().is_ok());
+        assert!(
+            (KdfParams {
+                mem_kib: 262_144,
+                iters: 3,
+                parallelism: 1,
+            })
+            .validate_production()
+            .is_ok()
+        );
+
+        // Rotating a Desktop-created vault on Web must NOT downgrade KDF cost!
+        let rotated_on_web =
+            KdfParams::for_password_rotation(KdfParams::NATIVE_DEFAULT, KdfParams::WASM_DEFAULT);
+        assert_eq!(rotated_on_web.mem_kib, KdfParams::NATIVE_DEFAULT.mem_kib);
+        assert_eq!(rotated_on_web.iters, KdfParams::NATIVE_DEFAULT.iters);
+
+        // Rotating a Web-created vault on Desktop upgrades to Desktop default!
+        let rotated_on_desktop =
+            KdfParams::for_password_rotation(KdfParams::WASM_DEFAULT, KdfParams::NATIVE_DEFAULT);
+        assert_eq!(
+            rotated_on_desktop.mem_kib,
+            KdfParams::NATIVE_DEFAULT.mem_kib
+        );
+        assert_eq!(rotated_on_desktop.iters, KdfParams::NATIVE_DEFAULT.iters);
     }
 }
