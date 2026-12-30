@@ -1910,11 +1910,17 @@ pub fn share_card_to_channel(store: ClientStore, node_id: Option<String>) {
         } else {
             "fleet_summary"
         };
+        let lang = if store.locale.get_untracked() == oarchat_i18n::Locale::En {
+            "en".to_string()
+        } else {
+            "zh".to_string()
+        };
         let req = ShareMonitorCardRequest {
             channel_id,
             node_id,
             card_kind: Some(card_kind.to_string()),
             note: (!note.is_empty()).then_some(note),
+            lang: Some(lang),
         };
         let path = format!("/v1/workspaces/{ws_id}/monitor/share-card");
         let body = Some(json!(req));

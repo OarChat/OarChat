@@ -31,6 +31,18 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         net_in_mbps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        online_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warn_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offline_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         incident_id: Option<String>,
         /// Deep-link target tab: `"fleet"` | `"node"` | `"alerts"`
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +367,8 @@ dto! {
         card_kind: Option<String>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
     }
 
     /// Outbound telemetry payload pushed by `oarchat-agent` on its configured interval.
@@ -439,6 +453,12 @@ impl MonitorCardDto {
             ram_pct: None,
             disk_pct: None,
             net_in_mbps: None,
+            online_count: None,
+            warn_count: None,
+            offline_count: None,
+            total_count: None,
+            group_key: None,
+            container_count: None,
             incident_id: None,
             target_tab: None,
             generated_at: None,

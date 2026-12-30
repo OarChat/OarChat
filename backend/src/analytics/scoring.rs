@@ -871,16 +871,6 @@ pub fn classify_channel_group(
     }
 }
 
-/// Sanitizes attacker-controlled dimension strings before embedding into LLM diagnostic prompts.
-pub fn sanitize_dimension_for_llm(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '[' | ']' | '<' | '>' | '`'))
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 pub fn truncate_clean_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control())

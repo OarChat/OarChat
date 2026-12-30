@@ -115,6 +115,19 @@ services:
       MAIL_HTTPS_PROXY: ${MAIL_HTTPS_PROXY:-}
       ALLOWED_MAIL_WEBHOOK_HOSTS: ${ALLOWED_MAIL_WEBHOOK_HOSTS:-}
       MAIL_FROM: ${MAIL_FROM:-}
+      # Optional Pulse Analytics GeoIP settings:
+      # By default (`auto` + `city`), OarChat auto-caches the free monthly DB-IP City Lite `.mmdb`
+      # (CC-BY-4.0) under `${FILES_DIR}/.geoip/` for offline country + city lookup (no Cloudflare required).
+      # Set `ANALYTICS_GEOIP_EDITION=country` on <=1 GB containers (~8 MB vs ~120 MB steady / ~240 MB reload peak),
+      # or mount a custom `.mmdb` via `ANALYTICS_GEOIP_PATH`. Enable `ANALYTICS_TRUST_PROXY_GEO_HEADERS=true`
+      # only if your reverse proxy/CDN strips and overwrites inbound client geo headers.
+      ANALYTICS_GEOIP_MODE: ${ANALYTICS_GEOIP_MODE:-auto}
+      ANALYTICS_GEOIP_EDITION: ${ANALYTICS_GEOIP_EDITION:-city}
+      ANALYTICS_TRUST_PROXY_GEO_HEADERS: ${ANALYTICS_TRUST_PROXY_GEO_HEADERS:-false}
+      ANALYTICS_GEOIP_PATH: ${ANALYTICS_GEOIP_PATH:-}
+      ANALYTICS_GEOIP_ASN_PATH: ${ANALYTICS_GEOIP_ASN_PATH:-}
+      ANALYTICS_GEOIP_AUTO_DOWNLOAD: ${ANALYTICS_GEOIP_AUTO_DOWNLOAD:-true}
+      ANALYTICS_AIR_GAPPED: ${ANALYTICS_AIR_GAPPED:-false}
     volumes:
       - omachat-files:/data/files
 

@@ -1395,12 +1395,16 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
         'CF-Connecting-IP': '198.51.100.42',
         'X-Oar-Proxy-Token': 'spoofed_attacker_token',
         'X-Oar-Client-IP': '127.0.0.1',
+        'X-Oar-Client-Country': 'US',
+        'X-Oar-Client-City': 'FakeCity',
         'Cookie': 'session=secret',
         'Authorization': 'Bearer secret',
       },
       body: JSON.stringify({ s: 'oarchat-166a6df0', u: 'https://oarchat.com/' }),
     });
-    Object.defineProperty(ingestReq, 'cf', { value: { httpProtocol: 'HTTP/3' } });
+    Object.defineProperty(ingestReq, 'cf', {
+      value: { httpProtocol: 'HTTP/3', country: 'BR', region: 'São Paulo', city: 'São Paulo' },
+    });
 
     const ingestRes = await pulseFn.onRequest({
       request: ingestReq,
@@ -1417,12 +1421,35 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       captured.init.headers.get('X-Oar-Proxy-Token') !== 'prx_unit_test_secret_token' ||
       captured.init.headers.get('X-Oar-Client-IP') !== '198.51.100.42' ||
       captured.init.headers.get('X-Oar-Client-HTTP-Version') !== 'HTTP/3.0' ||
+      captured.init.headers.get('X-Oar-Client-Country') !== 'BR' ||
+      captured.init.headers.get('X-Oar-Client-Region') !== 'S%C3%A3o Paulo' ||
+      captured.init.headers.get('X-Oar-Client-City') !== 'S%C3%A3o Paulo' ||
       captured.init.headers.has('Cookie') ||
       captured.init.headers.has('Authorization') ||
       ingestRes.headers.has('Set-Cookie') ||
       ingestRes.headers.get('Cache-Control') !== 'no-store'
     ) {
       errors.push('Pulse proxy function failed POST /_pulse/in header injection or sanitization check');
+    }
+
+    // Anonymous/Tor country codes (XX / T1) must be omitted instead of forwarded
+    captured = null;
+    const anonGeoReq = new Request('https://oarchat.com/_pulse/in', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '198.51.100.43', 'CF-IPCountry': 'XX' },
+      body: JSON.stringify({ site_id: 'oarchat-166a6df0' }),
+    });
+    Object.defineProperty(anonGeoReq, 'cf', { value: { httpProtocol: 'HTTP/2', country: 'T1', city: 'Unknown' } });
+    await pulseFn.onRequest({
+      request: anonGeoReq,
+      env: { OARCHAT_PULSE_PROXY_TOKEN: 'prx_unit_test_secret_token', __PULSE_FETCH: mockFetch },
+    });
+    if (
+      !captured ||
+      captured.init.headers.has('X-Oar-Client-Country') ||
+      captured.init.headers.has('X-Oar-Client-City')
+    ) {
+      errors.push('Pulse proxy function must omit T1/XX country and Unknown city headers');
     }
 
     // Disallowed paths must return 404 without calling upstream
@@ -1446,13 +1473,15 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       errors.push(`Pulse proxy function must reject POST /_pulse/f.js with 405 (got ${badMethodRes.status})`);
     }
 
-    // GET /_pulse/f.js MUST NOT leak X-Oar-Proxy-Token or X-Oar-Client-IP, and MUST force no-store on 5xx
+    // GET /_pulse/f.js MUST NOT leak X-Oar-Proxy-Token or X-Oar-Client-IP/Geo, and MUST force no-store on 5xx
     captured = null;
+    const scriptErrReq = new Request('https://oarchat.com/_pulse/f.js', {
+      method: 'GET',
+      headers: { 'CF-Connecting-IP': '198.51.100.42', 'CF-IPCountry': 'JP' },
+    });
+    Object.defineProperty(scriptErrReq, 'cf', { value: { country: 'JP', region: 'Tokyo', city: 'Tokyo' } });
     const scriptErrRes = await pulseFn.onRequest({
-      request: new Request('https://oarchat.com/_pulse/f.js', {
-        method: 'GET',
-        headers: { 'CF-Connecting-IP': '198.51.100.42' },
-      }),
+      request: scriptErrReq,
       env: {
         OARCHAT_PULSE_PROXY_TOKEN: 'prx_unit_test_secret_token',
         __PULSE_FETCH: async (url, init) => {
@@ -1468,9 +1497,12 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
       !captured ||
       captured.init.headers.has('X-Oar-Proxy-Token') ||
       captured.init.headers.has('X-Oar-Client-IP') ||
+      captured.init.headers.has('X-Oar-Client-Country') ||
+      captured.init.headers.has('X-Oar-Client-Region') ||
+      captured.init.headers.has('X-Oar-Client-City') ||
       scriptErrRes.headers.get('Cache-Control') !== 'no-store'
     ) {
-      errors.push('Pulse proxy function leaked proxy token on /_pulse/f.js or cached upstream 5xx');
+      errors.push('Pulse proxy function leaked proxy token or geo headers on /_pulse/f.js or cached upstream 5xx');
     }
 
     // GET /_pulse/f.js MUST NOT cache 3xx redirects without Location, while preserving Cache-Control on 200/304

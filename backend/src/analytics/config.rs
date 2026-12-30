@@ -37,6 +37,34 @@ impl GeoIpMode {
     }
 }
 
+/// Auto-downloaded DB-IP Lite edition when `ANALYTICS_GEOIP_PATH` is not explicitly mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoIpEdition {
+    /// DB-IP City Lite (~57 MB `.gz`, ~120 MB in RAM): offline country + region + city resolution
+    /// for all deployments (including non-Cloudflare Nginx/Caddy/VPS). Automatically falls back to
+    /// `Country` if the larger archive fails to download.
+    City,
+    /// DB-IP Country Lite (~4 MB `.gz`, ~8 MB in RAM): lightweight country-only edition for
+    /// memory-constrained PaaS containers.
+    Country,
+}
+
+impl GeoIpEdition {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("country" | "country-lite" | "country_lite" | "lite") => Self::Country,
+            _ => Self::City,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::City => "city",
+            Self::Country => "country",
+        }
+    }
+}
+
 /// Runtime configuration for OarChat Pulse.
 #[derive(Debug, Clone)]
 pub struct AnalyticsConfig {
@@ -63,7 +91,22 @@ pub struct AnalyticsConfig {
     pub geoip_asn_path: Option<PathBuf>,
     /// GeoIP mode (`auto`, `maxmind`, `db-ip-lite`, `disabled`).
     pub geoip_mode: GeoIpMode,
-    /// When true, skips background fetches of official crawler IP lists (offline/air-gapped).
+    /// Auto-downloaded DB-IP Lite edition (`city` default for offline country+city, or `country` for low RAM).
+    pub geoip_edition: GeoIpEdition,
+    /// Writable directory for caching the auto-downloaded DB-IP Lite `.mmdb`
+    /// when `ANALYTICS_GEOIP_PATH` is not explicitly mounted.
+    pub geoip_cache_dir: Option<PathBuf>,
+    /// When true (default in `from_env`), automatically fetches & caches the free monthly
+    /// DB-IP Lite `.mmdb` (CC-BY-4.0) if `geoip_path` is unset, `geoip_mode` is
+    /// `auto` or `db-ip-lite`, and `air_gapped_offline` is false.
+    pub geoip_auto_download: bool,
+    /// When true (`ANALYTICS_TRUST_PROXY_GEO_HEADERS=true`), trusts generic reverse-proxy
+    /// and non-Cloudflare CDN geo headers (`X-Geo-*`, `X-Client-*`, `X-Country-Code`,
+    /// `CloudFront-Viewer-*`, `X-Vercel-IP-*`, `EO-Client-IPCountry`) from trusted proxy peers.
+    /// Defaults to `false` so plain Nginx/Caddy/Traefik proxies that do not strip client-supplied
+    /// geo headers cannot have `country`/`region`/`city` spoofed by visitors.
+    pub trust_proxy_geo_headers: bool,
+    /// When true, skips background fetches of official crawler IP lists and GeoIP DBs (offline/air-gapped).
     pub air_gapped_offline: bool,
     /// Default analytics event partition retention in days (default 90).
     pub retention_days: u32,
@@ -82,6 +125,10 @@ impl Default for AnalyticsConfig {
             geoip_path: None,
             geoip_asn_path: None,
             geoip_mode: GeoIpMode::Auto,
+            geoip_edition: GeoIpEdition::City,
+            geoip_cache_dir: None,
+            geoip_auto_download: false,
+            trust_proxy_geo_headers: false,
             air_gapped_offline: false,
             retention_days: 90,
         }
@@ -110,6 +157,17 @@ fn parse_u32_env(key: &str, default: u32, min: u32, max: u32) -> Result<u32> {
 fn is_truthy_env(key: &str) -> bool {
     non_empty_env(key)
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    match non_empty_env(key)
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
 }
 
 /// Extracts and normalizes the hostname from an HTTP `Host` header or URI authority
@@ -193,6 +251,11 @@ impl AnalyticsConfig {
         let geoip_path = non_empty_env("ANALYTICS_GEOIP_PATH").map(PathBuf::from);
         let geoip_asn_path = non_empty_env("ANALYTICS_GEOIP_ASN_PATH").map(PathBuf::from);
         let geoip_mode = GeoIpMode::parse(non_empty_env("ANALYTICS_GEOIP_MODE").as_deref());
+        let geoip_edition =
+            GeoIpEdition::parse(non_empty_env("ANALYTICS_GEOIP_EDITION").as_deref());
+        let geoip_cache_dir = non_empty_env("ANALYTICS_GEOIP_CACHE_DIR").map(PathBuf::from);
+        let geoip_auto_download = parse_bool_env("ANALYTICS_GEOIP_AUTO_DOWNLOAD", true);
+        let trust_proxy_geo_headers = parse_bool_env("ANALYTICS_TRUST_PROXY_GEO_HEADERS", false);
         let air_gapped_offline =
             is_truthy_env("OARCHAT_AIR_GAPPED") || is_truthy_env("ANALYTICS_AIR_GAPPED");
         let retention_days = parse_u32_env("ANALYTICS_RETENTION_DAYS", 90, 7, 730)?;
@@ -208,6 +271,10 @@ impl AnalyticsConfig {
             geoip_path,
             geoip_asn_path,
             geoip_mode,
+            geoip_edition,
+            geoip_cache_dir,
+            geoip_auto_download,
+            trust_proxy_geo_headers,
             air_gapped_offline,
             retention_days,
         })
@@ -254,5 +321,8 @@ mod tests {
         assert_eq!(GeoIpMode::parse(Some("GeoLite2")), GeoIpMode::MaxMind);
         assert_eq!(GeoIpMode::parse(Some("off")), GeoIpMode::Disabled);
         assert_eq!(GeoIpMode::parse(None), GeoIpMode::Auto);
+        assert_eq!(GeoIpEdition::parse(None), GeoIpEdition::City);
+        assert_eq!(GeoIpEdition::parse(Some("city")), GeoIpEdition::City);
+        assert_eq!(GeoIpEdition::parse(Some("country")), GeoIpEdition::Country);
     }
 }

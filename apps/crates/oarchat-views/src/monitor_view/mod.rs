@@ -149,42 +149,59 @@ fn render_period_switcher(
     store: ClientStore,
     id_prefix: &'static str,
     vp: ViewportProfile,
+    full_width: bool,
 ) -> View {
     let mon = store.monitor;
     let cur_period = mon.period.get();
     let label_sz = T::scaled(T::CAPTION, vp.text_scale);
     let label_lh = T::scaled_line_height(T::CAPTION_LINE_HEIGHT_PX, vp.text_scale);
-    let pad_x = if vp.is_touch { 6.0 } else { 8.0 };
+    let seg_h = if vp.is_touch {
+        44.0
+    } else if full_width {
+        28.0
+    } else {
+        26.0
+    };
     let mut p_row = ui_row(2.0)
-        .p(px(2.0))
-        .rounded(px(R::SM))
+        .test_id(id_prefix)
+        .p(px(2.5))
+        .rounded(px(9.0))
         .bg(P::well())
         .border_1()
         .border_color(P::line());
+    if full_width {
+        p_row = p_row.w_full();
+    }
     for p in ["1h", "6h", "24h", "7d", "30d"] {
         let active = cur_period == p;
+        let mut btn = ui_pressable(&format!("{id_prefix}-{p}"), move || {
+            mon.chart_hover_idx.set(None);
+            mon.auto_period_hint.set(false);
+            mon.period.set(p.to_string());
+            if let Some(nid) = mon.active_node_id.get_untracked() {
+                monitor_api::fetch_node_detail(store, nid);
+            }
+        })
+        .min_h(px(seg_h))
+        .px(px(if full_width { 4.0 } else { 10.0 }))
+        .py(px(4.0))
+        .rounded(px(6.5))
+        .items_center()
+        .justify_center()
+        .bg(if active {
+            P::surface()
+        } else {
+            P::transparent()
+        })
+        .hover(move |s| s.bg(if active { P::surface() } else { P::subtle() }));
+        if full_width {
+            btn = btn.flex_1().min_w(px(0.0));
+        }
+        if active {
+            btn = btn.shadow_2xs();
+        }
         p_row = p_row.child(
-            ui_pressable(&format!("{id_prefix}-{p}"), move || {
-                mon.chart_hover_idx.set(None);
-                mon.auto_period_hint.set(false);
-                mon.period.set(p.to_string());
-                if let Some(nid) = mon.active_node_id.get_untracked() {
-                    monitor_api::fetch_node_detail(store, nid);
-                }
-            })
-            .min_h(px(if vp.is_touch { 44.0 } else { 26.0 }))
-            .min_w(px(if vp.is_touch { 44.0 } else { 0.0 }))
-            .px(px(pad_x))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .items_center()
-            .justify_center()
-            .bg(if active {
-                P::surface()
-            } else {
-                P::transparent()
-            })
-            .child(
+            btn.child(
                 ui_txt(
                     p,
                     label_sz,
@@ -195,7 +212,8 @@ fn render_period_switcher(
                     },
                     if active { P::ink() } else { P::ink2() },
                 )
-                .line_height(px(label_lh)),
+                .line_height(px(label_lh))
+                .tabular_nums(),
             ),
         );
     }
@@ -3739,7 +3757,7 @@ fn render_node_detail_body(
                     .test_id("beacon-auto-period-hint"),
                 );
             }
-            p_wrap = p_wrap.child(render_period_switcher(store, "beacon-period", vp));
+            p_wrap = p_wrap.child(render_period_switcher(store, "beacon-period", vp, false));
             r = r.child(p_wrap);
         }
         r.into_element()
@@ -3797,6 +3815,71 @@ fn render_node_detail_body(
     }
 }
 
+/// Picks the narrowest historical period (`"24h"`, `"7d"`, `"30d"`) wider than
+/// `current_period` that comfortably covers `last_seen_at` for an offline host.
+/// Returns `None` for online/pending hosts or when `current_period` is already `"30d"`.
+fn recommended_history_period(
+    node_offline: bool,
+    current_period: &str,
+    last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    if !node_offline || current_period == "30d" {
+        return None;
+    }
+    let elapsed_secs = last_seen_at
+        .map(|ts| now.signed_duration_since(ts).num_seconds().max(0))
+        .unwrap_or(0);
+    let ideal = if elapsed_secs <= 18 * 3600 {
+        "24h"
+    } else if elapsed_secs <= 6 * 86400 {
+        "7d"
+    } else {
+        "30d"
+    };
+    let rank = |p: &str| match p {
+        "1h" => 0,
+        "6h" => 1,
+        "24h" => 2,
+        "7d" => 3,
+        "30d" => 4,
+        _ => 0,
+    };
+    if rank(ideal) > rank(current_period) {
+        Some(ideal)
+    } else {
+        match current_period {
+            "1h" | "6h" => Some("24h"),
+            "24h" => Some("7d"),
+            "7d" => Some("30d"),
+            _ => None,
+        }
+    }
+}
+
+/// Secondary compact range chips shown beside/below the focal empty-state CTA.
+fn other_quick_periods(
+    node_offline: bool,
+    current_period: &str,
+    recommended: Option<&'static str>,
+) -> Vec<&'static str> {
+    if node_offline && current_period == "30d" {
+        return Vec::new();
+    }
+    let candidates: &[&'static str] = if !node_offline {
+        &["6h", "24h", "7d"]
+    } else if recommended == Some("7d") || recommended == Some("30d") {
+        &["24h", "7d", "30d"]
+    } else {
+        &["6h", "24h", "7d", "30d"]
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|&p| p != current_period && Some(p) != recommended)
+        .collect()
+}
+
 fn render_node_metrics_subtab(
     store: ClientStore,
     detail: &MonitorNodeDetailResponse,
@@ -3808,81 +3891,351 @@ fn render_node_metrics_subtab(
     let node_off = detail.node.status == "offline";
 
     let charts_layout = if detail.series.is_empty() {
-        let sub_msg = if node_off && let Some(ts) = detail.node.last_seen_at {
-            let ago = format_relative_ago(store, ts);
-            store.tr_args(
-                "beaconEmptyWindowOfflineSub",
-                &[("ago", &ago), ("period", &detail.period)],
-            )
-        } else {
-            store.tr("beaconEmptyWindowGenericSub")
-        };
-        let mut jump_row = ui_row(8.0).flex_wrap().justify_center();
-        for p in ["24h", "7d", "30d"] {
-            if detail.period == p {
-                continue;
+        let now = chrono::Utc::now();
+        let rec_period =
+            recommended_history_period(node_off, &detail.period, detail.node.last_seen_at, now);
+        let quick_periods = other_quick_periods(node_off, &detail.period, rec_period);
+
+        let status_label = if node_off {
+            if let Some(ts) = detail.node.last_seen_at {
+                let ago = format_relative_ago(store, ts);
+                store.tr_args("beaconEmptyStatusOffline", &[("ago", &ago)])
+            } else {
+                store.tr("beaconEmptyStatusOfflineNoTime")
             }
+        } else {
+            store.tr("beaconEmptyStatusPending")
+        };
+        let (pill_bg, pill_bd, pill_fg, badge_icon) = if node_off {
+            (P::red_soft(), P::danger_border(), P::red_text(), I::WifiOff)
+        } else {
+            (
+                P::accent_soft(),
+                P::accent_border(),
+                P::accent(),
+                I::Activity,
+            )
+        };
+        let status_pill = ui_row(6.0)
+            .test_id("beacon-empty-status-pill")
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded(px(R::FULL))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_bd)
+            .items_center()
+            .child(
+                view()
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded(px(R::FULL))
+                    .bg(pill_fg),
+            )
+            .child(
+                ui_txt(status_label, T::MICRO, FontWeight::SEMIBOLD, pill_fg)
+                    .line_height(px(15.0))
+                    .tabular_nums(),
+            );
+
+        let sub_msg = if node_off {
+            if let Some(target) = rec_period {
+                store.tr_args("beaconEmptyWindowOfflineRecSub", &[("target", target)])
+            } else {
+                store.tr_args(
+                    "beaconEmptyWindowOfflineMaxSub",
+                    &[("period", &detail.period)],
+                )
+            }
+        } else {
+            store.tr("beaconEmptyWindowPendingSub")
+        };
+
+        let make_jump_cb = |target: &'static str| {
             let nid = detail.node.id.clone();
-            jump_row = jump_row.child(oarchat_button(
-                &format!("beacon-jump-period-{p}"),
-                store.tr_args("beaconJumpWindowBtn", &[("period", p)]),
-                V::Secondary,
-                vp,
-                move || {
-                    mon.chart_hover_idx.set(None);
-                    mon.auto_period_hint.set(false);
-                    mon.period.set(p.to_string());
-                    monitor_api::fetch_node_detail(store, nid.clone());
-                },
-            ));
+            move || {
+                mon.chart_hover_idx.set(None);
+                mon.auto_period_hint.set(false);
+                mon.period.set(target.to_string());
+                monitor_api::fetch_node_detail(store, nid.clone());
+            }
+        };
+        let nid_refresh = detail.node.id.clone();
+        let make_refresh_cb = move || {
+            mon.chart_hover_idx.set(None);
+            monitor_api::fetch_node_detail(store, nid_refresh.clone());
+        };
+
+        // Focal CTA: soft-accent on desktop (keeps viewport single-Primary discipline),
+        // full-width brand fill on Mobile L4 Node Detail (where header has no Primary CTA).
+        let focal_btn = if let Some(target) = rec_period {
+            let lbl = store.tr_args("beaconEmptyViewHistoryCta", &[("period", target)]);
+            let mut b = ui_pressable(
+                &format!("beacon-jump-period-{target}"),
+                make_jump_cb(target),
+            )
+            .px(px(14.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .active(|s| s.opacity(0.86));
+            if is_compact {
+                b = b
+                    .w_full()
+                    .h(px(44.0))
+                    .rounded(px(10.0))
+                    .bg(P::brand_surface())
+                    .hover(|s| s.bg(P::brand_surface_deep()))
+                    .child(tide_icon(I::RotateCcw, 15.0, P::on_brand()))
+                    .child(
+                        ui_txt(lbl, T::BODY_DESKTOP, FontWeight::SEMIBOLD, P::on_brand())
+                            .tabular_nums(),
+                    );
+            } else {
+                b = b
+                    .h(px(34.0))
+                    .rounded(px(9.0))
+                    .bg(P::accent_soft())
+                    .border_1()
+                    .border_color(P::accent_border())
+                    .hover(|s| s.bg(P::accent_soft_hover()))
+                    .child(tide_icon(I::RotateCcw, 14.0, P::accent()))
+                    .child(
+                        ui_txt(lbl, T::CAPTION, FontWeight::SEMIBOLD, P::accent()).tabular_nums(),
+                    );
+            }
+            b
+        } else {
+            let lbl = store.tr("beaconEmptyRefreshNowCta");
+            let mut b = ui_pressable("beacon-empty-refresh", make_refresh_cb.clone())
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .active(|s| s.opacity(0.86));
+            if is_compact {
+                b = b
+                    .w_full()
+                    .h(px(44.0))
+                    .rounded(px(10.0))
+                    .bg(P::brand_surface())
+                    .hover(|s| s.bg(P::brand_surface_deep()))
+                    .child(tide_icon(I::RefreshCw, 15.0, P::on_brand()))
+                    .child(ui_txt(
+                        lbl,
+                        T::BODY_DESKTOP,
+                        FontWeight::SEMIBOLD,
+                        P::on_brand(),
+                    ));
+            } else {
+                b = b
+                    .h(px(34.0))
+                    .rounded(px(9.0))
+                    .bg(P::accent_soft())
+                    .border_1()
+                    .border_color(P::accent_border())
+                    .hover(|s| s.bg(P::accent_soft_hover()))
+                    .child(tide_icon(I::RefreshCw, 14.0, P::accent()))
+                    .child(ui_txt(lbl, T::CAPTION, FontWeight::SEMIBOLD, P::accent()));
+            }
+            b
+        };
+
+        // Compact secondary range pills (eliminates 3 verbose repeated buttons)
+        let quick_strip = if quick_periods.is_empty() {
+            None
+        } else {
+            let mut q_row = ui_row(6.0).items_center().justify_center();
+            if is_compact {
+                q_row = q_row.w_full();
+            } else {
+                q_row = q_row.flex_wrap().child(ui_txt(
+                    store.tr("beaconEmptyOtherRangesLabel"),
+                    T::MICRO,
+                    FontWeight::NORMAL,
+                    P::ink3(),
+                ));
+            }
+            for p in quick_periods {
+                let chip_lbl = if is_compact {
+                    store.tr_args("beaconEmptyCompactRangeChip", &[("period", p)])
+                } else {
+                    p.to_string()
+                };
+                if is_compact {
+                    let pill_inner = view()
+                        .w_full()
+                        .h(px(36.0))
+                        .rounded(px(9.0))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            ui_txt(chip_lbl, T::CAPTION, FontWeight::SEMIBOLD, P::ink2())
+                                .tabular_nums(),
+                        );
+                    let chip = ui_pressable(&format!("beacon-jump-period-{p}"), make_jump_cb(p))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(if vp.is_touch { 44.0 } else { 36.0 }))
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.84))
+                        .child(pill_inner);
+                    q_row = q_row.child(chip);
+                } else {
+                    let chip = ui_pressable(&format!("beacon-jump-period-{p}"), make_jump_cb(p))
+                        .min_h(px(if vp.is_touch { 44.0 } else { 28.0 }))
+                        .px(px(10.0))
+                        .rounded(px(R::FULL))
+                        .items_center()
+                        .justify_center()
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .hover(|s| s.bg(P::accent_soft()).border_color(P::accent_border()))
+                        .active(|s| s.opacity(0.84))
+                        .child(
+                            ui_txt(chip_lbl, T::CAPTION, FontWeight::SEMIBOLD, P::ink2())
+                                .tabular_nums(),
+                        );
+                    q_row = q_row.child(chip);
+                }
+            }
+            Some(q_row)
+        };
+
+        let mut action_block = ui_col(10.0).w_full().items_center().mt(px(6.0));
+        if is_compact {
+            action_block = action_block.child(focal_btn);
+            if let Some(q) = quick_strip {
+                action_block = action_block.child(q);
+            }
+        } else {
+            let mut primary_row = ui_row(10.0)
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .child(focal_btn);
+            if let Some(q) = quick_strip {
+                primary_row = primary_row.child(q);
+            }
+            action_block = action_block.child(primary_row);
         }
-        if node_off && is_admin {
-            let nid_rot = detail.node.id.clone();
-            let nname_rot = detail.node.name.clone();
-            jump_row = jump_row.child(oarchat_button(
-                "beacon-empty-troubleshoot",
-                store.tr("beaconTroubleshootAgentBtn"),
-                V::Ghost,
-                vp,
-                move || {
-                    mon.dismiss_popovers();
-                    mon.modal.set(MonitorModal::ConfirmRotateToken {
-                        node_id: nid_rot.clone(),
-                        node_name: nname_rot.clone(),
-                    });
-                },
-            ));
-        }
-        ui_card(if is_compact { 18.0 } else { 28.0 }, R::MD)
+
+        // Separated utility footer (safe refresh + clearly labeled admin token rotation)
+        let show_footer_refresh = rec_period.is_some();
+        let show_footer_rotate = node_off && is_admin;
+        let footer_util = if show_footer_refresh || show_footer_rotate {
+            let mut f_row = ui_row(12.0)
+                .w_full()
+                .mt(px(6.0))
+                .pt(px(12.0))
+                .border_t_1()
+                .border_color(P::line())
+                .flex_wrap()
+                .items_center()
+                .justify_center();
+            if show_footer_refresh {
+                f_row = f_row.child(
+                    ui_pressable("beacon-empty-refresh", make_refresh_cb)
+                        .min_h(px(if vp.is_touch { 44.0 } else { 26.0 }))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .hover(|s| s.bg(P::subtle()))
+                        .active(|s| s.opacity(0.80))
+                        .child(tide_icon(I::RefreshCw, 13.0, P::ink3()))
+                        .child(ui_txt(
+                            store.tr("beaconEmptyRefreshWindowBtn"),
+                            T::CAPTION,
+                            FontWeight::MEDIUM,
+                            P::ink3(),
+                        )),
+                );
+            }
+            if show_footer_refresh && show_footer_rotate {
+                f_row = f_row.child(view().w(px(1.0)).h(px(12.0)).bg(P::line_strong()));
+            }
+            if show_footer_rotate {
+                let nid_rot = detail.node.id.clone();
+                let nname_rot = detail.node.name.clone();
+                f_row = f_row.child(
+                    ui_pressable("beacon-empty-troubleshoot", move || {
+                        mon.dismiss_popovers();
+                        mon.modal.set(MonitorModal::ConfirmRotateToken {
+                            node_id: nid_rot.clone(),
+                            node_name: nname_rot.clone(),
+                        });
+                    })
+                    .min_h(px(if vp.is_touch { 44.0 } else { 26.0 }))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .hover(|s| s.bg(P::red_soft()))
+                    .active(|s| s.opacity(0.80))
+                    .child(tide_icon(I::KeyRound, 13.0, P::ink3()))
+                    .child(ui_txt(
+                        store.tr("beaconTroubleshootAgentBtn"),
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        P::ink3(),
+                    )),
+                );
+            }
+            Some(f_row)
+        } else {
+            None
+        };
+
+        let mut card = ui_card(if is_compact { 18.0 } else { 24.0 }, R::MD)
             .test_id("beacon-empty-series-card")
             .w_full()
             .items_center()
             .gap(px(10.0))
+            .child(status_pill)
             .child(
                 view()
-                    .w(px(40.0))
-                    .h(px(40.0))
+                    .w(px(44.0))
+                    .h(px(44.0))
                     .rounded(px(R::MD))
-                    .bg(P::subtle())
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(P::line())
+                    .border_color(pill_bd)
                     .items_center()
                     .justify_center()
-                    .child(tide_icon(I::Clock, 18.0, P::ink3())),
+                    .child(tide_icon(badge_icon, 20.0, pill_fg)),
             )
-            .child(ui_txt(
-                store.tr_args("beaconEmptyWindowTitle", &[("period", &detail.period)]),
-                T::SUBHEAD,
-                FontWeight::SEMIBOLD,
-                P::ink(),
-            ))
-            .child(view().max_w(px(520.0)).items_center().child(ui_txt(
-                sub_msg,
-                T::CAPTION,
-                FontWeight::NORMAL,
-                P::ink3(),
-            )))
-            .child(jump_row)
+            .child(
+                ui_txt(
+                    store.tr_args("beaconEmptyWindowTitle", &[("period", &detail.period)]),
+                    T::SUBHEAD,
+                    FontWeight::SEMIBOLD,
+                    P::ink(),
+                )
+                .text_center(),
+            )
+            .child(
+                view().w_full().max_w(px(420.0)).items_center().child(
+                    ui_txt(sub_msg, T::CAPTION, FontWeight::NORMAL, P::ink3())
+                        .line_height(px(19.0))
+                        .text_center(),
+                ),
+            )
+            .child(action_block);
+        if let Some(footer) = footer_util {
+            card = card.child(footer);
+        }
+        card
     } else {
         let ch_h = if is_compact { 114.0 } else { 142.0 };
         let is_touch = vp.is_touch;
@@ -4067,25 +4420,24 @@ fn render_node_metrics_subtab(
 
     let mut out_col = ui_col(12.0).w_full();
     if is_compact {
-        let mut p_row = ui_row(6.0)
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .justify_between();
         if mon.auto_period_hint.get() {
-            p_row = p_row.child(
-                semantic_pill(
-                    store.tr("beaconAutoPeriodHint"),
-                    P::accent(),
-                    P::accent_soft(),
-                )
-                .test_id("beacon-auto-period-hint"),
+            out_col = out_col.child(
+                ui_row(6.0).w_full().items_center().child(
+                    semantic_pill(
+                        store.tr("beaconAutoPeriodHint"),
+                        P::accent(),
+                        P::accent_soft(),
+                    )
+                    .test_id("beacon-auto-period-hint"),
+                ),
             );
-        } else {
-            p_row = p_row.child(view());
         }
-        p_row = p_row.child(render_period_switcher(store, "beacon-compact-period", vp));
-        out_col = out_col.child(p_row);
+        out_col = out_col.child(render_period_switcher(
+            store,
+            "beacon-compact-period",
+            vp,
+            true,
+        ));
     }
     out_col.child(charts_layout).child(parts_card)
 }
@@ -5951,184 +6303,457 @@ pub(crate) fn render_monitor_card_el(
     })
 }
 
+fn parse_legacy_fleet_counts(summary: &str) -> Option<(u32, u32, u32, u32)> {
+    // Back-compat parser for legacy English fleet summary cards:
+    // "{online} online · {warn} elevated load · {offline} offline across {total} monitored server(s)"
+    let (p1, rest) = summary.split_once(" online")?;
+    let online: u32 = p1.trim().parse().ok()?;
+    let after_dot1 = rest.split_once('·')?.1;
+    let (p2, rest2) = after_dot1.split_once(" elevated")?;
+    let warn: u32 = p2.trim().parse().ok()?;
+    let after_dot2 = rest2.split_once('·')?.1;
+    let (p3, rest3) = after_dot2.split_once(" offline")?;
+    let offline: u32 = p3.trim().parse().ok()?;
+    let after_across = rest3.split_once("across ")?.1;
+    let total: u32 = after_across.split_whitespace().next()?.parse().ok()?;
+    Some((online, warn, offline, total))
+}
+
+fn localize_beacon_card_badge(store: ClientStore, raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "HEALTHY" | "ONLINE" => store.tr("beaconCardStatusHealthy"),
+        "WARN" | "WARNING" => store.tr("beaconStatusWarn"),
+        "OFFLINE" => store.tr("beaconStatusOffline"),
+        "PENDING" => store.tr("beaconStatusPending"),
+        "CRITICAL" | "CRIT" => store.tr("beaconSevCrit"),
+        "CONTAINER" => store.tr("beaconCardBadgeContainer"),
+        "PROBE" => store.tr("beaconCardBadgeProbe"),
+        "SSL" => store.tr("beaconCardBadgeSsl"),
+        _ => raw.to_string(),
+    }
+}
+
+fn localize_beacon_group_key(store: ClientStore, group_key: &str) -> String {
+    match group_key {
+        "prod" => store.tr("beaconFilterProd"),
+        "db" => store.tr("beaconFilterDb"),
+        "edge" => store.tr("beaconFilterEdge"),
+        _ => store.tr("beaconFilterGeneral"),
+    }
+}
+
 pub(crate) fn render_monitor_card_view(
     store: ClientStore,
     card: &MonitorCardDto,
     touch: bool,
 ) -> View {
+    use crate::stream_cards::{
+        ShareCardTone, share_card_footer, share_card_footer_link, share_card_metric_bar_tile,
+        share_card_palette, share_card_redacted, share_card_shell, share_card_stat_tile,
+        share_card_status_pill,
+    };
+
     // Defense in depth: strictly hide telemetry when Guest or redacted!
     if card.redacted || store.is_workspace_guest() {
-        return ui_card(12.0, R::MD)
-            .test_id("monitor-card-redacted")
-            .w_full()
-            .max_w(px(420.0))
-            .mt(px(6.0))
-            .bg(P::subtle())
-            .child(
-                ui_row(8.0)
-                    .items_center()
-                    .child(tide_icon(I::Lock, 15.0, P::ink3()))
-                    .child(ui_txt(
-                        store.tr("beaconCardRedactedTitle"),
-                        T::SUBHEAD,
-                        FontWeight::MEDIUM,
-                        P::ink2(),
-                    )),
-            )
-            .child(ui_txt(
-                store.tr("beaconCardRedactedSub"),
-                T::CAPTION,
-                FontWeight::NORMAL,
-                P::ink3(),
-            ));
+        return share_card_redacted(
+            "monitor-card-redacted",
+            store.tr("beaconCardRedactedTitle"),
+            store.tr("beaconCardRedactedSub"),
+        );
     }
 
-    let accent_col = match card.severity.as_str() {
-        "crit" => P::red(),
-        "warn" => P::amber(),
-        _ => P::accent(),
+    let tone = match card.severity.as_str() {
+        "crit" => ShareCardTone::Danger,
+        "warn" => ShareCardTone::Warning,
+        "ok" => ShareCardTone::Success,
+        _ => ShareCardTone::Accent,
     };
+    let pal = share_card_palette(tone);
     let node_id = card.node_id.clone();
     let target_tab = card.target_tab.clone();
+    let is_alert = card.card_kind == "alert";
+    let is_fleet = card.card_kind == "fleet_summary";
+    let fleet_counts = if is_fleet {
+        match (
+            card.online_count,
+            card.warn_count,
+            card.offline_count,
+            card.total_count,
+        ) {
+            (Some(on), Some(wn), Some(off), Some(tot)) => Some((on, wn, off, tot)),
+            _ => parse_legacy_fleet_counts(&card.summary),
+        }
+    } else {
+        None
+    };
 
-    let mut header = ui_row(8.0).w_full().items_center().justify_between().child(
-        ui_row(6.0)
-            .items_center()
-            .flex_1()
-            .min_w(px(0.0))
-            .child(tide_icon(I::Server, 15.0, accent_col))
-            .child(
-                ui_txt(
-                    card.title.clone(),
-                    T::SUBHEAD,
-                    FontWeight::SEMIBOLD,
-                    P::ink(),
-                )
+    let (title_text, title_sub) = if let Some((online, _, _, total)) = fleet_counts {
+        (
+            store.tr("beaconCardFleetTitle"),
+            Some(format!("{online}/{total}")),
+        )
+    } else if card.card_kind == "snapshot"
+        && let Some(ref name) = card.node_name
+        && !name.trim().is_empty()
+    {
+        (name.clone(), card.region.clone())
+    } else {
+        (card.title.clone(), None)
+    };
+
+    let lead_icon = if is_alert {
+        I::AlertTriangle
+    } else {
+        I::Server
+    };
+    let mut title_wrap = ui_row(7.0)
+        .items_center()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(tide_icon(lead_icon, 15.0, pal.stripe))
+        .child(
+            ui_txt(title_text, T::SUBHEAD, FontWeight::SEMIBOLD, P::ink())
+                .line_height(px(20.0))
                 .truncate(),
-            ),
-    );
-    if let Some(ref b) = card.badge {
-        let (fg, bg) = match card.severity.as_str() {
-            "crit" => (P::red_text(), P::red_soft()),
-            "warn" => (P::amber_text(), P::amber_soft()),
-            "info" => (P::accent(), P::accent_soft()),
-            _ => (P::green_text(), P::green_soft()),
-        };
-        header = header.child(semantic_pill(b.clone(), fg, bg));
+        );
+    if let Some(sub) = title_sub
+        && !sub.trim().is_empty()
+    {
+        title_wrap = title_wrap.child(
+            ui_txt(sub, 12.0, FontWeight::SEMIBOLD, P::ink3())
+                .tabular_nums()
+                .flex_shrink_0(),
+        );
     }
 
-    let open_btn = ui_pressable("monitor-card-open-beacon", move || {
-        if store.is_workspace_guest_untracked() {
-            return;
+    let badge_pill = if let Some((online, warn, offline, total)) = fleet_counts {
+        if offline > 0 {
+            Some(share_card_status_pill(
+                store.tr_args(
+                    "beaconCardStatusOfflineCount",
+                    &[("count", &offline.to_string())],
+                ),
+                ShareCardTone::Danger,
+                None,
+                true,
+            ))
+        } else if warn > 0 {
+            Some(share_card_status_pill(
+                store.tr_args("beaconCardStatusWarnCount", &[("count", &warn.to_string())]),
+                ShareCardTone::Warning,
+                None,
+                true,
+            ))
+        } else if total > 0 && online == 0 {
+            Some(share_card_status_pill(
+                store.tr("beaconStatusPending"),
+                ShareCardTone::Accent,
+                None,
+                true,
+            ))
+        } else {
+            Some(share_card_status_pill(
+                store.tr("beaconCardStatusHealthy"),
+                ShareCardTone::Success,
+                None,
+                true,
+            ))
         }
-        let mon = store.monitor;
-        let is_compact = store.viewport_flags_memo.get_untracked().is_compact_shell;
-        let target = target_tab.as_deref();
-        let open_alerts = target == Some("alerts");
-        let open_node_id = match target {
-            Some("node") => node_id.clone(),
-            _ => None,
+    } else if card.card_kind == "snapshot"
+        && card.badge.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        // Snapshot status pills localize directly from structured `severity` so a card shared
+        // from a zh-CN client renders cleanly in English (and vice versa) with zero CJK leakage.
+        let status_label = match card.severity.as_str() {
+            "crit" => store.tr("beaconStatusOffline"),
+            "warn" => store.tr("beaconStatusWarn"),
+            "ok" => store.tr("beaconCardStatusHealthy"),
+            _ => store.tr("beaconStatusPending"),
         };
-        let needs_overview_refresh = store.live_mode.get_untracked()
-            && open_node_id.as_deref().is_some_and(|nid| {
-                mon.overview.with_untracked(|ov| {
-                    ov.as_ref()
-                        .is_none_or(|o| o.nodes.is_empty() || !o.nodes.iter().any(|n| n.id == nid))
-                })
-            });
-        batch(|| {
-            // Open Beacon first so offline demo seeding and mobile_node_open reset happen
-            // before applying the card's target route/node state.
-            store.open_workspace_app(WorkspaceAppId::Beacon);
-            mon.dismiss_popovers();
-            if let Some(ref nid) = node_id {
-                let switching = mon
-                    .node_detail
-                    .with_untracked(|det| det.as_ref().is_some_and(|d| d.node.id != *nid));
-                let auto_period = mon.overview.with_untracked(|ov| {
-                    let node = ov.as_ref()?.nodes.iter().find(|n| n.id == *nid)?;
-                    if node.status != "offline" {
-                        return None;
-                    }
-                    let last_seen = node.last_seen_at?;
-                    let age_secs = (Utc::now() - last_seen).num_seconds().max(0);
-                    let cur = mon.period.get_untracked();
-                    monitor_api::smart_offline_period_for_age(age_secs, &cur)
-                });
-                mon.active_node_id.set(Some(nid.clone()));
-                mon.chart_hover_idx.set(None);
-                if switching {
-                    mon.node_detail.set(None);
-                    mon.detail_error.set(None);
-                    mon.docker_abnormal_only.set(false);
-                    mon.mobile_specs_expanded.set(false);
-                }
-                if target == Some("node") {
-                    if let Some(next_p) = auto_period {
-                        mon.period.set(next_p.to_string());
-                        mon.auto_period_hint.set(true);
-                    } else {
-                        mon.auto_period_hint.set(false);
-                    }
-                }
-            }
-            match target {
-                Some("alerts") => {
-                    mon.mobile_node_open.set(false);
-                    mon.alert_node_filter.set(None);
-                    mon.alerts_sub_tab.set("all".to_string());
-                    mon.section.set(MonitorSection::Alerts);
-                }
-                Some("node") if open_node_id.is_some() => {
-                    mon.section.set(MonitorSection::NodeDetail);
-                    mon.mobile_node_open.set(is_compact);
-                }
-                _ => {
-                    mon.mobile_node_open.set(false);
-                    mon.section.set(MonitorSection::Fleet);
-                }
-            }
-        });
-        if open_alerts {
-            monitor_api::fetch_alerts(store);
-        } else if let Some(nid) = open_node_id {
-            if needs_overview_refresh {
-                monitor_api::hydrate_monitor(store, true);
-            }
-            monitor_api::fetch_node_detail(store, nid);
-        }
-    })
-    .min_h(px(if touch { 44.0 } else { 28.0 }))
-    .px(px(10.0))
-    .rounded(px(R::SM))
-    .bg(P::accent_soft())
-    .flex_row()
-    .items_center()
-    .gap(px(6.0))
-    .child(ui_txt(
-        store.tr("beaconCardOpenBeacon"),
-        T::CAPTION,
-        FontWeight::SEMIBOLD,
-        P::accent(),
-    ))
-    .child(tide_icon(I::ArrowUpRight, 13.0, P::accent()));
+        Some(share_card_status_pill(status_label, tone, None, true))
+    } else {
+        card.badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                share_card_status_pill(localize_beacon_card_badge(store, raw), tone, None, true)
+            })
+    };
 
-    ui_card(12.0, R::MD)
-        .test_id("monitor-card-live")
+    let mut header = ui_row(8.0)
         .w_full()
-        .max_w(px(440.0))
-        .mt(px(6.0))
-        .gap(px(6.0))
-        .border_l_1()
-        .border_color(accent_col)
-        .child(header)
-        .child(ui_txt(
-            card.summary.clone(),
-            T::CAPTION,
-            FontWeight::NORMAL,
-            P::ink2(),
-        ))
-        .child(ui_row(6.0).justify_end().child(open_btn))
+        .items_center()
+        .justify_between()
+        .child(title_wrap);
+    if let Some(pill) = badge_pill {
+        header = header.child(pill);
+    }
+
+    let mut body = ui_col(9.0).child(header);
+
+    if let Some((online, warn, offline, _total)) = fleet_counts {
+        let stats = ui_row(7.0)
+            .w_full()
+            .child(share_card_stat_tile(
+                store.tr("beaconStatusOnline"),
+                Some(if online > 0 { P::green() } else { P::ink4() }),
+                online.to_string(),
+                if online > 0 { P::ink() } else { P::ink3() },
+                if online > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                0.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("beaconStatusWarn"),
+                Some(if warn > 0 { P::amber() } else { P::ink4() }),
+                warn.to_string(),
+                if warn > 0 { P::amber_text() } else { P::ink3() },
+                if warn > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                0.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("beaconStatusOffline"),
+                Some(if offline > 0 { P::red() } else { P::ink4() }),
+                offline.to_string(),
+                if offline > 0 {
+                    P::red_text()
+                } else {
+                    P::ink3()
+                },
+                if offline > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                0.0,
+            ));
+        body = body.child(stats);
+    } else if card.cpu_pct.is_some() || card.ram_pct.is_some() || card.disk_pct.is_some() {
+        if is_alert && !card.summary.trim().is_empty() {
+            body = body.child(
+                text(card.summary.clone())
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(P::ink2()),
+            );
+        }
+        let metric_colors = |pct: f64| -> (AdaptiveColor, AdaptiveColor) {
+            if pct >= 90.0 {
+                (P::red(), P::red_text())
+            } else if pct >= 80.0 {
+                (P::amber(), P::amber_text())
+            } else {
+                (P::accent(), P::ink())
+            }
+        };
+        let mut grid = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+        if let Some(cpu) = card.cpu_pct {
+            let (bc, vc) = metric_colors(cpu);
+            grid = grid.child(share_card_metric_bar_tile(
+                store.tr("beaconMetricCpu"),
+                format!("{cpu:.0}%"),
+                Some(cpu),
+                bc,
+                vc,
+                None,
+            ));
+        }
+        if let Some(ram) = card.ram_pct {
+            let (bc, vc) = metric_colors(ram);
+            grid = grid.child(share_card_metric_bar_tile(
+                store.tr("beaconMetricRam"),
+                format!("{ram:.0}%"),
+                Some(ram),
+                bc,
+                vc,
+                None,
+            ));
+        }
+        if let Some(disk) = card.disk_pct {
+            let (bc, vc) = metric_colors(disk);
+            grid = grid.child(share_card_metric_bar_tile(
+                store.tr("beaconMetricDisk"),
+                format!("{disk:.0}%"),
+                Some(disk),
+                bc,
+                vc,
+                None,
+            ));
+        }
+        if let Some(net_in) = card.net_in_mbps {
+            grid = grid.child(share_card_metric_bar_tile(
+                store.tr("beaconCardMetricNetIn"),
+                format!("{net_in:.0}"),
+                None,
+                P::accent(),
+                P::ink(),
+                Some("Mbps"),
+            ));
+        }
+        body = body.child(grid);
+    } else if !card.summary.trim().is_empty() {
+        body = body.child(
+            text(card.summary.clone())
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(P::ink2()),
+        );
+    }
+
+    let footer_meta = if let Some((_, _, _, total)) = fleet_counts {
+        if total == 1 {
+            store.tr("beaconCardFleetMetaSingle")
+        } else {
+            store.tr_args(
+                "beaconCardFleetMetaPlural",
+                &[("count", &total.to_string())],
+            )
+        }
+    } else if is_alert {
+        let mut parts = vec![store.tr("beaconCardAlertMeta")];
+        if let Some(ref nn) = card.node_name
+            && !nn.trim().is_empty()
+        {
+            parts.push(nn.clone());
+        }
+        if let Some(ref reg) = card.region
+            && !reg.trim().is_empty()
+        {
+            parts.push(reg.clone());
+        }
+        parts.join(" · ")
+    } else {
+        let mut parts = Vec::new();
+        if let Some(ref gk) = card.group_key {
+            parts.push(localize_beacon_group_key(store, gk));
+        }
+        if let Some(cnt) = card.container_count {
+            parts.push(if cnt == 1 {
+                store.tr("beaconCardContainersRunningSingle")
+            } else {
+                store.tr_args(
+                    "beaconCardContainersRunning",
+                    &[("count", &cnt.to_string())],
+                )
+            });
+        }
+        if parts.is_empty() {
+            store.tr("beaconCardSnapshotMeta")
+        } else {
+            parts.join(" · ")
+        }
+    };
+
+    let (cta_label, link_tone) = match target_tab.as_deref() {
+        Some("alerts") => (store.tr("beaconCardViewAlerts"), tone),
+        Some("node") => (store.tr("beaconCardViewNode"), ShareCardTone::Accent),
+        _ => (store.tr("beaconCardOpenBeacon"), ShareCardTone::Accent),
+    };
+
+    let open_link = share_card_footer_link(
+        "monitor-card-open-beacon",
+        cta_label,
+        link_tone,
+        touch,
+        move || {
+            if store.is_workspace_guest_untracked() {
+                return;
+            }
+            let mon = store.monitor;
+            let is_compact = store.viewport_flags_memo.get_untracked().is_compact_shell;
+            let target = target_tab.as_deref();
+            let open_alerts = target == Some("alerts");
+            let open_node_id = match target {
+                Some("node") => node_id.clone(),
+                _ => None,
+            };
+            let needs_overview_refresh = store.live_mode.get_untracked()
+                && open_node_id.as_deref().is_some_and(|nid| {
+                    mon.overview.with_untracked(|ov| {
+                        ov.as_ref().is_none_or(|o| {
+                            o.nodes.is_empty() || !o.nodes.iter().any(|n| n.id == nid)
+                        })
+                    })
+                });
+            batch(|| {
+                // Open Beacon first so offline demo seeding and mobile_node_open reset happen
+                // before applying the card's target route/node state.
+                store.open_workspace_app(WorkspaceAppId::Beacon);
+                mon.dismiss_popovers();
+                if let Some(ref nid) = node_id {
+                    let switching = mon
+                        .node_detail
+                        .with_untracked(|det| det.as_ref().is_some_and(|d| d.node.id != *nid));
+                    let auto_period = mon.overview.with_untracked(|ov| {
+                        let node = ov.as_ref()?.nodes.iter().find(|n| n.id == *nid)?;
+                        if node.status != "offline" {
+                            return None;
+                        }
+                        let last_seen = node.last_seen_at?;
+                        let age_secs = (Utc::now() - last_seen).num_seconds().max(0);
+                        let cur = mon.period.get_untracked();
+                        monitor_api::smart_offline_period_for_age(age_secs, &cur)
+                    });
+                    mon.active_node_id.set(Some(nid.clone()));
+                    mon.chart_hover_idx.set(None);
+                    if switching {
+                        mon.node_detail.set(None);
+                        mon.detail_error.set(None);
+                        mon.docker_abnormal_only.set(false);
+                        mon.mobile_specs_expanded.set(false);
+                    }
+                    if target == Some("node") {
+                        if let Some(next_p) = auto_period {
+                            mon.period.set(next_p.to_string());
+                            mon.auto_period_hint.set(true);
+                        } else {
+                            mon.auto_period_hint.set(false);
+                        }
+                    }
+                }
+                match target {
+                    Some("alerts") => {
+                        mon.mobile_node_open.set(false);
+                        mon.alert_node_filter.set(None);
+                        mon.alerts_sub_tab.set("all".to_string());
+                        mon.section.set(MonitorSection::Alerts);
+                    }
+                    Some("node") if open_node_id.is_some() => {
+                        mon.section.set(MonitorSection::NodeDetail);
+                        mon.mobile_node_open.set(is_compact);
+                    }
+                    _ => {
+                        mon.mobile_node_open.set(false);
+                        mon.section.set(MonitorSection::Fleet);
+                    }
+                }
+            });
+            if open_alerts {
+                monitor_api::fetch_alerts(store);
+            } else if let Some(nid) = open_node_id {
+                if needs_overview_refresh {
+                    monitor_api::hydrate_monitor(store, true);
+                }
+                monitor_api::fetch_node_detail(store, nid);
+            }
+        },
+    );
+
+    body = body.child(share_card_footer(footer_meta, open_link));
+    share_card_shell(
+        "monitor-card-live",
+        tone,
+        if touch { 600.0 } else { 440.0 },
+        body,
+    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -6214,6 +6839,12 @@ mod tests {
                 ram_pct: Some(95.0),
                 disk_pct: Some(99.0),
                 net_in_mbps: Some(250.0),
+                online_count: None,
+                warn_count: None,
+                offline_count: None,
+                total_count: None,
+                group_key: None,
+                container_count: None,
                 incident_id: None,
                 target_tab: Some("alerts".to_string()),
                 generated_at: None,
@@ -6704,6 +7335,12 @@ mod tests {
                 ram_pct: Some(52.0),
                 disk_pct: Some(44.0),
                 net_in_mbps: Some(92.0),
+                online_count: None,
+                warn_count: None,
+                offline_count: None,
+                total_count: None,
+                group_key: None,
+                container_count: None,
                 incident_id: None,
                 target_tab: Some("node".to_string()),
                 generated_at: None,
@@ -6773,6 +7410,12 @@ mod tests {
                 ram_pct: Some(52.0),
                 disk_pct: Some(44.0),
                 net_in_mbps: Some(92.0),
+                online_count: None,
+                warn_count: None,
+                offline_count: None,
+                total_count: None,
+                group_key: None,
+                container_count: None,
                 incident_id: None,
                 target_tab: Some("node".to_string()),
                 generated_at: None,
@@ -7340,6 +7983,12 @@ mod tests {
                         ram_pct: Some(40.0),
                         disk_pct: Some(50.0),
                         net_in_mbps: Some(10.0),
+                        online_count: None,
+                        warn_count: None,
+                        offline_count: None,
+                        total_count: None,
+                        group_key: None,
+                        container_count: None,
                         incident_id: None,
                         target_tab: Some("node".into()),
                         generated_at: None,
@@ -7992,5 +8641,292 @@ mod tests {
             .expect("mobile sheet rotate replaces sheet with destructive confirmation dialog");
         mapp.press("id:beacon-rotate-token-confirm-cancel")
             .expect("cancel mobile rotate confirmation dialog");
+    }
+
+    #[test]
+    fn beacon_empty_window_recommendation_and_compact_full_width_period_bar() {
+        let now = Utc::now();
+        // 1. Smart recommended history period covers all offline & pending cases.
+        assert_eq!(
+            recommended_history_period(true, "1h", Some(now - chrono::Duration::minutes(3)), now),
+            Some("24h")
+        );
+        assert_eq!(
+            recommended_history_period(true, "1h", Some(now - chrono::Duration::hours(6)), now),
+            Some("24h")
+        );
+        assert_eq!(
+            recommended_history_period(true, "1h", Some(now - chrono::Duration::days(3)), now),
+            Some("7d")
+        );
+        assert_eq!(
+            recommended_history_period(true, "7d", Some(now - chrono::Duration::days(3)), now),
+            Some("30d")
+        );
+        assert_eq!(
+            recommended_history_period(true, "1h", Some(now - chrono::Duration::days(10)), now),
+            Some("30d")
+        );
+        assert_eq!(
+            recommended_history_period(true, "30d", Some(now - chrono::Duration::days(35)), now),
+            None
+        );
+        assert_eq!(
+            recommended_history_period(false, "1h", Some(now - chrono::Duration::seconds(10)), now),
+            None
+        );
+
+        // 2. Compact secondary quick ranges never repeat current or focal period.
+        assert_eq!(
+            other_quick_periods(true, "1h", Some("24h")),
+            vec!["6h", "7d", "30d"]
+        );
+        assert_eq!(
+            other_quick_periods(true, "1h", Some("7d")),
+            vec!["24h", "30d"]
+        );
+        assert!(other_quick_periods(true, "30d", None).is_empty());
+        assert_eq!(
+            other_quick_periods(false, "1h", None),
+            vec!["6h", "24h", "7d"]
+        );
+
+        // 3. Mobile Level-4 empty metrics state renders full-width period bar aligned with empty card.
+        #[component]
+        fn BeaconMobileEmptyMetricsFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            store.viewport.set(ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                reduce_motion: true,
+                ..ViewportProfile::default()
+            });
+            let ws = store.active_workspace_id.get_untracked();
+            store.monitor.seed_demo_data(ws);
+            if let Some(mut det) = store.monitor.node_detail.get_untracked() {
+                det.node.status = "offline".to_string();
+                det.node.last_seen_at = Some(Utc::now() - chrono::Duration::minutes(3));
+                det.period = "1h".to_string();
+                det.series.clear();
+                store.monitor.node_detail.set(Some(det));
+            }
+            store.monitor.period.set("1h".to_string());
+            store.monitor.mobile_node_open.set(true);
+            monitor_mobile_node_screen(store)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BeaconMobileEmptyMetricsFixture>());
+        cfg.viewport = Size::new(Points(375.0), Points(812.0));
+        let mut app = Headless::start(cfg).expect("start BeaconMobileEmptyMetricsFixture");
+        app.wait_for("id:beacon-empty-series-card")
+            .expect("empty metrics card rendered");
+        app.wait_for("id:beacon-empty-status-pill")
+            .expect("offline status pill rendered");
+        app.wait_for("id:beacon-jump-period-24h")
+            .expect("recommended 24h CTA rendered");
+        app.wait_for("id:beacon-empty-refresh")
+            .expect("refresh current window utility rendered");
+
+        let period_b = app
+            .screen()
+            .layout("id:beacon-compact-period")
+            .expect("query beacon-compact-period")
+            .expect("period bar bounds")
+            .bounds;
+        let card_b = app
+            .screen()
+            .layout("id:beacon-empty-series-card")
+            .expect("query beacon-empty-series-card")
+            .expect("empty card bounds")
+            .bounds;
+        assert!(
+            (period_b.size.width.0 - card_b.size.width.0).abs() <= 2.0,
+            "mobile compact period bar width ({}) must align full-width with empty card ({})",
+            period_b.size.width.0,
+            card_b.size.width.0
+        );
+        assert!(
+            (period_b.origin.x.0 - card_b.origin.x.0).abs() <= 2.0,
+            "mobile compact period bar left ({}) must align flush with empty card ({})",
+            period_b.origin.x.0,
+            card_b.origin.x.0
+        );
+        for touch_id in [
+            "id:beacon-compact-period-1h",
+            "id:beacon-jump-period-6h",
+            "id:beacon-empty-refresh",
+        ] {
+            let b = app
+                .screen()
+                .layout(touch_id)
+                .unwrap_or_else(|e| panic!("query {touch_id}: {e}"))
+                .unwrap_or_else(|| panic!("{touch_id} bounds missing"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0,
+                "{touch_id} mobile touch hit-target must be >= 44pt, got {}",
+                b.size.height.0
+            );
+        }
+    }
+
+    #[test]
+    fn beacon_option_a_fleet_card_upgrades_legacy_english_summary_to_localized_stat_tiles() {
+        assert_eq!(
+            parse_legacy_fleet_counts(
+                "1 online · 0 elevated load · 0 offline across 1 monitored servers"
+            ),
+            Some((1, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_legacy_fleet_counts(
+                "3 online · 1 elevated load · 2 offline across 6 monitored servers"
+            ),
+            Some((3, 1, 2, 6))
+        );
+        assert_eq!(parse_legacy_fleet_counts("custom summary"), None);
+
+        #[component]
+        fn LegacyFleetCardZhFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_zh"));
+            store.set_locale_preference(crate::LocalePreference::ZhCn);
+            let legacy_card = MonitorCardDto {
+                redacted: false,
+                node_id: None,
+                node_name: None,
+                region: None,
+                card_kind: "fleet_summary".to_string(),
+                severity: "ok".to_string(),
+                title: "Beacon Fleet Status (1/1 online)".to_string(),
+                badge: Some("HEALTHY".to_string()),
+                summary: "1 online · 0 elevated load · 0 offline across 1 monitored servers"
+                    .to_string(),
+                cpu_pct: None,
+                ram_pct: None,
+                disk_pct: None,
+                net_in_mbps: None,
+                online_count: None,
+                warn_count: None,
+                offline_count: None,
+                total_count: None,
+                group_key: None,
+                container_count: None,
+                incident_id: None,
+                target_tab: Some("fleet".to_string()),
+                generated_at: None,
+            };
+            render_monitor_card_view(store, &legacy_card, false)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<LegacyFleetCardZhFixture>());
+        cfg.viewport = Size::new(Points(560.0), Points(260.0));
+        let mut app = Headless::start(cfg).expect("start LegacyFleetCardZhFixture");
+        app.wait_for("Beacon 节点概览")
+            .expect("localized fleet title rendered");
+        let texts: Vec<String> = app
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(texts.iter().any(|t| t == "运行正常"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "1/1"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Beacon · 共监控 1 台服务器"),
+            "got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("monitored servers")),
+            "legacy English summary must not leak in localized mode: {texts:?}"
+        );
+        let card_b = app
+            .screen()
+            .layout("id:monitor-card-live")
+            .expect("query monitor-card-live")
+            .expect("card bounds")
+            .bounds;
+        let stripe_b = app
+            .screen()
+            .layout("id:monitor-card-live-stripe")
+            .expect("query monitor-card-live-stripe")
+            .expect("stripe bounds")
+            .bounds;
+        assert!(
+            stripe_b.size.height.0 >= 40.0,
+            "left semantic stripe must stretch vertically inside flex_row, got h={}",
+            stripe_b.size.height.0
+        );
+        assert!(
+            card_b.size.width.0 <= 440.5,
+            "desktop card max_w must stay <= 440px, got w={}",
+            card_b.size.width.0
+        );
+
+        // Verify 320px mobile chat-row width (~260px card column) has ZERO horizontal overflow.
+        let mut mcfg = EngineConfig::new(windowed_root::<LegacyFleetCardZhFixture>());
+        mcfg.viewport = Size::new(Points(260.0), Points(320.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile LegacyFleetCardZhFixture");
+        mapp.wait_for("Beacon 节点概览")
+            .expect("mobile fleet card rendered");
+        let m_card_b = mapp
+            .screen()
+            .layout("id:monitor-card-live")
+            .expect("query mobile monitor-card-live")
+            .expect("mobile card bounds")
+            .bounds;
+        assert!(
+            m_card_b.origin.x.0 + m_card_b.size.width.0 <= 260.5,
+            "3-col Beacon fleet card must NOT overflow 260px mobile chat column (right={})",
+            m_card_b.origin.x.0 + m_card_b.size.width.0
+        );
+
+        // Cross-locale check: a single-node snapshot shared from a zh-CN client carrying a Chinese
+        // fallback `badge` must render localized English status in an en-US viewer (zero CJK leak).
+        #[component]
+        fn CrossLocaleZhSnapshotInEnViewer() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            store.set_locale_preference(crate::LocalePreference::En);
+            let zh_snap = MonitorCardDto {
+                redacted: false,
+                node_id: Some("node-db-1".into()),
+                node_name: Some("prod-db-tokyo-01".into()),
+                region: Some("ap-northeast".into()),
+                card_kind: "snapshot".into(),
+                severity: "warn".into(),
+                title: "prod-db-tokyo-01 · 数据库组".into(),
+                badge: Some("负载偏高".into()),
+                summary: "CPU 84% · 内存 62%".into(),
+                cpu_pct: Some(84.0),
+                ram_pct: Some(62.0),
+                disk_pct: Some(48.0),
+                net_in_mbps: Some(42.0),
+                online_count: None,
+                warn_count: None,
+                offline_count: None,
+                total_count: None,
+                group_key: Some("db".into()),
+                container_count: Some(6),
+                incident_id: None,
+                target_tab: Some("node".into()),
+                generated_at: None,
+            };
+            render_monitor_card_view(store, &zh_snap, false)
+        }
+
+        let mut ecfg = EngineConfig::new(windowed_root::<CrossLocaleZhSnapshotInEnViewer>());
+        ecfg.viewport = Size::new(Points(560.0), Points(260.0));
+        let mut eapp = Headless::start(ecfg).expect("start CrossLocaleZhSnapshotInEnViewer");
+        eapp.wait_for("High Load")
+            .expect("zh snapshot badge localized to English High Load");
+        let etexts: Vec<String> = eapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !etexts.iter().any(|t| t.contains("负载偏高")),
+            "English viewer must not show raw Chinese badge: {etexts:?}"
+        );
     }
 }

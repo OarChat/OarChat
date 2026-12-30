@@ -5,13 +5,15 @@
  *   - Routes `https://oarchat.com/_pulse/*` -> `https://api.oarchat.com/_pulse/*`
  *   - Injects `X-Oar-Proxy-Token` from Cloudflare Pages encrypted secret `OARCHAT_PULSE_PROXY_TOKEN`
  *     (ONLY on ingest/verify requests, never on public static `/f.js` fetches)
- *   - Injects `X-Oar-Client-IP` (`CF-Connecting-IP`) and `X-Oar-Client-HTTP-Version` (`request.cf.httpProtocol`)
+ *   - Injects `X-Oar-Client-IP` (`CF-Connecting-IP`), `X-Oar-Client-HTTP-Version` (`request.cf.httpProtocol`),
+ *     and `X-Oar-Client-Country` / `X-Oar-Client-Region` / `X-Oar-Client-City` (`request.cf`)
  *   - Strictly allowlists Pulse collection routes (`/f.js`, `/in`, `/v`, `/:site/in`, `/:site/v`)
  *     and strips caller-supplied cookies, auth headers, and spoofed proxy headers.
  */
 
 const DEFAULT_PULSE_ORIGIN = 'https://api.oarchat.com';
 const SITE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
 const MAX_POST_BODY_BYTES = 64 * 1024;
 const UPSTREAM_TIMEOUT_MS = 5000;
 
@@ -83,6 +85,34 @@ export function normalizeClientHttpVersion(cf) {
   return raw;
 }
 
+export function normalizeGeoCountry(cf, headers) {
+  const raw =
+    (cf && typeof cf.country === 'string' && cf.country) ||
+    (headers && typeof headers.get === 'function' && headers.get('CF-IPCountry')) ||
+    '';
+  const code = raw.trim().toUpperCase();
+  if (!ISO_COUNTRY_RE.test(code) || code === 'XX' || code === 'T1' || code === 'ZZ') {
+    return '';
+  }
+  return code;
+}
+
+export function encodeGeoHeaderValue(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned || /^unknown$/i.test(cleaned) || /^xx$/i.test(cleaned) || cleaned === '-') {
+    return '';
+  }
+  const clipped = Array.from(cleaned).slice(0, 96).join('');
+  return clipped.replace(/[^\x20-\x7E]|%/gu, (ch) => {
+    try {
+      return encodeURIComponent(ch);
+    } catch {
+      return '';
+    }
+  });
+}
+
 export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
   const out = new Headers();
   for (const name of FORWARDED_REQUEST_HEADERS) {
@@ -111,6 +141,19 @@ export function buildPulseUpstreamHeaders(request, env, isScriptGet) {
   }
 
   out.set('X-Oar-Client-HTTP-Version', normalizeClientHttpVersion(request.cf));
+
+  const country = normalizeGeoCountry(request.cf, request.headers);
+  if (country) {
+    out.set('X-Oar-Client-Country', country);
+  }
+  const region = encodeGeoHeaderValue(request.cf && request.cf.region);
+  if (region) {
+    out.set('X-Oar-Client-Region', region);
+  }
+  const city = encodeGeoHeaderValue(request.cf && request.cf.city);
+  if (city) {
+    out.set('X-Oar-Client-City', city);
+  }
   return out;
 }
 

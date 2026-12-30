@@ -117,6 +117,10 @@ spec:
             default: local
           FILES_DIR:
             default: /data/files
+          ANALYTICS_GEOIP_MODE:
+            default: auto
+          ANALYTICS_GEOIP_EDITION:
+            default: city
         instructions:
           - type: DOMAIN
             title: Open OarChat Workspace

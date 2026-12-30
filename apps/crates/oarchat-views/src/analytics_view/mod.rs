@@ -32,7 +32,7 @@ use crate::state::{ClientStore, RailView, RightPanel, ViewportFlags, WorkspaceAp
 use crate::workspace_chrome::SidebarChromeLayout;
 use nsh_core::prelude::*;
 use oarchat_protocol::{AnalyticsBreakdownResponse, AnalyticsCardDto, AnalyticsSiteDto};
-use oarchat_theme::{TideRadius as R, TideTypography as T};
+use oarchat_theme::{TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     ContextMenuAction, FoldPosture, OarChatButtonVariant as V, OarChatScrollExt,
     TideAdaptivePalette as P, TideIcon as I, ViewportProfile, oarchat_action_button, oarchat_badge,
@@ -212,7 +212,6 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
                 AnalyticsSection::Vitals => render_vitals_section(store, vp, is_compact),
                 AnalyticsSection::Visitors => render_visitors_section(store, vp),
                 AnalyticsSection::Ranking => render_ranking_section(store),
-                AnalyticsSection::Ai => render_ai_section(store, vp, is_admin),
                 AnalyticsSection::SelfCheck => render_self_check_section(store),
             }
         };
@@ -561,16 +560,14 @@ fn render_desktop_header(
         .child(tide_icon(I::RefreshCw, 14.5, P::ink2())),
     );
     // Quiet Precision v5.0: reserve Primary CTA for at most ONE button per viewport
-    // (empty state renders `pulse-empty-add` Primary; AI tab renders `pulse-ai-generate` Primary).
+    // (empty state renders `pulse-empty-add` Primary).
     if is_admin && active_site.is_some() {
-        let header_add_variant = if an.section.get() == AnalyticsSection::Ai
-            || an.modal.get() != AnalyticsModal::None
-            || store.overlay.get().is_some()
-        {
-            V::Secondary
-        } else {
-            V::Primary
-        };
+        let header_add_variant =
+            if an.modal.get() != AnalyticsModal::None || store.overlay.get().is_some() {
+                V::Secondary
+            } else {
+                V::Primary
+            };
         actions = actions.child(oarchat_button(
             "pulse-add-site-btn",
             store.tr("pulseAddSite"),
@@ -764,7 +761,6 @@ fn render_section_tabs(
         (AnalyticsSection::Vitals, "pulseTabVitals", "vitals"),
         (AnalyticsSection::Visitors, "pulseTabVisitors", "visitors"),
         (AnalyticsSection::Ranking, "pulseTabRanking", "ranking"),
-        (AnalyticsSection::Ai, "pulseTabAi", "ai"),
         (
             AnalyticsSection::SelfCheck,
             "pulseTabSelfCheck",
@@ -3497,90 +3493,6 @@ fn render_ranking_section(store: ClientStore) -> View {
     card
 }
 
-fn render_ai_section(store: ClientStore, vp: ViewportProfile, is_admin: bool) -> View {
-    let an = store.analytics;
-    let reports = an.ai_reports.get();
-    let generating = an.ai_generating.get();
-    let mut col = ui_col(12.0).w_full();
-
-    let mut hdr = ui_row(10.0)
-        .w_full()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .child(ui_txt(
-            store.tr("pulseAiSafeNotice"),
-            T::CAPTION,
-            FontWeight::NORMAL,
-            P::ink3(),
-        ));
-    if is_admin {
-        let gen_var = if store.analytics.modal.get() != AnalyticsModal::None
-            || store.overlay.get().is_some()
-        {
-            V::Secondary
-        } else {
-            V::Primary
-        };
-        hdr = hdr.child(oarchat_action_button(
-            "pulse-ai-generate",
-            None,
-            store.tr(if generating {
-                "pulseAiGenerating"
-            } else {
-                "pulseAiGenerate"
-            }),
-            gen_var,
-            vp,
-            !generating,
-            false,
-            false,
-            move || analytics_api::generate_ai_report(store),
-        ));
-    }
-    col = col.child(hdr);
-
-    if reports.is_empty() {
-        return col.child(ui_card(18.0, R::MD).w_full().child(ui_txt(
-            store.tr("pulseAiNoReports"),
-            T::SUBHEAD,
-            FontWeight::NORMAL,
-            P::ink3(),
-        )));
-    }
-
-    for r in reports {
-        let mut card = ui_card(14.0, R::MD).w_full().gap(px(6.0)).child(
-            ui_row(8.0)
-                .w_full()
-                .justify_between()
-                .child(ui_txt(
-                    format!("{} · {}", r.model, r.period),
-                    T::CAPTION,
-                    FontWeight::SEMIBOLD,
-                    P::accent(),
-                ))
-                .child(ui_txt(
-                    r.generated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                    T::CAPTION,
-                    FontWeight::NORMAL,
-                    P::ink3(),
-                )),
-        );
-        // Strictly plain text bullets — zero rendered hyperlinks (P1-9)!
-        for b in r.bullets {
-            card = card.child(ui_txt(
-                format!("• {b}"),
-                T::SUBHEAD,
-                FontWeight::NORMAL,
-                P::ink(),
-            ));
-        }
-        col = col.child(card);
-    }
-    col
-}
-
 fn render_self_check_section(store: ClientStore) -> View {
     let Some(sc) = store.analytics.self_check.get() else {
         return view().child(ui_txt(
@@ -3661,113 +3573,519 @@ pub(crate) fn render_analytics_card_el(
     )
 }
 
+fn parse_first_int_in_segment(seg: &str) -> Option<i64> {
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
+                i += 1;
+            }
+            let cleaned: String = seg[start..i]
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = cleaned.parse::<i64>() {
+                return Some(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_last_int_in_segment(seg: &str) -> Option<i64> {
+    let bytes = seg.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i].is_ascii_digit() {
+            let end = i + 1;
+            while i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b',') {
+                i -= 1;
+            }
+            let cleaned: String = seg[i..end].chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = cleaned.parse::<i64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_pct_before_percent_sign(raw: &str) -> Option<f64> {
+    let before = raw.split('%').next()?;
+    let bytes = before.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    before[start..end]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn parse_legacy_pulse_period(title: &str) -> Option<String> {
+    let open = title.rfind('(')?;
+    let close = title[open + 1..].find(')')?;
+    let tok = title[open + 1..open + 1 + close].trim();
+    match tok {
+        "today" | "24h" | "7d" | "30d" | "90d" => Some(tok.to_string()),
+        _ => None,
+    }
+}
+
+/// Language-agnostic back-compat parser for legacy Pulse snapshot summaries (both zh & en):
+/// e.g. `"35 Clean UV · 50 Clean PV · Bounce 65.0% · 2 Online"` or the zh equivalent.
+fn parse_legacy_pulse_snapshot(summary: &str) -> Option<(i64, i64, f64, i64)> {
+    let parts: Vec<&str> = summary.split('\u{00B7}').map(str::trim).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    if !parts[0].contains("UV") || !parts[1].contains("PV") || !parts[2].contains('%') {
+        return None;
+    }
+    let uv = parse_first_int_in_segment(parts[0])?;
+    let clean_pv = parse_first_int_in_segment(parts[1])?;
+    let bounce = parse_pct_before_percent_sign(parts[2])?;
+    let online = parse_first_int_in_segment(parts[3])?;
+    Some((uv, clean_pv, bounce, online))
+}
+
+/// Language-agnostic back-compat parser for legacy Pulse alert summaries (both zh & en):
+/// e.g. `"Last 1h: 1420 PV · Datacenter ASN 214 · Spoofed crawlers 47"` or the zh equivalent.
+fn parse_legacy_pulse_alert(summary: &str) -> Option<(i64, i64, i64)> {
+    let parts: Vec<&str> = summary.split('\u{00B7}').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let pv_prefix = parts[0].split("PV").next()?;
+    let pv = parse_last_int_in_segment(pv_prefix)?;
+    let asn_rest = parts[1].split("ASN").nth(1)?;
+    let dc = parse_first_int_in_segment(asn_rest)?;
+    let spoof = parse_last_int_in_segment(parts[2])?;
+    Some((pv, dc, spoof))
+}
+
+fn localize_pulse_period_label(store: ClientStore, period: &str) -> String {
+    match period {
+        "today" => store.tr("pulsePeriodToday"),
+        "24h" => store.tr("pulsePeriod24h"),
+        "7d" => store.tr("pulsePeriod7d"),
+        "30d" => store.tr("pulsePeriod30d"),
+        "90d" => store.tr("pulsePeriod90d"),
+        other => other.to_string(),
+    }
+}
+
+fn format_card_count(v: i64) -> String {
+    let abs = v.unsigned_abs();
+    if abs >= 1_000_000 {
+        format!("{:.1}M", v as f64 / 1_000_000.0)
+    } else if abs >= 10_000 {
+        format!("{:.1}k", v as f64 / 1_000.0)
+    } else {
+        let digits = abs.to_string();
+        let mut out = String::with_capacity(digits.len() + 3);
+        if v < 0 {
+            out.push('-');
+        }
+        for (i, ch) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
+    }
+}
+
 pub(crate) fn render_analytics_card_view(
     store: ClientStore,
     card: &AnalyticsCardDto,
     touch: bool,
 ) -> View {
+    use crate::stream_cards::{
+        ShareCardTone, share_card_footer, share_card_footer_link, share_card_palette,
+        share_card_redacted, share_card_shell, share_card_stat_tile, share_card_status_pill,
+        share_card_subtag,
+    };
+
     // Defense in depth: even if a cached card arrived, hide metrics when Guest or redacted!
     if card.redacted || store.is_workspace_guest() {
-        return ui_card(12.0, R::MD)
-            .test_id("analytics-card-redacted")
-            .w_full()
-            .max_w(px(420.0))
-            .mt(px(6.0))
-            .bg(P::subtle())
-            .child(
-                ui_row(8.0)
-                    .items_center()
-                    .child(tide_icon(I::Lock, 15.0, P::ink3()))
-                    .child(ui_txt(
-                        store.tr("pulseCardRedactedTitle"),
-                        T::SUBHEAD,
-                        FontWeight::MEDIUM,
-                        P::ink2(),
-                    )),
-            )
-            .child(ui_txt(
-                store.tr("pulseCardRedactedSub"),
-                T::CAPTION,
-                FontWeight::NORMAL,
-                P::ink3(),
-            ));
+        return share_card_redacted(
+            "analytics-card-redacted",
+            store.tr("pulseCardRedactedTitle"),
+            store.tr("pulseCardRedactedSub"),
+        );
     }
 
     let site_id = card.site_id.clone();
     let target_sec = card.target_section.clone();
-    let mut header = ui_row(8.0).w_full().items_center().justify_between().child(
-        ui_row(6.0)
-            .items_center()
-            .child(tide_icon(I::TrendingUp, 15.0, P::accent()))
-            .child(ui_txt(
-                card.title.clone(),
-                T::SUBHEAD,
-                FontWeight::SEMIBOLD,
-                P::ink(),
-            )),
-    );
-    if let Some(ref b) = card.badge {
-        header = header.child(oarchat_badge(b.clone(), true));
+    let kind = card.card_kind.as_str();
+    let (tone, lead_icon) = match kind {
+        "alert" => (ShareCardTone::Danger, I::AlertTriangle),
+        "visitor_evidence" => (ShareCardTone::Warning, I::Shield),
+        _ => (ShareCardTone::Accent, I::TrendingUp),
+    };
+    let pal = share_card_palette(tone);
+
+    let resolved_period = card
+        .period
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            (kind == "snapshot")
+                .then(|| parse_legacy_pulse_period(&card.title))
+                .flatten()
+        });
+
+    let (title_text, period_tag) = if kind == "snapshot"
+        && let Some(ref sname) = card.site_name
+        && !sname.trim().is_empty()
+        && let Some(ref per) = resolved_period
+    {
+        (sname.clone(), Some(localize_pulse_period_label(store, per)))
+    } else {
+        (card.title.clone(), None)
+    };
+
+    let mut title_wrap = ui_row(7.0)
+        .items_center()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(tide_icon(lead_icon, 15.0, pal.stripe))
+        .child(
+            ui_txt(title_text, T::SUBHEAD, FontWeight::SEMIBOLD, P::ink())
+                .line_height(px(20.0))
+                .truncate(),
+        );
+    if let Some(pt) = period_tag {
+        title_wrap = title_wrap.child(share_card_subtag(pt));
     }
 
-    let open_btn = ui_pressable("analytics-card-open-pulse", move || {
-        let an = store.analytics;
-        let ws_id = store.active_workspace_id.get_untracked();
-        let already_hydrated = an.hydrated_workspace_id.get_untracked() == Some(ws_id);
-        let is_hydrating = an.hydrating_workspace_id.get_untracked() == Some(ws_id);
-        batch(|| {
-            if let Some(ref sid) = site_id {
-                if an.active_site_id.get_untracked().as_deref() != Some(sid.as_str()) {
-                    an.clear_site_scoped_data();
-                }
-                an.active_site_id.set(Some(sid.clone()));
+    let badge_pill = match kind {
+        "snapshot" => {
+            let pct_opt = card.clean_ratio_pct.or_else(|| {
+                card.badge
+                    .as_deref()
+                    .and_then(parse_pct_before_percent_sign)
+            });
+            if let Some(pct) = pct_opt {
+                let ptone = if pct >= 80.0 {
+                    ShareCardTone::Success
+                } else if pct >= 50.0 {
+                    ShareCardTone::Warning
+                } else {
+                    ShareCardTone::Danger
+                };
+                Some(share_card_status_pill(
+                    store.tr_args("pulseCardBadgeHuman", &[("pct", &format!("{pct:.1}"))]),
+                    ptone,
+                    None,
+                    true,
+                ))
+            } else {
+                card.badge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|b| {
+                        share_card_status_pill(b.to_string(), ShareCardTone::Success, None, true)
+                    })
             }
-            if let Some(ref sec) = target_sec {
-                an.section.set(match sec.as_str() {
-                    "quality" => AnalyticsSection::Quality,
-                    "adguard" => AnalyticsSection::AdGuard,
-                    "visitors" => AnalyticsSection::Visitors,
-                    "ai" => AnalyticsSection::Ai,
-                    _ => AnalyticsSection::Overview,
-                });
-            }
-            store.open_workspace_app(WorkspaceAppId::Pulse);
-        });
-        if already_hydrated {
-            analytics_api::refresh_active_section(store);
-        } else if !is_hydrating {
-            analytics_api::hydrate_analytics(store, false);
         }
-    })
-    .min_h(px(if touch { 44.0 } else { 28.0 }))
-    .px(px(10.0))
-    .rounded(px(R::SM))
-    .bg(P::accent_soft())
-    .flex_row()
-    .items_center()
-    .gap(px(6.0))
-    .child(ui_txt(
-        store.tr("pulseCardOpenPulse"),
-        T::CAPTION,
-        FontWeight::SEMIBOLD,
-        P::accent(),
-    ))
-    .child(tide_icon(I::ArrowUpRight, 13.0, P::accent()));
+        "alert" => {
+            let pct_opt = card.risk_ratio_pct.or_else(|| {
+                card.badge
+                    .as_deref()
+                    .and_then(parse_pct_before_percent_sign)
+            });
+            if let Some(pct) = pct_opt {
+                Some(share_card_status_pill(
+                    store.tr_args("pulseCardBadgeRisk", &[("pct", &format!("{pct:.1}"))]),
+                    ShareCardTone::Danger,
+                    None,
+                    true,
+                ))
+            } else {
+                card.badge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|b| {
+                        share_card_status_pill(b.to_string(), ShareCardTone::Danger, None, true)
+                    })
+            }
+        }
+        "visitor_evidence" => Some(share_card_status_pill(
+            store.tr("pulseCardBadgeEvidence"),
+            ShareCardTone::Warning,
+            None,
+            true,
+        )),
+        _ => card
+            .badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| share_card_status_pill(b.to_string(), tone, None, true)),
+    };
 
-    ui_card(12.0, R::MD)
-        .test_id("analytics-card-live")
+    let mut header = ui_row(8.0)
         .w_full()
-        .max_w(px(440.0))
-        .mt(px(6.0))
-        .gap(px(6.0))
-        .child(header)
-        .child(ui_txt(
-            card.summary.clone(),
-            T::CAPTION,
-            FontWeight::NORMAL,
-            P::ink2(),
-        ))
-        .child(ui_row(6.0).justify_end().child(open_btn))
+        .items_center()
+        .justify_between()
+        .child(title_wrap);
+    if let Some(pill) = badge_pill {
+        header = header.child(pill);
+    }
+
+    let mut body = ui_col(9.0).child(header);
+
+    let snapshot_metrics = if kind == "snapshot" {
+        match (card.uv, card.clean_pv) {
+            (Some(uv), Some(clean_pv)) => Some((
+                uv,
+                clean_pv,
+                card.bounce_pct.unwrap_or(0.0),
+                card.online_now.unwrap_or(0),
+            )),
+            _ => parse_legacy_pulse_snapshot(&card.summary),
+        }
+    } else {
+        None
+    };
+    let alert_metrics = if kind == "alert" {
+        match card.pv {
+            Some(pv) => Some((
+                pv,
+                card.dc_count.unwrap_or(0),
+                card.fake_search_count.unwrap_or(0),
+            )),
+            None => parse_legacy_pulse_alert(&card.summary),
+        }
+    } else {
+        None
+    };
+
+    if let Some((uv, clean_pv, bounce, online)) = snapshot_metrics {
+        let stats = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatUv"),
+                None,
+                format_card_count(uv),
+                P::ink(),
+                FontWeight::BOLD,
+                74.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatCleanPv"),
+                None,
+                format_card_count(clean_pv),
+                P::ink(),
+                FontWeight::BOLD,
+                74.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatBounce"),
+                None,
+                format!("{bounce:.1}%"),
+                P::ink(),
+                FontWeight::BOLD,
+                74.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatOnline"),
+                Some(if online > 0 { P::green() } else { P::ink4() }),
+                format_card_count(online),
+                if online > 0 {
+                    P::green_text()
+                } else {
+                    P::ink3()
+                },
+                if online > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                74.0,
+            ));
+        body = body.child(stats);
+    } else if let Some((pv, dc, spoof)) = alert_metrics {
+        let stats = ui_row(7.0)
+            .w_full()
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatPv"),
+                None,
+                format_card_count(pv),
+                P::ink(),
+                FontWeight::BOLD,
+                0.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatDc"),
+                Some(if dc > 0 { P::red() } else { P::ink4() }),
+                format_card_count(dc),
+                if dc > 0 { P::red_text() } else { P::ink3() },
+                if dc > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                0.0,
+            ))
+            .child(share_card_stat_tile(
+                store.tr("pulseCardStatSpoof"),
+                Some(if spoof > 0 { P::amber() } else { P::ink4() }),
+                format_card_count(spoof),
+                if spoof > 0 {
+                    P::amber_text()
+                } else {
+                    P::ink3()
+                },
+                if spoof > 0 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                },
+                0.0,
+            ));
+        body = body.child(stats);
+    } else if kind == "visitor_evidence"
+        && card.visitor_id.as_deref().is_some_and(|v| !v.is_empty())
+    {
+        let vid = card.visitor_id.clone().unwrap_or_default();
+        let mut ev_bar = ui_row(8.0)
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(R::SM))
+            .bg(P::subtle())
+            .child(
+                ui_row(5.0)
+                    .items_center()
+                    .child(ui_txt(
+                        store.tr("pulseCardVisitorLabel"),
+                        11.5,
+                        FontWeight::MEDIUM,
+                        P::ink3(),
+                    ))
+                    .child(
+                        ui_txt(vid, 11.5, FontWeight::SEMIBOLD, P::ink())
+                            .font_family(F::MONO)
+                            .truncate(),
+                    ),
+            );
+        if card.clean_ratio_pct.is_some() || card.risk_ratio_pct.is_some() {
+            let mut nums = ui_row(8.0).items_center();
+            if let Some(hp) = card.clean_ratio_pct {
+                nums = nums.child(
+                    ui_txt(
+                        store.tr_args("pulseCardBadgeHuman", &[("pct", &format!("{hp:.1}"))]),
+                        11.5,
+                        FontWeight::SEMIBOLD,
+                        P::ink2(),
+                    )
+                    .tabular_nums(),
+                );
+            }
+            if let Some(rp) = card.risk_ratio_pct {
+                nums = nums.child(
+                    ui_txt(
+                        store.tr_args("pulseCardBadgeRisk", &[("pct", &format!("{rp:.1}"))]),
+                        11.5,
+                        FontWeight::SEMIBOLD,
+                        P::amber_text(),
+                    )
+                    .tabular_nums(),
+                );
+            }
+            ev_bar = ev_bar.child(nums);
+        }
+        body = body.child(ev_bar);
+    } else if !card.summary.trim().is_empty() {
+        body = body.child(
+            text(card.summary.clone())
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(P::ink2()),
+        );
+    }
+
+    let (footer_meta, cta_label) = match kind {
+        "alert" => (
+            store.tr("pulseCardMetaAlert"),
+            store.tr("pulseCardViewQuality"),
+        ),
+        "visitor_evidence" => (
+            store.tr("pulseCardMetaVisitor"),
+            store.tr("pulseCardViewVisitors"),
+        ),
+        _ => (
+            store.tr("pulseCardMetaSnapshot"),
+            store.tr("pulseCardOpenPulse"),
+        ),
+    };
+
+    let open_link = share_card_footer_link(
+        "analytics-card-open-pulse",
+        cta_label,
+        tone,
+        touch,
+        move || {
+            let an = store.analytics;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let already_hydrated = an.hydrated_workspace_id.get_untracked() == Some(ws_id);
+            let is_hydrating = an.hydrating_workspace_id.get_untracked() == Some(ws_id);
+            batch(|| {
+                if let Some(ref sid) = site_id {
+                    if an.active_site_id.get_untracked().as_deref() != Some(sid.as_str()) {
+                        an.clear_site_scoped_data();
+                    }
+                    an.active_site_id.set(Some(sid.clone()));
+                }
+                if let Some(ref sec) = target_sec {
+                    an.section.set(match sec.as_str() {
+                        "quality" => AnalyticsSection::Quality,
+                        "adguard" => AnalyticsSection::AdGuard,
+                        "visitors" => AnalyticsSection::Visitors,
+                        _ => AnalyticsSection::Overview,
+                    });
+                }
+                store.open_workspace_app(WorkspaceAppId::Pulse);
+            });
+            if already_hydrated {
+                analytics_api::refresh_active_section(store);
+            } else if !is_hydrating {
+                analytics_api::hydrate_analytics(store, false);
+            }
+        },
+    );
+
+    body = body.child(share_card_footer(footer_meta, open_link));
+    share_card_shell(
+        "analytics-card-live",
+        tone,
+        if touch { 600.0 } else { 440.0 },
+        body,
+    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3890,50 +4208,37 @@ mod tests {
                 raw_retain_days: 90,
                 estimated_rows_7d: 1000,
                 estimated_rows_total: 5000,
-                ai_provider: "openai".to_string(),
-                ai_base_url: "https://custom.llm.example/v1".to_string(),
-                ai_model: "gpt-4o".to_string(),
-                ai_has_api_key: true,
-                ai_lang: "en".to_string(),
             };
             an.hydrate_settings_draft_from_loaded(&active_site, &fetched);
             assert_eq!(
                 an.settings_draft_loaded_site_id.get_untracked().as_deref(),
                 Some(active_site.id.as_str())
             );
-            assert_eq!(
-                an.settings_ai_base_in.get_untracked(),
-                "https://custom.llm.example/v1"
-            );
+            assert_eq!(an.settings_adguard_timeout_in.get_untracked(), "400");
 
-            // Simulate user editing the URL, then a duplicate Overview `/settings` response arriving
-            an.settings_ai_base_in
-                .set("https://user-edited.example/v1".to_string());
+            // Simulate user editing the timeout, then a duplicate Overview `/settings` response arriving
+            an.settings_adguard_timeout_in.set("650".to_string());
             an.hydrate_settings_draft_from_loaded(&active_site, &fetched);
             assert_eq!(
-                an.settings_ai_base_in.get_untracked(),
-                "https://user-edited.example/v1",
+                an.settings_adguard_timeout_in.get_untracked(),
+                "650",
                 "duplicate /settings load must NOT overwrite active user edits"
             );
 
-            // High #8 & Round-3 High #3: clear_site_scoped_data resets loading/ai_generating/ai_key,
-            // closes site-scoped modals, preserves workspace-level modals, and bumps ai_seq
-            let prev_ai_seq = an.ai_seq.get_untracked();
+            // High #8 & Round-3 High #3: clear_site_scoped_data resets loading,
+            // closes site-scoped modals, preserves workspace-level modals, and bumps section_seq
+            let prev_sec_seq = an.section_seq.get_untracked();
             an.loading.set(true);
-            an.ai_generating.set(true);
-            an.settings_ai_key_in.set("sk-secret-temp".to_string());
             an.modal.set(AnalyticsModal::ConfirmDeleteSite);
             an.clear_site_scoped_data();
             assert!(!an.loading.get_untracked());
-            assert!(!an.ai_generating.get_untracked());
-            assert!(an.settings_ai_key_in.get_untracked().is_empty());
             assert_eq!(an.settings_draft_loaded_site_id.get_untracked(), None);
             assert_eq!(
                 an.modal.get_untracked(),
                 AnalyticsModal::None,
                 "site-scoped ConfirmDeleteSite modal must close on clear_site_scoped_data"
             );
-            assert_ne!(an.ai_seq.get_untracked(), prev_ai_seq);
+            assert_ne!(an.section_seq.get_untracked(), prev_sec_seq);
 
             // Workspace-level modals (`CreateSite`, `ApiTokens`) stay open across site switches
             an.modal.set(AnalyticsModal::CreateSite);
@@ -3957,17 +4262,16 @@ mod tests {
             // Round-3 Low #9: offline demo save_settings_draft persists updated site_settings after demo refresh
             an.open_settings_draft();
             an.settings_honeypot_in.set(false);
-            an.settings_ai_base_in
-                .set("https://demo-saved.example/v1".to_string());
-            an.settings_ai_model_in.set("demo-model-x".to_string());
+            an.settings_adguard_timeout_in.set("500".to_string());
+            an.settings_retain_days_in.set("120".to_string());
             analytics_api::save_settings_draft(store);
             let saved_st = an
                 .site_settings
                 .get_untracked()
                 .expect("demo site settings");
             assert!(!saved_st.honeypot_enabled);
-            assert_eq!(saved_st.ai_base_url, "https://demo-saved.example/v1");
-            assert_eq!(saved_st.ai_model, "demo-model-x");
+            assert_eq!(saved_st.adguard_timeout_ms, 500);
+            assert_eq!(saved_st.raw_retain_days, 120);
 
             // Low #21: dismiss_active_modal cleans up VisitorDetail & bumps visitor_seq
             let prev_vis_seq = an.visitor_seq.get_untracked();
@@ -4056,6 +4360,16 @@ mod tests {
                 summary: "Confidential metrics".to_string(),
                 visitor_id: None,
                 target_section: Some("quality".to_string()),
+                period: None,
+                uv: None,
+                clean_pv: None,
+                pv: None,
+                online_now: None,
+                clean_ratio_pct: None,
+                risk_ratio_pct: None,
+                bounce_pct: None,
+                dc_count: None,
+                fake_search_count: None,
                 generated_at: None,
             };
             render_analytics_card_view(store, &card, false)
@@ -4110,17 +4424,10 @@ mod tests {
                 let modal_closed = an.modal.get() == AnalyticsModal::None;
                 let proxy_cleared = an.last_created_proxy_secret.get().is_none();
                 let tok_cleared = an.last_created_token.get().is_none();
-                let ai_key_cleared = an.settings_ai_key_in.get().is_empty();
                 let share_urls_cleared = an
                     .sites
                     .with(|list| list.iter().all(|s| s.public_share_url.is_none()));
-                if is_guest
-                    && modal_closed
-                    && proxy_cleared
-                    && tok_cleared
-                    && ai_key_cleared
-                    && share_urls_cleared
-                {
+                if is_guest && modal_closed && proxy_cleared && tok_cleared && share_urls_cleared {
                     "pulse-guest-scrubbed-ok"
                 } else {
                     "pulse-guest-not-yet"
@@ -4153,7 +4460,6 @@ mod tests {
                                 )));
                                 an.last_created_token
                                     .set(Some("oca_live_secret_token_654".to_string()));
-                                an.settings_ai_key_in.set("sk-live-secret-ai".to_string());
                                 an.modal.set(AnalyticsModal::Embed);
                             })
                             .child(text("open-embed")),
@@ -4309,5 +4615,162 @@ mod tests {
             .expect("more popover visible");
         app.press("id:pulse-popover-backdrop")
             .expect("dismiss more popover");
+    }
+
+    #[test]
+    fn pulse_option_a_cards_upgrade_legacy_summaries_and_fit_260px_mobile_width() {
+        assert_eq!(
+            parse_legacy_pulse_snapshot("真人 35 UV · 50 净 PV · 有效跳出 65.0% · 在线 2"),
+            Some((35, 50, 65.0, 2))
+        );
+        assert_eq!(
+            parse_legacy_pulse_snapshot("35 Clean UV · 50 Clean PV · Bounce 65.0% · 2 Online"),
+            Some((35, 50, 65.0, 2))
+        );
+        assert_eq!(
+            parse_legacy_pulse_alert(
+                "近 1 小时：总浏览 1420 PV · 机房 ASN 214 次 · 伪造爬虫 47 次"
+            ),
+            Some((1420, 214, 47))
+        );
+        assert_eq!(
+            parse_legacy_pulse_alert("Last 1h: 1420 PV · Datacenter ASN 214 · Spoofed crawlers 47"),
+            Some((1420, 214, 47))
+        );
+        assert_eq!(
+            parse_legacy_pulse_period("oarchat官网 · 流量概览 (7d)"),
+            Some("7d".to_string())
+        );
+        assert_eq!(parse_pct_before_percent_sign("真人 83.2%"), Some(83.2));
+        assert_eq!(parse_pct_before_percent_sign("Risk 18.4%"), Some(18.4));
+
+        #[component]
+        fn LegacyPulseSnapFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_zh"));
+            store.set_locale_preference(crate::LocalePreference::ZhCn);
+            let legacy_snap = AnalyticsCardDto {
+                redacted: false,
+                site_id: Some("site-1".into()),
+                site_name: Some("oarchat官网".into()),
+                card_kind: "snapshot".into(),
+                title: "oarchat官网 · 流量概览 (7d)".into(),
+                badge: Some("Human 83.2%".into()),
+                summary: "35 Clean UV · 50 Clean PV · Bounce 65.0% · 2 Online".into(),
+                visitor_id: None,
+                target_section: Some("overview".into()),
+                period: None,
+                uv: None,
+                clean_pv: None,
+                pv: None,
+                online_now: None,
+                clean_ratio_pct: None,
+                risk_ratio_pct: None,
+                bounce_pct: None,
+                dc_count: None,
+                fake_search_count: None,
+                generated_at: None,
+            };
+            render_analytics_card_view(store, &legacy_snap, false)
+        }
+
+        #[component]
+        fn LegacyPulseAlertFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_zh"));
+            store.set_locale_preference(crate::LocalePreference::ZhCn);
+            let legacy_alert = AnalyticsCardDto {
+                redacted: false,
+                site_id: Some("site-1".into()),
+                site_name: Some("oarchat官网".into()),
+                card_kind: "alert".into(),
+                title: "oarchat官网 · 异常流量自动预警".into(),
+                badge: Some("Risk 18.4%".into()),
+                summary: "Last 1h: 1420 PV · Datacenter ASN 214 · Spoofed crawlers 47".into(),
+                visitor_id: None,
+                target_section: Some("quality".into()),
+                period: None,
+                uv: None,
+                clean_pv: None,
+                pv: None,
+                online_now: None,
+                clean_ratio_pct: None,
+                risk_ratio_pct: None,
+                bounce_pct: None,
+                dc_count: None,
+                fake_search_count: None,
+                generated_at: None,
+            };
+            render_analytics_card_view(store, &legacy_alert, false)
+        }
+
+        let mut scfg = EngineConfig::new(windowed_root::<LegacyPulseSnapFixture>());
+        scfg.viewport = Size::new(Points(260.0), Points(360.0));
+        let mut sapp = Headless::start(scfg).expect("start LegacyPulseSnapFixture");
+        sapp.wait_for("真人 UV")
+            .expect("upgraded snapshot stat tile");
+        let stexts: Vec<String> = sapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(stexts.iter().any(|t| t == "7天"), "got {stexts:?}");
+        assert!(stexts.iter().any(|t| t == "真人 83.2%"), "got {stexts:?}");
+        let s_stripe = sapp
+            .screen()
+            .layout("id:analytics-card-live-stripe")
+            .expect("query snap stripe")
+            .expect("snap stripe bounds")
+            .bounds;
+        assert!(
+            s_stripe.size.height.0 >= 40.0,
+            "Pulse snapshot stripe must stretch vertically, got h={}",
+            s_stripe.size.height.0
+        );
+        let s_card = sapp
+            .screen()
+            .layout("id:analytics-card-live")
+            .expect("query snap card")
+            .expect("snap card bounds")
+            .bounds;
+        assert!(
+            s_card.origin.x.0 + s_card.size.width.0 <= 260.5,
+            "Pulse snapshot card must NOT overflow 260px mobile chat column (right={})",
+            s_card.origin.x.0 + s_card.size.width.0
+        );
+
+        let mut acfg = EngineConfig::new(windowed_root::<LegacyPulseAlertFixture>());
+        acfg.viewport = Size::new(Points(260.0), Points(360.0));
+        let mut aapp = Headless::start(acfg).expect("start LegacyPulseAlertFixture");
+        aapp.wait_for("1,420").expect("upgraded alert pv tile");
+        let atexts: Vec<String> = aapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(atexts.iter().any(|t| t == "风险 18.4%"), "got {atexts:?}");
+        assert!(atexts.iter().any(|t| t == "214"), "got {atexts:?}");
+        let a_stripe = aapp
+            .screen()
+            .layout("id:analytics-card-live-stripe")
+            .expect("query alert stripe")
+            .expect("alert stripe bounds")
+            .bounds;
+        assert!(
+            a_stripe.size.height.0 >= 40.0,
+            "Pulse alert stripe must stretch vertically, got h={}",
+            a_stripe.size.height.0
+        );
+        let a_card = aapp
+            .screen()
+            .layout("id:analytics-card-live")
+            .expect("query alert card")
+            .expect("alert card bounds")
+            .bounds;
+        assert!(
+            a_card.origin.x.0 + a_card.size.width.0 <= 260.5,
+            "3-col Pulse alert card must NOT overflow 260px mobile chat column (right={})",
+            a_card.origin.x.0 + a_card.size.width.0
+        );
     }
 }

@@ -4989,6 +4989,19 @@ pub fn parse_oarchat_archive_with_limits(
                 card.summary = crate::analytics::scoring::truncate_clean_text(&card.summary, 400);
                 card.visitor_id = clean_opt(card.visitor_id, 64);
                 card.target_section = clean_opt(card.target_section, 32);
+                card.period = clean_opt(card.period, 16);
+                let clean_pct =
+                    |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 100.0));
+                let clean_count = |v: Option<i64>| v.filter(|&n| n >= 0);
+                card.uv = clean_count(card.uv);
+                card.clean_pv = clean_count(card.clean_pv);
+                card.pv = clean_count(card.pv);
+                card.online_now = clean_count(card.online_now);
+                card.dc_count = clean_count(card.dc_count);
+                card.fake_search_count = clean_count(card.fake_search_count);
+                card.clean_ratio_pct = clean_pct(card.clean_ratio_pct);
+                card.risk_ratio_pct = clean_pct(card.risk_ratio_pct);
+                card.bounce_pct = clean_pct(card.bounce_pct);
             }
             if let Ok(clean_card_val) = serde_json::to_value(card) {
                 extra_map.insert("analytics_card".to_string(), clean_card_val);
@@ -5020,10 +5033,20 @@ pub fn parse_oarchat_archive_with_limits(
                 card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 160);
                 card.badge = clean_opt(card.badge, 40);
                 card.summary = crate::analytics::scoring::truncate_clean_text(&card.summary, 400);
-                card.cpu_pct = clean_f64(card.cpu_pct);
-                card.ram_pct = clean_f64(card.ram_pct);
-                card.disk_pct = clean_f64(card.disk_pct);
-                card.net_in_mbps = clean_f64(card.net_in_mbps);
+                let clean_pct =
+                    |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 100.0));
+                card.cpu_pct = clean_pct(card.cpu_pct);
+                card.ram_pct = clean_pct(card.ram_pct);
+                card.disk_pct = clean_pct(card.disk_pct);
+                card.net_in_mbps = clean_f64(card.net_in_mbps).filter(|&v| v >= 0.0);
+                card.group_key = card
+                    .group_key
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(|g| match g {
+                        "prod" | "db" | "edge" | "other" => Some(g.to_string()),
+                        _ => None,
+                    });
                 card.incident_id = clean_opt(card.incident_id, 64);
                 card.target_tab = card
                     .target_tab
@@ -5637,9 +5660,27 @@ mod review_regression_tests {
                     "title": long_title,
                     "badge": "B".repeat(80),
                     "summary": long_summary,
-                    "cpu_pct": 88.5,
+                    "cpu_pct": 188.5,
+                    "ram_pct": -5.0,
+                    "net_in_mbps": -12.0,
                     "incident_id": "inc-42",
                     "target_tab": "invalid_tab"
+                },
+                "analytics_card": {
+                    "redacted": false,
+                    "site_id": "site-1",
+                    "card_kind": "snapshot",
+                    "title": "Pulse Snapshot",
+                    "summary": "ok",
+                    "uv": -999,
+                    "clean_pv": 42,
+                    "pv": -1,
+                    "online_now": 3,
+                    "clean_ratio_pct": 145.5,
+                    "risk_ratio_pct": -2.0,
+                    "bounce_pct": 55.2,
+                    "dc_count": -7,
+                    "fake_search_count": 4
                 }
             },
             "created_at": ts
@@ -5720,8 +5761,26 @@ mod review_regression_tests {
         assert_eq!(card1.title.chars().count(), 160);
         assert_eq!(card1.badge.as_deref().map(|s| s.chars().count()), Some(40));
         assert_eq!(card1.summary.chars().count(), 400);
-        assert_eq!(card1.cpu_pct, Some(88.5));
+        assert_eq!(card1.cpu_pct, Some(100.0));
+        assert_eq!(card1.ram_pct, Some(0.0));
+        assert_eq!(card1.net_in_mbps, None);
         assert_eq!(card1.target_tab, None);
+        let an1: oarchat_protocol::AnalyticsCardDto = serde_json::from_value(
+            extra1
+                .get("analytics_card")
+                .expect("analytics_card preserved")
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(an1.uv, None);
+        assert_eq!(an1.clean_pv, Some(42));
+        assert_eq!(an1.pv, None);
+        assert_eq!(an1.online_now, Some(3));
+        assert_eq!(an1.dc_count, None);
+        assert_eq!(an1.fake_search_count, Some(4));
+        assert_eq!(an1.clean_ratio_pct, Some(100.0));
+        assert_eq!(an1.risk_ratio_pct, Some(0.0));
+        assert_eq!(an1.bounce_pct, Some(55.2));
 
         let extra2 = parsed.messages[1]
             .extra_body

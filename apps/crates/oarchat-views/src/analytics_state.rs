@@ -9,9 +9,9 @@
 use chrono::{Duration, Utc};
 use nsh_core::prelude::*;
 use oarchat_protocol::{
-    AnalyticsAdguardResponse, AnalyticsAdguardTierEstimateDto, AnalyticsAiReportDto,
-    AnalyticsApiTokenDto, AnalyticsBlocklistEntryDto, AnalyticsBreakdownResponse,
-    AnalyticsBreakdownRowDto, AnalyticsCrawlerBucketDto, AnalyticsEdgeAgentDto, AnalyticsFunnelDto,
+    AnalyticsAdguardResponse, AnalyticsAdguardTierEstimateDto, AnalyticsApiTokenDto,
+    AnalyticsBlocklistEntryDto, AnalyticsBreakdownResponse, AnalyticsBreakdownRowDto,
+    AnalyticsCrawlerBucketDto, AnalyticsEdgeAgentDto, AnalyticsFunnelDto,
     AnalyticsFunnelEvaluateResponse, AnalyticsFunnelStepInput, AnalyticsFunnelStepResultDto,
     AnalyticsMultiSiteRankingResponse, AnalyticsOverviewPrevDto, AnalyticsOverviewResponse,
     AnalyticsQualityResponse, AnalyticsSelfCheckResponse, AnalyticsSelfCheckStepDto,
@@ -31,7 +31,6 @@ pub enum AnalyticsSection {
     Vitals,
     Visitors,
     Ranking,
-    Ai,
     SelfCheck,
 }
 
@@ -160,11 +159,6 @@ pub struct AnalyticsSettingsDraft {
     pub honeypot_enabled: bool,
     pub linked_channel_id: Option<Uuid>,
     pub push_alerts_enabled: bool,
-    pub ai_provider: String,
-    pub ai_lang: String,
-    pub ai_base_url: String,
-    pub ai_model: String,
-    pub ai_api_key: String,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +192,6 @@ pub struct AnalyticsClientState {
     pub active_funnel_id: Signal<Option<Uuid>>,
     pub funnel_eval: Signal<Option<AnalyticsFunnelEvaluateResponse>>,
     pub ranking: Signal<Option<AnalyticsMultiSiteRankingResponse>>,
-    pub ai_reports: Signal<Vec<AnalyticsAiReportDto>>,
     pub self_check: Signal<Option<AnalyticsSelfCheckResponse>>,
     pub api_tokens: Signal<Vec<AnalyticsApiTokenDto>>,
     pub site_settings: Signal<Option<AnalyticsSiteSettingsDto>>,
@@ -207,7 +200,6 @@ pub struct AnalyticsClientState {
     pub public_host: Signal<Option<String>>,
     pub geoip_attribution: Signal<Option<String>>,
     pub loading: Signal<bool>,
-    pub ai_generating: Signal<bool>,
     pub error_msg: Signal<Option<String>>,
     pub settings_error: Signal<Option<String>>,
     pub more_menu_open: Signal<bool>,
@@ -223,7 +215,6 @@ pub struct AnalyticsClientState {
     pub section_seq: Signal<u64>,
     pub visitor_seq: Signal<u64>,
     pub settings_seq: Signal<u64>,
-    pub ai_seq: Signal<u64>,
     pub tokens_seq: Signal<u64>,
     pub revoke_token_seq: Signal<u64>,
     pub proxy_secret_seq: Signal<u64>,
@@ -258,9 +249,6 @@ pub struct AnalyticsClientState {
     /// Site ID whose Settings draft inputs have been populated from matching server `/settings`
     /// (prevents concurrent Overview `/settings` from unlocking Save while inputs hold defaults — Round-2 High #7).
     pub settings_draft_loaded_site_id: Signal<Option<String>>,
-    /// Persisted site `ai_lang` (`"en"` / `"zh"`) from `/settings` fetch or `PATCH` save so
-    /// generating an AI report honors the site's saved language even when `site_settings` is invalidated.
-    pub customized_ai_lang: Signal<Option<String>>,
     // Modal form signals (isolated from live site state until submitted)
     pub create_name: Signal<String>,
     pub create_domains: Signal<String>,
@@ -281,12 +269,6 @@ pub struct AnalyticsClientState {
     pub settings_honeypot_in: Signal<bool>,
     pub settings_linked_channel_id_in: Signal<Option<Uuid>>,
     pub settings_push_alerts_in: Signal<bool>,
-    pub settings_ai_provider_in: Signal<String>,
-    pub settings_ai_lang_in: Signal<String>,
-    pub settings_ai_base_in: Signal<String>,
-    pub settings_ai_model_in: Signal<String>,
-    pub settings_ai_key_in: Signal<String>,
-    pub settings_clear_ai_key_in: Signal<bool>,
     pub share_channel_id: Signal<Option<Uuid>>,
     pub share_note: Signal<String>,
     pub share_card_kind: Signal<String>,
@@ -296,7 +278,7 @@ pub struct AnalyticsClientState {
     pub hydrated_workspace_id: Signal<Option<Uuid>>,
     pub hydrating_workspace_id: Signal<Option<Uuid>>,
     pub hydrated_at_ms: Signal<i64>,
-    guest_scrubbed_seqs: Signal<[u64; 22]>,
+    guest_scrubbed_seqs: Signal<[u64; 21]>,
 }
 
 impl AnalyticsClientState {
@@ -331,7 +313,6 @@ impl AnalyticsClientState {
             active_funnel_id: signal(None),
             funnel_eval: signal(None),
             ranking: signal(None),
-            ai_reports: signal(Vec::new()),
             self_check: signal(None),
             api_tokens: signal(Vec::new()),
             site_settings: signal(None),
@@ -340,7 +321,6 @@ impl AnalyticsClientState {
             public_host: signal(None),
             geoip_attribution: signal(None),
             loading: signal(false),
-            ai_generating: signal(false),
             error_msg: signal(None),
             settings_error: signal(None),
             more_menu_open: signal(false),
@@ -353,7 +333,6 @@ impl AnalyticsClientState {
             section_seq: signal(0),
             visitor_seq: signal(0),
             settings_seq: signal(0),
-            ai_seq: signal(0),
             tokens_seq: signal(0),
             revoke_token_seq: signal(0),
             proxy_secret_seq: signal(0),
@@ -384,7 +363,6 @@ impl AnalyticsClientState {
             revoke_token_busy: signal(false),
             funnel_busy: signal(false),
             settings_draft_loaded_site_id: signal(None),
-            customized_ai_lang: signal(None),
             create_name: signal(String::new()),
             create_domains: signal(String::new()),
             create_consent_free: signal(false),
@@ -404,12 +382,6 @@ impl AnalyticsClientState {
             settings_honeypot_in: signal(true),
             settings_linked_channel_id_in: signal(None),
             settings_push_alerts_in: signal(true),
-            settings_ai_provider_in: signal("openai".to_string()),
-            settings_ai_lang_in: signal("zh".to_string()),
-            settings_ai_base_in: signal("https://api.openai.com/v1".to_string()),
-            settings_ai_model_in: signal("gpt-4o-mini".to_string()),
-            settings_ai_key_in: signal(String::new()),
-            settings_clear_ai_key_in: signal(false),
             share_channel_id: signal(None),
             share_note: signal(String::new()),
             share_card_kind: signal("snapshot".to_string()),
@@ -419,7 +391,7 @@ impl AnalyticsClientState {
             hydrated_workspace_id: signal(None),
             hydrating_workspace_id: signal(None),
             hydrated_at_ms: signal(0),
-            guest_scrubbed_seqs: signal([0; 22]),
+            guest_scrubbed_seqs: signal([0; 21]),
         }
     }
 
@@ -447,13 +419,12 @@ impl AnalyticsClientState {
             || self.realtime_popover_open.get_untracked()
     }
 
-    fn seq_snapshot_untracked(self) -> [u64; 22] {
+    fn seq_snapshot_untracked(self) -> [u64; 21] {
         [
             self.hydrate_seq.get_untracked(),
             self.section_seq.get_untracked(),
             self.visitor_seq.get_untracked(),
             self.settings_seq.get_untracked(),
-            self.ai_seq.get_untracked(),
             self.tokens_seq.get_untracked(),
             self.revoke_token_seq.get_untracked(),
             self.proxy_secret_seq.get_untracked(),
@@ -494,7 +465,6 @@ impl AnalyticsClientState {
             self.section_seq.update(|n| *n = n.wrapping_add(1));
             self.visitor_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
-            self.ai_seq.update(|n| *n = n.wrapping_add(1));
             self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
             self.public_share_seq.update(|n| *n = n.wrapping_add(1));
             self.share_card_seq.update(|n| *n = n.wrapping_add(1));
@@ -512,7 +482,6 @@ impl AnalyticsClientState {
             self.more_menu_open.set(false);
             self.site_menu_open.set(false);
             self.realtime_popover_open.set(false);
-            self.ai_generating.set(false);
             self.proxy_secret_busy.set(false);
             self.public_share_busy.set(false);
             self.share_card_busy.set(false);
@@ -523,10 +492,7 @@ impl AnalyticsClientState {
             self.remove_blocklist_busy.set(false);
             self.funnel_busy.set(false);
             self.settings_error.set(None);
-            self.settings_ai_key_in.set(String::new());
-            self.settings_clear_ai_key_in.set(false);
             self.settings_draft_loaded_site_id.set(None);
-            self.customized_ai_lang.set(None);
             self.settings_draft.set(AnalyticsSettingsDraft::default());
             self.embed_spa_enabled.set(false);
             self.funnel_name_in.set(String::new());
@@ -565,7 +531,6 @@ impl AnalyticsClientState {
             self.funnels.set(Vec::new());
             self.active_funnel_id.set(None);
             self.funnel_eval.set(None);
-            self.ai_reports.set(Vec::new());
             self.self_check.set(None);
             self.site_settings.set(None);
             self.last_created_proxy_secret.set(None);
@@ -601,26 +566,6 @@ impl AnalyticsClientState {
             honeypot_enabled: matching_st.as_ref().is_none_or(|x| x.honeypot_enabled),
             linked_channel_id: site.linked_channel_id,
             push_alerts_enabled: site.push_alerts_enabled,
-            ai_provider: matching_st
-                .as_ref()
-                .map_or_else(|| "openai".to_string(), |x| x.ai_provider.clone()),
-            ai_lang: matching_st.as_ref().map_or_else(
-                || {
-                    self.customized_ai_lang
-                        .get_untracked()
-                        .filter(|l| l == "en" || l == "zh")
-                        .unwrap_or_else(|| "zh".to_string())
-                },
-                |x| x.ai_lang.clone(),
-            ),
-            ai_base_url: matching_st.as_ref().map_or_else(
-                || "https://api.openai.com/v1".to_string(),
-                |x| x.ai_base_url.clone(),
-            ),
-            ai_model: matching_st
-                .as_ref()
-                .map_or_else(|| "gpt-4o-mini".to_string(), |x| x.ai_model.clone()),
-            ai_api_key: String::new(),
         };
         batch(|| {
             if matching_st.is_none() {
@@ -641,12 +586,6 @@ impl AnalyticsClientState {
             self.settings_linked_channel_id_in
                 .set(draft.linked_channel_id);
             self.settings_push_alerts_in.set(draft.push_alerts_enabled);
-            self.settings_ai_provider_in.set(draft.ai_provider.clone());
-            self.settings_ai_lang_in.set(draft.ai_lang.clone());
-            self.settings_ai_base_in.set(draft.ai_base_url.clone());
-            self.settings_ai_model_in.set(draft.ai_model.clone());
-            self.settings_ai_key_in.set(String::new());
-            self.settings_clear_ai_key_in.set(false);
             self.settings_draft.set(draft);
             self.more_menu_open.set(false);
             self.site_menu_open.set(false);
@@ -678,7 +617,6 @@ impl AnalyticsClientState {
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_error.set(None);
             self.site_settings.set(Some(st.clone()));
-            self.customized_ai_lang.set(Some(st.ai_lang.clone()));
             if self.modal.get_untracked() == AnalyticsModal::Settings
                 && draft_matches_site
                 && !already_loaded
@@ -695,22 +633,12 @@ impl AnalyticsClientState {
                     honeypot_enabled: st.honeypot_enabled,
                     linked_channel_id: site.linked_channel_id,
                     push_alerts_enabled: site.push_alerts_enabled,
-                    ai_provider: st.ai_provider.clone(),
-                    ai_lang: st.ai_lang.clone(),
-                    ai_base_url: st.ai_base_url.clone(),
-                    ai_model: st.ai_model.clone(),
-                    ai_api_key: String::new(),
                 };
                 self.settings_retain_days_in
                     .set(draft.raw_retain_days.clone());
                 self.settings_adguard_timeout_in
                     .set(draft.adguard_timeout_ms.clone());
                 self.settings_honeypot_in.set(draft.honeypot_enabled);
-                self.settings_ai_provider_in.set(draft.ai_provider.clone());
-                self.settings_ai_lang_in.set(draft.ai_lang.clone());
-                self.settings_ai_base_in.set(draft.ai_base_url.clone());
-                self.settings_ai_model_in.set(draft.ai_model.clone());
-                self.settings_clear_ai_key_in.set(false);
                 self.settings_draft.set(draft);
                 self.settings_draft_loaded_site_id
                     .set(Some(site.id.clone()));
@@ -724,7 +652,7 @@ impl AnalyticsClientState {
 
     /// Closes open modals/popovers, clears hydration/loading/busy flags, invalidates in-flight
     /// requests via sequence bumps, and scrubs one-time plaintext secrets (`oca_live_*`,
-    /// `proxy_secret`, AI API key drafts, `public_share_url`, `proxy_token_preview`)
+    /// `proxy_secret`, `public_share_url`, `proxy_token_preview`)
     /// when the user is downgraded to an external Guest (idempotent; converges without loops).
     pub fn clear_for_guest_downgrade(self) {
         let cur_seqs = self.seq_snapshot_untracked();
@@ -739,16 +667,11 @@ impl AnalyticsClientState {
             || self.realtime_popover_open.get_untracked()
             || self.last_created_token.get_untracked().is_some()
             || self.last_created_proxy_secret.get_untracked().is_some()
-            || !self.settings_ai_key_in.get_untracked().is_empty()
-            || self
-                .settings_draft
-                .with_untracked(|d| !d.ai_api_key.is_empty())
             || self.settings_draft_loaded_site_id.get_untracked().is_some()
             || self.settings_error.get_untracked().is_some()
             || self.visitor_detail.get_untracked().is_some()
             || self.hydrating_workspace_id.get_untracked().is_some()
             || self.loading.get_untracked()
-            || self.ai_generating.get_untracked()
             || self.proxy_secret_busy.get_untracked()
             || self.public_share_busy.get_untracked()
             || self.create_site_busy.get_untracked()
@@ -785,15 +708,6 @@ impl AnalyticsClientState {
             if self.last_created_proxy_secret.get_untracked().is_some() {
                 self.last_created_proxy_secret.set(None);
             }
-            if !self.settings_ai_key_in.get_untracked().is_empty() {
-                self.settings_ai_key_in.set(String::new());
-            }
-            if self
-                .settings_draft
-                .with_untracked(|d| !d.ai_api_key.is_empty())
-            {
-                self.settings_draft.update(|d| d.ai_api_key.clear());
-            }
             if self.settings_draft_loaded_site_id.get_untracked().is_some() {
                 self.settings_draft_loaded_site_id.set(None);
             }
@@ -808,9 +722,6 @@ impl AnalyticsClientState {
             }
             if self.loading.get_untracked() {
                 self.loading.set(false);
-            }
-            if self.ai_generating.get_untracked() {
-                self.ai_generating.set(false);
             }
             if self.proxy_secret_busy.get_untracked() {
                 self.proxy_secret_busy.set(false);
@@ -848,9 +759,6 @@ impl AnalyticsClientState {
             if self.funnel_busy.get_untracked() {
                 self.funnel_busy.set(false);
             }
-            if self.settings_clear_ai_key_in.get_untracked() {
-                self.settings_clear_ai_key_in.set(false);
-            }
             if has_site_secrets {
                 self.sites.update(|list| {
                     for s in list.iter_mut() {
@@ -863,7 +771,6 @@ impl AnalyticsClientState {
             self.section_seq.update(|n| *n = n.wrapping_add(1));
             self.visitor_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
-            self.ai_seq.update(|n| *n = n.wrapping_add(1));
             self.tokens_seq.update(|n| *n = n.wrapping_add(1));
             self.revoke_token_seq.update(|n| *n = n.wrapping_add(1));
             self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
@@ -895,9 +802,6 @@ impl AnalyticsClientState {
             self.modal.set(AnalyticsModal::None);
             self.last_created_proxy_secret.set(None);
             self.last_created_token.set(None);
-            self.settings_ai_key_in.set(String::new());
-            self.settings_clear_ai_key_in.set(false);
-            self.settings_draft.update(|d| d.ai_api_key.clear());
             self.settings_draft_loaded_site_id.set(None);
             self.settings_error.set(None);
             self.visitor_detail.set(None);
@@ -939,7 +843,6 @@ impl AnalyticsClientState {
             self.section_seq.update(|n| *n = n.wrapping_add(1));
             self.visitor_seq.update(|n| *n = n.wrapping_add(1));
             self.settings_seq.update(|n| *n = n.wrapping_add(1));
-            self.ai_seq.update(|n| *n = n.wrapping_add(1));
             self.tokens_seq.update(|n| *n = n.wrapping_add(1));
             self.revoke_token_seq.update(|n| *n = n.wrapping_add(1));
             self.proxy_secret_seq.update(|n| *n = n.wrapping_add(1));
@@ -972,7 +875,6 @@ impl AnalyticsClientState {
             self.funnel_busy.set(false);
             self.settings_error.set(None);
             self.settings_draft_loaded_site_id.set(None);
-            self.customized_ai_lang.set(None);
             self.sites.set(Vec::new());
             self.active_site_id.set(None);
             self.chart_hover_idx.set(None);
@@ -992,7 +894,6 @@ impl AnalyticsClientState {
             self.active_funnel_id.set(None);
             self.funnel_eval.set(None);
             self.ranking.set(None);
-            self.ai_reports.set(Vec::new());
             self.self_check.set(None);
             self.api_tokens.set(Vec::new());
             self.site_settings.set(None);
@@ -1003,7 +904,6 @@ impl AnalyticsClientState {
             self.public_host.set(None);
             self.geoip_attribution.set(None);
             self.loading.set(false);
-            self.ai_generating.set(false);
             self.error_msg.set(None);
             self.modal.set(AnalyticsModal::None);
             self.more_menu_open.set(false);
@@ -1030,13 +930,6 @@ impl AnalyticsClientState {
             self.settings_honeypot_in.set(true);
             self.settings_linked_channel_id_in.set(None);
             self.settings_push_alerts_in.set(true);
-            self.settings_ai_provider_in.set("openai".to_string());
-            self.settings_ai_lang_in.set("zh".to_string());
-            self.settings_ai_base_in
-                .set("https://api.openai.com/v1".to_string());
-            self.settings_ai_model_in.set("gpt-4o-mini".to_string());
-            self.settings_ai_key_in.set(String::new());
-            self.settings_clear_ai_key_in.set(false);
             self.share_channel_id.set(None);
             self.share_note.set(String::new());
             self.share_card_kind.set("snapshot".to_string());
@@ -1985,11 +1878,6 @@ impl AnalyticsClientState {
             dc_alert_pct: 12.0,
             fake_search_alert_pct: 2.0,
             adguard_timeout_ms: 350,
-            ai_provider: "openai".to_string(),
-            ai_model: "gpt-4o-mini".to_string(),
-            ai_base_url: "https://api.openai.com/v1".to_string(),
-            ai_has_api_key: false,
-            ai_lang: "en".to_string(),
             raw_retain_days: 90,
             estimated_rows_7d: pv,
             estimated_rows_total: pv * 6,
@@ -2066,7 +1954,7 @@ mod tests {
             );
 
             // Item #13 & Round-4 High #3: every write action has its own 1-to-1 `*_seq` <-> `*_busy`
-            // pair, and `clear_for_guest_downgrade` resets all 12 `*_busy` flags + bumps all 22 `*_seq` counters!
+            // pair, and `clear_for_guest_downgrade` resets all 12 `*_busy` flags + bumps all 21 `*_seq` counters!
             let s_save = an.save_settings_seq.get_untracked();
             let s_ag = an.adguard_seq.get_untracked();
             let s_del = an.delete_site_seq.get_untracked();
@@ -2083,7 +1971,6 @@ mod tests {
 
             an.hydrating_workspace_id.set(Some(ws_id));
             an.loading.set(true);
-            an.ai_generating.set(true);
             an.proxy_secret_busy.set(true);
             an.public_share_busy.set(true);
             an.create_site_busy.set(true);
@@ -2096,13 +1983,11 @@ mod tests {
             an.remove_blocklist_busy.set(true);
             an.revoke_token_busy.set(true);
             an.funnel_busy.set(true);
-            an.settings_clear_ai_key_in.set(true);
             an.modal.set(AnalyticsModal::ApiTokens);
             an.more_menu_open.set(true);
             an.last_created_token.set(Some("oca_live_secret".into()));
             an.last_created_proxy_secret
                 .set(Some((active_site.id.clone(), "prx_secret".into())));
-            an.settings_ai_key_in.set("sk-secret".into());
             an.settings_draft_loaded_site_id
                 .set(Some(active_site.id.clone()));
             an.settings_error.set(Some("load err".into()));
@@ -2112,7 +1997,6 @@ mod tests {
 
             assert_eq!(an.hydrating_workspace_id.get_untracked(), None);
             assert!(!an.loading.get_untracked());
-            assert!(!an.ai_generating.get_untracked());
             assert!(!an.proxy_secret_busy.get_untracked());
             assert!(!an.public_share_busy.get_untracked());
             assert!(!an.create_site_busy.get_untracked());
@@ -2125,12 +2009,10 @@ mod tests {
             assert!(!an.remove_blocklist_busy.get_untracked());
             assert!(!an.revoke_token_busy.get_untracked());
             assert!(!an.funnel_busy.get_untracked());
-            assert!(!an.settings_clear_ai_key_in.get_untracked());
             assert_eq!(an.modal.get_untracked(), AnalyticsModal::None);
             assert!(!an.more_menu_open.get_untracked());
             assert_eq!(an.last_created_token.get_untracked(), None);
             assert_eq!(an.last_created_proxy_secret.get_untracked(), None);
-            assert!(an.settings_ai_key_in.get_untracked().is_empty());
             assert_eq!(an.settings_draft_loaded_site_id.get_untracked(), None);
             assert_eq!(an.settings_error.get_untracked(), None);
 
@@ -2172,8 +2054,6 @@ mod tests {
                 assert_eq!(an.modal.get_untracked(), expected_parent);
 
                 // Full teardown via close_modal closes nested confirmation dialogs directly
-                an.settings_ai_key_in.set("sk-temp".into());
-                an.settings_clear_ai_key_in.set(true);
                 an.settings_draft_loaded_site_id
                     .set(Some(active_site.id.clone()));
                 an.settings_error.set(Some("err".into()));
@@ -2194,8 +2074,6 @@ mod tests {
                 assert_eq!(an.modal.get_untracked(), AnalyticsModal::None);
                 assert_eq!(an.last_created_proxy_secret.get_untracked(), None);
                 assert_eq!(an.last_created_token.get_untracked(), None);
-                assert!(an.settings_ai_key_in.get_untracked().is_empty());
-                assert!(!an.settings_clear_ai_key_in.get_untracked());
                 assert_eq!(an.settings_draft_loaded_site_id.get_untracked(), None);
                 assert_eq!(an.settings_error.get_untracked(), None);
                 assert!(an.visitor_detail.get_untracked().is_none());

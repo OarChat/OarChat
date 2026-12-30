@@ -1743,7 +1743,8 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
     } else {
         (84.0, 10.0)
     };
-    let mut grid = ui_col(grid_gap).w_full().test_id("avatar-picker-grid");
+    let row_gap = (grid_gap - 4.0).max(2.0);
+    let mut grid = ui_col(row_gap).w_full().test_id("avatar-picker-grid");
     for chunk in PRESET_AVATARS.chunks(4) {
         let mut row = ui_row(grid_gap).w_full().justify_between();
         for preset in chunk {
@@ -1848,6 +1849,7 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
                 move || {
                     center_v(
                         view()
+                            .test_id(&format!("avatar-preset-{pid}-badge"))
                             .absolute()
                             .top(px(-4.0))
                             .right(px(-4.0))
@@ -1871,6 +1873,7 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
                 .child(sel_badge);
             let tile_wrap = view()
                 .flex_1()
+                .pt(px(4.0))
                 .items_center()
                 .justify_center()
                 .child(tile_anchor);
@@ -1892,7 +1895,7 @@ fn render_preset_avatar_picker_dialog(s: ClientStore, p: ViewportProfile) -> Vie
         .w_full()
         .child(preview_card)
         .child(err_slot)
-        .child(view().w_full().pt(px(12.0)).child(grid));
+        .child(view().w_full().pt(px(8.0)).child(grid));
 
     let sub = (!narrow).then(|| {
         txt(s.t("avatarPickerSubtitle"), 12.0, P::ink3())

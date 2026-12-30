@@ -566,6 +566,7 @@ async fn beacon_full_lifecycle_rbac_ingest_alerts_and_guest_redaction() {
             node_id: Some(node_id.clone()),
             card_kind: Some("snapshot".into()),
             note: Some("Checking Tokyo DB disk pressure".into()),
+            lang: None,
         })
         .send()
         .await

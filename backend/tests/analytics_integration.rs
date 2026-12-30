@@ -124,6 +124,42 @@ async fn spawn_pulse_server(pool: sqlx::PgPool, public_share_host: Option<&str>)
     }
 }
 
+/// Polls until the background analytics batch writer has persisted all HTTP-ingested events
+/// (or at least `min_written` events), avoiding fixed-sleep races under concurrent CI load.
+async fn wait_for_analytics_flush(state: &AppState, min_written: u64) {
+    use std::sync::atomic::Ordering;
+    let target = state
+        .analytics
+        .counters
+        .events_ingested
+        .load(Ordering::Relaxed)
+        .max(min_written);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let written = state
+            .analytics
+            .counters
+            .events_written
+            .load(Ordering::Relaxed);
+        let quarantined = state
+            .analytics
+            .counters
+            .events_quarantined
+            .load(Ordering::Relaxed);
+        if written + quarantined >= target {
+            // Brief yield so trailing dirty-bucket / has_data / auto-blocklist queries in
+            // the same `flush_batch` invocation also commit.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for analytics batch writer flush: written={written} quarantined={quarantined} target={target}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn register_user(
     http: &reqwest::Client,
     pool: &sqlx::PgPool,
@@ -399,7 +435,7 @@ async fn pulse_full_postgres_lifecycle_security_rbac_ingest_adguard_and_public_s
     assert_eq!(r.status(), StatusCode::ACCEPTED);
 
     // Wait for batch writer flush (500ms interval) and run incremental rollup
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
     let rolled = jobs::run_incremental_rollup(&tdb.pool)
         .await
         .expect("incremental rollup");
@@ -844,20 +880,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         .unwrap();
     assert_eq!(r_pub.status(), StatusCode::BAD_REQUEST);
 
-    // 3. SSRF-unsafe AI Base URL MUST be rejected (P0-4)
-    let r_ssrf = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("http://169.254.169.254/latest/meta-data".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ssrf.status(), StatusCode::BAD_REQUEST);
-
-    // 4. Ingest pageview + event + vitals + leave + edge-ingest on consent_free site
+    // 3. Ingest pageview + event + vitals + leave + edge-ingest on consent_free site
     let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     let r_in = http
         .post(format!("{base}/_pulse/{site_id}/in"))
@@ -946,7 +969,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         "consent_free site MUST NOT issue persistent _pv_v state"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
     jobs::run_incremental_rollup(&tdb.pool).await.unwrap();
 
     // 5. Verify GDPR consent_free stripped ft_source, fp_hash, static ip_subnet_hash, and scrubbed Path PII
@@ -1119,18 +1142,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         .unwrap();
     assert_eq!(r_fd.status(), StatusCode::OK);
 
-    // AI report offline deterministic fallback & Self-check & Multi-site ranking & Settings
-    let r_ai = http
-        .post(format!("{base}/v1/analytics/sites/{site_id}/ai-reports"))
-        .bearer_auth(&tok)
-        .json(&json!({ "period": "today" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ai.status(), StatusCode::OK);
-    let ai_resp: oarchat_protocol::AnalyticsAiReportDto = r_ai.json().await.unwrap();
-    assert!(!ai_resp.bullets.is_empty());
-
+    // Self-check & Multi-site ranking & Settings
     let r_sc = http
         .get(format!("{base}/v1/analytics/sites/{site_id}/self-check"))
         .bearer_auth(&tok)
@@ -1316,55 +1328,6 @@ async fn pulse_security_audit_regressions_host_isolation_unlink_renewal_ai_key_a
         .await
         .unwrap();
     assert_eq!(r_bad_thresh.status(), StatusCode::BAD_REQUEST);
-
-    // High #19: Setting AI API key then changing `ai_base_url` without a new key MUST clear stored key
-    let r_set_key = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("https://api.openai.com/v1".into()),
-            ai_api_key: Some("sk-secret-original-key".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_set_key.status(), StatusCode::OK);
-    let st1: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(st1.ai_has_api_key);
-
-    let r_change_url = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("https://api.anthropic.com/v1".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_change_url.status(), StatusCode::OK);
-    let st2: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !st2.ai_has_api_key,
-        "changing ai_base_url without supplying a new key MUST clear stored ai_api_key_enc"
-    );
 
     // High #7: Renewing an existing blocklist entry at 72h MUST succeed without CHECK constraint 500
     for _ in 0..2 {
@@ -1704,7 +1667,7 @@ async fn pulse_round2_regressions_crawler_pv_v_wildcard_fp_ratelimit_guest_unlin
         .await
         .unwrap();
     assert_eq!(r_wild.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
 
     let wildcard_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM analytics_blocklist WHERE site_id = $1 AND fp_hash = '*'",
@@ -2124,7 +2087,7 @@ async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_f
         .unwrap();
 
     // Wait for background batch writer flush tick (500ms interval).
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
 
     let healthy_has_data: bool =
         sqlx::query_scalar("SELECT has_data FROM analytics_sites WHERE id = $1")
@@ -2729,7 +2692,7 @@ async fn pulse_audit_remediation_end_to_end() {
         .await
         .unwrap();
     assert_eq!(r_in.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 4).await;
 
     let ov: oarchat_protocol::AnalyticsOverviewResponse = http
         .get(format!(
@@ -3001,7 +2964,7 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .await
         .unwrap();
     assert_eq!(r_crawler.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 2).await;
 
     let ov_after_bots: AnalyticsOverviewResponse = http
         .get(format!(
@@ -3072,7 +3035,7 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .await
         .unwrap();
     assert_eq!(r_direct.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 6).await;
 
     let ov_google: AnalyticsOverviewResponse = http
         .get(format!(
@@ -3166,7 +3129,6 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .bearer_auth(&owner_tok)
         .json(&UpdateAnalyticsSiteRequest {
             raw_retain_days: Some(7),
-            ai_api_key: Some("sk-round2-temp-key".into()),
             ..Default::default()
         })
         .send()
@@ -3179,61 +3141,6 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         patched_site.pv_today, pv_today_before,
         "pv_today must be identical between list_workspace_sites and PATCH response"
     );
-
-    let st_with_key: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&owner_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(st_with_key.ai_has_api_key);
-    assert_eq!(st_with_key.ai_lang, "en");
-
-    // Clear saved AI key via `ai_api_key: Some("")` -> falls back to English offline diagnostics
-    let _ = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&owner_tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_api_key: Some(String::new()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    let st_cleared: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&owner_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !st_cleared.ai_has_api_key,
-        "sending empty string `ai_api_key` must clear saved encrypted key"
-    );
-
-    let ai_rep: oarchat_protocol::AnalyticsAiReportDto = http
-        .post(format!("{base}/v1/analytics/sites/{site_id}/ai-reports"))
-        .bearer_auth(&owner_tok)
-        .json(&json!({ "period": "today" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(!ai_rep.bullets.is_empty());
-    for b in &ai_rep.bullets {
-        assert!(
-            !b.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-            "English site AI report leaked CJK: {b}"
-        );
-    }
 
     // 5. Self-check secret redaction: Owner sees `proxy_prefix`, Member does NOT!
     let sc_owner: oarchat_protocol::AnalyticsSelfCheckResponse = http

@@ -126,8 +126,9 @@ pub fn desktop_tray_icon_svg(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 64 64" fill="none"><g fill="{fill}" fill-opacity="{opacity}" transform="translate(-1.92 -1.92) scale(1.06)"><path d="{OARCHAT_TWIN_OAR_PATH_A}"/><path d="{OARCHAT_TWIN_OAR_PATH_B}"/></g></svg>"#
         );
     }
+    let bg_top = TideColors::DARK_SHEET_CARD.to_css_rgba();
     let bg = TideColors::INK.to_css_rgba();
-    let border = TideColors::WHITE.with_alpha_f32(0.24).to_css_rgba();
+    let border = TideColors::WHITE.with_alpha_f32(0.36).to_css_rgba();
     let fg = TideColors::WHITE.to_css_rgba();
     let fg_opacity = if dimmed_dnd { "0.55" } else { "1" };
     let dot = if unread_dot && !dimmed_dnd {
@@ -139,7 +140,7 @@ pub fn desktop_tray_icon_svg(
         String::new()
     };
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64" fill="none"><rect x="2" y="2" width="60" height="60" rx="15" fill="{bg}" stroke="{border}" stroke-width="2"/><g fill="{fg}" fill-opacity="{fg_opacity}" transform="translate(8 8) scale(0.75)"><path d="{OARCHAT_TWIN_OAR_PATH_A}"/><path d="{OARCHAT_TWIN_OAR_PATH_B}"/></g>{dot}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="oarTrayBg" x1="10" y1="4" x2="54" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="{bg_top}"/><stop offset="100%" stop-color="{bg}"/></linearGradient></defs><rect x="2.25" y="2.25" width="59.5" height="59.5" rx="15" fill="url(#oarTrayBg)" stroke="{border}" stroke-width="2.5"/><g fill="{fg}" fill-opacity="{fg_opacity}" transform="translate(5.12 5.12) scale(0.84)"><path d="{OARCHAT_TWIN_OAR_PATH_A}"/><path d="{OARCHAT_TWIN_OAR_PATH_B}"/></g>{dot}</svg>"#
     )
 }
 

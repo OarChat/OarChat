@@ -860,10 +860,12 @@ impl AnalyticsRuntime {
     ) -> (Self, mpsc::Receiver<QueuedAnalyticsEvent>) {
         let cap = config.queue_capacity.max(256);
         let (ingest_tx, ingest_rx) = mpsc::channel(cap);
-        let geoip = Arc::new(GeoIpResolver::load(
+        let geoip = Arc::new(GeoIpResolver::load_with_cache(
             config.geoip_mode,
+            config.geoip_edition,
             config.geoip_path.as_deref(),
             config.geoip_asn_path.as_deref(),
+            config.geoip_cache_dir.as_deref(),
         ));
         let runtime = Self {
             config: Arc::new(config),

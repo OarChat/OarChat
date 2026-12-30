@@ -268,16 +268,21 @@ impl Config {
         let public_api_base_url = non_empty_env("PUBLIC_API_BASE_URL")
             .map(|v| validate_base_url(&v, "PUBLIC_API_BASE_URL", &app_env))
             .transpose()?;
-        let analytics = crate::analytics::config::AnalyticsConfig::from_env(
+        let files_dir =
+            env::var("FILES_DIR").map_or_else(|_| PathBuf::from(".data/files"), PathBuf::from);
+        let mut analytics = crate::analytics::config::AnalyticsConfig::from_env(
             &app_base_url,
             public_api_base_url.as_deref(),
         )?;
+        if analytics.geoip_cache_dir.is_none() {
+            analytics.geoip_cache_dir = Some(files_dir.join(".geoip"));
+        }
         Ok(build_struct! { Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             redis_url: non_empty_env("REDIS_URL").filter(|v| !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("memory")),
             jwt_secret, port: parse_num_env("PORT", "8091")?, seed_demo: seed_demo_setting(&app_env, rv("SEED_DEMO").as_deref())? || demo_sandbox_mode,
             demo_sandbox_mode, demo_reset_interval_hours,
-            files_dir: env::var("FILES_DIR").map_or_else(|_| PathBuf::from(".data/files"), PathBuf::from),
+            files_dir,
             web_client_dir: non_empty_env("WEB_CLIENT_DIR").map(PathBuf::from),
             s3, cn_route_secret, cn_s3, oauth: OAuthConfig::from_env(),
             db_max_connections: parse_num_env("DATABASE_MAX_CONNECTIONS", "30")?, app_base_url, app_base_url_explicit,

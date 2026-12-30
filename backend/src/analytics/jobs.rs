@@ -842,6 +842,16 @@ pub async fn run_anomaly_alert_evaluation(state: &AppState) -> anyhow::Result<us
             summary,
             visitor_id: None,
             target_section: Some("quality".to_string()),
+            period: None,
+            uv: None,
+            clean_pv: None,
+            pv: Some(alert.pv),
+            online_now: None,
+            clean_ratio_pct: None,
+            risk_ratio_pct: Some(alert.risk_pct),
+            bounce_pct: None,
+            dc_count: Some(alert.dc_count),
+            fake_search_count: Some(alert.fake_search_count),
             generated_at: Some(Utc::now()),
         };
 
@@ -1229,6 +1239,19 @@ pub fn spawn_analytics_jobs(
                     );
                 }
             });
+            if state.analytics.config.geoip_auto_download
+                && state.analytics.config.geoip_path.is_none()
+            {
+                let http = state.http.clone();
+                let geoip = state.analytics.geoip.clone();
+                let edition = state.analytics.config.geoip_edition;
+                let cache_dir = state.analytics.config.geoip_cache_dir.clone();
+                tokio::spawn(async move {
+                    let _ = geoip
+                        .refresh_dbip_lite(&http, edition, cache_dir.as_deref())
+                        .await;
+                });
+            }
         }
 
         let mut rollup_tick = tokio::time::interval(StdDuration::from_secs(60));
@@ -1278,6 +1301,25 @@ pub fn spawn_analytics_jobs(
                         if n > 0 {
                             tracing::info!(cidrs = n, "periodically refreshed official search & AI crawler IP ranges");
                         }
+                    }
+                    if !state.analytics.config.air_gapped_offline
+                        && state.analytics.config.geoip_auto_download
+                        && state.analytics.config.geoip_path.is_none()
+                        && (state
+                            .analytics
+                            .geoip
+                            .needs_auto_refresh(state.analytics.config.geoip_edition)
+                            || maint_hours.is_multiple_of(24))
+                    {
+                        let _ = state
+                            .analytics
+                            .geoip
+                            .refresh_dbip_lite(
+                                &state.http,
+                                state.analytics.config.geoip_edition,
+                                state.analytics.config.geoip_cache_dir.as_deref(),
+                            )
+                            .await;
                     }
                 }
             }

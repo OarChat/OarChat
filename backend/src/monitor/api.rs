@@ -1582,6 +1582,7 @@ pub async fn share_monitor_card_to_channel(
         return Err(ApiError::NotChannelMember);
     }
 
+    let is_en = crate::analytics::api::prefers_english(&headers, req.lang.as_deref());
     let card = if let Some(ref node_id) = req.node_id {
         let row = sqlx::query(
             "SELECT * FROM monitor_nodes
@@ -1597,11 +1598,66 @@ pub async fn share_monitor_card_to_channel(
         let sev = match summary_dto.status.as_str() {
             "offline" => "crit",
             "warn" => "warn",
+            "pending" => "info",
             _ => "ok",
         };
         let card_kind = match req.card_kind.as_deref() {
             Some("alert") => "alert",
             _ => "snapshot",
+        };
+        let (title, badge, summary) = if is_en {
+            (
+                format!(
+                    "{} · {}",
+                    summary_dto.name,
+                    group_label_for(&summary_dto.group_key)
+                ),
+                Some(summary_dto.status.to_uppercase()),
+                format!(
+                    "CPU {:.0}% · RAM {:.0}% ({:.1}/{:.0} GB) · Disk {:.0}% · Net ↓{:.0}/↑{:.0} Mbps · {} {}",
+                    summary_dto.cpu_pct,
+                    summary_dto.ram_pct,
+                    summary_dto.ram_used_gb,
+                    summary_dto.ram_total_gb,
+                    summary_dto.disk_pct,
+                    summary_dto.net_in_mbps,
+                    summary_dto.net_out_mbps,
+                    summary_dto.container_count,
+                    if summary_dto.container_count == 1 {
+                        "container"
+                    } else {
+                        "containers"
+                    },
+                ),
+            )
+        } else {
+            let group_zh = match summary_dto.group_key.as_str() {
+                "prod" => "生产组",
+                "db" => "数据库组",
+                "edge" => "边缘组",
+                _ => "其他分组",
+            };
+            let status_zh = match summary_dto.status.as_str() {
+                "offline" => "已离线",
+                "warn" => "负载偏高",
+                "pending" => "等待上报",
+                _ => "运行正常",
+            };
+            (
+                format!("{} · {}", summary_dto.name, group_zh),
+                Some(status_zh.to_string()),
+                format!(
+                    "CPU {:.0}% · 内存 {:.0}% ({:.1}/{:.0} GB) · 磁盘 {:.0}% · 网络 ↓{:.0}/↑{:.0} Mbps · {} 个容器",
+                    summary_dto.cpu_pct,
+                    summary_dto.ram_pct,
+                    summary_dto.ram_used_gb,
+                    summary_dto.ram_total_gb,
+                    summary_dto.disk_pct,
+                    summary_dto.net_in_mbps,
+                    summary_dto.net_out_mbps,
+                    summary_dto.container_count,
+                ),
+            )
         };
         MonitorCardDto {
             redacted: false,
@@ -1610,27 +1666,19 @@ pub async fn share_monitor_card_to_channel(
             region: (!summary_dto.region.is_empty()).then_some(summary_dto.region.clone()),
             card_kind: card_kind.to_string(),
             severity: sev.to_string(),
-            title: format!(
-                "{} · {}",
-                summary_dto.name,
-                group_label_for(&summary_dto.group_key)
-            ),
-            badge: Some(summary_dto.status.to_uppercase()),
-            summary: format!(
-                "CPU {:.0}% · RAM {:.0}% ({:.1}/{:.0} GB) · Disk {:.0}% · Net ↓{:.0}/↑{:.0} Mbps · {} containers",
-                summary_dto.cpu_pct,
-                summary_dto.ram_pct,
-                summary_dto.ram_used_gb,
-                summary_dto.ram_total_gb,
-                summary_dto.disk_pct,
-                summary_dto.net_in_mbps,
-                summary_dto.net_out_mbps,
-                summary_dto.container_count,
-            ),
+            title,
+            badge,
+            summary,
             cpu_pct: Some(summary_dto.cpu_pct),
             ram_pct: Some(summary_dto.ram_pct),
             disk_pct: Some(summary_dto.disk_pct),
             net_in_mbps: Some(summary_dto.net_in_mbps),
+            online_count: None,
+            warn_count: None,
+            offline_count: None,
+            total_count: None,
+            group_key: Some(summary_dto.group_key.clone()),
+            container_count: Some(summary_dto.container_count),
             incident_id: None,
             target_tab: Some("node".to_string()),
             generated_at: Some(Utc::now()),
@@ -1667,6 +1715,40 @@ pub async fn share_monitor_card_to_channel(
         } else {
             "ok"
         };
+        let (title, badge, summary) = if is_en {
+            let server_word = if total == 1 { "server" } else { "servers" };
+            (
+                format!("Beacon Fleet Status ({online}/{total} online)"),
+                Some(if offline > 0 {
+                    format!("{offline} OFFLINE")
+                } else if warn > 0 {
+                    format!("{warn} WARN")
+                } else if all_pending {
+                    "PENDING".to_string()
+                } else {
+                    "HEALTHY".to_string()
+                }),
+                format!(
+                    "{online} online · {warn} elevated load · {offline} offline across {total} monitored {server_word}"
+                ),
+            )
+        } else {
+            (
+                format!("Beacon 节点概览（{online}/{total} 在线）"),
+                Some(if offline > 0 {
+                    format!("{offline} 台离线")
+                } else if warn > 0 {
+                    format!("{warn} 台高负载")
+                } else if all_pending {
+                    "等待上报".to_string()
+                } else {
+                    "运行正常".to_string()
+                }),
+                format!(
+                    "在线 {online} · 高负载 {warn} · 离线 {offline}（共监控 {total} 台服务器）"
+                ),
+            )
+        };
         MonitorCardDto {
             redacted: false,
             node_id: None,
@@ -1674,23 +1756,19 @@ pub async fn share_monitor_card_to_channel(
             region: None,
             card_kind: "fleet_summary".to_string(),
             severity: sev.to_string(),
-            title: format!("Beacon Fleet Status ({online}/{total} online)"),
-            badge: Some(if offline > 0 {
-                format!("{offline} OFFLINE")
-            } else if warn > 0 {
-                format!("{warn} WARN")
-            } else if all_pending {
-                "PENDING".to_string()
-            } else {
-                "HEALTHY".to_string()
-            }),
-            summary: format!(
-                "{online} online · {warn} elevated load · {offline} offline across {total} monitored servers"
-            ),
+            title,
+            badge,
+            summary,
             cpu_pct: None,
             ram_pct: None,
             disk_pct: None,
             net_in_mbps: None,
+            online_count: Some(online.min(u32::MAX as usize) as u32),
+            warn_count: Some(warn.min(u32::MAX as usize) as u32),
+            offline_count: Some(offline.min(u32::MAX as usize) as u32),
+            total_count: Some(total.min(u32::MAX as usize) as u32),
+            group_key: None,
+            container_count: None,
             incident_id: None,
             target_tab: Some("fleet".to_string()),
             generated_at: Some(Utc::now()),
@@ -2540,6 +2618,12 @@ async fn evaluate_threshold_rules(
                             ram_pct: Some(ram_pct),
                             disk_pct: Some(disk_pct),
                             net_in_mbps: Some(net_in_mbps),
+                            online_count: None,
+                            warn_count: None,
+                            offline_count: None,
+                            total_count: None,
+                            group_key: None,
+                            container_count: None,
                             incident_id: Some(created_inc_id),
                             target_tab: Some("alerts".to_string()),
                             generated_at: Some(now),
@@ -2659,6 +2743,12 @@ async fn evaluate_threshold_rules(
                         ram_pct: Some(ram_pct),
                         disk_pct: Some(disk_pct),
                         net_in_mbps: Some(net_in_mbps),
+                        online_count: None,
+                        warn_count: None,
+                        offline_count: None,
+                        total_count: None,
+                        group_key: None,
+                        container_count: None,
                         incident_id: Some(created_inc_id),
                         target_tab: Some("alerts".to_string()),
                         generated_at: Some(now),

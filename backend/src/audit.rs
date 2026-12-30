@@ -98,6 +98,23 @@ fwd! {
             h.remove("x-forwarded-proto");
             h.remove("x-forwarded-host");
             h.remove("forwarded");
+            h.remove("cf-ipcountry");
+            h.remove("cf-region");
+            h.remove("cf-ipcity");
+            h.remove("cloudfront-viewer-country");
+            h.remove("cloudfront-viewer-country-region-name");
+            h.remove("cloudfront-viewer-city");
+            h.remove("x-vercel-ip-country");
+            h.remove("x-vercel-ip-country-region");
+            h.remove("x-vercel-ip-city");
+            h.remove("eo-client-ipcountry");
+            h.remove("x-geo-country");
+            h.remove("x-geo-region");
+            h.remove("x-geo-city");
+            h.remove("x-client-country");
+            h.remove("x-client-region");
+            h.remove("x-client-city");
+            h.remove("x-country-code");
             if let Some(ip) = peer && let Ok(v) = HeaderValue::from_str(&ip.to_string()) {
                 h.insert("x-real-ip", v);
             }
@@ -776,5 +793,55 @@ mod tests {
             Some("https")
         );
         assert_eq!(client_ip(&proxy_hdrs).as_deref(), Some("203.0.113.8"));
+    }
+
+    #[test]
+    fn sanitize_forwarded_headers_strips_cdn_geo_headers_for_untrusted_peers_only() {
+        let untrusted_peer: IpAddr = "198.51.100.77".parse().unwrap();
+        let trusted_proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        let trusted_cidrs = vec!["10.0.0.0/8".to_string()];
+
+        let mut direct_hdrs = HeaderMap::new();
+        direct_hdrs.insert("cf-ipcountry", HeaderValue::from_static("US"));
+        direct_hdrs.insert("cf-ipcity", HeaderValue::from_static("New York"));
+        direct_hdrs.insert("cf-region", HeaderValue::from_static("New York"));
+        direct_hdrs.insert("cloudfront-viewer-country", HeaderValue::from_static("DE"));
+        direct_hdrs.insert("x-vercel-ip-country", HeaderValue::from_static("JP"));
+        direct_hdrs.insert("x-geo-country", HeaderValue::from_static("CN"));
+        direct_hdrs.insert("x-geo-city", HeaderValue::from_static("Hangzhou"));
+        direct_hdrs.insert("eo-client-ipcountry", HeaderValue::from_static("SG"));
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut direct_hdrs,
+            Some(untrusted_peer),
+            true,
+            &trusted_cidrs,
+        );
+        assert!(direct_hdrs.get("cf-ipcountry").is_none());
+        assert!(direct_hdrs.get("cf-ipcity").is_none());
+        assert!(direct_hdrs.get("cf-region").is_none());
+        assert!(direct_hdrs.get("cloudfront-viewer-country").is_none());
+        assert!(direct_hdrs.get("x-vercel-ip-country").is_none());
+        assert!(direct_hdrs.get("x-geo-country").is_none());
+        assert!(direct_hdrs.get("x-geo-city").is_none());
+        assert!(direct_hdrs.get("eo-client-ipcountry").is_none());
+
+        let mut proxy_hdrs = HeaderMap::new();
+        proxy_hdrs.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.8"));
+        proxy_hdrs.insert("cf-ipcountry", HeaderValue::from_static("JP"));
+        proxy_hdrs.insert("cf-ipcity", HeaderValue::from_static("Tokyo"));
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut proxy_hdrs,
+            Some(trusted_proxy),
+            true,
+            &trusted_cidrs,
+        );
+        assert_eq!(
+            proxy_hdrs.get("cf-ipcountry").and_then(|v| v.to_str().ok()),
+            Some("JP")
+        );
+        assert_eq!(
+            proxy_hdrs.get("cf-ipcity").and_then(|v| v.to_str().ok()),
+            Some("Tokyo")
+        );
     }
 }
