@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-9',
+        version: 'v1.0.9',
+        date: '2026-12-30',
+        rfc822Date: 'Wed, 30 Dec 2026 04:55:00 GMT',
+        category: 'Security Audit, Beacon Redesign & Networking',
+        title: 'Full-Project Security & Zero-Peek Audit, Beacon Monitor Redesign, Proxy/Sleep-Wake Recovery & NSH 0.11.1',
+        summary:
+          'Shipped all-platform v1.0.9 with a full-project security, Zero-Peek privacy, 4-role RBAC & scope-bound E2EE Notebook hardening pass, a redesigned Desktop & Mobile Beacon server monitor with interactive dual-series charts and private alert-channel redaction, resilient WebSocket HTTP CONNECT / SOCKS5h proxy and sleep/wake recovery, Pulse long-range rollup metrics, automated multi-platform oarchat-agent release binaries with SHA-256 checksums, and longbridge/nsh 0.11.1 + Rust 1.101.0.',
+        highlights: [
+          'Completed full-project security & Zero-Peek audit hardening: remediated Web blob XSS, bound E2EE Notebook envelopes to workspace/user scope, tightened 4-role RBAC, local/media cache isolation, SSRF net_guard validation, and PostgreSQL cascade/lookup indexes (0089).',
+          'Redesigned OarChat Beacon across Desktop and Mobile with a calm 4-core KPI grid, equal-height host cards, interactive dual-series charts with proportional outage-gap axis, Docker/Processes/Probes tabs, atomic ack-all incidents, and consistent private alert-channel redaction.',
+          'Added 3-state connection grace window, sleep/wake & network-handoff WebSocket recovery, native HTTP CONNECT / SOCKS5h proxy + platform TLS verifier, Pulse long-range rollups (0087), automated Linux/macOS oarchat-agent release binaries, and upgraded to nsh 0.11.1 + Rust 1.101.0.',
+        ],
+      },
+      {
         id: 'v1-0-8',
         version: 'v1.0.8',
         date: '2026-12-27',
@@ -205,6 +220,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-9',
+        version: 'v1.0.9',
+        date: '2026-12-30',
+        rfc822Date: 'Wed, 30 Dec 2026 04:55:00 GMT',
+        category: '安全审计、Beacon 重构与网络可靠性',
+        title: '全项目安全与零窥探审计加固、Beacon 监控界面重构、原生代理与休眠恢复、NSH 0.11.1 升级',
+        summary:
+          '正式发布全平台 v1.0.9，完成全项目安全、零窥探隐私、四角色 RBAC 与作用域绑定 E2EE 笔记本深度加固；跨桌面与移动端全面重构 Beacon 服务器监控（双曲线交互图表、私有告警频道统一脱敏与一键批量确认）；新增原生 WebSocket 代理与休眠切网恢复、Pulse 超长区间精确聚合、全平台 oarchat-agent 自动化发行（附 SHA-256 校验）以及 longbridge/nsh 0.11.1 + Rust 1.101.0 引擎升级。',
+        highlights: [
+          '全项目安全与零窥探隐私审计加固：修复 Web Blob XSS、为 E2EE 笔记本信封绑定工作区/用户作用域、收紧四角色 RBAC 与本地/媒体缓存零窥探隔离、强化 SSRF net_guard 防护并补齐 PostgreSQL 索引（0089）。',
+          '跨桌面与移动端重构 OarChat Beacon：4 核心指标网格、等高主机卡片与 Apps Hub 布局、按中断时长比例绘制的双曲线交互图、Docker/进程/探针子标签、一键批量确认告警与私有告警频道统一脱敏。',
+          '新增三态连接宽限窗口、休眠/切网 WebSocket 恢复、原生 HTTP CONNECT / SOCKS5h 代理与系统平台 TLS 校验、Pulse 精确聚合（0087）、Linux/macOS oarchat-agent 自动化发行，并升级至 nsh 0.11.1 与 Rust 1.101.0。',
+        ],
+      },
       {
         id: 'v1-0-8',
         version: 'v1.0.8',
