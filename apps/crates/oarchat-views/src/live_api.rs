@@ -3197,12 +3197,20 @@ compact_items! {
             hydrate_active_workspace(store);
         }
         if !store.is_workspace_guest_untracked() {
+            crate::pilot_api::ensure_local_machine_auto_paired(store, false);
             if (store.rail_view.get_untracked() == RailView::Apps
                 && store.active_workspace_app.get_untracked()
                     == Some(crate::state::WorkspaceAppId::Beacon))
                 || store.monitor.mobile_node_open.get_untracked()
             {
                 crate::monitor_api::hydrate_monitor(store, false);
+            } else if (store.rail_view.get_untracked() == RailView::Apps
+                && store.active_workspace_app.get_untracked()
+                    == Some(crate::state::WorkspaceAppId::Pilot))
+                || store.pilot.mobile_session_open.get_untracked()
+            {
+                crate::pilot_api::hydrate_pilot(store, false);
+                crate::pilot_api::flush_pending_pilot_approvals(store);
             } else if store.rail_view.get_untracked() == RailView::Apps
                 && store.active_workspace_app.get_untracked()
                     == Some(crate::state::WorkspaceAppId::Pulse)
@@ -4129,13 +4137,22 @@ compact_items! {
             if ws_id.is_nil() {
                 return;
             }
-            if !store.is_workspace_guest_untracked()
-                && ((store.rail_view.get_untracked() == crate::state::RailView::Apps
+            if !store.is_workspace_guest_untracked() {
+                crate::pilot_api::ensure_local_machine_auto_paired(store, false);
+                if (store.rail_view.get_untracked() == crate::state::RailView::Apps
                     && store.active_workspace_app.get_untracked()
                         == Some(crate::state::WorkspaceAppId::Beacon))
-                    || store.monitor.mobile_node_open.get_untracked())
-            {
-                crate::monitor_api::hydrate_monitor(store, true);
+                    || store.monitor.mobile_node_open.get_untracked()
+                {
+                    crate::monitor_api::hydrate_monitor(store, true);
+                } else if (store.rail_view.get_untracked() == crate::state::RailView::Apps
+                    && store.active_workspace_app.get_untracked()
+                        == Some(crate::state::WorkspaceAppId::Pilot))
+                    || store.pilot.mobile_session_open.get_untracked()
+                {
+                    crate::pilot_api::hydrate_pilot(store, true);
+                    crate::pilot_api::flush_pending_pilot_approvals(store);
+                }
             }
             let now_ms = Utc::now().timestamp_millis();
             let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {
@@ -5923,6 +5940,7 @@ compact_items! {
         let mut parsed_icons: Vec<(Uuid, Uuid, String)> = Vec::new();
         let mut parsed_an: Vec<(Uuid, Uuid, oarchat_protocol::AnalyticsCardDto)> = Vec::new();
         let mut parsed_mon: Vec<(Uuid, Uuid, oarchat_protocol::MonitorCardDto)> = Vec::new();
+        let mut parsed_pilot: Vec<(Uuid, Uuid, oarchat_protocol::PilotCardDto)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -5975,6 +5993,17 @@ compact_items! {
                 };
                 parsed_mon.push((dto.id, dto.client_msg_id, effective));
             }
+            if let Some(val) = dto.body.get("pilot_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::PilotCardDto>(val.clone())
+            {
+                let effective = if store.is_workspace_guest_untracked() {
+                    oarchat_protocol::PilotCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                parsed_pilot.push((dto.id, dto.client_msg_id, effective));
+            }
         }
         if !parsed.is_empty() {
             store.meeting_cards.update(|m| {
@@ -6019,6 +6048,16 @@ compact_items! {
         if !parsed_mon.is_empty() {
             store.monitor_cards.update(|m| {
                 for (id, cid, card) in parsed_mon {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_pilot.is_empty() {
+            store.pilot_cards.update(|m| {
+                for (id, cid, card) in parsed_pilot {
                     if !cid.is_nil() {
                         m.insert(cid, card.clone());
                     }
@@ -6165,6 +6204,21 @@ compact_items! {
                                 let ckey = confirmed.stable_key();
                                 let sid = dto.id;
                                 store.monitor_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            if let Some(pilot_val) = dto.body.get("pilot_card")
+                                && let Ok(card) = serde_json::from_value::<
+                                    oarchat_protocol::PilotCardDto,
+                                >(pilot_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.pilot_cards.update(|m| {
                                     m.insert(ckey, card.clone());
                                     m.insert(sid, card.clone());
                                     if !optimistic_id.is_nil() {

@@ -3451,6 +3451,7 @@ async fn load_channel_messages(
             if redact_analytics_cards {
                 crate::models::redact_analytics_card_in_body(&mut body);
                 crate::models::redact_monitor_card_in_body(&mut body);
+                crate::models::redact_pilot_card_in_body(&mut body);
             }
             let est_row = estimate_json_bytes(&body)
                 .saturating_add(sender_name.len())

@@ -3618,6 +3618,9 @@ pub async fn edit_message_detailed_with_limit(
     let has_monitor_card = original_body
         .get("monitor_card")
         .is_some_and(|v| !v.is_null());
+    let has_pilot_card = original_body
+        .get("pilot_card")
+        .is_some_and(|v| !v.is_null());
     let has_card = original_body.get("card").is_some_and(|v| !v.is_null());
     let has_meeting = original_body.get("meeting").is_some_and(|v| !v.is_null());
     if raw_text.is_empty()
@@ -3626,6 +3629,7 @@ pub async fn edit_message_detailed_with_limit(
         && !has_notebook_card
         && !has_analytics_card
         && !has_monitor_card
+        && !has_pilot_card
         && !has_card
         && !has_meeting
     {
@@ -5538,6 +5542,7 @@ async fn hydrate_messages_with_conn(
         let mut message = message_from_row(&row);
         if message.body.get("analytics_card").is_some()
             || message.body.get("monitor_card").is_some()
+            || message.body.get("pilot_card").is_some()
         {
             analytics_channel_ids.insert(message.channel_id);
         }
@@ -5573,6 +5578,7 @@ async fn hydrate_messages_with_conn(
                 if guest_set.contains(&msg.channel_id) {
                     crate::models::redact_analytics_card_in_body(&mut msg.body);
                     crate::models::redact_monitor_card_in_body(&mut msg.body);
+                    crate::models::redact_pilot_card_in_body(&mut msg.body);
                 }
             }
         }

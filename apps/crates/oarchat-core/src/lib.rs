@@ -10,6 +10,7 @@ pub mod notebook_crypto;
 pub mod notebook_index;
 pub mod notebook_model;
 pub mod notify;
+pub mod pilot_crypto;
 pub mod store;
 pub mod traits;
 
@@ -31,6 +32,7 @@ pub use notify::{
     ChannelNotifyLevel, FocusModeState, NotificationDecision, NotificationPolicy, QuietHours,
     effective_channel_notify_level,
 };
+pub use pilot_crypto::{PilotDeviceIdentity, PilotE2eeChannel, generate_pilot_master_seed};
 pub use traits::{
     CoreError, CoreResult, CredentialStore, HttpRequest, HttpResponse, LocalDraftRecord,
     LocalStore, OutboxEntry, StoredCredentials, TaskExecutor, Transport,

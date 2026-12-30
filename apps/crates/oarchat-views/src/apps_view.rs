@@ -8,6 +8,7 @@
 
 use crate::analytics_view::analytics_pane_view;
 use crate::monitor_view::monitor_pane_view;
+use crate::pilot_view::{pilot_desktop_sidebar, pilot_island_view, pilot_pane_view};
 use crate::row_hover_wash;
 use crate::state::{
     ClientStore, RailView, WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId,
@@ -80,6 +81,15 @@ fn render_active_workspace_app(store: ClientStore, app: WorkspaceAppId) -> View 
     match app {
         WorkspaceAppId::Pulse => analytics_pane_view(store).key("apps-active-pulse"),
         WorkspaceAppId::Beacon => monitor_pane_view(store).key("apps-active-beacon"),
+        WorkspaceAppId::Pilot => pilot_pane_view(store).key("apps-active-pilot"),
+    }
+}
+
+fn render_active_workspace_app_island(store: ClientStore, app: WorkspaceAppId) -> View {
+    match app {
+        WorkspaceAppId::Pulse => analytics_pane_view(store).key("apps-active-pulse"),
+        WorkspaceAppId::Beacon => monitor_pane_view(store).key("apps-active-beacon"),
+        WorkspaceAppId::Pilot => pilot_island_view(store).key("apps-active-pilot-island"),
     }
 }
 
@@ -320,7 +330,13 @@ fn render_apps_sidebar_inner(store: ClientStore, docked_on_canvas: bool, top_ins
 /// Borderless `P::canvas()` Apps sidebar mounted beside the Left Icon Rail on Desktop
 /// Flat Floating Island shell (matching `workspace_channel_sidebar` & `support_desktop_queue_sidebar`).
 pub fn apps_desktop_sidebar(store: ClientStore, top_inset: f32) -> View {
-    render_apps_sidebar_inner(store, true, top_inset)
+    view().h_full().flex_shrink_0().child(dynamic(move || {
+        if store.active_workspace_app.get() == Some(WorkspaceAppId::Pilot) {
+            pilot_desktop_sidebar(store, true, top_inset).key("apps-sidebar-pilot")
+        } else {
+            render_apps_sidebar_inner(store, true, top_inset).key("apps-sidebar-hub")
+        }
+    }))
 }
 
 fn render_desktop_app_card(
@@ -711,7 +727,7 @@ fn apps_desktop_hub_page(store: ClientStore) -> View {
 pub fn apps_desktop_island(store: ClientStore) -> View {
     view().size_full().bg(P::surface()).child(dynamic(move || {
         match store.active_workspace_app.get() {
-            Some(app) => render_active_workspace_app(store, app),
+            Some(app) => render_active_workspace_app_island(store, app),
             None => apps_desktop_hub_page(store).key("apps-hub-page"),
         }
     }))

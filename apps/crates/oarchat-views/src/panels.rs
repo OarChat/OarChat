@@ -1184,6 +1184,9 @@ fn render_thread_msg_card(
     col = col.child(crate::monitor_view::render_monitor_card_el(
         s, stable_key, touch,
     ));
+    col = col.child(crate::pilot_view::render_pilot_card_el(
+        s, stable_key, touch,
+    ));
     if !m.attachments.is_empty() {
         col = col.child(att::render_message_attachments_in_panel(
             s,

@@ -273,7 +273,7 @@ define_types! {
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
         RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support, Analytics, Apps }
-        WorkspaceAppId { Pulse, Beacon }
+        WorkspaceAppId { Pulse, Beacon, Pilot }
         WorkspaceAppCategory { All, Growth, Ops }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
@@ -795,7 +795,7 @@ impl WorkspaceAppCategory {
 impl WorkspaceAppId {
     /// Ordered registry of workspace apps. Adding a future app only requires adding a variant,
     /// registering its descriptor here, and matching it in `apps_view` — keeping the Left Rail clean.
-    pub const ALL: &'static [WorkspaceAppId] = &[Self::Pulse, Self::Beacon];
+    pub const ALL: &'static [WorkspaceAppId] = &[Self::Pulse, Self::Beacon, Self::Pilot];
 
     pub const fn slug(self) -> &'static str {
         self.descriptor().slug
@@ -821,6 +821,16 @@ impl WorkspaceAppId {
                 description_key: "appsBeaconDescription",
                 category: WorkspaceAppCategory::Ops,
                 icon: oarchat_ui::TideIcon::Server,
+                restricted_from_guests: true,
+            },
+            Self::Pilot => WorkspaceAppDescriptor {
+                id: Self::Pilot,
+                slug: "pilot",
+                title_key: "appsPilotTitle",
+                subtitle_key: "appsPilotSubtitle",
+                description_key: "appsPilotDescription",
+                category: WorkspaceAppCategory::Ops,
+                icon: oarchat_ui::TideIcon::Terminal,
                 restricted_from_guests: true,
             },
         }
@@ -1584,6 +1594,8 @@ compact_items! {
         analytics: crate::analytics_state::AnalyticsClientState,
         monitor_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>>,
         monitor: crate::monitor_state::MonitorClientState,
+        pilot_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::PilotCardDto>>,
+        pilot: crate::pilot_state::PilotClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
@@ -1597,6 +1609,7 @@ compact_items! {
         has_any_email_metas_memo: Memo<bool>,
         has_any_analytics_cards_memo: Memo<bool>,
         has_any_monitor_cards_memo: Memo<bool>,
+        has_any_pilot_cards_memo: Memo<bool>,
     }
 }
 
@@ -2223,6 +2236,9 @@ define_client_store! {
         pub monitor_cards: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>> = c.monitor_cards_sig,
         pub has_any_monitor_cards_memo: Memo<bool> = c.has_any_monitor_cards_memo,
         pub monitor: crate::monitor_state::MonitorClientState = c.monitor,
+        pub pilot_cards: Signal<HashMap<Uuid, oarchat_protocol::PilotCardDto>> = c.pilot_cards_sig,
+        pub has_any_pilot_cards_memo: Memo<bool> = c.has_any_pilot_cards_memo,
+        pub pilot: crate::pilot_state::PilotClientState = c.pilot,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -6450,6 +6466,8 @@ compact_items! {
             let analytics = crate::analytics_state::AnalyticsClientState::new();
             let monitor_cards_sig = signal(HashMap::new());
             let monitor = crate::monitor_state::MonitorClientState::new();
+            let pilot_cards_sig = signal(HashMap::new());
+            let pilot = crate::pilot_state::PilotClientState::new();
             let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
             let notebook = crate::notebook_state::NotebookClientState::new(
                 live_mode,
@@ -6704,6 +6722,7 @@ compact_items! {
             let has_any_email_metas_memo = computed(move || email_metas_sig.with(|m| !m.is_empty()));
             let has_any_analytics_cards_memo = computed(move || analytics_cards_sig.with(|m| !m.is_empty()));
             let has_any_monitor_cards_memo = computed(move || monitor_cards_sig.with(|m| !m.is_empty()));
+            let has_any_pilot_cards_memo = computed(move || pilot_cards_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
@@ -6714,12 +6733,12 @@ compact_items! {
                 channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
                 notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook, analytics_cards_sig, analytics,
-                monitor_cards_sig, monitor,
+                monitor_cards_sig, monitor, pilot_cards_sig, pilot,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
                 viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
                 has_any_structured_cards_memo, has_any_email_metas_memo, has_any_analytics_cards_memo,
-                has_any_monitor_cards_memo,
+                has_any_monitor_cards_memo, has_any_pilot_cards_memo,
             });
             store
                 .notebook
@@ -7530,6 +7549,16 @@ compact_items! {
                 });
             }
             if self
+                .pilot_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.pilot_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
                 .email_metas
                 .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
             {
@@ -7901,7 +7930,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards, self.monitor_cards,
+                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards, self.monitor_cards, self.pilot_cards,
                 self.structured_cards, self.email_metas, self.internal_only_msg_ids, self.message_icon_emojis,
                 self.ephemeral_messages, self.card_action_inflight, self.email_reply_open_msg, self.email_reply_draft,
                 self.email_reply_busy, self.channel_integrations_tab, self.channel_email_inboxes,
@@ -7926,6 +7955,8 @@ compact_items! {
             self.apps_category_filter.set(WorkspaceAppCategory::All);
             self.analytics.reset();
             self.monitor.reset();
+            self.pilot.reset();
+            crate::pilot_api::stop_embedded_pilot_on_signout();
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
             self.audit_time_filter.set("all".to_string());
@@ -9781,6 +9812,28 @@ compact_items! {
                     }
                 }
             }
+            if found_ch
+                && let Some(pilot_val) = message.body.get("pilot_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::PilotCardDto>(pilot_val.clone())
+            {
+                let effective = if self.is_workspace_guest_untracked() {
+                    oarchat_protocol::PilotCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                if store_msg_meta {
+                    let mkey = msg.stable_key();
+                    let mid = msg.id;
+                    self.pilot_cards.update(|m| {
+                        m.insert(mkey, effective.clone());
+                        m.insert(mid, effective.clone());
+                        if !client_id.is_nil() {
+                            m.insert(client_id, effective);
+                        }
+                    });
+                }
+            }
             if store_msg_meta
                 && let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
@@ -10210,6 +10263,27 @@ compact_items! {
                     if let Some(card) = parsed_monitor {
                         let effective = if is_guest {
                             oarchat_protocol::MonitorCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
+                    }
+                });
+                let parsed_pilot = message.body.get("pilot_card").and_then(|val| {
+                    serde_json::from_value::<oarchat_protocol::PilotCardDto>(val.clone()).ok()
+                });
+                self.pilot_cards.update(|m| {
+                    if let Some(card) = parsed_pilot {
+                        let effective = if is_guest {
+                            oarchat_protocol::PilotCardDto::redacted_placeholder()
                         } else {
                             card
                         };
@@ -10905,6 +10979,7 @@ compact_items! {
                         self.clear_active_workspace_view_state();
                         self.analytics.reset();
                         self.monitor.reset();
+                        self.pilot.reset();
                         if let Some(first) = next_first {
                             self.active_workspace_id.set(first.id);
                             self.rename_workspace_input.set(first.name);
@@ -10920,6 +10995,11 @@ compact_items! {
                             }
                             let rv_now = self.rail_view.get_untracked();
                             let active_app_now = self.active_workspace_app.get_untracked();
+                            if self.is_workspace_guest_untracked() {
+                                crate::pilot_api::stop_embedded_pilot_on_signout();
+                            } else {
+                                crate::pilot_api::ensure_local_machine_auto_paired(self, false);
+                            }
                             if rv_now == RailView::Analytics
                                 || (rv_now == RailView::Apps
                                     && active_app_now == Some(WorkspaceAppId::Pulse))
@@ -10939,11 +11019,26 @@ compact_items! {
                             {
                                 if self.is_workspace_guest_untracked() {
                                     self.active_workspace_app.set(None);
+                                    self.monitor.mobile_node_open.set(false);
                                     if !self.has_visible_workspace_apps_untracked() {
                                         self.rail_view.set(RailView::Home);
                                     }
                                 } else {
                                     crate::monitor_api::hydrate_monitor(self, true);
+                                }
+                            } else if rv_now == RailView::Apps
+                                && active_app_now == Some(WorkspaceAppId::Pilot)
+                            {
+                                crate::pilot_stream::clear_e2ee_detail_cache();
+                                if self.is_workspace_guest_untracked() {
+                                    self.active_workspace_app.set(None);
+                                    self.pilot.close_modal();
+                                    self.pilot.mobile_session_open.set(false);
+                                    if !self.has_visible_workspace_apps_untracked() {
+                                        self.rail_view.set(RailView::Home);
+                                    }
+                                } else {
+                                    crate::pilot_api::hydrate_pilot(self, true);
                                 }
                             } else if rv_now == RailView::Apps
                                 && !self.has_visible_workspace_apps_untracked()
@@ -10956,6 +11051,8 @@ compact_items! {
                             self.active_workspace_app.set(None);
                             self.rail_view.set(RailView::Home);
                             self.monitor.mobile_node_open.set(false);
+                            self.pilot.close_modal();
+                            self.pilot.mobile_session_open.set(false);
                             self.persist_boot_snapshot();
                         }
                     } else {
@@ -14113,6 +14210,24 @@ compact_items! {
                 && !self.is_workspace_guest_untracked()
                 && self.monitor.modal.get_untracked() != crate::monitor_state::MonitorModal::None
         }
+        /// Whether a Pilot modal is currently mounted and visible on the active surface.
+        pub fn has_mounted_pilot_modal(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && self.rail_view.get() == RailView::Apps
+                && self.active_workspace_app.get() == Some(WorkspaceAppId::Pilot)
+                && !self.is_workspace_guest()
+                && self.pilot.modal.get() != crate::pilot_state::PilotModal::None
+        }
+        /// Untracked equivalent of [`Self::has_mounted_pilot_modal`] for event/back handlers.
+        pub fn has_mounted_pilot_modal_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && self.rail_view.get_untracked() == RailView::Apps
+                && self.active_workspace_app.get_untracked() == Some(WorkspaceAppId::Pilot)
+                && !self.is_workspace_guest_untracked()
+                && self.pilot.modal.get_untracked() != crate::pilot_state::PilotModal::None
+        }
         /// Whether a Pulse Analytics modal is currently mounted and visible on the active surface
         /// (reactive read for `computed` back traps and iOS swipe-back guards).
         pub fn has_mounted_pulse_modal(self) -> bool {
@@ -14164,9 +14279,11 @@ compact_items! {
             batch(|| {
                 if reset_mobile_node {
                     self.monitor.mobile_node_open.set(false);
+                    self.pilot.mobile_session_open.set(false);
                 }
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
+                self.pilot.close_modal();
                 self.analytics.close_modal();
                 self.analytics.dismiss_popovers();
             });
@@ -14219,6 +14336,10 @@ compact_items! {
                     crate::monitor_api::hydrate_monitor(self, false);
                     crate::monitor_api::ensure_monitor_poller(self);
                 }
+                WorkspaceAppId::Pilot => {
+                    crate::pilot_api::hydrate_pilot(self, false);
+                    crate::pilot_api::ensure_pilot_poller(self);
+                }
             }
         }
 
@@ -14234,6 +14355,7 @@ compact_items! {
             if is_active_ws {
                 batch(|| {
                     self.monitor.clear_for_guest_downgrade();
+                    self.pilot.clear_for_guest_downgrade();
                     self.analytics.clear_for_guest_downgrade();
                     if self.has_any_monitor_cards_memo.get_untracked() {
                         self.monitor_cards.update(|m| {
@@ -14241,6 +14363,15 @@ compact_items! {
                                 if !card.redacted {
                                     *card =
                                         oarchat_protocol::MonitorCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
+                    if self.has_any_pilot_cards_memo.get_untracked() {
+                        self.pilot_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if !card.redacted {
+                                    *card = oarchat_protocol::PilotCardDto::redacted_placeholder();
                                 }
                             }
                         });
@@ -14264,6 +14395,10 @@ compact_items! {
                 && let Some(app) = self.active_workspace_app.get_untracked()
             {
                 if app == WorkspaceAppId::Beacon && self.monitor.mobile_node_open.get_untracked() {
+                    self.dismiss_workspace_app_transient_overlays(true);
+                    return true;
+                }
+                if app == WorkspaceAppId::Pilot && self.pilot.mobile_session_open.get_untracked() {
                     self.dismiss_workspace_app_transient_overlays(true);
                     return true;
                 }

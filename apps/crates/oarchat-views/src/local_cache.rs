@@ -1281,6 +1281,22 @@ cfg_items! {
                     changed = true;
                 }
             }
+            if let Some(pilot_val) = obj.get("pilot_card") {
+                let already_redacted = pilot_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && pilot_val.get("branch").is_none()
+                    && pilot_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::PilotCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("pilot_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
             if let Some(an_val) = obj.get("analytics_card") {
                 let already_redacted = an_val
                     .get("redacted")
@@ -1685,6 +1701,7 @@ cfg_items! {
                         "notebook_card",
                         "analytics_card",
                         "monitor_card",
+                        "pilot_card",
                         "blocks",
                     ] {
                         if let Some(val) = prev.get(key) {
@@ -1726,6 +1743,22 @@ cfg_items! {
                     )
                 {
                     obj.insert("monitor_card".to_string(), redacted);
+                    changed = true;
+                }
+            }
+            if let Some(pilot_val) = obj.get("pilot_card") {
+                let already_redacted = pilot_val
+                    .get("redacted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && pilot_val.get("branch").is_none()
+                    && pilot_val.get("title").and_then(|v| v.as_str()) == Some("");
+                if !already_redacted
+                    && let Ok(redacted) = serde_json::to_value(
+                        oarchat_protocol::PilotCardDto::redacted_placeholder(),
+                    )
+                {
+                    obj.insert("pilot_card".to_string(), redacted);
                     changed = true;
                 }
             }

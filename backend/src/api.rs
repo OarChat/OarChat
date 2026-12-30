@@ -383,6 +383,31 @@ pub fn router(state: AppState) -> Router {
         "/v1/monitor/incidents/{incident_id}/action" => post(crate::monitor::api::act_on_incident),
         "/v1/monitor/ingest" => post(crate::monitor::api::ingest_agent_telemetry),
         "/v1/monitor/install.sh" => get(crate::monitor::api::get_agent_install_script),
+        // OarChat Pilot Multi-Agent Coding Orchestration (Strict 4-Role RBAC; Guests blocked with 403; Blind E2EE WS Relay)
+        "/v1/workspaces/{workspace_id}/pilot/overview" => get(crate::pilot::api::get_pilot_overview),
+        "/v1/workspaces/{workspace_id}/pilot/hosts" => post(crate::pilot::api::create_pilot_host),
+        "/v1/workspaces/{workspace_id}/pilot/hosts/auto-pair" => post(crate::pilot::api::auto_pair_pilot_host),
+        "/v1/workspaces/{workspace_id}/pilot/projects" => post(crate::pilot::api::create_pilot_project),
+        "/v1/workspaces/{workspace_id}/pilot/workspaces" => post(crate::pilot::api::create_pilot_workspace),
+        "/v1/workspaces/{workspace_id}/pilot/device-keys" => post(crate::pilot::api::register_pilot_device_key),
+        "/v1/workspaces/{workspace_id}/pilot/share-card" => post(crate::pilot::api::share_pilot_card_to_channel),
+        "/v1/pilot/hosts/{host_id}" => delete(crate::pilot::api::delete_pilot_host),
+        "/v1/pilot/hosts/{host_id}/rotate-token" => post(crate::pilot::api::rotate_pilot_host_token),
+        "/v1/pilot/projects/{project_id}" => delete(crate::pilot::api::delete_pilot_project),
+        "/v1/pilot/projects/{project_id}/refs" => get(crate::pilot::api::get_pilot_project_refs),
+        "/v1/pilot/projects/{project_id}/worktrees" => get(crate::pilot::api::get_pilot_project_worktrees),
+        "/v1/pilot/workspaces/{pilot_ws_id}" => get(crate::pilot::api::get_pilot_workspace_detail).patch(crate::pilot::api::update_pilot_workspace).delete(crate::pilot::api::archive_pilot_workspace),
+        "/v1/pilot/workspaces/{pilot_ws_id}/agents" => post(crate::pilot::api::create_pilot_agent),
+        "/v1/pilot/workspaces/{pilot_ws_id}/cancel" => post(crate::pilot::api::cancel_pilot_turn),
+        "/v1/pilot/workspaces/{pilot_ws_id}/merge-pr" => post(crate::pilot::api::merge_pilot_workspace_pr),
+        "/v1/pilot/workspaces/{pilot_ws_id}/prompt" => post(crate::pilot::api::send_pilot_prompt),
+        "/v1/pilot/workspaces/{pilot_ws_id}/terminal" => post(crate::pilot::api::send_pilot_terminal_input),
+        "/v1/pilot/workspaces/{pilot_ws_id}/attention" => post(crate::pilot::api::update_pilot_attention),
+        "/v1/pilot/permissions/{perm_id}/resolve" => post(crate::pilot::api::resolve_pilot_permission),
+        "/v1/pilot/runner/heartbeat" => post(crate::pilot::api::runner_heartbeat),
+        "/v1/pilot/install.sh" => get(crate::pilot::api::get_runner_install_script),
+        "/v1/pilot/ws/runner" => get(crate::pilot::api::runner_ws_upgrade),
+        "/v1/pilot/ws/client/{pilot_ws_id}" => get(crate::pilot::api::client_ws_upgrade),
     }
     app = app.route(
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/attachments",
@@ -4860,7 +4885,11 @@ async fn evaluate_ws_broadcast_event(
     let has_analytics_or_monitor_card = event
         .get("message")
         .and_then(|m| m.get("body"))
-        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
+        .is_some_and(|b| {
+            b.get("analytics_card").is_some()
+                || b.get("monitor_card").is_some()
+                || b.get("pilot_card").is_some()
+        });
     let mut redact_analytics_for_guest = false;
     if (is_internal_only_msg || has_analytics_or_monitor_card)
         && let Some(cid) = realtime::event_channel_id(&event)
@@ -5378,7 +5407,11 @@ fn project_event_for_ws_client_with_role(
         && event
             .get("message")
             .and_then(|m| m.get("body"))
-            .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
+            .is_some_and(|b| {
+                b.get("analytics_card").is_some()
+                    || b.get("monitor_card").is_some()
+                    || b.get("pilot_card").is_some()
+            });
     if has_internal_meta || needs_legacy_mentions || needs_guest_analytics_redaction {
         let mut projected = event.clone();
         if let Some(root) = projected.as_object_mut() {
@@ -5398,6 +5431,7 @@ fn project_event_for_ws_client_with_role(
         {
             crate::models::redact_analytics_card_in_body(body);
             crate::models::redact_monitor_card_in_body(body);
+            crate::models::redact_pilot_card_in_body(body);
         }
         return projected.to_string();
     }
@@ -5417,6 +5451,19 @@ pub(crate) async fn broadcast_server_message(state: &AppState, outcome: &message
             &outcome.suppressed_user_ids,
         )
         .await;
+        if let Some(ws_id) = outcome.workspace_id
+            && !outcome.message.webhook
+            && let Some(text) = outcome.message.body.get("text").and_then(Value::as_str)
+            && let Some(pilot_prompt) = text.trim().strip_prefix("/pilot ")
+        {
+            let _ = crate::pilot::api::dispatch_pilot_slash_prompt(
+                state,
+                ws_id,
+                outcome.message.sender_id,
+                pilot_prompt,
+            )
+            .await;
+        }
     }
 }
 
@@ -10990,6 +11037,58 @@ mod tests {
         );
         assert_eq!(
             guest_wire["message"]["body"]["monitor_card"]["card_kind"],
+            json!("redacted")
+        );
+    }
+
+    #[test]
+    fn ws_projection_redacts_pilot_card_for_guest_and_preserves_for_member() {
+        let ev = json!({
+            "type": "message.created",
+            "channel_id": Uuid::new_v4(),
+            "message": {
+                "id": Uuid::new_v4(),
+                "mentions": [],
+                "body": {
+                    "text": "",
+                    "pilot_card": {
+                        "redacted": false,
+                        "pilot_workspace_id": "pws-ws-reconnect-1234",
+                        "project_name": "OarChat",
+                        "branch": "fix/ws-reconnect-race",
+                        "host_name": "MacBook Pro",
+                        "card_kind": "summary",
+                        "status": "review",
+                        "title": "Fix #491: ws reconnect race",
+                        "summary": "codex · fix/ws-reconnect-race · +142 -38 · MacBook Pro"
+                    }
+                }
+            },
+            "direct_mentions": []
+        });
+
+        let member_wire: Value =
+            serde_json::from_str(&project_event_for_ws_client_with_role(&ev, true, false)).unwrap();
+        assert_eq!(
+            member_wire["message"]["body"]["pilot_card"]["redacted"],
+            json!(false)
+        );
+        assert_eq!(
+            member_wire["message"]["body"]["pilot_card"]["branch"],
+            json!("fix/ws-reconnect-race")
+        );
+
+        let guest_wire_raw = project_event_for_ws_client_with_role(&ev, true, true);
+        assert!(!guest_wire_raw.contains("fix/ws-reconnect-race"));
+        assert!(!guest_wire_raw.contains("MacBook Pro"));
+        assert!(!guest_wire_raw.contains("Fix #491"));
+        let guest_wire: Value = serde_json::from_str(&guest_wire_raw).unwrap();
+        assert_eq!(
+            guest_wire["message"]["body"]["pilot_card"]["redacted"],
+            json!(true)
+        );
+        assert_eq!(
+            guest_wire["message"]["body"]["pilot_card"]["card_kind"],
             json!("redacted")
         );
     }

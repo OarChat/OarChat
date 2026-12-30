@@ -394,6 +394,11 @@ fn sync_desktop_application_menu(
     };
     let rail_item = |k: &str, sc: &str, target: RailView| {
         let w = show_win.clone();
+        let pilot_shortcut_idx = sc
+            .strip_prefix("mod+")
+            .and_then(|d| d.parse::<usize>().ok())
+            .filter(|&n| (1..=9).contains(&n))
+            .map(|n| n - 1);
         let blocked_guest =
             (target == RailView::Analytics || target == RailView::Apps) && snap.is_workspace_guest;
         let active = authed
@@ -417,6 +422,14 @@ fn sync_desktop_application_menu(
             .checked(active)
             .on_select(move || {
                 if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    if let Some(idx) = pilot_shortcut_idx
+                        && can_trigger_pilot_workspace_shortcut(store)
+                    {
+                        let _ = oarchat_views::pilot_api::select_pilot_workspace_by_shortcut(
+                            store, idx,
+                        );
+                        return;
+                    }
                     if (target == RailView::Analytics || target == RailView::Apps)
                         && store.is_workspace_guest_untracked()
                     {
@@ -1788,6 +1801,16 @@ fn can_trigger_composer_upload_shortcut(s: ClientStore) -> bool {
         && s.overlay.with_untracked(Option::is_none)
 }
 
+fn can_trigger_pilot_workspace_shortcut(s: ClientStore) -> bool {
+    !s.settings_open.get_untracked()
+        && !s.command_palette_open.get_untracked()
+        && s.overlay.with_untracked(Option::is_none)
+        && !s.is_workspace_guest_untracked()
+        && s.rail_view.get_untracked() == RailView::Apps
+        && s.active_workspace_app.get_untracked() == Some(oarchat_views::WorkspaceAppId::Pilot)
+        && !s.has_mounted_pilot_modal_untracked()
+}
+
 fn can_trigger_channel_page_scroll(s: ClientStore) -> bool {
     can_trigger_composer_upload_shortcut(s)
         && !s.active_channel_id.get_untracked().is_nil()
@@ -1874,6 +1897,10 @@ fn handle_global_escape(store: ClientStore) {
         store.has_mounted_beacon_modal_untracked() => {
             store.mark_escape_consumed();
             store.monitor.close_modal();
+        },
+        store.has_mounted_pilot_modal_untracked() => {
+            store.mark_escape_consumed();
+            store.pilot.close_modal();
         },
         store.has_mounted_pulse_modal_untracked() => {
             store.mark_escape_consumed();
@@ -2009,6 +2036,10 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.monitor.close_modal();
         return true;
     }
+    if store.has_mounted_pilot_modal_untracked() {
+        store.pilot.close_modal();
+        return true;
+    }
     if store.has_mounted_pulse_modal_untracked() {
         let _ = store.analytics.dismiss_active_modal();
         return true;
@@ -2058,6 +2089,7 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
         || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
+        || store.has_mounted_pilot_modal()
         || store.has_mounted_pulse_modal()
         || store.has_mounted_pulse_popover()
         || (!is_compact
@@ -2082,6 +2114,9 @@ fn handle_aux_back_button(store: ClientStore) {
         store.command_palette_open.get_untracked() => store.close_command_palette(),
         store.has_mounted_beacon_modal_untracked() => {
             store.monitor.close_modal();
+        },
+        store.has_mounted_pilot_modal_untracked() => {
+            store.pilot.close_modal();
         },
         store.has_mounted_pulse_modal_untracked() => {
             let _ = store.analytics.dismiss_active_modal();
@@ -2221,6 +2256,24 @@ fn bind_global_shortcuts(store: ClientStore) {
                 oarchat_views::trigger_composer_pick_files(store);
             }
         });
+    }
+    // Paseo-aligned `Cmd/Ctrl + 1..9` (and `Alt + 1..9`) workspace shortcuts when Pilot is active
+    for idx in 0..9usize {
+        let digit = idx + 1;
+        for combo in [
+            format!("cmd+{digit}"),
+            format!("ctrl+{digit}"),
+            format!("alt+{digit}"),
+        ] {
+            on_key(&combo, move |_: &str| {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated
+                    && can_trigger_pilot_workspace_shortcut(store)
+                {
+                    let _ =
+                        oarchat_views::pilot_api::select_pilot_workspace_by_shortcut(store, idx);
+                }
+            });
+        }
     }
     for (k, dir) in [("pageup", -1i8), ("pagedown", 1i8)] {
         on_key_with(

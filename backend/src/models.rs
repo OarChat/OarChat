@@ -219,6 +219,31 @@ pub fn redact_monitor_card_in_body(body: &mut Value) -> bool {
     false
 }
 
+/// Attaches a server-generated Pilot coding card onto `messages.body`.
+/// Deliberately NEVER indexes repository/branch/diff fields into `search_text`
+/// so external Guests cannot extract hidden Pilot telemetry (Zero-Peek).
+pub fn attach_pilot_card(body: &mut Value, card: &oarchat_protocol::PilotCardDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(card)
+    {
+        m.insert("pilot_card".into(), v);
+    }
+}
+
+/// Replaces any `pilot_card` inside `messages.body` with a stripped
+/// `PilotCardDto::redacted_placeholder()` before delivering to a Guest user (Zero-Peek).
+pub fn redact_pilot_card_in_body(body: &mut Value) -> bool {
+    if let Some(m) = body.as_object_mut()
+        && m.contains_key("pilot_card")
+        && let Ok(placeholder) =
+            serde_json::to_value(oarchat_protocol::PilotCardDto::redacted_placeholder())
+    {
+        m.insert("pilot_card".into(), placeholder);
+        return true;
+    }
+    false
+}
+
 fn detect_meeting_provider(host: &str) -> &'static str {
     let h = host.to_ascii_lowercase();
     if h == "meet.google.com" {

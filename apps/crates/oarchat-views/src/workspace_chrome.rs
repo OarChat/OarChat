@@ -958,6 +958,8 @@ fn navigate_rail_view(store: ClientStore, dst: RV) {
         store.monitor.close_modal();
         store.monitor.dismiss_popovers();
         store.monitor.mobile_node_open.set(false);
+        store.pilot.close_modal();
+        store.pilot.mobile_session_open.set(false);
         store.analytics.close_modal();
         store.analytics.dismiss_popovers();
     }

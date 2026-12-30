@@ -35,15 +35,14 @@ fn account_key(scope: &str) -> String {
     format!("oarchat.notebook.mk.v1.{clean}")
 }
 
-/// Persists the 32-byte Notebook Master Key in the host OS credential vault.
-/// Returns `Err` when no real OS Keychain is available (never fakes persistence in RAM).
-pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), String> {
-    let acct = account_key(scope);
+/// Persists a 32-byte secret in the host OS credential vault under `acct`.
+/// Used by both E2EE Notebook Master Keys and Pilot Device Master Seeds.
+pub(crate) fn save_vault_key_32(acct: &str, key: &[u8; 32]) -> Result<(), String> {
     if crate::is_in_memory_credential_test_mode() {
         test_notebook_key_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(acct, Zeroizing::new(*key));
+            .insert(acct.to_string(), Zeroizing::new(*key));
         return Ok(());
     }
 
@@ -52,12 +51,12 @@ pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), Strin
         if !crate::PlatformCredentialStore::os_keychain_enabled() {
             return Err("os_keychain_disabled".to_string());
         }
-        apple_keychain_write(&acct, key)
+        apple_keychain_write(acct, key)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows_cred_write(&acct, key)
+        windows_cred_write(acct, key)
     }
 
     #[cfg(target_os = "linux")]
@@ -66,7 +65,7 @@ pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), Strin
             return Err("libsecret_unavailable".to_string());
         }
         let mut encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        let res = crate::linux_libsecret::store(&acct, &encoded);
+        let res = crate::linux_libsecret::store(acct, &encoded);
         encoded.zeroize();
         res
     }
@@ -77,7 +76,7 @@ pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), Strin
             return Err("android_keystore_unavailable".to_string());
         }
         let mut encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        let res = crate::android_keystore::write(&acct, &encoded);
+        let res = crate::android_keystore::write(acct, &encoded);
         encoded.zeroize();
         res
     }
@@ -90,20 +89,18 @@ pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), Strin
         target_os = "android"
     )))]
     {
-        let _ = (&acct, key);
+        let _ = (acct, key);
         Err("os_keychain_unavailable".to_string())
     }
 }
 
-/// Loads the 32-byte Notebook Master Key directly from the host OS credential
-/// vault without caching any copy in static RAM.
-pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String> {
-    let acct = account_key(scope);
+/// Loads a 32-byte secret directly from the host OS credential vault under `acct`.
+pub(crate) fn load_vault_key_32(acct: &str) -> Result<Option<[u8; 32]>, String> {
     if crate::is_in_memory_credential_test_mode() {
         return Ok(test_notebook_key_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&acct)
+            .get(acct)
             .map(|k| **k));
     }
 
@@ -112,12 +109,12 @@ pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String>
         if !crate::PlatformCredentialStore::os_keychain_enabled() {
             return Ok(None);
         }
-        apple_keychain_read(&acct)
+        apple_keychain_read(acct)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows_cred_read(&acct)
+        windows_cred_read(acct)
     }
 
     #[cfg(target_os = "linux")]
@@ -125,7 +122,7 @@ pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String>
         if !crate::linux_libsecret::is_available() {
             return Ok(None);
         }
-        let Some(mut encoded) = crate::linux_libsecret::lookup(&acct)? else {
+        let Some(mut encoded) = crate::linux_libsecret::lookup(acct)? else {
             return Ok(None);
         };
         let dec = base64::engine::general_purpose::STANDARD.decode(encoded.trim());
@@ -146,7 +143,7 @@ pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String>
         if !crate::android_keystore::is_available() {
             return Ok(None);
         }
-        let Some(mut encoded) = crate::android_keystore::read(&acct)? else {
+        let Some(mut encoded) = crate::android_keystore::read(acct)? else {
             return Ok(None);
         };
         let dec = base64::engine::general_purpose::STANDARD.decode(encoded.trim());
@@ -173,6 +170,20 @@ pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String>
         let _ = acct;
         Ok(None)
     }
+}
+
+/// Persists the 32-byte Notebook Master Key in the host OS credential vault.
+/// Returns `Err` when no real OS Keychain is available (never fakes persistence in RAM).
+pub fn save_notebook_master_key(scope: &str, key: &[u8; 32]) -> Result<(), String> {
+    let acct = account_key(scope);
+    save_vault_key_32(&acct, key)
+}
+
+/// Loads the 32-byte Notebook Master Key directly from the host OS credential
+/// vault without caching any copy in static RAM.
+pub fn load_notebook_master_key(scope: &str) -> Result<Option<[u8; 32]>, String> {
+    let acct = account_key(scope);
+    load_vault_key_32(&acct)
 }
 
 /// Checks whether a persisted 32-byte Master Key exists in the OS credential

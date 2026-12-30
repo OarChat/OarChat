@@ -28,6 +28,7 @@ pub mod net_guard;
 pub mod notebook;
 pub mod oauth;
 pub mod ops_web;
+pub mod pilot;
 pub mod preferences;
 pub mod presence;
 pub mod push;

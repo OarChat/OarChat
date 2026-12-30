@@ -40,6 +40,7 @@ pub enum ComposerBlockKind {
     Me,
     Remind,
     Note,
+    Pilot,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +89,16 @@ enum SlashNavItem {
     Custom(oarchat_protocol::CustomSlashCommandDto),
 }
 
-const SLASH_MODES: [SlashSpec; 15] = [
+const SLASH_MODES: [SlashSpec; 16] = [
+    SlashSpec {
+        kind: ComposerBlockKind::Pilot,
+        id: "slash-menu-item-pilot",
+        icon: I::Terminal,
+        tk: "slashCommandPilot",
+        dk: "slashCommandPilotDesc",
+        hint: "/pilot",
+        aliases: &["pilot", "agent", "code", "codex", "claude"],
+    },
     SlashSpec {
         kind: ComposerBlockKind::Remind,
         id: "slash-menu-item-remind",
@@ -309,6 +319,8 @@ comp_fns! {
             ComposerBlockKind::Dnd => format!("/dnd {selected}"),
             ComposerBlockKind::Me if selected.is_empty() => "/me ".to_string(),
             ComposerBlockKind::Me => format!("/me {selected}"),
+            ComposerBlockKind::Pilot if selected.is_empty() => "/pilot ".to_string(),
+            ComposerBlockKind::Pilot => format!("/pilot {selected}"),
             ComposerBlockKind::Remind if selected.is_empty() => "/remind 10m ".to_string(),
             ComposerBlockKind::Remind => format!("/remind 10m {selected}"),
             ComposerBlockKind::Note if selected.is_empty() => "/note ".to_string(),
@@ -1339,15 +1351,22 @@ comp_fns! {
     };
     fn filter_slash_modes(s: ClientStore, query: &str) -> Vec<SlashSpec> => {
         let q = query.trim().to_lowercase();
-        if q.is_empty() { return SLASH_MODES.to_vec(); }
+        let is_guest = s.is_workspace_guest_untracked();
         SLASH_MODES.iter().copied().filter(|sp| {
+            if is_guest && sp.kind == ComposerBlockKind::Pilot {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
             sp.aliases.iter().any(|a| a.contains(&q)) || s.tr(sp.tk).to_lowercase().contains(&q) || s.tr(sp.dk).to_lowercase().contains(&q)
         }).collect()
     };
     fn is_slash_action_kind(k: ComposerBlockKind) -> bool => {
         matches!(
             k,
-            ComposerBlockKind::Remind
+            ComposerBlockKind::Pilot
+                | ComposerBlockKind::Remind
                 | ComposerBlockKind::Status
                 | ComposerBlockKind::Dnd
                 | ComposerBlockKind::Note

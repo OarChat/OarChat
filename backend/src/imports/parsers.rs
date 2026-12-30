@@ -5038,6 +5038,40 @@ pub fn parse_oarchat_archive_with_limits(
                 extra_map.insert("monitor_card".to_string(), clean_card_val);
             }
         }
+        if let Some(card_val) = m.body.get("pilot_card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::PilotCardDto>(card_val.clone())
+        {
+            let clean_opt = |o: Option<String>, max: usize| {
+                o.map(|s| crate::analytics::scoring::truncate_clean_text(&s, max))
+                    .filter(|s| !s.is_empty())
+            };
+            if card.redacted {
+                card = oarchat_protocol::PilotCardDto::redacted_placeholder();
+            } else {
+                card.pilot_workspace_id = clean_opt(card.pilot_workspace_id, 64);
+                card.project_name = clean_opt(card.project_name, 80);
+                card.branch = clean_opt(card.branch, 120);
+                card.host_name = clean_opt(card.host_name, 80);
+                card.card_kind = match card.card_kind.as_str() {
+                    "summary" | "diff" | "pr" | "approval" => card.card_kind,
+                    _ => "summary".to_string(),
+                };
+                card.status = match card.status.as_str() {
+                    "working" | "needs_input" | "review" | "idle" | "done" => card.status,
+                    _ => "idle".to_string(),
+                };
+                card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 160);
+                card.badge = clean_opt(card.badge, 40);
+                card.provider = clean_opt(card.provider, 40);
+                card.summary = crate::pilot::scrub_secrets_for_channel_card(
+                    &crate::analytics::scoring::truncate_clean_text(&card.summary, 400),
+                );
+            }
+            if let Ok(clean_card_val) = serde_json::to_value(card) {
+                extra_map.insert("pilot_card".to_string(), clean_card_val);
+            }
+        }
         let pinned_by = pin_by_msg.get(&m.id).copied();
         archive.push_message_budgeted(
             NormalizedMessage {

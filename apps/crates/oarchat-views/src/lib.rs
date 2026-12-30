@@ -36,6 +36,10 @@ pub mod notebook_context_menu;
 pub mod notebook_state;
 pub mod notebook_view;
 pub mod panels;
+pub mod pilot_api;
+pub mod pilot_state;
+pub mod pilot_stream;
+pub mod pilot_view;
 pub mod pinned_view;
 pub mod saved_view;
 pub mod schedules_view;
@@ -83,6 +87,13 @@ pub use notebook_view::{
 };
 pub use panels::{
     active_overlay_layer, command_palette_overlay, rail_workspace_view, right_inspector_panel,
+};
+pub use pilot_state::{
+    PilotClientState, PilotGroupBy, PilotMobileSubTab, PilotModal, PilotRightTab, PilotSurface,
+};
+pub use pilot_view::{
+    pilot_desktop_sidebar, pilot_island_view, pilot_mobile_session_screen, pilot_overlay_layer,
+    pilot_pane_view,
 };
 pub use pinned_view::pinned_pane_view;
 pub use settings::{

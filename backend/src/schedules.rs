@@ -1415,6 +1415,18 @@ async fn publish_scheduled_delivery(state: &AppState, delivery: ScheduledDeliver
         publish_raw_event(state, grant).await;
     }
     publish_raw_event(state, delivery.event).await;
+    if let Some(ws_id) = delivery.workspace_id
+        && let Some(text) = delivery.message.body.get("text").and_then(Value::as_str)
+        && let Some(pilot_prompt) = text.trim().strip_prefix("/pilot ")
+    {
+        let _ = crate::pilot::api::dispatch_pilot_slash_prompt(
+            state,
+            ws_id,
+            delivery.message.sender_id,
+            pilot_prompt,
+        )
+        .await;
+    }
     if crate::push::has_any_push_channel_enabled(&state.runtime.load()) {
         state.push_wakeup.notify_one();
     }

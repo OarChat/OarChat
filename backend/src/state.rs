@@ -295,6 +295,7 @@ pub_structs! {
     pub struct InMemoryRuntime {
         pub rate_limiter: InMemoryRateLimiter, pub presence: InMemoryPresence,
         pub abuse_tracker: AbuseTracker, pub link_previews: crate::links::LinkPreviewCache,
+        pub pilot_relay: crate::pilot::relay::PilotRelayHub,
     }
     #[derive(Clone)]
     pub struct AppState {

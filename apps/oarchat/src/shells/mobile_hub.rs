@@ -29,9 +29,9 @@ use oarchat_views::{
     mobile_settings_index_view, mobile_threads_list_view, mobile_workspace_subview,
     mobile_workspace_switcher_sheet, monitor_mobile_node_screen, notebook_context_menu_host_view,
     notebook_mobile_detail_screen, notebook_mobile_folder_screen, notebook_mobile_folders_screen,
-    notebook_mobile_reorder_screen, notebook_mobile_root_screen, rail_workspace_view,
-    right_inspector_panel, support_mobile_chat_screen, support_mobile_queue_screen,
-    wire_settings_hydration,
+    notebook_mobile_reorder_screen, notebook_mobile_root_screen, pilot_mobile_session_screen,
+    rail_workspace_view, right_inspector_panel, support_mobile_chat_screen,
+    support_mobile_queue_screen, wire_settings_hydration,
 };
 
 macro_rules! st {
@@ -146,6 +146,7 @@ enum MobileRoute {
     Rail,
     AppsDetail,
     BeaconNode,
+    PilotSession,
     SupportChat,
     NotebookFolders,
     NotebookFolder(NotebookFolderId),
@@ -177,6 +178,7 @@ pub(crate) fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
         || store.reaction_picker_anchor.get() != oarchat_views::ReactionPickerAnchor::None
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
+        || store.has_mounted_pilot_modal()
         || store.has_mounted_pulse_modal()
         || (is_compact && store.has_mounted_pulse_popover())
         || (store.settings_open.get()
@@ -236,6 +238,8 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.monitor.mobile_node_open.set(false);
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
+            store.pilot.mobile_session_open.set(false);
+            store.pilot.close_modal();
             store.analytics.close_modal();
             store.analytics.dismiss_popovers();
             store.notebook.reset_mobile_nav();
@@ -561,6 +565,8 @@ fn render_duo_outer_vertical_bar(
             store.monitor.mobile_node_open.set(false);
             store.monitor.close_modal();
             store.monitor.dismiss_popovers();
+            store.pilot.mobile_session_open.set(false);
+            store.pilot.close_modal();
             store.analytics.close_modal();
             store.analytics.dismiss_popovers();
             store.active_workspace_app.set(None);
@@ -721,6 +727,8 @@ fn render_duo_outer_vertical_bar(
                         store.monitor.mobile_node_open.set(false);
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
+                        store.pilot.mobile_session_open.set(false);
+                        store.pilot.close_modal();
                         store.analytics.close_modal();
                         store.analytics.dismiss_popovers();
                         store.notebook.reset_mobile_nav();
@@ -819,6 +827,11 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                     && store.monitor.mobile_node_open.get()
                 {
                     r.push(MobileRoute::BeaconNode);
+                }
+                if store.active_workspace_app.get() == Some(WorkspaceAppId::Pilot)
+                    && store.pilot.mobile_session_open.get()
+                {
+                    r.push(MobileRoute::PilotSession);
                 }
             }
             if rv == RailView::Support && store.support.mobile_chat_open.get() {
@@ -937,6 +950,8 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                         store.monitor.mobile_node_open.set(false);
                         store.monitor.close_modal();
                         store.monitor.dismiss_popovers();
+                        store.pilot.mobile_session_open.set(false);
+                        store.pilot.close_modal();
                         store.analytics.close_modal();
                         store.analytics.dismiss_popovers();
                         store.active_workspace_app.set(None);
@@ -983,6 +998,18 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                             monitor_mobile_node_screen(store).key("mobile-screen-beacon-node"),
                         ))
                 }
+                MobileRoute::PilotSession => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.dismiss_workspace_app_transient_overlays(true);
+                    })
+                    .child(view().size_full().bg(P::surface()).child(
+                        pilot_mobile_session_screen(store).key("mobile-screen-pilot-session"),
+                    )),
                 MobileRoute::SupportChat => screen()
                     .header_visible(false)
                     .status_bar(media_status_bar)

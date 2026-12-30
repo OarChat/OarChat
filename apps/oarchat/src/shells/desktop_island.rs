@@ -18,7 +18,7 @@ use oarchat_views::{
     ClientStore, ComposerScope, RailView, RightPanel, SidebarChromeLayout, ThemePreference,
     apps_desktop_island, apps_desktop_sidebar, channel_file_drop_overlay, channel_island_header,
     channel_notify_menu_overlay, handle_file_drop_for_scope, message_composer, message_stream,
-    rail_workspace_view, right_inspector_panel, support_desktop_chat_island,
+    pilot_overlay_layer, rail_workspace_view, right_inspector_panel, support_desktop_chat_island,
     support_desktop_queue_sidebar, workspace_channel_sidebar, workspace_channel_sidebar_book,
     workspace_channel_sidebar_drawer, workspace_icon_rail, workspace_lifecycle_banner,
     workspace_menu_overlay,
@@ -947,6 +947,7 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
         }),
         child(win_titlebar),
         child(posture_body),
-        child(workspace_menu_overlay(store))
+        child(workspace_menu_overlay(store)),
+        child(pilot_overlay_layer(store))
     )
 }

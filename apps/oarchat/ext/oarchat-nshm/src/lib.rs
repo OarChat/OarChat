@@ -6,6 +6,7 @@ pub mod fcm;
 pub mod media_picker;
 pub mod notebook_context_menu;
 pub mod notebook_vault_key;
+pub mod pilot_daemon;
 pub mod share;
 pub mod video_poster;
 pub use apns::{
@@ -37,6 +38,11 @@ pub use notebook_vault_key::{
     authenticate_biometrics, clear_all_ram_notebook_keys, clear_notebook_master_key,
     has_saved_notebook_master_key, is_biometric_available, load_notebook_master_key,
     save_notebook_master_key,
+};
+pub use pilot_daemon::{
+    PilotLocalDaemonStatus, PilotLocalMachineInfo, detect_local_machine_info,
+    ensure_local_pilot_daemon_started, has_local_paired_token, inspect_local_pilot_daemon,
+    save_and_start_local_pilot_runner, stop_embedded_pilot_runner_only, stop_local_pilot_daemon,
 };
 pub use share::{
     AndroidApkInstallOutcome, NativeShareResult, VerifiedGalleryMedia,
@@ -3288,9 +3294,98 @@ fn ios_pop_active_nav_controller(animated: bool) -> NativeNavPopOutcome {
     }
 }
 
+/// Loads or creates a persistent 32-byte Pilot device master seed (deriving both Ed25519
+/// approval signing and X25519 E2EE keys across restarts).
+///
+/// Storage hierarchy:
+/// 1. In test mode (`is_in_memory_credential_test_mode()` or `cfg!(test)`): isolated in-memory
+///    seed so tests never touch the host OS Keychain or disk.
+/// 2. OS Keychain / Keystore when available (macOS/iOS Keychain `WhenUnlockedThisDeviceOnly`,
+///    Windows Credential Manager, Linux `libsecret`, Android Keystore).
+/// 3. Fallback: `0600` backup-excluded file inside `platform_app_data_dir()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_or_create_pilot_device_seed() -> [u8; 32] {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use zeroize::Zeroize as _;
+
+    const PILOT_SEED_ACCOUNT: &str = "oarchat.pilot.device_seed_v1";
+
+    static CACHED: OnceLock<[u8; 32]> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let decode_seed = |raw: &str| -> Option<[u8; 32]> {
+            let mut bytes = B64.decode(raw.trim()).ok()?;
+            let arr: Option<[u8; 32]> = bytes.as_slice().try_into().ok();
+            bytes.zeroize();
+            arr
+        };
+
+        if cfg!(test) || is_in_memory_credential_test_mode() {
+            return oarchat_core::generate_pilot_master_seed();
+        }
+
+        // 1. Try native OS Keychain / Credential Manager / Keystore across all 5 platforms
+        if let Ok(Some(seed)) = notebook_vault_key::load_vault_key_32(PILOT_SEED_ACCOUNT) {
+            return seed;
+        }
+
+        // 2. Fallback: 0600 backup-excluded file in platform app data dir
+        let seed_path = platform_app_data_dir().map(|d| d.join("pilot_device_seed_v1.key"));
+        if let Some(ref path) = seed_path
+            && let Ok(mut raw) = std::fs::read_to_string(path)
+        {
+            let parsed = decode_seed(&raw);
+            raw.zeroize();
+            if let Some(seed) = parsed {
+                return seed;
+            }
+        }
+
+        // 3. Generate fresh CSPRNG master seed and persist
+        let seed = oarchat_core::generate_pilot_master_seed();
+        let persisted_in_keychain =
+            notebook_vault_key::save_vault_key_32(PILOT_SEED_ACCOUNT, &seed).is_ok();
+
+        if !persisted_in_keychain && let Some(ref path) = seed_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut encoded = B64.encode(seed);
+            if std::fs::write(path, encoded.as_bytes()).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+                exclude_path_from_backup(path);
+            }
+            encoded.zeroize();
+        }
+
+        seed
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_or_create_pilot_device_seed() -> [u8; 32] {
+    static CACHED: OnceLock<[u8; 32]> = OnceLock::new();
+    *CACHED.get_or_init(oarchat_core::generate_pilot_master_seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_device_seed_is_stable_and_non_zero() {
+        let s1 = load_or_create_pilot_device_seed();
+        let s2 = load_or_create_pilot_device_seed();
+        assert_eq!(s1, s2, "Pilot master seed must stay stable across calls");
+        assert!(
+            s1.iter().any(|&b| b != 0),
+            "Pilot master seed must contain real CSPRNG entropy"
+        );
+    }
 
     #[test]
     fn preserves_exact_legacy_bundle_and_keystore_identifiers() {
