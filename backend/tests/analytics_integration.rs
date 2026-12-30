@@ -124,6 +124,42 @@ async fn spawn_pulse_server(pool: sqlx::PgPool, public_share_host: Option<&str>)
     }
 }
 
+/// Polls until the background analytics batch writer has persisted all HTTP-ingested events
+/// (or at least `min_written` events), avoiding fixed-sleep races under concurrent CI load.
+async fn wait_for_analytics_flush(state: &AppState, min_written: u64) {
+    use std::sync::atomic::Ordering;
+    let target = state
+        .analytics
+        .counters
+        .events_ingested
+        .load(Ordering::Relaxed)
+        .max(min_written);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let written = state
+            .analytics
+            .counters
+            .events_written
+            .load(Ordering::Relaxed);
+        let quarantined = state
+            .analytics
+            .counters
+            .events_quarantined
+            .load(Ordering::Relaxed);
+        if written + quarantined >= target {
+            // Brief yield so trailing dirty-bucket / has_data / auto-blocklist queries in
+            // the same `flush_batch` invocation also commit.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for analytics batch writer flush: written={written} quarantined={quarantined} target={target}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn register_user(
     http: &reqwest::Client,
     pool: &sqlx::PgPool,
@@ -399,7 +435,7 @@ async fn pulse_full_postgres_lifecycle_security_rbac_ingest_adguard_and_public_s
     assert_eq!(r.status(), StatusCode::ACCEPTED);
 
     // Wait for batch writer flush (500ms interval) and run incremental rollup
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
     let rolled = jobs::run_incremental_rollup(&tdb.pool)
         .await
         .expect("incremental rollup");
@@ -933,7 +969,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         "consent_free site MUST NOT issue persistent _pv_v state"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
     jobs::run_incremental_rollup(&tdb.pool).await.unwrap();
 
     // 5. Verify GDPR consent_free stripped ft_source, fp_hash, static ip_subnet_hash, and scrubbed Path PII
@@ -1631,7 +1667,7 @@ async fn pulse_round2_regressions_crawler_pv_v_wildcard_fp_ratelimit_guest_unlin
         .await
         .unwrap();
     assert_eq!(r_wild.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
 
     let wildcard_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM analytics_blocklist WHERE site_id = $1 AND fp_hash = '*'",
@@ -2051,7 +2087,7 @@ async fn pulse_round4_hardening_flush_deleted_sites_layer3_marked_at_breakdown_f
         .unwrap();
 
     // Wait for background batch writer flush tick (500ms interval).
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 1).await;
 
     let healthy_has_data: bool =
         sqlx::query_scalar("SELECT has_data FROM analytics_sites WHERE id = $1")
@@ -2656,7 +2692,7 @@ async fn pulse_audit_remediation_end_to_end() {
         .await
         .unwrap();
     assert_eq!(r_in.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 4).await;
 
     let ov: oarchat_protocol::AnalyticsOverviewResponse = http
         .get(format!(
@@ -2928,7 +2964,7 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .await
         .unwrap();
     assert_eq!(r_crawler.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    wait_for_analytics_flush(&h.state, 2).await;
 
     let ov_after_bots: AnalyticsOverviewResponse = http
         .get(format!(
@@ -2999,7 +3035,7 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .await
         .unwrap();
     assert_eq!(r_direct.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+    wait_for_analytics_flush(&h.state, 6).await;
 
     let ov_google: AnalyticsOverviewResponse = http
         .get(format!(
