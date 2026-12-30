@@ -146,64 +146,6 @@ fn build_alert_channel_picker(
     })
 }
 
-fn build_two_option_pills(
-    id_prefix: &'static str,
-    target_sig: Signal<String>,
-    opt_a: (&'static str, String),
-    opt_b: (&'static str, String),
-    vp: ViewportProfile,
-) -> AnyElement {
-    let min_h = if vp.is_touch { 44.0 } else { 32.0 };
-    dynamic(move || {
-        let cur = target_sig.get().to_ascii_lowercase();
-        let (val_a, ref label_a) = opt_a;
-        let (val_b, ref label_b) = opt_b;
-        let a_active = cur != val_b;
-        let make_pill = |id: String, val: &'static str, label: String, active: bool| {
-            ui_pressable(&id, move || {
-                target_sig.set(val.to_string());
-            })
-            .flex_1()
-            .min_h(px(min_h))
-            .px(px(10.0))
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(if active {
-                P::selection_border()
-            } else {
-                P::line()
-            })
-            .bg(if active { P::surface() } else { P::subtle() })
-            .items_center()
-            .justify_center()
-            .child(ui_txt(
-                label,
-                T::CAPTION,
-                if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                },
-                if active { P::ink() } else { P::ink2() },
-            ))
-        };
-        ui_row(8.0)
-            .w_full()
-            .child(make_pill(
-                format!("{id_prefix}-{val_a}"),
-                val_a,
-                label_a.clone(),
-                a_active,
-            ))
-            .child(make_pill(
-                format!("{id_prefix}-{val_b}"),
-                val_b,
-                label_b.clone(),
-                !a_active,
-            ))
-    })
-}
-
 fn code_block_box(store: ClientStore, id: &str, code: String, vp: ViewportProfile) -> View {
     let for_copy = code.clone();
     let copy_btn = oarchat_button(id, store.tr("pulseCopy"), V::Secondary, vp, move || {
@@ -535,9 +477,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
             let adclient_ref = element_ref();
             let ag_timeout_ref = element_ref();
             let retain_ref = element_ref();
-            let ai_url_ref = element_ref();
-            let ai_model_ref = element_ref();
-            let ai_key_ref = element_ref();
 
             let name_in = oarchat_input(
                 "pulse-set-name",
@@ -587,30 +526,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 false,
             )
             .element_ref(&retain_ref);
-            let ai_url_in = oarchat_input(
-                "pulse-set-ai-url",
-                an.settings_ai_base_in,
-                "https://api.openai.com/v1",
-                vp,
-                false,
-            )
-            .element_ref(&ai_url_ref);
-            let ai_model_in = oarchat_input(
-                "pulse-set-ai-model",
-                an.settings_ai_model_in,
-                "gpt-4o-mini",
-                vp,
-                false,
-            )
-            .element_ref(&ai_model_ref);
-            let ai_key_in = oarchat_input(
-                "pulse-set-ai-key",
-                an.settings_ai_key_in,
-                "sk-...",
-                vp,
-                true,
-            )
-            .element_ref(&ai_key_ref);
 
             // Fixed-height status slot keeps inputs anchored and prevents blur/layout jump when `/settings` loads (Round-2 Low #22).
             let loading_slot = view().w_full().min_h(px(18.0)).child(dynamic(move || {
@@ -768,91 +683,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                             an.settings_push_alerts_in,
                             |_| {},
                         )),
-                )
-                .child(ui_divider())
-                .child(ui_txt(
-                    store.tr("pulseSettingsAiProviderLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(build_two_option_pills(
-                    "pulse-set-ai-provider",
-                    an.settings_ai_provider_in,
-                    ("openai", store.tr("pulseSettingsAiProviderOpenai")),
-                    ("anthropic", store.tr("pulseSettingsAiProviderAnthropic")),
-                    vp,
-                ))
-                .child(ui_txt(
-                    store.tr("pulseSettingsAiLangLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(build_two_option_pills(
-                    "pulse-set-ai-lang",
-                    an.settings_ai_lang_in,
-                    ("en", store.tr("pulseSettingsAiLangEn")),
-                    ("zh", store.tr("pulseSettingsAiLangZh")),
-                    vp,
-                ))
-                .child(ui_txt(
-                    store.tr("pulseSettingsAiBaseUrlLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(ai_url_in)
-                .child(ui_txt(
-                    store.tr("pulseSettingsAiModelLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(ai_model_in)
-                .child(ui_txt(
-                    store.tr("pulseSettingsAiKeyLabel"),
-                    T::CAPTION,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                ))
-                .child(ai_key_in)
-                .child(dynamic(move || {
-                    let has_saved_key = an
-                        .site_settings
-                        .get()
-                        .zip(an.active_site_id.get())
-                        .is_some_and(|(st, sid)| st.site_id == sid && st.ai_has_api_key);
-                    if has_saved_key {
-                        ui_col(6.0)
-                            .w_full()
-                            .child(ui_txt(
-                                store.tr("pulseSettingsAiKeySavedHint"),
-                                T::CAPTION,
-                                FontWeight::NORMAL,
-                                P::green_text(),
-                            ))
-                            .child(
-                                ui_row(8.0)
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(ui_txt(
-                                        store.tr("pulseSettingsAiKeyClearLabel"),
-                                        T::SUBHEAD,
-                                        FontWeight::MEDIUM,
-                                        P::ink(),
-                                    ))
-                                    .child(oarchat_switch(
-                                        "pulse-set-clear-ai-key",
-                                        an.settings_clear_ai_key_in,
-                                        |_| {},
-                                    )),
-                            )
-                    } else {
-                        view().h(px(0.0))
-                    }
-                }));
+                );
 
             if is_admin {
                 body = body.child(ui_divider()).child(oarchat_button(
@@ -862,8 +693,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     vp,
                     move || {
                         batch(|| {
-                            an.settings_ai_key_in.set(String::new());
-                            an.settings_clear_ai_key_in.set(false);
                             an.settings_draft_loaded_site_id.set(None);
                             an.modal.set(AnalyticsModal::ConfirmDeleteSite);
                         });
@@ -902,9 +731,6 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                             adclient_ref.commit_composition();
                             ag_timeout_ref.commit_composition();
                             retain_ref.commit_composition();
-                            ai_url_ref.commit_composition();
-                            ai_model_ref.commit_composition();
-                            ai_key_ref.commit_composition();
                             analytics_api::save_settings_draft(store);
                         },
                     )

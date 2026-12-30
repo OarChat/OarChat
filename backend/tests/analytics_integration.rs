@@ -844,20 +844,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         .unwrap();
     assert_eq!(r_pub.status(), StatusCode::BAD_REQUEST);
 
-    // 3. SSRF-unsafe AI Base URL MUST be rejected (P0-4)
-    let r_ssrf = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("http://169.254.169.254/latest/meta-data".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ssrf.status(), StatusCode::BAD_REQUEST);
-
-    // 4. Ingest pageview + event + vitals + leave + edge-ingest on consent_free site
+    // 3. Ingest pageview + event + vitals + leave + edge-ingest on consent_free site
     let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     let r_in = http
         .post(format!("{base}/_pulse/{site_id}/in"))
@@ -1119,18 +1106,7 @@ async fn pulse_consent_free_all_query_endpoints_overrides_and_metrics() {
         .unwrap();
     assert_eq!(r_fd.status(), StatusCode::OK);
 
-    // AI report offline deterministic fallback & Self-check & Multi-site ranking & Settings
-    let r_ai = http
-        .post(format!("{base}/v1/analytics/sites/{site_id}/ai-reports"))
-        .bearer_auth(&tok)
-        .json(&json!({ "period": "today" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ai.status(), StatusCode::OK);
-    let ai_resp: oarchat_protocol::AnalyticsAiReportDto = r_ai.json().await.unwrap();
-    assert!(!ai_resp.bullets.is_empty());
-
+    // Self-check & Multi-site ranking & Settings
     let r_sc = http
         .get(format!("{base}/v1/analytics/sites/{site_id}/self-check"))
         .bearer_auth(&tok)
@@ -1316,55 +1292,6 @@ async fn pulse_security_audit_regressions_host_isolation_unlink_renewal_ai_key_a
         .await
         .unwrap();
     assert_eq!(r_bad_thresh.status(), StatusCode::BAD_REQUEST);
-
-    // High #19: Setting AI API key then changing `ai_base_url` without a new key MUST clear stored key
-    let r_set_key = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("https://api.openai.com/v1".into()),
-            ai_api_key: Some("sk-secret-original-key".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_set_key.status(), StatusCode::OK);
-    let st1: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(st1.ai_has_api_key);
-
-    let r_change_url = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_base_url: Some("https://api.anthropic.com/v1".into()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_change_url.status(), StatusCode::OK);
-    let st2: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !st2.ai_has_api_key,
-        "changing ai_base_url without supplying a new key MUST clear stored ai_api_key_enc"
-    );
 
     // High #7: Renewing an existing blocklist entry at 72h MUST succeed without CHECK constraint 500
     for _ in 0..2 {
@@ -3166,7 +3093,6 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         .bearer_auth(&owner_tok)
         .json(&UpdateAnalyticsSiteRequest {
             raw_retain_days: Some(7),
-            ai_api_key: Some("sk-round2-temp-key".into()),
             ..Default::default()
         })
         .send()
@@ -3179,61 +3105,6 @@ async fn pulse_round2_entry_acq_isolation_rollup_fast_path_bot_realtime_and_tail
         patched_site.pv_today, pv_today_before,
         "pv_today must be identical between list_workspace_sites and PATCH response"
     );
-
-    let st_with_key: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&owner_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(st_with_key.ai_has_api_key);
-    assert_eq!(st_with_key.ai_lang, "en");
-
-    // Clear saved AI key via `ai_api_key: Some("")` -> falls back to English offline diagnostics
-    let _ = http
-        .patch(format!("{base}/v1/analytics/sites/{site_id}"))
-        .bearer_auth(&owner_tok)
-        .json(&UpdateAnalyticsSiteRequest {
-            ai_api_key: Some(String::new()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
-    let st_cleared: oarchat_protocol::AnalyticsSiteSettingsDto = http
-        .get(format!("{base}/v1/analytics/sites/{site_id}/settings"))
-        .bearer_auth(&owner_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !st_cleared.ai_has_api_key,
-        "sending empty string `ai_api_key` must clear saved encrypted key"
-    );
-
-    let ai_rep: oarchat_protocol::AnalyticsAiReportDto = http
-        .post(format!("{base}/v1/analytics/sites/{site_id}/ai-reports"))
-        .bearer_auth(&owner_tok)
-        .json(&json!({ "period": "today" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(!ai_rep.bullets.is_empty());
-    for b in &ai_rep.bullets {
-        assert!(
-            !b.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-            "English site AI report leaked CJK: {b}"
-        );
-    }
 
     // 5. Self-check secret redaction: Owner sees `proxy_prefix`, Member does NOT!
     let sc_owner: oarchat_protocol::AnalyticsSelfCheckResponse = http

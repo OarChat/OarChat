@@ -869,43 +869,130 @@ pub(super) fn render_notebook_card_view(
         store.set_right_panel_adaptive(RP::ChannelNotebook);
     };
 
-    let (badge_bg, badge_bd, badge_ic, badge_fg) = if disabled {
-        (P::subtle(), P::line(), I::Trash, P::ink3())
-    } else if !unlocked || is_single_locked {
-        (P::amber_soft(), P::amber_border(), I::Lock, P::amber_text())
-    } else {
-        (P::green_soft(), P::green_border(), I::FileText, P::green())
+    use crate::stream_cards::{
+        ShareCardTone, share_card_footer, share_card_palette, share_card_status_pill,
     };
 
-    let icon_badge = center_v(
-        view()
-            .flex_shrink_0()
-            .w(px(34.0))
-            .h(px(34.0))
-            .rounded(px(9.0))
-            .bg(badge_bg)
-            .border_1()
-            .border_color(badge_bd),
-    )
-    .child(tide_icon(badge_ic, 15.5, badge_fg));
+    let (tone, lead_ic) = if disabled {
+        (ShareCardTone::Neutral, I::Trash)
+    } else if !unlocked || is_single_locked {
+        (ShareCardTone::Warning, I::Lock)
+    } else {
+        (ShareCardTone::Success, I::FileText)
+    };
+    let pal = share_card_palette(tone);
 
+    let status_pill = if disabled {
+        share_card_status_pill(
+            store.tr("notebookCardTrashedBtn"),
+            ShareCardTone::Neutral,
+            None,
+            false,
+        )
+    } else if !unlocked || is_single_locked {
+        share_card_status_pill(
+            store.tr("notebookCardLockedPill"),
+            ShareCardTone::Warning,
+            None,
+            true,
+        )
+    } else {
+        share_card_status_pill(
+            store.tr("notebookE2eePill"),
+            ShareCardTone::Success,
+            Some(I::Lock),
+            false,
+        )
+    };
+
+    let header = ui_row(8.0)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            ui_row(7.0)
+                .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(tide_icon(lead_ic, 15.0, pal.stripe))
+                .child(
+                    tb(
+                        title_text,
+                        if touch { 14.5 } else { T::SUBHEAD },
+                        if disabled { P::ink3() } else { P::ink() },
+                    )
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .line_height(px(if touch { 21.0 } else { 20.0 }))
+                    .truncate(),
+                ),
+        )
+        .child(status_pill);
+
+    let mut body_col = ui_col(8.0).flex_1().min_w(px(0.0)).child(header);
+
+    if !unlocked || is_single_locked {
+        body_col = body_col.child(
+            text(sub_meta.clone())
+                .text_size(px(if touch { 12.5 } else { 12.0 }))
+                .line_height(px(18.0))
+                .text_color(P::ink2()),
+        );
+    } else if !snippet_text.is_empty() {
+        body_col = body_col.child(
+            tc(snippet_text, if touch { 12.5 } else { 12.0 }, P::ink2())
+                .line_height(px(18.0))
+                .truncate(),
+        );
+    }
+
+    let has_rich_meta = todo_prog.is_some() || img_count > 0 || !tags.is_empty();
+    if unlocked && !disabled && !is_single_locked && has_rich_meta {
+        let mut meta_row = ui_row(6.0).w_full().flex_wrap().items_center();
+        if let Some((done, total)) = todo_prog {
+            meta_row = meta_row.child(
+                ui_row(3.5)
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(P::subtle())
+                    .items_center()
+                    .child(tide_icon(I::CheckCircle, 11.0, P::ink3()))
+                    .child(tc(format!("{done}/{total}"), 11.0, P::ink2()).tabular_nums()),
+            );
+        }
+        if img_count > 0 {
+            meta_row = meta_row.child(
+                ui_row(3.5)
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(P::subtle())
+                    .items_center()
+                    .child(tide_icon(I::Image, 11.0, P::ink3()))
+                    .child(tc(img_count.to_string(), 11.0, P::ink2()).tabular_nums()),
+            );
+        }
+        for tg in tags {
+            meta_row = meta_row.child(
+                view()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(R::FULL))
+                    .bg(P::subtle())
+                    .child(tc(tg, 11.0, P::ink3())),
+            );
+        }
+        body_col = body_col.child(meta_row);
+    }
+
+    let footer_meta = if !unlocked || is_single_locked {
+        store.tr("notebookCardZeroPeekMeta")
+    } else {
+        sub_meta
+    };
     let trailing = if disabled {
         view()
-            .flex_shrink_0()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(R::SM))
-            .bg(P::subtle())
-            .child(tc(store.t("notebookCardTrashedBtn"), T::MICRO, P::ink3()))
-    } else if touch {
-        // Mobile Touch-Native: full-width tappable card with chevron (zero box-in-box buttons).
-        view()
-            .test_id(&format!("chat-nb-open-{nid}"))
-            .flex_shrink_0()
-            .pl(px(4.0))
-            .items_center()
-            .justify_center()
-            .child(tide_icon(I::ChevronRight, 16.0, P::ink3()))
     } else {
         let lbl_key = if !unlocked || is_single_locked {
             "notebookCardUnlockPreview"
@@ -915,134 +1002,42 @@ pub(super) fn render_notebook_card_view(
         ui_row(4.0)
             .test_id(&format!("chat-nb-open-{nid}"))
             .flex_shrink_0()
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(R::SM))
-            .bg(P::surface())
-            .border_1()
-            .border_color(P::line())
             .items_center()
-            .child(tm(store.t(lbl_key), T::MICRO, P::ink()))
-            .child(tide_icon(I::ChevronRight, 12.0, P::ink3()))
-    };
-
-    let mut content_col = ui_col(3.0).flex_1().min_w(px(0.0)).overflow_hidden().child(
-        ui_row(6.0)
-            .w_full()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .items_center()
-            .child(
-                tb(
-                    title_text,
-                    if touch { 15.0 } else { T::SUBHEAD },
-                    if disabled { P::ink3() } else { P::ink() },
-                )
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .line_height(px(if touch { 21.0 } else { 20.0 }))
-                .truncate(),
-            )
-            .child(when(
-                move || unlocked && !disabled && !is_single_locked,
-                move || {
-                    ui_row(3.0)
-                        .flex_shrink_0()
-                        .px(px(5.0))
-                        .py(px(1.5))
-                        .rounded(px(R::FULL))
-                        .bg(P::green_soft())
-                        .border_1()
-                        .border_color(P::green_border())
-                        .items_center()
-                        .child(tide_icon(I::Lock, 9.5, P::green()))
-                        .child(tm(store.t("notebookE2eePill"), 11.0, P::green()))
+            .child(tm(store.t(lbl_key), 12.0, pal.link_fg))
+            .child(tide_icon(
+                if touch {
+                    I::ChevronRight
+                } else {
+                    I::ArrowUpRight
                 },
-            )),
-    );
+                12.5,
+                pal.link_fg,
+            ))
+    };
+    body_col = body_col.child(share_card_footer(footer_meta, trailing));
 
-    if !snippet_text.is_empty() {
-        content_col = content_col.child(
-            tc(
-                snippet_text,
-                if touch { 13.0 } else { T::CAPTION },
-                P::ink2(),
-            )
-            .line_height(px(if touch { 19.0 } else { 18.0 }))
-            .truncate(),
-        );
-    }
-
-    let has_rich_meta = todo_prog.is_some() || img_count > 0 || !tags.is_empty();
-    if has_rich_meta {
-        let mut meta_row = ui_row(6.0).w_full().flex_wrap().items_center().pt(px(2.0));
-        if let Some((done, total)) = todo_prog {
-            meta_row = meta_row.child(
-                ui_row(3.0)
-                    .px(px(5.5))
-                    .py(px(1.5))
-                    .rounded(px(R::XS))
-                    .bg(P::subtle())
-                    .items_center()
-                    .child(tide_icon(I::CheckCircle, 10.5, P::ink3()))
-                    .child(tc(format!("{done}/{total}"), 11.0, P::ink2())),
-            );
-        }
-        if img_count > 0 {
-            meta_row = meta_row.child(
-                ui_row(3.0)
-                    .px(px(5.5))
-                    .py(px(1.5))
-                    .rounded(px(R::XS))
-                    .bg(P::subtle())
-                    .items_center()
-                    .child(tide_icon(I::Image, 10.5, P::ink3()))
-                    .child(tc(img_count.to_string(), 11.0, P::ink2())),
-            );
-        }
-        for tg in tags {
-            meta_row = meta_row.child(
-                view()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(R::FULL))
-                    .bg(P::subtle())
-                    .child(tc(tg, 11.0, P::ink3())),
-            );
-        }
-        content_col = content_col.child(meta_row);
-    } else {
-        content_col = content_col.child(
-            tc(sub_meta, T::MICRO, P::ink3())
-                .line_height(px(16.0))
-                .truncate(),
-        );
-    }
+    let stripe = view()
+        .w(px(3.0))
+        .self_stretch()
+        .flex_shrink_0()
+        .rounded(px(R::FULL))
+        .bg(pal.stripe);
 
     let mut card_view = ui_pressable(&format!("chat-notebook-card-{nid}"), open_in_place)
         .w_full()
         .max_w(px(if touch { 600.0 } else { 440.0 }))
         .min_h(px(if touch { 56.0 } else { 52.0 }))
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(R::MD))
-        .bg(P::sheet_bg())
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
         .border_1()
         .border_color(P::line())
         .opacity(if disabled { 0.65_f32 } else { 1.0_f32 })
         .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            ui_row(10.0)
-                .flex_1()
-                .min_w(px(0.0))
-                .items_start()
-                .child(icon_badge)
-                .child(content_col),
-        )
-        .child(trailing);
+        .gap(px(11.0))
+        .child(stripe)
+        .child(body_col);
 
     if !disabled {
         if touch {
@@ -1050,15 +1045,15 @@ pub(super) fn render_notebook_card_view(
         } else {
             card_view = card_view
                 .cursor(Cursor::Pointer)
-                .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+                .hover(|s| s.border_color(P::line_strong()))
                 .active(|s| s.opacity(0.92));
         }
     }
 
     if touch {
-        view().w_full().pt(px(4.0)).child(card_view)
+        view().w_full().pt(px(6.0)).child(card_view)
     } else {
-        view().pt(px(4.0)).child(card_view)
+        view().pt(px(6.0)).child(card_view)
     }
 }
 

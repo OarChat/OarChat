@@ -279,9 +279,6 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "invalid_domain" => ("域名格式无效，请填写具体站点域名（不支持裸 `*` 或顶级公共后缀泛域名）", "Invalid domain format. Enter a specific domain (bare `*` and public-suffix wildcards are not allowed)."),
             "site_name_required" => ("请输入站点名称", "Please enter a site name."),
             "analytics_site_quota_reached" => ("当前工作区接入的 Pulse 站点数量已达套餐上限", "Pulse site limit reached for your current workspace plan."),
-            "invalid_ai_base_url" => ("AI 接口 Base URL 格式不合法", "Invalid AI API Base URL format."),
-            "https_required_ai_base_url" => ("生产环境下 AI 接口 Base URL 必须使用 https://", "AI API Base URL must use https:// in production."),
-            "ssrf_blocked_ai_base_url" => ("AI 接口 Base URL 指向受限内网或保留地址，已被安全策略拦截", "AI API Base URL points to a restricted private or local network address."),
             "invalid_score_thresholds" => ("正常流量上限分必须严格小于可疑流量上限分", "Clean max score must be strictly lower than suspect max score."),
             "public_host_not_configured" => ("服务端尚未配置独立公开分享域名 ANALYTICS_PUBLIC_HOST", "Server has not configured an isolated ANALYTICS_PUBLIC_HOST domain for public sharing."),
             "analytics_site_scoped_token" => ("单站点范围的 API 令牌无权查询工作区全局站点排行", "Site-scoped API tokens cannot access workspace-wide multi-site rankings."),
@@ -295,7 +292,6 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "invalid_dimension" => ("不支持的统计细分维度", "Unsupported analytics breakdown dimension."),
             "visitor_id_required" => ("分享访客风控证据卡片需指定有效访客 ID", "A valid visitor ID is required to share a visitor evidence card."),
             "visitor_not_found" => ("未在最近 30 天记录中找到该访客", "Visitor was not found in the last 30 days for this site."),
-            "analytics_ai_upstream_failed" => ("AI 模型服务调用失败，请检查 Base URL、API Key、模型名称与网络连通性", "AI model request failed. Check your Base URL, API key, model name, and connectivity."),
         }
     );
     match (locale, fallback_message.filter(|m| !m.trim().is_empty())) {
@@ -386,9 +382,6 @@ mod tests {
             "invalid_domain",
             "site_name_required",
             "analytics_site_quota_reached",
-            "invalid_ai_base_url",
-            "https_required_ai_base_url",
-            "ssrf_blocked_ai_base_url",
             "invalid_score_thresholds",
             "public_host_not_configured",
             "analytics_site_scoped_token",
@@ -402,7 +395,6 @@ mod tests {
             "invalid_dimension",
             "visitor_id_required",
             "visitor_not_found",
-            "analytics_ai_upstream_failed",
             "monitor_agent_token_not_user_session",
             "guest_monitor_forbidden",
             "monitor_admin_required",

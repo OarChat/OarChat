@@ -10,7 +10,7 @@ use uuid::Uuid;
 /// - MUST be redacted (replaced by `redacted = true` with all metrics/details
 ///   stripped) before sending to any `Guest` connection over HTTP, search,
 ///   exports, or WebSocket (`project_event_for_ws_client`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyticsCardDto {
     #[serde(default)]
     pub redacted: bool,
@@ -18,7 +18,7 @@ pub struct AnalyticsCardDto {
     pub site_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_name: Option<String>,
-    /// `"alert" | "snapshot" | "ai_report" | "visitor_evidence"`
+    /// `"alert" | "snapshot" | "visitor_evidence"` (also accepts legacy `"ai_report"` for historical messages)
     pub card_kind: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,6 +28,26 @@ pub struct AnalyticsCardDto {
     pub visitor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_pv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_now: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_ratio_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_ratio_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounce_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_search_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_at: Option<DateTime<Utc>>,
 }
@@ -44,6 +64,16 @@ impl AnalyticsCardDto {
             summary: String::new(),
             visitor_id: None,
             target_section: None,
+            period: None,
+            uv: None,
+            clean_pv: None,
+            pv: None,
+            online_now: None,
+            clean_ratio_pct: None,
+            risk_ratio_pct: None,
+            bounce_pct: None,
+            dc_count: None,
+            fake_search_count: None,
             generated_at: None,
         }
     }
@@ -160,16 +190,6 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fake_search_alert_pct: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        ai_provider: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ai_model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ai_base_url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ai_api_key: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ai_lang: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         adguard_timeout_ms: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_retain_days: Option<i32>,
@@ -186,11 +206,6 @@ dto! {
         dc_alert_pct: f64,
         fake_search_alert_pct: f64,
         adguard_timeout_ms: i32,
-        ai_provider: String,
-        ai_model: String,
-        ai_base_url: String,
-        ai_has_api_key: bool,
-        ai_lang: String,
         raw_retain_days: i32,
         estimated_rows_7d: i64,
         estimated_rows_total: i64,
@@ -506,16 +521,6 @@ dto! {
         info: AnalyticsApiTokenDto,
     }
 
-    struct AnalyticsAiReportDto [PartialEq, Eq] {
-        id: Uuid,
-        site_id: String,
-        period: String,
-        model: String,
-        /// Strictly plain text / code lines — zero raw HTML or external links.
-        bullets: Vec<String>,
-        generated_at: DateTime<Utc>,
-    }
-
     struct AnalyticsSelfCheckStepDto [PartialEq, Eq] {
         step: i32,
         title: String,
@@ -550,7 +555,7 @@ dto! {
     /// Never accepted on `SendMessageRequest`.
     struct ShareAnalyticsCardRequest [PartialEq, Eq] {
         channel_id: Uuid,
-        /// `"snapshot" | "alert" | "ai_report" | "visitor_evidence"`
+        /// `"snapshot" | "alert" | "visitor_evidence"`
         card_kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visitor_id: Option<String>,

@@ -2451,7 +2451,7 @@ fn message_item_view(store: ClientStore, row: &SupportRowDisplay) -> View {
                 reduce_motion,
             );
             bar.absolute()
-                .top(px(if collapsed { -6.0 } else { 2.0 }))
+                .top(px(if collapsed { 0.0 } else { 2.0 }))
                 .right(px(8.0))
         },
     );

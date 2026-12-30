@@ -1038,15 +1038,24 @@ fn rail_nav_button(
     });
     let ic_sz = if touch { 19.0 } else { 18.0 };
     let icon = tide_icon(ic, ic_sz, move || [P::ink3(), P::ink()][act() as usize]);
+    let bdg_tid = format!("{id}-badge");
     let bdg = when(
         move || badge(store) > 0 && !act(),
         move || {
             let lbl = move || SharedString::from(fmt_cap99(badge(store) as usize));
-            let (bt, br) = if touch { (3.0, 2.0) } else { (-2.0, -3.0) };
-            let p = view().absolute().top(px(bt)).right(px(br));
+            let (bt, br) = if touch { (3.0, 2.0) } else { (0.0, -2.0) };
+            let p = view()
+                .test_id(&bdg_tid)
+                .absolute()
+                .top(px(bt))
+                .right(px(br));
             let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
             let p = center_v(p.rounded(px(R::FULL)).bg(P::brand_surface()));
-            p.child(tb(lbl, 11.0, P::on_brand()).tabular_nums())
+            p.child(
+                tb(lbl, 10.5, P::on_brand())
+                    .line_height(px(12.0))
+                    .tabular_nums(),
+            )
         },
     );
     b.child(pill).child(icon).child(bdg)
@@ -1205,6 +1214,8 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
     });
     let navs = ui_col(nav_gap)
         .w_full()
+        .pt(px(4.0))
+        .pb(px(4.0))
         .items_center()
         .child([n_home, n_notebook])
         .child(modules_divider)
@@ -1214,6 +1225,7 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
     // Scrollable nav column with `.bounces(false)` prevents vertical overflow at
     // 520pt minimum desktop height and 501..610pt iPad / foldable split-screen (P2-11).
     let nav_scroll = scroll()
+        .test_id("rail-nav-scroll")
         .flex_1()
         .min_h(px(0.0))
         .w_full()
@@ -1226,7 +1238,7 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         .flex_col()
         .items_center()
         .child(ws_logo)
-        .child(view().h(px(if touch { 6.0 } else { 8.0 })).flex_shrink_0())
+        .child(view().h(px(if touch { 2.0 } else { 4.0 })).flex_shrink_0())
         .child(nav_scroll);
 
     let util_sz = if touch { 44.0 } else { 32.0 };
@@ -2073,7 +2085,9 @@ fn render_sidebar_dm_row(
             })
         })
     });
-    let left = flex_min0(ui_row(7.0))
+    let left = ui_row(7.0)
+        .flex_1()
+        .min_w(px(0.0))
         .key("sidebar-row-left")
         .child(av_el)
         .child(nm_el)

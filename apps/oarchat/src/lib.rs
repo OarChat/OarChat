@@ -3439,6 +3439,110 @@ mod tests {
     }
 
     #[test]
+    fn desktop_rail_and_mobile_dock_badges_stay_within_clip_bounds() {
+        // 1. Desktop left rail: switching away from Home shows `rail-nav-home-badge`;
+        //    the circular unread pill must lie strictly inside `rail-nav-scroll` and must not
+        //    extend above `rail-nav-home`'s top edge (prevents flat top-edge scroll clipping).
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopAppFixture");
+        dapp.wait_for("Acme Studio").expect("desktop ready");
+        dapp.press("id:rail-nav-notebook")
+            .expect("switch to Notebook so Home unread badge renders");
+        dapp.wait_for("id:rail-nav-home-badge")
+            .expect("rail-nav-home-badge must mount when Home is inactive with unreads");
+
+        let scroll_b = dapp
+            .screen()
+            .layout("id:rail-nav-scroll")
+            .expect("query rail-nav-scroll")
+            .expect("rail-nav-scroll bounds")
+            .bounds;
+        let btn_b = dapp
+            .screen()
+            .layout("id:rail-nav-home")
+            .expect("query rail-nav-home")
+            .expect("rail-nav-home bounds")
+            .bounds;
+        let badge_b = dapp
+            .screen()
+            .layout("id:rail-nav-home-badge")
+            .expect("query rail-nav-home-badge")
+            .expect("rail-nav-home-badge bounds")
+            .bounds;
+
+        assert!(
+            badge_b.origin.y.0 >= scroll_b.origin.y.0 - 0.1,
+            "rail-nav-home-badge top ({}) clipped by rail-nav-scroll top ({})",
+            badge_b.origin.y.0,
+            scroll_b.origin.y.0
+        );
+        assert!(
+            badge_b.origin.y.0 >= btn_b.origin.y.0 - 0.1,
+            "rail-nav-home-badge top ({}) must not protrude above rail-nav-home top ({})",
+            badge_b.origin.y.0,
+            btn_b.origin.y.0
+        );
+        assert!(
+            badge_b.origin.x.0 >= scroll_b.origin.x.0 - 0.1
+                && badge_b.origin.x.0 + badge_b.size.width.0
+                    <= scroll_b.origin.x.0 + scroll_b.size.width.0 + 0.1,
+            "rail-nav-home-badge horizontal span ({}..{}) must stay inside rail-nav-scroll ({}..{})",
+            badge_b.origin.x.0,
+            badge_b.origin.x.0 + badge_b.size.width.0,
+            scroll_b.origin.x.0,
+            scroll_b.origin.x.0 + scroll_b.size.width.0
+        );
+        assert!(
+            (badge_b.size.height.0 - 16.0).abs() <= 0.5,
+            "rail-nav-home-badge height must be 16pt, got {}",
+            badge_b.size.height.0
+        );
+
+        // 2. Mobile floating dock: unread badges must lie strictly inside `mobile-liquid-glass-dock`
+        //    (which sets `overflow_hidden()`).
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileHubFixture");
+        mapp.wait_for("id:mobile-tab-chat-badge")
+            .expect("mobile chat badge visible");
+        let dock_b = mapp
+            .screen()
+            .layout("id:mobile-liquid-glass-dock")
+            .expect("query mobile-liquid-glass-dock")
+            .expect("dock bounds")
+            .bounds;
+        for badge_sel in ["id:mobile-tab-chat-badge", "id:mobile-tab-dms-badge"] {
+            let b = mapp
+                .screen()
+                .layout(badge_sel)
+                .expect("query mobile dock badge")
+                .expect("mobile dock badge bounds")
+                .bounds;
+            assert!(
+                b.origin.y.0 >= dock_b.origin.y.0 - 0.1
+                    && b.origin.y.0 + b.size.height.0
+                        <= dock_b.origin.y.0 + dock_b.size.height.0 + 0.1,
+                "{badge_sel} vertical span ({}..{}) clipped by dock ({}..{})",
+                b.origin.y.0,
+                b.origin.y.0 + b.size.height.0,
+                dock_b.origin.y.0,
+                dock_b.origin.y.0 + dock_b.size.height.0
+            );
+            assert!(
+                b.origin.x.0 >= dock_b.origin.x.0 - 0.1
+                    && b.origin.x.0 + b.size.width.0
+                        <= dock_b.origin.x.0 + dock_b.size.width.0 + 0.1,
+                "{badge_sel} horizontal span ({}..{}) clipped by dock ({}..{})",
+                b.origin.x.0,
+                b.origin.x.0 + b.size.width.0,
+                dock_b.origin.x.0,
+                dock_b.origin.x.0 + dock_b.size.width.0
+            );
+        }
+    }
+
+    #[test]
     fn invite_workspace_dialog_matches_flutter_desktop_540pt_and_mobile_touch_layout() {
         // 1. Desktop (1280x800): 484pt 2-tab Quiet Precision dialog (Link & QR default + Email tab),
         //    8-char formatted invite code (XXXX-XXXX), in-dialog QR enlarge, rule chips & ESC footer.

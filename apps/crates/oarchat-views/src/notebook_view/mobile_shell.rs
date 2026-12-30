@@ -1346,14 +1346,89 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
         } else if is_ch_scope {
             format!("# {scope_name}")
         } else {
-            scope_name
+            scope_name.clone()
         };
+        let folder_leaf = if !trashed {
+            note.folder_id.and_then(|fid| {
+                nb.folders.with_untracked(|fs| {
+                    NotebookClientState::folder_path_in(fs, fid)
+                        .last()
+                        .map(|leaf| {
+                            (
+                                leaf.payload.name.clone(),
+                                nb_ctx::folder_color_adaptive(leaf.payload.color),
+                            )
+                        })
+                })
+            })
+        } else {
+            None
+        };
+        let show_mobile_relock = !editing && !trashed && !locked_hidden && note.is_locked;
+        let use_leading_align = editing || show_mobile_relock;
         let e2ee_sub = if locked_hidden {
             store.tr("notebookLockedBadge")
         } else if is_ch_scope {
             store.tr_plural("notebookE2eeChannelBadge", note.member_count.max(1), &[])
         } else {
             store.tr("notebookE2eePrivateBadge")
+        };
+
+        let make_header_crumb_row = |centered: bool| -> AnyElement {
+            if trashed {
+                let mut t = ui_txt(header_title.clone(), 14.0, FontWeight::SEMIBOLD, P::ink())
+                    .w_full()
+                    .min_w(px(0.0))
+                    .line_height(px(18.0))
+                    .truncate();
+                if centered {
+                    t = t.text_center();
+                }
+                return t.into_element();
+            }
+            let has_folder = folder_leaf.is_some();
+            let mut row = ui_row(4.0)
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .items_center()
+                .child(tide_icon(
+                    if is_ch_scope { I::Hash } else { I::Lock },
+                    12.0,
+                    if is_ch_scope { P::accent() } else { P::ink3() },
+                ))
+                .child(
+                    ui_txt(
+                        scope_name.clone(),
+                        13.5,
+                        if has_folder {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::SEMIBOLD
+                        },
+                        if has_folder { P::ink2() } else { P::ink() },
+                    )
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .line_height(px(18.0))
+                    .truncate(),
+                );
+            if let Some((ref fname, fcolor)) = folder_leaf {
+                row = row
+                    .child(tide_icon(I::ChevronRight, 11.5, P::ink4()))
+                    .child(tide_icon(I::Folder, 12.0, fcolor))
+                    .child(
+                        ui_txt(fname.clone(), 13.5, FontWeight::SEMIBOLD, P::ink())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .line_height(px(18.0))
+                            .truncate(),
+                    );
+            }
+            if centered {
+                row = row.justify_center();
+            }
+            row.into_element()
         };
 
         let toggle_edit = move || {
@@ -1398,7 +1473,6 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
             let center_sub: AnyElement = if editing {
                 ui_row(5.0)
                     .items_center()
-                    .justify_center()
                     .child(
                         view()
                             .w(px(6.0))
@@ -1427,26 +1501,56 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                     .truncate()
                     .into_element()
             };
-            ui_col(1.5)
+            let mut col = ui_col(1.5)
+                .test_id("nb-m-header-title-col")
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .items_center()
-                .justify_center()
-                .child(
-                    ui_txt(header_title, 14.0, FontWeight::SEMIBOLD, P::ink())
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_center()
-                        .line_height(px(18.0))
-                        .truncate(),
-                )
+                .justify_center();
+            col = if use_leading_align {
+                col.items_start().pl(px(2.0))
+            } else {
+                col.items_center()
+            };
+            col.child(make_header_crumb_row(!use_leading_align))
                 .child(center_sub)
                 .into_element()
         } else {
-            // Make the entire centered header block (title + E2EE badge) pressable
+            // Make the entire header block (breadcrumb + E2EE badge) pressable
             // with >= 44pt height so tapping the E2EE indicator meets touch target rules.
-            ui_pressable("nb-ed-e2ee-pill", move || {
+            let mut sub_row = ui_row(4.0)
+                .max_w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .items_center()
+                .child(tide_icon(
+                    if locked_hidden { I::Lock } else { I::Shield },
+                    11.0,
+                    if locked_hidden {
+                        P::amber_text()
+                    } else {
+                        P::green()
+                    },
+                ))
+                .child(
+                    tc(
+                        e2ee_sub,
+                        T::MICRO,
+                        if locked_hidden {
+                            P::amber_text()
+                        } else {
+                            P::ink3()
+                        },
+                    )
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .line_height(px(14.0))
+                    .truncate(),
+                );
+            if !use_leading_align {
+                sub_row = sub_row.justify_center();
+            }
+            let mut pill = ui_pressable("nb-ed-e2ee-pill", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
                 store.overlay.set(Some(Ov::NotebookSecurity));
             })
@@ -1456,51 +1560,45 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
             .overflow_hidden()
             .flex_col()
             .gap(px(1.5))
-            .items_center()
             .justify_center()
-            .active(|s| s.opacity(0.76))
-            .child(
-                ui_txt(header_title, 14.0, FontWeight::SEMIBOLD, P::ink())
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_center()
-                    .line_height(px(18.0))
-                    .truncate(),
-            )
-            .child(
-                ui_row(4.0)
-                    .max_w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_center()
-                    .child(tide_icon(
-                        if locked_hidden { I::Lock } else { I::Shield },
-                        11.0,
-                        if locked_hidden {
-                            P::amber_text()
-                        } else {
-                            P::green()
-                        },
-                    ))
-                    .child(
-                        tc(
-                            e2ee_sub,
-                            T::MICRO,
-                            if locked_hidden {
-                                P::amber_text()
-                            } else {
-                                P::ink3()
-                            },
-                        )
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .line_height(px(14.0))
-                        .truncate(),
-                    ),
-            )
-            .into_element()
+            .active(|s| s.opacity(0.76));
+            pill = if use_leading_align {
+                pill.items_start().pl(px(2.0))
+            } else {
+                pill.items_center()
+            };
+            pill.child(make_header_crumb_row(!use_leading_align))
+                .child(sub_row)
+                .into_element()
         };
+
+        let relock_btn = when(
+            move || show_mobile_relock,
+            move || {
+                ui_pressable("nb-m-relock-btn", move || {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    notebook_api::relock_single_note(store, nid);
+                })
+                .flex_shrink_0()
+                .w(px(44.0))
+                .h(px(44.0))
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.82).scale(0.95))
+                .child(
+                    center_v(
+                        view()
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .rounded(px(R::SM))
+                            .bg(P::amber_soft())
+                            .border_1()
+                            .border_color(P::amber_border()),
+                    )
+                    .child(tide_icon(I::Lock, 15.0, P::amber_text())),
+                )
+            },
+        );
 
         let done_btn = when(
             move || editing,
@@ -1566,6 +1664,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                 ui_row(2.0)
                     .flex_shrink_0()
                     .items_center()
+                    .child(relock_btn)
                     .child(done_btn)
                     .child(more_btn),
             );
@@ -1630,6 +1729,38 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
 
                     if is_owner {
                         let s_scope = share_scope_outer.clone();
+                        let share_member_cnt = if is_ch_scope && note.member_count > 0 {
+                            Some(note.member_count)
+                        } else {
+                            None
+                        };
+                        let share_visual: AnyElement = if is_ch_scope {
+                            let mut pill = ui_row(4.0)
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded(px(17.0))
+                                .bg(P::accent_soft())
+                                .border_1()
+                                .border_color(P::accent_border())
+                                .items_center()
+                                .justify_center()
+                                .child(tide_icon(I::Share, 15.5, P::accent()));
+                            if let Some(cnt) = share_member_cnt {
+                                pill = pill.child(
+                                    ui_txt(
+                                        cnt.to_string(),
+                                        12.0,
+                                        FontWeight::SEMIBOLD,
+                                        P::accent(),
+                                    )
+                                    .line_height(px(15.0))
+                                    .tabular_nums(),
+                                );
+                            }
+                            pill.into_element()
+                        } else {
+                            tide_icon(I::Share, 17.5, P::ink2()).into_element()
+                        };
                         let share_btn = center_v(
                             ui_pressable("nb-m-dock-share", move || {
                                 store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -1643,12 +1774,12 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                                 nb.share_send_card.set(true);
                                 store.overlay.set(Some(Ov::NotebookShare(nid)));
                             })
-                            .w(px(44.0))
+                            .min_w(px(44.0))
                             .h(px(44.0))
                             .rounded(px(22.0))
                             .active(|s| s.bg(P::subtle()).scale(0.94)),
                         )
-                        .child(tide_icon(I::Share, 17.5, P::ink2()));
+                        .child(share_visual);
                         left_cluster = left_cluster.child(share_btn);
                     }
 
@@ -1865,7 +1996,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                                 ui_row(4.0)
                                     .h(px(28.0))
                                     .px(px(9.0))
-                                    .rounded(px(R::XS))
+                                    .rounded(px(7.0))
                                     .bg(P::surface())
                                     .border_1()
                                     .border_color(P::line_strong())
@@ -2022,7 +2153,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                                 view()
                                     .h(px(28.0))
                                     .px(px(9.0))
-                                    .rounded(px(R::XS))
+                                    .rounded(px(7.0))
                                     .bg(P::surface())
                                     .border_1()
                                     .border_color(P::line_strong()),

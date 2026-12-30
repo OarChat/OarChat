@@ -524,6 +524,11 @@ fn render_meeting_card_view(
     card: &oarchat_protocol::models::MeetingCardDto,
     touch: bool,
 ) -> View {
+    use crate::stream_cards::{
+        ShareCardTone, extract_https_url_host, share_card_footer, share_card_footer_link,
+        share_card_shell, share_card_status_pill,
+    };
+
     if !card.url.starts_with("https://") {
         return view();
     }
@@ -534,100 +539,70 @@ fn render_meeting_card_view(
         "jitsi" => "meetingCardProviderJitsi",
         _ => "meetingCardProviderCustom",
     };
-    let host = card.host_name.clone().unwrap_or_default();
+    let host_raw = card
+        .host_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let domain = extract_https_url_host(&card.url);
+    let mut meta_parts = Vec::new();
+    if let Some(host) = host_raw {
+        meta_parts.push(store.tr_args("meetingCardHostedBy", &[("host", host)]));
+    }
+    if let Some(dom) = domain {
+        meta_parts.push(dom);
+    }
+    let footer_meta = meta_parts.join(" · ");
     let url_open = card.url.clone();
-    let join_h = if touch { 44.0 } else { 32.0 };
-    let join_btn = ui_pressable(&format!("meeting-card-join-{stable_key}"), move || {
-        store.open_safe_external_url(&url_open);
-    })
-    .h(px(join_h))
-    .px(px(12.0))
-    .rounded(px(R::SM))
-    .bg(P::surface())
-    .border_1()
-    .border_color(P::selection_border())
-    .hover(|s| s.bg(P::subtle()))
-    .flex_row()
-    .items_center()
-    .gap(px(6.0))
-    .child(tide_icon(I::ExternalLink, 13.0, P::accent()))
-    .child(
-        ui_txt(
-            store.t("meetingCardJoinBtn"),
-            T::CAPTION,
-            FontWeight::SEMIBOLD,
-            P::accent(),
-        )
-        .line_height(px(18.0)),
-    );
 
-    let badge = view()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded(px(R::FULL))
-        .bg(P::accent_soft())
-        .child(
-            ui_txt(
-                store.t(prov_key),
-                T::MICRO,
-                FontWeight::SEMIBOLD,
-                P::accent(),
-            )
-            .line_height(px(15.0)),
-        );
-    let icon_box = view()
-        .w(px(36.0))
-        .h(px(36.0))
-        .rounded(px(R::SM))
-        .bg(P::subtle())
-        .border_1()
-        .border_color(P::line())
-        .items_center()
-        .justify_center()
-        .child(tide_icon(I::Video, 17.0, P::ink2()));
-    let info = ui_col(3.0)
-        .flex_1()
-        .min_w(px(0.0))
-        .child(ui_row(8.0).items_center().child(badge))
-        .child(
-            ui_txt(card.title.clone(), 14.0, FontWeight::SEMIBOLD, P::ink())
-                .line_height(px(21.0))
-                .truncate(),
-        )
-        .child(
-            text(host)
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(T::CAPTION))
-                .line_height(px(17.0))
-                .text_color(P::ink3())
-                .truncate(),
-        );
-
-    view()
-        .test_id(&format!("meeting-card-{stable_key}"))
-        .mt(px(6.0))
-        .max_w(px(460.0))
+    let header = ui_row(8.0)
         .w_full()
-        .p(px(12.0))
-        .rounded(px(R::MD))
-        .bg(P::surface())
-        .border_1()
-        .border_color(P::line())
-        .flex_row()
-        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
         .child(
-            ui_row(12.0)
-                .flex_1()
-                .min_w(px(180.0))
+            ui_row(7.0)
                 .items_center()
-                .child(icon_box)
-                .child(info),
+                .flex_1()
+                .min_w(px(0.0))
+                .child(tide_icon(I::Video, 15.0, P::accent()))
+                .child(
+                    ui_txt(
+                        card.title.clone(),
+                        T::SUBHEAD,
+                        FontWeight::SEMIBOLD,
+                        P::ink(),
+                    )
+                    .line_height(px(20.0))
+                    .truncate(),
+                ),
         )
-        .child(join_btn)
+        .child(share_card_status_pill(
+            store.tr(prov_key),
+            ShareCardTone::Accent,
+            None,
+            false,
+        ));
+
+    let join_link = share_card_footer_link(
+        &format!("meeting-card-join-{stable_key}"),
+        store.tr("meetingCardJoinBtn"),
+        ShareCardTone::Accent,
+        touch,
+        move || {
+            store.open_safe_external_url(&url_open);
+        },
+    );
+
+    let body = ui_col(9.0)
+        .child(header)
+        .child(share_card_footer(footer_meta, join_link));
+
+    share_card_shell(
+        &format!("meeting-card-{stable_key}"),
+        ShareCardTone::Accent,
+        if touch { 600.0 } else { 440.0 },
+        body,
+    )
 }
 
 pub(crate) fn render_meeting_card_el(

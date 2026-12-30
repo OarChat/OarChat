@@ -848,6 +848,353 @@ pub(crate) fn render_ephemeral_dock(store: ClientStore) -> impl IntoElement {
     )
 }
 
+/// Unified Option A Quiet Precision semantic tone shared across channel share cards
+/// (Beacon, Pulse, E2EE Notebook, and Meeting invitations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareCardTone {
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShareCardPalette {
+    pub stripe: AdaptiveColor,
+    pub pill_fg: AdaptiveColor,
+    pub pill_bg: AdaptiveColor,
+    pub pill_bd: AdaptiveColor,
+    pub link_fg: AdaptiveColor,
+    pub link_hover_bg: AdaptiveColor,
+}
+
+pub(crate) fn share_card_palette(tone: ShareCardTone) -> ShareCardPalette {
+    match tone {
+        ShareCardTone::Accent => ShareCardPalette {
+            stripe: P::accent(),
+            pill_fg: P::accent(),
+            pill_bg: P::accent_soft(),
+            pill_bd: P::accent_border(),
+            link_fg: P::accent(),
+            link_hover_bg: P::accent_soft(),
+        },
+        ShareCardTone::Success => ShareCardPalette {
+            stripe: P::green(),
+            pill_fg: P::green_text(),
+            pill_bg: P::green_soft(),
+            pill_bd: P::green_border(),
+            link_fg: P::green_text(),
+            link_hover_bg: P::green_soft(),
+        },
+        ShareCardTone::Warning => ShareCardPalette {
+            stripe: P::amber(),
+            pill_fg: P::amber_text(),
+            pill_bg: P::amber_soft(),
+            pill_bd: P::amber_border(),
+            link_fg: P::amber_text(),
+            link_hover_bg: P::amber_soft(),
+        },
+        ShareCardTone::Danger => ShareCardPalette {
+            stripe: P::red(),
+            pill_fg: P::red_text(),
+            pill_bg: P::red_soft(),
+            pill_bd: P::danger_border(),
+            link_fg: P::red_text(),
+            link_hover_bg: P::red_soft(),
+        },
+        ShareCardTone::Neutral => ShareCardPalette {
+            stripe: P::ink4(),
+            pill_fg: P::ink2(),
+            pill_bg: P::subtle(),
+            pill_bd: P::line(),
+            link_fg: P::ink2(),
+            link_hover_bg: P::subtle(),
+        },
+    }
+}
+
+/// Option A Quiet Precision share-card container: 12px radius, 1px hairline neutral border,
+/// crisp surface background, and a 3px rounded semantic left accent stripe.
+pub(crate) fn share_card_shell(test_id: &str, tone: ShareCardTone, max_w: f32, body: View) -> View {
+    let pal = share_card_palette(tone);
+    let stripe = view()
+        .test_id(&format!("{test_id}-stripe"))
+        .w(px(3.0))
+        .self_stretch()
+        .flex_shrink_0()
+        .rounded(px(R::FULL))
+        .bg(pal.stripe);
+
+    view()
+        .test_id(test_id)
+        .mt(px(6.0))
+        .w_full()
+        .max_w(px(max_w))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .hover(|s| s.border_color(P::line_strong()))
+        .flex_row()
+        .gap(px(11.0))
+        .child(stripe)
+        .child(body.flex_1().min_w(px(0.0)))
+}
+
+/// Option A semantic status pill with either a leading 6px status dot or an inline micro icon.
+pub(crate) fn share_card_status_pill(
+    label: String,
+    tone: ShareCardTone,
+    icon_opt: Option<I>,
+    show_dot: bool,
+) -> View {
+    let pal = share_card_palette(tone);
+    let mut pill = ui_row(5.0)
+        .flex_shrink_0()
+        .items_center()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(R::FULL))
+        .bg(pal.pill_bg)
+        .border_1()
+        .border_color(pal.pill_bd);
+    if let Some(ic) = icon_opt {
+        pill = pill.child(tide_icon(ic, 10.5, pal.pill_fg));
+    } else if show_dot {
+        pill = pill.child(
+            view()
+                .w(px(6.0))
+                .h(px(6.0))
+                .flex_shrink_0()
+                .rounded(px(R::FULL))
+                .bg(pal.stripe),
+        );
+    }
+    pill.child(ui_txt(label, 11.0, FontWeight::SEMIBOLD, pal.pill_fg).line_height(px(15.0)))
+}
+
+/// Option A subtle secondary pill tag next to a card title (e.g. period `7d` / `7天`).
+pub(crate) fn share_card_subtag(label: String) -> View {
+    view()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
+        .bg(P::subtle())
+        .child(
+            ui_txt(label, 11.0, FontWeight::SEMIBOLD, P::ink3())
+                .tabular_nums()
+                .line_height(px(14.0)),
+        )
+}
+
+/// Option A compact stat tile for Fleet / Pulse metric strips.
+pub(crate) fn share_card_stat_tile(
+    label: String,
+    dot_opt: Option<AdaptiveColor>,
+    value: String,
+    val_color: AdaptiveColor,
+    val_weight: FontWeight,
+    min_w: f32,
+) -> View {
+    let mut lbl_row = ui_row(4.5).items_center();
+    if let Some(dc) = dot_opt {
+        lbl_row = lbl_row.child(
+            view()
+                .w(px(5.5))
+                .h(px(5.5))
+                .flex_shrink_0()
+                .rounded(px(R::FULL))
+                .bg(dc),
+        );
+    }
+    lbl_row = lbl_row.child(
+        ui_txt(label, 10.5, FontWeight::MEDIUM, P::ink3())
+            .line_height(px(14.0))
+            .truncate(),
+    );
+
+    ui_col(2.0)
+        .flex_1()
+        .min_w(px(min_w))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .child(lbl_row)
+        .child(
+            ui_txt(value, 14.5, val_weight, val_color)
+                .tabular_nums()
+                .line_height(px(19.0))
+                .truncate(),
+        )
+}
+
+/// Option A compact node telemetry tile with either a true 0..=100% 3px bar (CPU/RAM/Disk)
+/// or a clean right-aligned unit sub-label (e.g. `Mbps` for inbound network throughput).
+pub(crate) fn share_card_metric_bar_tile(
+    label: String,
+    value: String,
+    pct_opt: Option<f64>,
+    bar_color: AdaptiveColor,
+    val_color: AdaptiveColor,
+    unit_opt: Option<&str>,
+) -> View {
+    let top = ui_row(4.0)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            ui_txt(label, 10.5, FontWeight::MEDIUM, P::ink3())
+                .line_height(px(14.0))
+                .truncate(),
+        )
+        .child(
+            ui_txt(value, 12.0, FontWeight::BOLD, val_color)
+                .tabular_nums()
+                .line_height(px(16.0)),
+        );
+
+    let mut tile = ui_col(4.0)
+        .flex_1()
+        .min_w(px(76.0))
+        .px(px(8.0))
+        .py(px(7.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .child(top);
+
+    if let Some(pct) = pct_opt {
+        let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        let track = view()
+            .w_full()
+            .h(px(3.0))
+            .rounded(px(R::FULL))
+            .bg(P::line())
+            .overflow_hidden()
+            .child(
+                view()
+                    .h_full()
+                    .w(relative(frac))
+                    .rounded(px(R::FULL))
+                    .bg(bar_color),
+            );
+        tile = tile.child(track);
+    } else if let Some(unit) = unit_opt {
+        tile = tile.child(ui_row(0.0).w_full().justify_end().child(
+            ui_txt(unit.to_string(), 9.5, FontWeight::MEDIUM, P::ink3()).line_height(px(11.0)),
+        ));
+    }
+    tile
+}
+
+/// Option A balanced footer row: quiet muted metadata on the left, lightweight action on the right.
+pub(crate) fn share_card_footer(meta: String, trailing: View) -> View {
+    ui_row(8.0)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .pt(px(1.0))
+        .child(
+            ui_txt(meta, 11.5, FontWeight::NORMAL, P::ink3())
+                .flex_1()
+                .min_w(px(0.0))
+                .line_height(px(16.0))
+                .truncate(),
+        )
+        .child(trailing)
+}
+
+/// Option A quiet semantic text link with `ArrowUpRight` (zero heavy solid-pill background;
+/// touch targets enforce >= 44pt minimum hit height).
+pub(crate) fn share_card_footer_link(
+    test_id: &str,
+    label: String,
+    tone: ShareCardTone,
+    touch: bool,
+    on_click: impl Fn() + 'static,
+) -> View {
+    let pal = share_card_palette(tone);
+    ui_pressable(test_id, on_click)
+        .flex_shrink_0()
+        .min_h(px(if touch { 44.0 } else { 24.0 }))
+        .px(px(6.0))
+        .rounded(px(R::XS))
+        .hover(move |s| s.bg(pal.link_hover_bg))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(ui_txt(label, 12.0, FontWeight::SEMIBOLD, pal.link_fg).line_height(px(16.0)))
+        .child(tide_icon(I::ArrowUpRight, 12.5, pal.link_fg))
+}
+
+/// Unified Zero-Peek / Guest redacted placeholder card shared by Beacon & Pulse.
+pub(crate) fn share_card_redacted(test_id: &str, title: String, sub: String) -> View {
+    let lock_tile = view()
+        .w(px(30.0))
+        .h(px(30.0))
+        .flex_shrink_0()
+        .rounded(px(R::SM))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .items_center()
+        .justify_center()
+        .child(tide_icon(I::Lock, 14.0, P::ink3()));
+
+    view()
+        .test_id(test_id)
+        .mt(px(6.0))
+        .w_full()
+        .max_w(px(440.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .rounded(px(R::LG))
+        .bg(P::subtle())
+        .border_1()
+        .border_dashed()
+        .border_color(P::line_strong())
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(lock_tile)
+        .child(
+            ui_col(2.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(ui_txt(title, 13.0, FontWeight::SEMIBOLD, P::ink2()).line_height(px(18.0)))
+                .child(
+                    text(sub)
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(P::ink3()),
+                ),
+        )
+}
+
+/// Extracts clean host (e.g. `meet.google.com`) from an `https://` URL for quiet card metadata.
+pub(crate) fn extract_https_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("HTTPS://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|i| &host_port[..=i])
+            .filter(|s| s.len() > 2)?
+            .to_string()
+    } else {
+        host_port.split(':').next()?.to_string()
+    };
+    let clean = host.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 /// Byte-safe HTTP/HTTPS URL filter for structured cards (never slices UTF-8 codepoint boundaries
 /// on non-ASCII `mailto:` or internationalized URLs).
 pub(crate) fn is_safe_http_card_url(u: &str) -> bool {
@@ -864,9 +1211,29 @@ pub(crate) fn is_safe_http_card_url(u: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_http_card_url;
+    use super::{extract_https_url_host, is_safe_http_card_url};
     use crate::live_api::extract_structured_card_from_body;
     use serde_json::json;
+
+    #[test]
+    fn extract_https_url_host_parses_clean_domain_without_path_or_port() {
+        assert_eq!(
+            extract_https_url_host("https://meet.google.com/abc-defg-hij?authuser=0"),
+            Some("meet.google.com".to_string())
+        );
+        assert_eq!(
+            extract_https_url_host("https://zoom.us:443/j/123456"),
+            Some("zoom.us".to_string())
+        );
+        assert_eq!(
+            extract_https_url_host("https://[2001:db8::1]:8443/room"),
+            Some("[2001:db8::1]".to_string())
+        );
+        assert_eq!(extract_https_url_host("https://[2001:db8::1/room"), None);
+        assert_eq!(extract_https_url_host("https://[]/room"), None);
+        assert_eq!(extract_https_url_host("http://insecure.local/room"), None);
+        assert_eq!(extract_https_url_host("javascript:alert(1)"), None);
+    }
 
     #[test]
     fn card_url_filter_rejects_non_ascii_mailto_without_utf8_slice_panic() {

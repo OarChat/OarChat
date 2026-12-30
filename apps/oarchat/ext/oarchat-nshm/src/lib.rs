@@ -2676,12 +2676,96 @@ pub fn format_desktop_window_title(unread_count: u32, include_count_in_title: bo
     }
 }
 
+/// Rasterized side length (px) for full-color Windows/Linux tray icon bitmaps.
+/// 96 is the exact least common multiple of Linux StatusNotifierItem's `[16, 24, 32]`
+/// icon sizes so downsampling uses exact integer box averages (6×, 4×, 3×) without
+/// softening thin curves, while remaining crisp on Windows HiDPI trays.
+const DESKTOP_TRAY_BITMAP_SIDE: u32 = 96;
+
 pub fn desktop_tray_svg(
     template_monochrome: bool,
     unread_count: u32,
     focus_active: bool,
 ) -> String {
     oarchat_theme::desktop_tray_icon_svg(template_monochrome, unread_count > 0, focus_active)
+}
+
+/// Converts premultiplied RGBA8 (as returned by `nsh_core::svg::rasterize`) in place to
+/// straight (unpremultiplied) RGBA8 (as expected by `nsh_core::element::ImageSrc::rgba`).
+fn unpremultiply_rgba_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let alpha = u32::from(a);
+            let half = alpha / 2;
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + half) / alpha).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Rasterizes the full-color desktop tray icon SVG into straight RGBA8 pixels.
+///
+/// NSH desktop backends (`nsh-platform-linux` and `nsh-platform-windows`) treat SVG
+/// tray icons (`Natural::Vector`) as monochrome alpha-mask templates and overwrite all
+/// RGB channels with solid black (Light scheme) or white (Dark scheme). Passing a
+/// rasterized bitmap (`Natural::Pixels`) preserves the carbon ceramic squircle, white
+/// twin-oar mark, and red unread indicator across both light and dark panels (including
+/// GNOME's permanently black top bar under a Light desktop theme).
+pub fn desktop_tray_bitmap_rgba(
+    unread_count: u32,
+    focus_active: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let svg = desktop_tray_svg(false, unread_count, focus_active);
+    let mut raster = nsh_core::svg::rasterize(svg.as_bytes(), DESKTOP_TRAY_BITMAP_SIDE).ok()?;
+    if raster.width == 0
+        || raster.height == 0
+        || raster.pixels.len() != (raster.width as usize) * (raster.height as usize) * 4
+    {
+        return None;
+    }
+    unpremultiply_rgba_in_place(&mut raster.pixels);
+    Some((raster.width, raster.height, raster.pixels))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn desktop_tray_icon_src(
+    template_monochrome: bool,
+    unread_count: u32,
+    focus_active: bool,
+) -> nsh_core::element::ImageSrc {
+    use nsh_core::element::ImageSrc;
+    if template_monochrome {
+        return ImageSrc::svg_markup(&desktop_tray_svg(true, unread_count, focus_active));
+    }
+    let state_idx: usize = if focus_active {
+        2
+    } else if unread_count > 0 {
+        1
+    } else {
+        0
+    };
+    thread_local! {
+        static BITMAP_CACHE: std::cell::RefCell<[Option<ImageSrc>; 3]> =
+            const { std::cell::RefCell::new([None, None, None]) };
+    }
+    BITMAP_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        if let Some(cached) = &slots[state_idx] {
+            return cached.clone();
+        }
+        let src = match desktop_tray_bitmap_rgba(unread_count, focus_active) {
+            Some((w, h, pixels)) => ImageSrc::rgba(w, h, pixels),
+            None => ImageSrc::svg_markup(&desktop_tray_svg(false, unread_count, focus_active)),
+        };
+        slots[state_idx] = Some(src.clone());
+        src
+    })
 }
 
 pub fn build_tray_title_runs(
@@ -3023,9 +3107,11 @@ pub fn open_system_notification_settings() -> bool {
 ///
 /// - **macOS**: monochrome template twin-oar SVG + live unread/DND `TrayTitleRun`; omits
 ///   `on_click` so left-click opens the rich native menu directly per macOS HIG.
-/// - **Windows / Linux**: high-contrast carbon ceramic squircle SVG (+ red unread dot when
-///   `unread_count > 0`); left-click invokes `on_primary_click` to restore/focus the main
-///   window and right-click opens the tray menu (Linux panels also show `TrayTitleRun`).
+/// - **Windows / Linux**: full-color rasterized carbon ceramic squircle RGBA bitmap (+ red
+///   unread dot when `unread_count > 0`), bypassing NSH's monochrome SVG template tinting so
+///   the icon stays crisp on both Light and Dark panels (including GNOME's black top bar);
+///   left-click invokes `on_primary_click` to restore/focus the main window and right-click
+///   opens the tray menu (Linux panels also show `TrayTitleRun`).
 pub fn apply_desktop_tray(
     tooltip: &str,
     unread_count: u32,
@@ -3037,14 +3123,11 @@ pub fn apply_desktop_tray(
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         use nsh_core::desktop::TrayTitlePlacement;
-        use nsh_core::element::{
-            ImageSrc,
-            desktop::{set_tray, tray},
-        };
+        use nsh_core::element::desktop::{set_tray, tray};
         let is_mac = cfg!(target_os = "macos");
-        let svg = desktop_tray_svg(is_mac, unread_count, focus_active);
+        let icon = desktop_tray_icon_src(is_mac, unread_count, focus_active);
         let mut t = tray()
-            .icon(ImageSrc::svg_markup(&svg))
+            .icon(icon)
             .tooltip(tooltip)
             .title_placement(TrayTitlePlacement::Right)
             .menu(menu);
@@ -3587,6 +3670,92 @@ mod tests {
         assert_eq!(dnd_runs.len(), 1);
         assert_eq!(dnd_runs[0].text, " \u{263E}");
         assert!(dnd_runs[0].color.is_none());
+    }
+
+    #[test]
+    fn desktop_tray_bitmap_preserves_full_color_and_bypasses_svg_template_tinting() {
+        // 1. Premultiplied -> straight RGBA unpremultiplication accuracy.
+        let mut sample = vec![
+            12, 34, 56, 0, // transparent -> zeroed RGB
+            220, 38, 38, 255, // opaque -> unchanged
+            128, 64, 0, 128, // half-alpha -> exact unpremultiplied
+        ];
+        unpremultiply_rgba_in_place(&mut sample);
+        assert_eq!(&sample[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&sample[4..8], &[220, 38, 38, 255]);
+        assert_eq!(&sample[8..12], &[255, 128, 0, 128]);
+
+        // 2. Rasterized bitmap dimensions, transparency, multi-tone contrast, unread dot, and DND dimming.
+        let (w, h, idle) = desktop_tray_bitmap_rgba(0, false).expect("idle bitmap");
+        assert_eq!((w, h), (DESKTOP_TRAY_BITMAP_SIDE, DESKTOP_TRAY_BITMAP_SIDE));
+        assert_eq!(idle.len(), (w * h * 4) as usize);
+        assert_eq!(
+            idle[3], 0,
+            "rounded squircle corner (0,0) must stay transparent"
+        );
+
+        let count_pixels = |buf: &[u8], pred: fn(&[u8; 4]) -> bool| -> usize {
+            buf.as_chunks::<4>().0.iter().filter(|px| pred(px)).count()
+        };
+        let is_carbon_bg = |px: &[u8; 4]| px[3] > 240 && px[0] < 50 && px[1] < 50 && px[2] < 55;
+        let is_bright_white =
+            |px: &[u8; 4]| px[3] > 240 && px[0] > 235 && px[1] > 235 && px[2] > 235;
+        let is_unread_red = |px: &[u8; 4]| px[3] > 220 && px[0] > 180 && px[1] < 80 && px[2] < 80;
+
+        assert!(
+            count_pixels(&idle, is_carbon_bg) > 1000,
+            "idle tray icon must contain carbon ceramic squircle fill"
+        );
+        assert!(
+            count_pixels(&idle, is_bright_white) > 500,
+            "idle tray icon must contain crisp white twin-oar mark"
+        );
+        assert_eq!(
+            count_pixels(&idle, is_unread_red),
+            0,
+            "idle tray icon must not draw unread red dot"
+        );
+
+        let (uw, uh, unread) = desktop_tray_bitmap_rgba(5, false).expect("unread bitmap");
+        assert_eq!((uw, uh), (w, h));
+        assert!(
+            count_pixels(&unread, is_unread_red) > 100,
+            "unread tray icon must render red notification dot in full color"
+        );
+
+        let (dw, dh, dnd) = desktop_tray_bitmap_rgba(5, true).expect("dnd bitmap");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(
+            count_pixels(&dnd, is_unread_red),
+            0,
+            "Focus Mode tray icon must suppress unread red dot"
+        );
+        assert!(
+            count_pixels(&dnd, is_bright_white) < count_pixels(&idle, is_bright_white),
+            "Focus Mode tray icon must dim twin-oar brightness"
+        );
+
+        // 3. Icon source routing & cache reuse: macOS uses SVG template, Linux/Windows use cached RGBA bitmap.
+        let mac_src = desktop_tray_icon_src(true, 0, false);
+        assert!(
+            format!("{mac_src:?}").contains("data:image/svg+xml,"),
+            "macOS must continue passing template SVG markup"
+        );
+
+        let linux_idle = desktop_tray_icon_src(false, 0, false);
+        assert!(
+            !format!("{linux_idle:?}").contains("data:image/svg+xml,"),
+            "Linux/Windows must pass rasterized RGBA bitmap (not SVG) to bypass NSH template tinting"
+        );
+        let linux_unread_a = desktop_tray_icon_src(false, 1, false);
+        let linux_unread_b = desktop_tray_icon_src(false, 42, false);
+        assert_eq!(
+            linux_unread_a, linux_unread_b,
+            "visually identical unread states must reuse the cached RGBA ImageSrc"
+        );
+        let linux_dnd = desktop_tray_icon_src(false, 42, true);
+        assert_ne!(linux_idle, linux_unread_a);
+        assert_ne!(linux_unread_a, linux_dnd);
     }
 
     #[cfg(target_os = "macos")]

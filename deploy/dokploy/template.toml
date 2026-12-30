@@ -19,6 +19,8 @@ env = [
   "TRUST_PROXY_HEADERS=false",
   "TRUSTED_PROXY_CIDRS=",
   "STORAGE_BACKEND=local",
+  "ANALYTICS_GEOIP_MODE=auto",
+  "ANALYTICS_GEOIP_EDITION=city",
 ]
 mounts = []
 

@@ -3,11 +3,13 @@
 //! Per-Site Rate Limiting + Bounded `mpsc` Batch Writer with Graceful Drain (P0-5),
 //! and Redis ZSET / In-Memory `/realtime` Tracking.
 
+use crate::analytics::config::GeoIpMode;
 use crate::analytics::crawler_ip::{
     normalize_referrer_host_for_domains, normalize_source_label, parse_user_agent,
 };
 use crate::analytics::geoip::{
-    canonicalize_ip, hash_visitor_ip, ip_subnet_key, pseudonymize_fp_hash, pseudonymize_value,
+    GeoLookupResult, canonicalize_ip, decode_geo_header_text, hash_visitor_ip, ip_subnet_key,
+    is_cloudflare_edge_ip, normalize_country_code, pseudonymize_fp_hash, pseudonymize_value,
 };
 use crate::analytics::scoring::{
     ClientSignalWire, RequestContext, ScoringPolicy, TrafficVerdict, adguard_allow_for_score,
@@ -308,24 +310,36 @@ pub fn resolve_caller_miss_subnet(
         .unwrap_or_else(|| "local".to_string())
 }
 
-/// Resolves client IP, HTTP protocol version, and `is_proxied`.
+/// Detailed client network & proxy-trust classification for Pulse ingest.
+#[derive(Debug, Clone)]
+pub struct ResolvedClientNetwork {
+    pub client_ip: IpAddr,
+    pub http_proto: String,
+    pub is_proxied: bool,
+    /// True ONLY when `X-Oar-Proxy-Token` matched this site's `proxy_secret` in constant time.
+    pub trusted_via_site_secret: bool,
+    /// True ONLY when `TRUST_PROXY_HEADERS=true` and socket `peer_ip` matched `TRUSTED_PROXY_CIDRS`.
+    pub peer_is_trusted_proxy: bool,
+}
+
+/// Resolves client IP, HTTP protocol version, and proxy trust provenance.
 ///
 /// Security invariants (P0-2 & P1-7):
 /// 1. Public `X-Forwarded-For` / `X-Real-IP` are NEVER trusted unless socket peer is in `TRUSTED_PROXY_CIDRS`.
-/// 2. Customer first-party Caddy `X-Oar-Client-IP` / `X-Oar-Client-HTTP-Version` are ONLY trusted
-///    when `X-Oar-Proxy-Token` matches THIS specific `site`'s `proxy_secret` in constant time!
-///    Tenant A's proxy secret can NEVER forge IPs for Tenant B's `site_id`!
+/// 2. Customer first-party proxy `X-Oar-Client-IP` / `X-Oar-Client-HTTP-Version` / `X-Oar-Client-Country`
+///    are ONLY trusted when `X-Oar-Proxy-Token` matches THIS specific `site`'s `proxy_secret` in constant time!
+///    Tenant A's proxy secret can NEVER forge IPs or geo headers for Tenant B's `site_id`!
 /// 3. Uses `.rsplit(',').next()` (rightmost entry appended by the authenticated edge proxy) so a
 ///    misconfigured Nginx `$proxy_add_x_forwarded_for` cannot let an attacker spoof a leftmost IP,
 ///    and falls back to `resolve_outer_caller_ip` when `X-Oar-Client-IP` is omitted.
 /// 4. Any proxied traffic sets `is_proxied = true` so `HTTP1_MODERN_BROWSER` and `tls_fp` are skipped.
-pub fn resolve_ingest_client_network(
+pub fn resolve_ingest_client_network_detail(
     state: &AppState,
     site: &SiteRuntimeMeta,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     req_version: Version,
-) -> (IpAddr, String, bool) {
+) -> ResolvedClientNetwork {
     let default_proto = match req_version {
         Version::HTTP_3 => "HTTP/3.0",
         Version::HTTP_2 => "HTTP/2.0",
@@ -335,6 +349,14 @@ pub fn resolve_ingest_client_network(
     }
     .to_string();
 
+    let peer_is_trusted_proxy = state.trust_proxy_headers
+        && peer_ip.is_some_and(|ip| {
+            state.trusted_proxy_cidrs.is_empty()
+                || crate::dynamic_config::ip_matches_any_cidr(
+                    &ip.to_string(),
+                    &state.trusted_proxy_cidrs,
+                )
+        });
     let outer_ip = resolve_outer_caller_ip(state, headers, peer_ip);
 
     if let Some(got_token) = headers
@@ -363,26 +385,198 @@ pub fn resolve_ingest_client_network(
             .filter(|s| !s.is_empty() && s.len() <= 24)
             .map(ToString::to_string)
             .unwrap_or(default_proto);
-        return (client_ip, proto, true);
+        return ResolvedClientNetwork {
+            client_ip,
+            http_proto: proto,
+            is_proxied: true,
+            trusted_via_site_secret: true,
+            peer_is_trusted_proxy,
+        };
     }
 
-    let peer_is_trusted_proxy = state.trust_proxy_headers
-        && peer_ip.is_some_and(|ip| {
-            state.trusted_proxy_cidrs.is_empty()
-                || crate::dynamic_config::ip_matches_any_cidr(
-                    &ip.to_string(),
-                    &state.trusted_proxy_cidrs,
-                )
-        });
     if peer_is_trusted_proxy {
         let ip = outer_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        return (ip, default_proto, true);
+        return ResolvedClientNetwork {
+            client_ip: ip,
+            http_proto: default_proto,
+            is_proxied: true,
+            trusted_via_site_secret: false,
+            peer_is_trusted_proxy: true,
+        };
     }
 
     let ip = peer_ip
         .map(canonicalize_ip)
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    (ip, default_proto, false)
+    ResolvedClientNetwork {
+        client_ip: ip,
+        http_proto: default_proto,
+        is_proxied: false,
+        trusted_via_site_secret: false,
+        peer_is_trusted_proxy: false,
+    }
+}
+
+pub fn resolve_ingest_client_network(
+    state: &AppState,
+    site: &SiteRuntimeMeta,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    req_version: Version,
+) -> (IpAddr, String, bool) {
+    let net = resolve_ingest_client_network_detail(state, site, headers, peer_ip, req_version);
+    (net.client_ip, net.http_proto, net.is_proxied)
+}
+
+fn first_header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+}
+
+/// Fills missing `country` / `region` / `city` from trusted first-party proxy or CDN edge headers
+/// when offline `.mmdb` is absent (or Country-only without City).
+///
+/// Trust & precedence invariants:
+/// - Skipped completely when `geoip_mode == GeoIpMode::Disabled`.
+/// - When `trusted_via_site_secret` is true (authenticated first-party proxy such as Cloudflare Pages
+///   Function `/_pulse/*`), ONLY `X-Oar-Client-Country` / `X-Oar-Client-Region` / `X-Oar-Client-City`
+///   are read — outer CDN headers like `CF-IPCountry` are deliberately ignored because they describe
+///   the proxy server's egress IP rather than the visitor!
+///   If no operator-mounted `.mmdb` is loaded (`!has_explicit_geo_db`) and the authenticated proxy
+///   provides `X-Oar-Client-Country`, its full `(country, region, city)` tuple takes precedence over
+///   the auto-cached Country-only DB so City is never dropped due to a minor DB-IP/Cloudflare mismatch.
+/// - When `trusted_via_site_secret` is false and `peer_is_trusted_proxy` is true:
+///   - By default (`trust_proxy_geo_headers == false`), ONLY Cloudflare's `CF-IPCountry`/`CF-Region`/
+///     `CF-IPCity` headers are trusted, and ONLY when the transport peer or resolved IP is a verified
+///     Cloudflare edge IP (`is_cloudflare_edge_ip`). Plain Nginx/Caddy/Traefik proxies do not strip
+///     client-supplied `X-Geo-*`/`CF-*` headers by default, so refusing them prevents visitor spoofing.
+///   - When an operator explicitly sets `ANALYTICS_TRUST_PROXY_GEO_HEADERS=true` (having configured
+///     their proxy/CDN to strip and overwrite inbound geo headers), standard CDN and reverse-proxy
+///     geo headers (`CF-*`, `CloudFront-Viewer-*`, `X-Vercel-IP-*`, `EO-Client-IPCountry`,
+///     `X-Geo-*`, `X-Client-*`, `X-Country-Code`) are also read.
+///   - Whenever local `.mmdb` already resolved a country (and `prefer_edge_tuple` is false),
+///     header-supplied `region`/`city` are ONLY adopted if the header ALSO supplied a matching
+///     country (`hdr_country == mmdb_country`), never when `hdr_country` is absent.
+/// - Untrusted direct callers (`!trusted_via_site_secret && !peer_is_trusted_proxy`) NEVER populate geo.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_trusted_edge_geo_fallback(
+    geo: &mut GeoLookupResult,
+    headers: &HeaderMap,
+    geoip_mode: GeoIpMode,
+    trusted_via_site_secret: bool,
+    peer_is_trusted_proxy: bool,
+    trust_proxy_geo_headers: bool,
+    has_explicit_geo_db: bool,
+    peer_ip: Option<IpAddr>,
+    client_ip: IpAddr,
+) {
+    if geoip_mode == GeoIpMode::Disabled {
+        return;
+    }
+
+    let (hdr_country, hdr_region, hdr_city, prefer_edge_tuple) = if trusted_via_site_secret {
+        let cc =
+            first_header_str(headers, &["x-oar-client-country"]).and_then(normalize_country_code);
+        let reg = first_header_str(headers, &["x-oar-client-region"])
+            .and_then(|v| decode_geo_header_text(v, 96));
+        let city = first_header_str(headers, &["x-oar-client-city"])
+            .and_then(|v| decode_geo_header_text(v, 96));
+        let prefer = !has_explicit_geo_db && cc.is_some();
+        (cc, reg, city, prefer)
+    } else if peer_is_trusted_proxy {
+        let from_cf_edge =
+            peer_ip.is_some_and(is_cloudflare_edge_ip) || is_cloudflare_edge_ip(client_ip);
+        if !trust_proxy_geo_headers && !from_cf_edge {
+            return;
+        }
+        let cf_cc = first_header_str(headers, &["cf-ipcountry"]).and_then(normalize_country_code);
+        let (cc, reg, city) = if trust_proxy_geo_headers {
+            let cc = cf_cc.clone().or_else(|| {
+                first_header_str(
+                    headers,
+                    &[
+                        "cloudfront-viewer-country",
+                        "x-vercel-ip-country",
+                        "eo-client-ipcountry",
+                        "x-geo-country",
+                        "x-client-country",
+                        "x-country-code",
+                    ],
+                )
+                .and_then(normalize_country_code)
+            });
+            let reg = first_header_str(
+                headers,
+                &[
+                    "cf-region",
+                    "cloudfront-viewer-country-region-name",
+                    "x-vercel-ip-country-region",
+                    "x-geo-region",
+                    "x-client-region",
+                ],
+            )
+            .and_then(|v| decode_geo_header_text(v, 96));
+            let city = first_header_str(
+                headers,
+                &[
+                    "cf-ipcity",
+                    "cloudfront-viewer-city",
+                    "x-vercel-ip-city",
+                    "x-geo-city",
+                    "x-client-city",
+                ],
+            )
+            .and_then(|v| decode_geo_header_text(v, 96));
+            (cc, reg, city)
+        } else {
+            let reg = first_header_str(headers, &["cf-region"])
+                .and_then(|v| decode_geo_header_text(v, 96));
+            let city = first_header_str(headers, &["cf-ipcity"])
+                .and_then(|v| decode_geo_header_text(v, 96));
+            (cf_cc.clone(), reg, city)
+        };
+        let prefer = cf_cc.is_some() && is_cloudflare_edge_ip(client_ip);
+        (cc, reg, city, prefer)
+    } else {
+        return;
+    };
+
+    if prefer_edge_tuple {
+        let same_country = geo.country.as_deref() == hdr_country.as_deref();
+        geo.country = hdr_country;
+        if hdr_region.is_some() || !same_country {
+            geo.region = hdr_region;
+        }
+        if hdr_city.is_some() || !same_country {
+            geo.city = hdr_city;
+        }
+        return;
+    }
+
+    if geo.country.is_none() {
+        geo.country = hdr_country;
+        if geo.region.is_none() {
+            geo.region = hdr_region;
+        }
+        if geo.city.is_none() {
+            geo.city = hdr_city;
+        }
+        return;
+    }
+
+    let country_agrees = matches!(
+        (&geo.country, &hdr_country),
+        (Some(mmdb_cc), Some(hdr_cc)) if mmdb_cc == hdr_cc
+    );
+    if country_agrees {
+        if geo.region.is_none() {
+            geo.region = hdr_region;
+        }
+        if geo.city.is_none() {
+            geo.city = hdr_city;
+        }
+    }
 }
 
 fn is_prefetch_request(headers: &HeaderMap) -> bool {
@@ -563,8 +757,11 @@ async fn handle_ingest(
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), None);
     }
 
-    let (client_ip, http_proto, is_proxied) =
-        resolve_ingest_client_network(&state, &site, &headers, peer_ip, version);
+    let resolved_net =
+        resolve_ingest_client_network_detail(&state, &site, &headers, peer_ip, version);
+    let client_ip = resolved_net.client_ip;
+    let http_proto = resolved_net.http_proto;
+    let is_proxied = resolved_net.is_proxied;
     if crate::api::check_ip_blacklist(&state, &client_ip.to_string()).is_err() {
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), origin);
     }
@@ -574,7 +771,18 @@ async fn handle_ingest(
         .unwrap_or_default()
         .to_string();
     let parsed_ua = parse_user_agent(&ua);
-    let geo = state.analytics.geoip.lookup(client_ip);
+    let mut geo = state.analytics.geoip.lookup(client_ip);
+    apply_trusted_edge_geo_fallback(
+        &mut geo,
+        &headers,
+        state.analytics.config.geoip_mode,
+        resolved_net.trusted_via_site_secret,
+        resolved_net.peer_is_trusted_proxy,
+        state.analytics.config.trust_proxy_geo_headers,
+        state.analytics.geoip.has_explicit_geo_db(),
+        peer_ip,
+        client_ip,
+    );
     let crawler = state.analytics.crawlers.match_crawler(client_ip, &ua);
     let is_prefetch = is_prefetch_request(&headers);
     let asn_label = match (geo.asn, geo.asn_org.as_deref()) {
@@ -1196,8 +1404,11 @@ async fn handle_verify(
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), None);
     }
 
-    let (client_ip, http_proto, is_proxied) =
-        resolve_ingest_client_network(&state, &site, &headers, peer_ip, version);
+    let resolved_net =
+        resolve_ingest_client_network_detail(&state, &site, &headers, peer_ip, version);
+    let client_ip = resolved_net.client_ip;
+    let http_proto = resolved_net.http_proto;
+    let is_proxied = resolved_net.is_proxied;
     if crate::api::check_ip_blacklist(&state, &client_ip.to_string()).is_err() {
         return attach_credential_free_cors(StatusCode::FORBIDDEN.into_response(), origin);
     }
@@ -1207,7 +1418,18 @@ async fn handle_verify(
         .unwrap_or_default()
         .to_string();
     let parsed_ua = parse_user_agent(&ua);
-    let geo = state.analytics.geoip.lookup(client_ip);
+    let mut geo = state.analytics.geoip.lookup(client_ip);
+    apply_trusted_edge_geo_fallback(
+        &mut geo,
+        &headers,
+        state.analytics.config.geoip_mode,
+        resolved_net.trusted_via_site_secret,
+        resolved_net.peer_is_trusted_proxy,
+        state.analytics.config.trust_proxy_geo_headers,
+        state.analytics.geoip.has_explicit_geo_db(),
+        peer_ip,
+        client_ip,
+    );
     let crawler = state.analytics.crawlers.match_crawler(client_ip, &ua);
     let is_prefetch = is_prefetch_request(&headers);
     let net_binding = ip_subnet_key(client_ip);
@@ -2350,5 +2572,615 @@ mod tests {
             "honeypot auto-blocklist MUST still trigger when client sends cf=1 on non-cf site"
         );
         assert_eq!(ev.verdict, "bot");
+    }
+
+    #[test]
+    fn edge_geo_fallback_respects_site_secret_trusted_proxy_and_mmdb_precedence() {
+        let visitor_ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let cf_edge_ip: IpAddr = "172.70.110.5".parse().unwrap();
+
+        // 1. Authenticated first-party proxy trusts X-Oar-Client-Country/Region/City (including
+        //    UTF-8 percent-encoded city names) and MUST IGNORE outer CF-IPCountry (proxy egress IP).
+        let mut first_party_hdrs = HeaderMap::new();
+        first_party_hdrs.insert("x-oar-client-country", HeaderValue::from_static("br"));
+        first_party_hdrs.insert(
+            "x-oar-client-region",
+            HeaderValue::from_static("S%C3%A3o%20Paulo"),
+        );
+        first_party_hdrs.insert(
+            "x-oar-client-city",
+            HeaderValue::from_static("S%C3%A3o%20Paulo"),
+        );
+        first_party_hdrs.insert("cf-ipcountry", HeaderValue::from_static("US"));
+        first_party_hdrs.insert("cf-ipcity", HeaderValue::from_static("Ashburn"));
+        let nginx_peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut geo,
+            &first_party_hdrs,
+            GeoIpMode::Auto,
+            true,
+            true,
+            false,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(geo.country.as_deref(), Some("BR"));
+        assert_eq!(geo.region.as_deref(), Some("São Paulo"));
+        assert_eq!(geo.city.as_deref(), Some("São Paulo"));
+
+        // 1b. Authenticated first-party proxy with auto-cached Country-only DB (has_explicit_geo_db=false)
+        //     prefers the authenticated edge's full (country, region, city) tuple so City is not lost.
+        let mut auto_cached_geo = GeoLookupResult {
+            country: Some("US".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut auto_cached_geo,
+            &first_party_hdrs,
+            GeoIpMode::Auto,
+            true,
+            true,
+            false,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(auto_cached_geo.country.as_deref(), Some("BR"));
+        assert_eq!(auto_cached_geo.city.as_deref(), Some("São Paulo"));
+
+        // 1c. Authenticated first-party proxy sending ONLY country (no city) preserves city
+        //     from auto-cached DBIP-City-Lite when the country matches!
+        let mut cc_only_hdrs = HeaderMap::new();
+        cc_only_hdrs.insert("x-oar-client-country", HeaderValue::from_static("CN"));
+        let mut city_mmdb_geo = GeoLookupResult {
+            country: Some("CN".to_string()),
+            region: Some("Zhejiang".to_string()),
+            city: Some("Hangzhou".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut city_mmdb_geo,
+            &cc_only_hdrs,
+            GeoIpMode::Auto,
+            true,
+            false,
+            false,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(city_mmdb_geo.country.as_deref(), Some("CN"));
+        assert_eq!(city_mmdb_geo.region.as_deref(), Some("Zhejiang"));
+        assert_eq!(city_mmdb_geo.city.as_deref(), Some("Hangzhou"));
+
+        // 3c. Plain Nginx/Caddy (`trust_proxy_geo_headers=false`) MUST reject visitor-spoofed
+        //     `X-Geo-*` / `CF-IPCity` headers (both during MMDB startup and city-only injection).
+        let mut nginx_hdrs = HeaderMap::new();
+        nginx_hdrs.insert("x-geo-country", HeaderValue::from_static("CN"));
+        nginx_hdrs.insert("x-geo-region", HeaderValue::from_static("Zhejiang"));
+        nginx_hdrs.insert("x-geo-city", HeaderValue::from_static("Hangzhou"));
+        let mut blocked_nginx_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut blocked_nginx_geo,
+            &nginx_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            false,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(blocked_nginx_geo.country, None);
+        assert_eq!(blocked_nginx_geo.city, None);
+
+        // 3d. When operator explicitly enables `trust_proxy_geo_headers=true` (proxy strips/sets geo),
+        //     `X-Geo-*` headers are accepted — but city-only spoofing without a corroborating country
+        //     header is STILL blocked whenever MMDB already resolved a country!
+        let mut nginx_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut nginx_geo,
+            &nginx_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            true,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(nginx_geo.country.as_deref(), Some("CN"));
+        assert_eq!(nginx_geo.region.as_deref(), Some("Zhejiang"));
+        assert_eq!(nginx_geo.city.as_deref(), Some("Hangzhou"));
+
+        let mut city_only_spoof_hdrs = HeaderMap::new();
+        city_only_spoof_hdrs.insert("x-geo-region", HeaderValue::from_static("SpoofedRegion"));
+        city_only_spoof_hdrs.insert("x-geo-city", HeaderValue::from_static("SpoofedCity"));
+        let mut country_only_mmdb = GeoLookupResult {
+            country: Some("CN".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut country_only_mmdb,
+            &city_only_spoof_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            true,
+            false,
+            Some(nginx_peer),
+            visitor_ip,
+        );
+        assert_eq!(country_only_mmdb.country.as_deref(), Some("CN"));
+        assert_eq!(
+            country_only_mmdb.region, None,
+            "stray region header without matching country header must be rejected"
+        );
+        assert_eq!(
+            country_only_mmdb.city, None,
+            "stray city header without matching country header must be rejected"
+        );
+
+        // 2. Authenticated first-party proxy WITHOUT X-Oar-Client-Country (e.g. customer Caddy)
+        //    MUST NOT inherit outer CF-IPCountry of the Caddy server!
+        let mut caddy_hdrs = HeaderMap::new();
+        caddy_hdrs.insert("cf-ipcountry", HeaderValue::from_static("DE"));
+        let mut caddy_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut caddy_geo,
+            &caddy_hdrs,
+            GeoIpMode::Auto,
+            true,
+            true,
+            false,
+            false,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(caddy_geo.country, None);
+
+        // 3. Trusted outer Cloudflare edge peer (`peer_ip == cf_edge_ip`) populates country/city
+        //    automatically even when `trust_proxy_geo_headers == false`.
+        let mut cf_hdrs = HeaderMap::new();
+        cf_hdrs.insert("cf-ipcountry", HeaderValue::from_static("JP"));
+        cf_hdrs.insert("cf-region", HeaderValue::from_static("Tokyo"));
+        cf_hdrs.insert("cf-ipcity", HeaderValue::from_static("Shibuya"));
+        let mut cf_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut cf_geo,
+            &cf_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            false,
+            false,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(cf_geo.country.as_deref(), Some("JP"));
+        assert_eq!(cf_geo.region.as_deref(), Some("Tokyo"));
+        assert_eq!(cf_geo.city.as_deref(), Some("Shibuya"));
+
+        // 3b. Cloudflare -> Nginx where TRUSTED_PROXY_CIDRS only had Nginx (so client_ip resolved to
+        //     Cloudflare Anycast IP -> MMDB said "US"): CF-IPCountry ("JP") MUST override Anycast IP!
+        let mut cf_anycast_geo = GeoLookupResult {
+            country: Some("US".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut cf_anycast_geo,
+            &cf_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            false,
+            false,
+            Some(nginx_peer),
+            cf_edge_ip,
+        );
+        assert_eq!(cf_anycast_geo.country.as_deref(), Some("JP"));
+        assert_eq!(cf_anycast_geo.city.as_deref(), Some("Shibuya"));
+
+        // 4. Untrusted direct peer NEVER trusts any edge geo headers (anti-spoofing).
+        let mut untrusted_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut untrusted_geo,
+            &first_party_hdrs,
+            GeoIpMode::Auto,
+            false,
+            false,
+            true,
+            false,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(untrusted_geo.country, None);
+        assert_eq!(untrusted_geo.city, None);
+
+        // 5. Local MMDB country takes priority for non-Cloudflare IPs; edge city is adopted ONLY when country agrees.
+        let mut mmdb_geo = GeoLookupResult {
+            country: Some("JP".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut mmdb_geo,
+            &cf_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            false,
+            true,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(mmdb_geo.country.as_deref(), Some("JP"));
+        assert_eq!(mmdb_geo.city.as_deref(), Some("Shibuya"));
+
+        let mut mismatch_geo = GeoLookupResult {
+            country: Some("US".to_string()),
+            ..Default::default()
+        };
+        apply_trusted_edge_geo_fallback(
+            &mut mismatch_geo,
+            &cf_hdrs,
+            GeoIpMode::Auto,
+            false,
+            true,
+            false,
+            true,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(mismatch_geo.country.as_deref(), Some("US"));
+        assert_eq!(
+            mismatch_geo.city, None,
+            "must not mix US country with JP city"
+        );
+
+        // 6. GeoIpMode::Disabled suppresses edge geo fallback as well.
+        let mut disabled_geo = GeoLookupResult::default();
+        apply_trusted_edge_geo_fallback(
+            &mut disabled_geo,
+            &cf_hdrs,
+            GeoIpMode::Disabled,
+            false,
+            true,
+            true,
+            false,
+            Some(cf_edge_ip),
+            visitor_ip,
+        );
+        assert_eq!(disabled_geo.country, None);
+    }
+
+    #[tokio::test]
+    async fn handle_ingest_populates_country_and_city_from_authenticated_first_party_proxy() {
+        use crate::analytics::AnalyticsRuntime;
+        use crate::analytics::config::AnalyticsConfig;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (analytics, mut ingest_rx) =
+            AnalyticsRuntime::new(AnalyticsConfig::default(), pool.clone(), pool.clone());
+        let site = site_meta("site-geo-cf", "prx_site_geo_secret_32bytes_token_ok");
+        analytics.insert_site_meta_for_test(site.clone());
+
+        let (hub, _) = broadcast::channel(8);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(LocalStorage::new(PathBuf::from(".data/test_analytics_geo")));
+        let state = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef0123456789".to_string(),
+            hub,
+            storage,
+            "https://app.oarchat.com".to_string(),
+            false,
+            OAuthConfig::default(),
+            rx,
+        )
+        .with_analytics(analytics);
+        let peer_ip: IpAddr = "198.51.100.10".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 TestBrowser"),
+        );
+        headers.insert(
+            "x-oar-proxy-token",
+            HeaderValue::from_static("prx_site_geo_secret_32bytes_token_ok"),
+        );
+        headers.insert("x-oar-client-ip", HeaderValue::from_static("203.0.113.88"));
+        headers.insert("x-oar-client-country", HeaderValue::from_static("SG"));
+        headers.insert(
+            "x-oar-client-region",
+            HeaderValue::from_static("Central%20Singapore"),
+        );
+        headers.insert("x-oar-client-city", HeaderValue::from_static("Singapore"));
+
+        let body = serde_json::to_vec(&json!({
+            "site_id": "site-geo-cf",
+            "events": [{
+                "kind": "pageview",
+                "vid": "vid_geo_1",
+                "sid": "sid_geo_1",
+                "path": "/pricing"
+            }]
+        }))
+        .unwrap();
+
+        let resp = handle_ingest(
+            state.clone(),
+            None,
+            Some(ConnectInfo(SocketAddr::new(peer_ip, 51234))),
+            Version::HTTP_2,
+            headers,
+            axum::body::Bytes::from(body.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let ev = ingest_rx.try_recv().expect("event must be queued");
+        assert_eq!(ev.country, "SG");
+        assert_eq!(ev.region, "Central Singapore");
+        assert_eq!(ev.city, "Singapore");
+
+        // Wrong proxy secret MUST NOT accept spoofed X-Oar-Client-Country / City
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 TestBrowser"),
+        );
+        spoofed_headers.insert(
+            "x-oar-proxy-token",
+            HeaderValue::from_static("prx_wrong_secret"),
+        );
+        spoofed_headers.insert("x-oar-client-country", HeaderValue::from_static("SG"));
+        spoofed_headers.insert("x-oar-client-city", HeaderValue::from_static("Singapore"));
+        spoofed_headers.insert("cf-ipcountry", HeaderValue::from_static("US"));
+
+        let resp2 = handle_ingest(
+            state,
+            None,
+            Some(ConnectInfo(SocketAddr::new(peer_ip, 51235))),
+            Version::HTTP_2,
+            spoofed_headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+        let ev2 = ingest_rx.try_recv().expect("event2 must be queued");
+        assert_eq!(ev2.country, "", "untrusted caller must not spoof country");
+        assert_eq!(ev2.city, "", "untrusted caller must not spoof city");
+    }
+
+    #[tokio::test]
+    async fn full_tcp_router_resolves_non_cloudflare_nginx_and_caddy_geo_and_blocks_spoofing() {
+        use crate::analytics::AnalyticsRuntime;
+        use crate::analytics::config::{AnalyticsConfig, GeoIpEdition, GeoIpMode};
+
+        // Build a minimal synthetic MMDB mapping IPs with MSB=1 (e.g. 223.5.5.5, 210.130.1.1) -> CN / Zhejiang / Hangzhou
+        let mut data = Vec::new();
+        let push_s = |v: &mut Vec<u8>, s: &str| {
+            v.push(0x40 | (s.len() as u8));
+            v.extend_from_slice(s.as_bytes());
+        };
+        data.push(0xe3); // map of 3 entries: country, subdivisions, city
+        push_s(&mut data, "country");
+        data.push(0xe1);
+        push_s(&mut data, "iso_code");
+        push_s(&mut data, "CN");
+        push_s(&mut data, "subdivisions");
+        data.push(0x01); // extended type, size=1
+        data.push(0x04); // array (4+7=11)
+        data.push(0xe1);
+        push_s(&mut data, "names");
+        data.push(0xe1);
+        push_s(&mut data, "en");
+        push_s(&mut data, "Zhejiang");
+        push_s(&mut data, "city");
+        data.push(0xe1);
+        push_s(&mut data, "names");
+        data.push(0xe1);
+        push_s(&mut data, "en");
+        push_s(&mut data, "Hangzhou");
+
+        let mut meta = Vec::new();
+        meta.push(0xe4);
+        push_s(&mut meta, "node_count");
+        meta.push(0xc1);
+        meta.push(1);
+        push_s(&mut meta, "record_size");
+        meta.push(0xa1);
+        meta.push(24);
+        push_s(&mut meta, "ip_version");
+        meta.push(0xa1);
+        meta.push(4);
+        push_s(&mut meta, "database_type");
+        push_s(&mut meta, "DBIP-City-Lite");
+
+        let mut mmdb = Vec::new();
+        mmdb.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 17]);
+        mmdb.extend_from_slice(&[0u8; 16]);
+        mmdb.extend_from_slice(&data);
+        mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        mmdb.extend_from_slice(&meta);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mmdb_path = tmp.path().join("dbip-city-lite.mmdb");
+        std::fs::write(&mmdb_path, &mmdb).unwrap();
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let cfg = AnalyticsConfig {
+            geoip_mode: GeoIpMode::Auto,
+            geoip_edition: GeoIpEdition::City,
+            geoip_cache_dir: Some(tmp.path().to_path_buf()),
+            geoip_auto_download: false,
+            ..AnalyticsConfig::default()
+        };
+        let (analytics, mut ingest_rx) = AnalyticsRuntime::new(cfg, pool.clone(), pool.clone());
+        let site = site_meta("site-non-cf-tcp", "prx_caddy_secret_32bytes_token_ok");
+        analytics.insert_site_meta_for_test(site.clone());
+
+        // 1. Trusted non-Cloudflare Nginx proxy (`TRUST_PROXY_HEADERS=true`, `127.0.0.1/32`):
+        //    `X-Forwarded-For: 223.5.5.5` with ZERO Cloudflare headers -> resolves CN / Zhejiang / Hangzhou!
+        let (hub, _) = broadcast::channel(8);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(LocalStorage::new(tmp.path().join("files")));
+        let state_trusted = AppState::with_optional_redis(
+            pool.clone(),
+            None,
+            "test-jwt-secret-0123456789abcdef0123456789".to_string(),
+            hub.clone(),
+            storage.clone(),
+            "https://app.oarchat.com".to_string(),
+            true,
+            OAuthConfig::default(),
+            rx.clone(),
+        )
+        .with_trusted_proxy_cidrs(vec!["127.0.0.1/32".to_string()])
+        .with_analytics(analytics);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = crate::api::router(state_trusted);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = serde_json::to_string(&json!({
+            "site_id": "site-non-cf-tcp",
+            "events": [{ "kind": "pageview", "vid": "v1", "sid": "s1", "path": "/" }]
+        }))
+        .unwrap();
+
+        let r1 = client
+            .post(format!("http://{addr}/_pulse/in"))
+            .header("Content-Type", "text/plain")
+            .header("User-Agent", "Mozilla/5.0 RealBrowser")
+            .header("X-Forwarded-For", "223.5.5.5")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::ACCEPTED);
+        let ev1 = ingest_rx.recv().await.expect("queued ev1");
+        assert_eq!(ev1.country, "CN");
+        assert_eq!(ev1.region, "Zhejiang");
+        assert_eq!(ev1.city, "Hangzhou");
+
+        // 2. Non-Cloudflare Caddy first-party proxy (`X-Oar-Proxy-Token` + `X-Oar-Client-IP`, NO geo headers)
+        let r2 = client
+            .post(format!("http://{addr}/_pulse/in"))
+            .header("Content-Type", "text/plain")
+            .header("User-Agent", "Mozilla/5.0 RealBrowser")
+            .header("X-Oar-Proxy-Token", "prx_caddy_secret_32bytes_token_ok")
+            .header("X-Oar-Client-IP", "210.130.1.1")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::ACCEPTED);
+        let ev2 = ingest_rx.recv().await.expect("queued ev2");
+        assert_eq!(ev2.country, "CN");
+        assert_eq!(ev2.city, "Hangzhou");
+
+        // 2b. Plain trusted Nginx (`TRUST_PROXY_HEADERS=true`, default `ANALYTICS_TRUST_PROXY_GEO_HEADERS=false`):
+        //     attacker sending spoofed `X-Geo-Country` / `X-Geo-City` / `CF-IPCountry` for an IP
+        //     not covered by MMDB (10.20.30.40) MUST NOT inject spoofed geo values!
+        let r2b = client
+            .post(format!("http://{addr}/_pulse/in"))
+            .header("Content-Type", "text/plain")
+            .header("User-Agent", "Mozilla/5.0 SpooferBehindNginx")
+            .header("X-Forwarded-For", "10.20.30.40")
+            .header("X-Geo-Country", "FR")
+            .header("X-Geo-City", "SpoofedCity")
+            .header("CF-IPCountry", "US")
+            .header("CF-IPCity", "FakeCity")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2b.status(), StatusCode::ACCEPTED);
+        let ev2b = ingest_rx.recv().await.expect("queued ev2b");
+        assert_eq!(
+            ev2b.country, "",
+            "plain Nginx must not accept visitor-spoofed geo country headers by default"
+        );
+        assert_eq!(
+            ev2b.city, "",
+            "plain Nginx must not accept visitor-spoofed geo city headers by default"
+        );
+
+        srv.abort();
+
+        // 3. Untrusted direct peer (`TRUST_PROXY_HEADERS=false`): spoofed XFF / X-Geo-Country / CF-IPCountry MUST be stripped!
+        let cfg_direct = AnalyticsConfig {
+            geoip_mode: GeoIpMode::Auto,
+            geoip_edition: GeoIpEdition::City,
+            geoip_cache_dir: Some(tmp.path().to_path_buf()),
+            geoip_auto_download: false,
+            ..AnalyticsConfig::default()
+        };
+        let (analytics2, mut ingest_rx2) =
+            AnalyticsRuntime::new(cfg_direct, pool.clone(), pool.clone());
+        analytics2.insert_site_meta_for_test(site);
+        let state_untrusted = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef0123456789".to_string(),
+            hub,
+            storage,
+            "https://app.oarchat.com".to_string(),
+            false,
+            OAuthConfig::default(),
+            rx,
+        )
+        .with_analytics(analytics2);
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let app2 = crate::api::router(state_untrusted);
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener2,
+                app2.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let r3 = client
+            .post(format!("http://{addr2}/_pulse/in"))
+            .header("Content-Type", "text/plain")
+            .header("User-Agent", "Mozilla/5.0 Spoofer")
+            .header("X-Forwarded-For", "223.5.5.5")
+            .header("CF-IPCountry", "US")
+            .header("X-Geo-Country", "JP")
+            .header("X-Geo-City", "Tokyo")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::ACCEPTED);
+        let ev3 = ingest_rx2.recv().await.expect("queued ev3");
+        assert_eq!(
+            ev3.country, "",
+            "direct untrusted loopback peer must not accept spoofed XFF/geo"
+        );
+        assert_eq!(ev3.city, "");
+
+        srv2.abort();
     }
 }

@@ -45,6 +45,12 @@ services:
         value: local
       - key: FILES_DIR
         value: /data/files
+      # Render `starter` has 512 MB RAM; use lightweight DB-IP Country Lite (~8 MB) by default
+      # instead of City Lite (~120 MB). Switch to `city` on Standard (>=2 GB) plans.
+      - key: ANALYTICS_GEOIP_MODE
+        value: auto
+      - key: ANALYTICS_GEOIP_EDITION
+        value: country
 
 databases:
   - name: oarchat-db

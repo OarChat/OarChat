@@ -5869,7 +5869,9 @@ mod cases {
                 .expect("round 2 state assertions passed");
         }
 
-        // Part B: 760pt Windows desktop topbar zero-overflow (with 138px trailing caption buttons),
+        // Part B: 760pt Windows/Linux desktop topbar zero-overflow & right-edge alignment
+        // (window caption controls live in the dedicated 32pt desktop-window-titlebar above
+        // the Floating Island, so the notebook topbar must NOT waste 138px of dead right void),
         // and directory drawer closes on Escape.
         {
             #[component]
@@ -5905,9 +5907,10 @@ mod cases {
                 .unwrap()
                 .expect("nb-ed-more-btn bounds")
                 .bounds;
+            let more_right = more_b.origin.x.0 + more_b.size.width.0;
             assert!(
-                more_b.origin.x.0 + more_b.size.width.0 <= 760.5 - 138.0 + 4.0,
-                "at 760pt with 138px Win caption controls, topbar actions must not collide or overflow (got {more_b:?})"
+                (760.0 - 40.0..=760.5).contains(&more_right),
+                "at 760pt Windows/Linux, topbar actions must align near the right edge without a 138px dead void (got {more_b:?})"
             );
 
             // Open directory drawer and verify Escape dismisses it
@@ -8477,10 +8480,106 @@ mod cases {
             kbd_b.origin.x.0 >= -0.5 && kbd_b.origin.x.0 + kbd_b.size.width.0 <= 320.5,
             "frameless keyboard bar must fit inside 320pt narrow viewport (got {kbd_b:?})"
         );
+        // Edit mode uses leading-aligned title column between back button and Done pill
+        let title_col_b = mapp
+            .screen()
+            .layout("id:nb-m-header-title-col")
+            .unwrap()
+            .expect("mobile edit title column mounted")
+            .bounds;
+        let back_b = mapp
+            .screen()
+            .layout("id:rail-mobile-back")
+            .unwrap()
+            .expect("mobile back button bounds")
+            .bounds;
+        let done_b = mapp
+            .screen()
+            .layout("id:nb-m-edit-toggle")
+            .unwrap()
+            .expect("mobile Done pill bounds")
+            .bounds;
+        assert!(
+            title_col_b.origin.x.0 >= back_b.origin.x.0 + back_b.size.width.0 - 0.5
+                && title_col_b.origin.x.0 + title_col_b.size.width.0 <= done_b.origin.x.0 + 0.5,
+            "mobile edit header title column must sit cleanly between back and Done buttons (title={title_col_b:?}, back={back_b:?}, done={done_b:?})"
+        );
         mapp.press("id:nb-m-edit-toggle")
             .expect("exit edit mode via Done pill");
         mapp.wait_for("id:nb-m-read-glass-dock")
             .expect("Liquid Glass read dock restored after Done");
+
+        // 3. Mobile unlocked locked-note shows 44x44pt quick re-lock button in header
+        #[component]
+        fn MobileRelockHeaderFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let nid = Uuid::from_u128(0x7709_0011);
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.notes.set(vec![DecryptedNotebookNote {
+                id: nid,
+                workspace_id: store.active_workspace_id.get_untracked(),
+                owner_id,
+                scope: "private".into(),
+                channel_id: None,
+                archived_channel_id: None,
+                folder_id: None,
+                is_pinned: false,
+                is_starred: false,
+                is_locked: true,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 1,
+                payload: NotePlaintextPayload {
+                    title: "Secret Design Doc".into(),
+                    tags: vec![],
+                    blocks: vec![NoteBlock::Paragraph {
+                        id: "sp1".into(),
+                        text: "Encrypted body".into(),
+                    }],
+                },
+                dek: None,
+            }]);
+            store.notebook.active_note_id.set(Some(nid));
+            store.notebook.mobile_detail_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_mobile_detail_screen(store))
+        }
+
+        let mut rcfg = EngineConfig::new(windowed_root::<MobileRelockHeaderFixture>());
+        rcfg.viewport = Size::new(Points(375.0), Points(812.0));
+        let mut rapp = Headless::start(rcfg).expect("start MobileRelockHeaderFixture");
+        rapp.wait_for("id:nb-m-relock-btn")
+            .expect("mobile quick re-lock button must render for unlocked single-locked note");
+        let relock_b = rapp
+            .screen()
+            .layout("id:nb-m-relock-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            relock_b.size.width.0 >= 44.0 - 0.5 && relock_b.size.height.0 >= 44.0 - 0.5,
+            "mobile re-lock button must meet >= 44x44pt touch target, got {}x{}",
+            relock_b.size.width.0,
+            relock_b.size.height.0
+        );
     }
 
     #[test]

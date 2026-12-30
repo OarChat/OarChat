@@ -31,7 +31,7 @@ legacy_keystore_alias = "oarchat_session_aes_gcm_key"
 
 [dependencies]
 base64 = "0.22"
-nsh-core = { version = "=0.11.1" }
+nsh-core = { version = "=0.11.1", features = ["svg"] }
 oarchat-core = { path = "../../../crates/oarchat-core" }
 oarchat-theme = { path = "../../../crates/oarchat-theme" }
 oarchat-ui = { path = "../../../crates/oarchat-ui" }

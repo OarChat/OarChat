@@ -1,15 +1,5 @@
 use super::*;
 
-pub(super) fn desktop_win_caption_spacer(store: ClientStore) -> impl IntoElement {
-    when(
-        move || {
-            store.viewport_flags_memo.get().win_trailing_controls
-                && store.right_panel.get() == RP::None
-        },
-        move || view().flex_shrink_0().w(px(138.0)).h(px(32.0)),
-    )
-}
-
 pub(super) fn render_desktop_notebook_surface(store: ClientStore) -> View {
     let nb = store.notebook;
     // Ensure any stale mobile folder drill-in ID is cleared when entering the
@@ -2168,8 +2158,7 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
                             .window_drag(true)
                             .items_center()
                             .justify_between()
-                            .child(focus_btn)
-                            .child(desktop_win_caption_spacer(store)),
+                            .child(focus_btn),
                     )
                     .child(
                         view()
@@ -2247,12 +2236,12 @@ pub(super) fn render_desktop_editor_for_note(
             .child(tide_icon(
                 if is_ch_scope { I::Hash } else { I::Lock },
                 if is_ch_scope { 13.5 } else { 12.5 },
-                P::ink3(),
+                if is_ch_scope { P::accent() } else { P::ink3() },
             ))
             .child(
                 ui_txt(
                     scope_name,
-                    13.0,
+                    12.5,
                     if is_ch_scope {
                         FontWeight::SEMIBOLD
                     } else {
@@ -2262,7 +2251,7 @@ pub(super) fn render_desktop_editor_for_note(
                 )
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .line_height(px(18.0))
+                .line_height(px(17.0))
                 .truncate(),
             );
         if !trashed && !locked_hidden && is_owner {
@@ -2276,7 +2265,7 @@ pub(super) fn render_desktop_editor_for_note(
             .min_w(px(0.0))
             .max_w(px(184.0))
             .h(px(30.0))
-            .px(px(8.0))
+            .px(px(7.0))
             .rounded(px(R::SM))
             .bg(P::transparent())
             .hover(|s| s.bg(P::subtle()))
@@ -2298,9 +2287,10 @@ pub(super) fn render_desktop_editor_for_note(
     };
 
     // Compute actual editor pane available width (subtracting rail, docked
-    // dir/list panes, docked right panel, BookVertical hinge, and Win/Linux
-    // 138px trailing caption controls) so topbar actions never overflow or
-    // squish the left breadcrumb across 716..900pt, 1180..1320pt 3-pane, or foldables.
+    // dir/list panes, docked right panel, and BookVertical hinge) so topbar
+    // actions never overflow or squish the left breadcrumb across 716..900pt,
+    // 1180..1320pt 3-pane, or foldables. Windows/Linux caption controls live in
+    // the dedicated `desktop-window-titlebar` above the Floating Island.
     let editor_avail_w = computed(move || {
         let vp = store.viewport.get();
         let flags = store.viewport_flags_memo.get();
@@ -2327,13 +2317,8 @@ pub(super) fn render_desktop_editor_for_note(
                 (vp.width - rail_w - rp_w).max(0.0)
             }
         };
-        let win_extra = if flags.win_trailing_controls && rp == RP::None {
-            138.0
-        } else {
-            0.0
-        };
         if nb.focus_mode.get() {
-            (host_w - win_extra).max(0.0)
+            host_w
         } else {
             let is_book = matches!(fold.posture, oarchat_ui::FoldPosture::BookVertical { .. });
             let dir_w = if !is_book && vp.width >= oarchat_ui::K_THREE_PANE_BREAKPOINT {
@@ -2349,7 +2334,7 @@ pub(super) fn render_desktop_editor_for_note(
                 _ if vp.width < oarchat_ui::K_EXPANDED_SHELL_BREAKPOINT => 236.0,
                 _ => 272.0,
             };
-            (host_w - dir_w - list_w - win_extra).max(0.0)
+            (host_w - dir_w - list_w).max(0.0)
         }
     });
 
@@ -2372,7 +2357,7 @@ pub(super) fn render_desktop_editor_for_note(
         view()
             .flex_shrink_0()
             .w(px(1.0))
-            .h(px(16.0))
+            .h(px(14.0))
             .mx(px(4.0))
             .bg(P::line())
     };
@@ -2401,15 +2386,22 @@ pub(super) fn render_desktop_editor_for_note(
                 .element_ref(&mode_btn_ref)
                 .flex_shrink_0()
                 .h(px(30.0))
-                .px(px(9.0))
+                .px(px(8.5))
                 .rounded(px(R::SM))
                 .border_1()
-                .bg(move || [P::subtle(), P::accent_soft()][nb.mode_popover_open.get() as usize])
+                .bg(move || {
+                    [P::transparent(), P::accent_soft()][nb.mode_popover_open.get() as usize]
+                })
                 .border_color(move || {
-                    [P::transparent(), P::accent_border()][nb.mode_popover_open.get() as usize]
+                    [P::line(), P::accent_border()][nb.mode_popover_open.get() as usize]
                 })
                 .hover(move |s| {
-                    s.bg(move || [P::well(), P::accent_soft()][nb.mode_popover_open.get() as usize])
+                    s.bg(move || {
+                        [P::subtle(), P::accent_soft()][nb.mode_popover_open.get() as usize]
+                    })
+                    .border_color(move || {
+                        [P::line_strong(), P::accent_border()][nb.mode_popover_open.get() as usize]
+                    })
                 })
                 .active(|s| s.opacity(0.84))
                 .tooltip(oarchat_tooltip(store.tr("notebookModeMenuTitle")))
@@ -2493,8 +2485,8 @@ pub(super) fn render_desktop_editor_for_note(
                     let lock_btn = ui_pressable("nb-ed-lock-btn", move || {
                         notebook_api::relock_single_note(store, nid);
                     })
-                    .h(px(28.0))
-                    .px(px(8.0))
+                    .h(px(30.0))
+                    .px(px(8.5))
                     .rounded(px(R::SM))
                     .bg(P::amber_soft())
                     .border_1()
@@ -2508,8 +2500,8 @@ pub(super) fn render_desktop_editor_for_note(
                     .child(tide_icon(I::Lock, 13.0, P::amber_text()))
                     .child(
                         ui_txt(
-                            store.t("notebookScopeLocked"),
-                            11.0,
+                            store.t("notebookRelockShortBtn"),
+                            11.5,
                             FontWeight::SEMIBOLD,
                             P::amber_text(),
                         )
@@ -2530,7 +2522,7 @@ pub(super) fn render_desktop_editor_for_note(
                 None
             };
             let show_share_text = computed(move || editor_avail_w.get() >= 420.0);
-            let share_btn = ui_pressable("nb-ed-share-btn", move || {
+            let mut share_btn = ui_pressable("nb-ed-share-btn", move || {
                 nb.share_selected_scope.set(share_scope.clone());
                 nb.share_selected_channel_id
                     .set(share_ch.or_else(|| Some(store.active_channel_id.get_untracked())));
@@ -2541,34 +2533,63 @@ pub(super) fn render_desktop_editor_for_note(
             .h(px(30.0))
             .px(px(10.0))
             .rounded(px(R::SM))
-            .bg(P::surface())
             .border_1()
-            .border_color(P::line_strong())
-            .hover(|s| s.bg(P::subtle()))
             .active(|s| s.opacity(0.86).scale(0.98))
-            .tooltip(oarchat_tooltip(store.tr("notebookShareBtn")))
+            .tooltip(oarchat_tooltip(store.tr(if is_ch_scope {
+                "notebookSharedBtn"
+            } else {
+                "notebookShareBtn"
+            })))
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .child(tide_icon(I::Share, 13.5, P::ink2()))
-            .child(when(
-                move || show_share_text.get(),
-                move || {
-                    let mut lbl_row = ui_row(4.0).items_center().child(tm(
-                        store.t("notebookShareBtn"),
-                        12.0,
-                        P::ink(),
-                    ));
-                    if let Some(cnt) = share_member_cnt {
-                        lbl_row = lbl_row.child(
-                            tc(cnt.to_string(), 11.0, P::ink3())
-                                .tabular_nums()
-                                .line_height(px(15.0)),
+            .gap(px(5.0));
+            share_btn = if is_ch_scope {
+                share_btn
+                    .bg(P::accent_soft())
+                    .border_color(P::accent_border())
+                    .hover(|s| s.bg(P::accent_soft_hover()))
+            } else {
+                share_btn
+                    .bg(P::surface())
+                    .border_color(P::line_strong())
+                    .shadow_2xs()
+                    .hover(|s| s.bg(P::subtle()))
+            };
+            let share_ic_fg = if is_ch_scope { P::accent() } else { P::ink2() };
+            let share_txt_fg = if is_ch_scope { P::accent() } else { P::ink() };
+            let share_lbl_key = if is_ch_scope {
+                "notebookSharedBtn"
+            } else {
+                "notebookShareBtn"
+            };
+            share_btn = share_btn
+                .child(tide_icon(I::Share, 13.5, share_ic_fg))
+                .child(when(
+                    move || show_share_text.get(),
+                    move || {
+                        let mut lbl_row = ui_row(4.0).items_center().child(
+                            ui_txt(
+                                store.t(share_lbl_key),
+                                12.0,
+                                if is_ch_scope {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                },
+                                share_txt_fg,
+                            )
+                            .line_height(px(16.0)),
                         );
-                    }
-                    lbl_row
-                },
-            ));
+                        if let Some(cnt) = share_member_cnt {
+                            lbl_row = lbl_row.child(
+                                tc(cnt.to_string(), 11.0, P::accent())
+                                    .tabular_nums()
+                                    .line_height(px(15.0)),
+                            );
+                        }
+                        lbl_row
+                    },
+                ));
             right_actions = right_actions.child(share_btn);
         }
     }
@@ -2598,9 +2619,7 @@ pub(super) fn render_desktop_editor_for_note(
     .child(tide_icon(I::MoreHoriz, 16.0, move || {
         [P::ink2(), P::accent()][nb.more_popover_open.get() as usize]
     }));
-    right_actions = right_actions
-        .child(more_btn)
-        .child(desktop_win_caption_spacer(store));
+    right_actions = right_actions.child(more_btn);
 
     let folder_btn_ref = element_ref();
     let folder_crumb_view = if !trashed {
@@ -2676,24 +2695,24 @@ pub(super) fn render_desktop_editor_for_note(
         .child(
             ui_txt(
                 lbl,
-                13.0,
+                12.5,
                 if is_filed {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 },
-                if is_filed { P::ink2() } else { P::ink3() },
+                if is_filed { P::ink() } else { P::ink3() },
             )
             .flex_shrink(1.0)
             .min_w(px(0.0))
-            .line_height(px(18.0))
+            .line_height(px(17.0))
             .truncate(),
         )
         .child(tide_icon(I::ChevronDown, 11.5, P::ink3()));
         ui_row(2.0)
             .min_w(px(0.0))
             .items_center()
-            .child(tc("/", 13.0, P::ink4()).px(px(2.0)))
+            .child(tide_icon(I::ChevronRight, 12.0, P::ink4()))
             .child(btn)
     } else {
         view()
@@ -2718,6 +2737,7 @@ pub(super) fn render_desktop_editor_for_note(
                 .overflow_hidden()
                 .items_center()
                 .child(focus_btn)
+                .child(make_vsep())
                 .child(scope_crumb_view)
                 .child(folder_crumb_view)
                 .child(locked_topbar_badge),

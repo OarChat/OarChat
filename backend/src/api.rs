@@ -365,7 +365,6 @@ pub fn router(state: AppState) -> Router {
         "/v1/analytics/sites/{site_id}/funnels/{funnel_id}" => delete(crate::analytics::api::delete_site_funnel),
         "/v1/analytics/sites/{site_id}/blocklist" => get(crate::analytics::api::list_site_blocklist).post(crate::analytics::api::add_site_blocklist_entry),
         "/v1/analytics/sites/{site_id}/blocklist/{entry_id}" => delete(crate::analytics::api::remove_site_blocklist_entry),
-        "/v1/analytics/sites/{site_id}/ai-reports" => get(crate::analytics::api::list_site_ai_reports).post(crate::analytics::api::generate_site_ai_report),
         "/v1/analytics/sites/{site_id}/self-check" => get(crate::analytics::api::get_site_self_check),
         "/v1/analytics/sites/{site_id}/share-card" => post(crate::analytics::api::share_analytics_card_to_channel),
         // OarChat Beacon Server Monitoring (Strict 4-Role RBAC; Guests blocked with 403; Outbound Agent Ingest)
