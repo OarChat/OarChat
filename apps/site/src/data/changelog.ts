@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-10',
+        version: 'v1.0.10',
+        date: '2027-01-01',
+        rfc822Date: 'Fri, 01 Jan 2027 12:35:00 GMT',
+        category: 'Issues, File Preview & Pulse GeoIP',
+        title: 'OarChat Issues Tracker, Unified Apps Shell, Zero-Cloud Local File Preview & Auto-Cached Pulse GeoIP',
+        summary:
+          'Shipped all-platform v1.0.10 introducing OarChat Issues (Triage, Active Cycles, Projects/Roadmap, reusable Labels, Subtasks, Git branch naming rules & auto-state webhooks) inside a unified Desktop & Mobile Apps shell, zero-cloud native multi-format local file preview (Office/PDF/archives/SVG/code/Diff) with hardened parser bounds, auto-cached monthly DB-IP Lite Pulse GeoIP with verified edge headers, unified Quiet Precision share cards, full-color desktop tray bitmaps, and 40k messaging.',
+        highlights: [
+          'Launched OarChat Issues inside a unified Desktop & Mobile Apps shell: Triage, Active Cycles, Projects & Roadmap timeline, reusable Labels, Subtasks, Activity/Comments, Git branch naming rules, Git webhooks, and strict 4-role Guest RBAC with redacted deleted/declined cards.',
+          'Added zero-cloud local file preview for XLSX/XLSB/XLS/ODS/CSV/TSV, DOCX/ODT/RTF, PPTX/ODP, PDF, ZIP/TAR/GZ, SVG, JSON/YAML/TOML, and Diff with strict anti-ZIP-bomb, sparse spreadsheet, SVG/WebP header, and PDF /FlateDecode pre-flight bounds.',
+          'Added auto-cached monthly DB-IP Lite .mmdb Pulse GeoIP resolution with verified edge geo headers, unified Quiet Precision channel share cards across Beacon/Pulse/Notebook/Meetings, 96x96 full-color RGBA8 Windows/Linux tray bitmaps, and 40k messaging.',
+        ],
+      },
+      {
         id: 'v1-0-9',
         version: 'v1.0.9',
         date: '2026-12-30',
@@ -220,6 +235,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-10',
+        version: 'v1.0.10',
+        date: '2027-01-01',
+        rfc822Date: 'Fri, 01 Jan 2027 12:35:00 GMT',
+        category: 'Issues 工单、本地文件预览与 Pulse GeoIP',
+        title: 'OarChat Issues 原生工单系统、统一应用壳层、零云端多格式文件预览与自动缓存 Pulse GeoIP',
+        summary:
+          '正式发布全平台 v1.0.10，推出内建 OarChat Issues 原生工单追踪系统（Triage 待分诊、Active Cycle 迭代周期、Projects 项目路线图、可复用标签、子任务、Git 分支规则与自动状态 Webhook）及统一桌面/移动端 Apps 壳层，新增零云端多格式本地文件安全预览（Office/PDF/压缩包/SVG/代码/Diff），上线按月自动缓存 DB-IP Lite Pulse GeoIP 与可信边缘地理头、统一频道共享卡片、Windows/Linux 高清托盘图标及 40k 长消息支持。',
+        highlights: [
+          '上线 OarChat Issues 原生工单系统与统一桌面/移动端 Apps 壳层：支持待分诊 Triage、Active Cycle、Projects 路线图、可复用标签、子任务、评论动态、Git 分支命名规则与自动状态 Webhook，严格遵循四角色访客隔离与卡片脱敏。',
+          '新增零云端多格式本地安全预览（XLSX/XLSB/XLS/ODS/CSV/TSV、DOCX/ODT/RTF、PPTX/ODP、PDF、ZIP/TAR/GZ、SVG、JSON/YAML/TOML、Diff），内置防压缩炸弹、稀疏表格、SVG/WebP 头部与 PDF /FlateDecode 预检边界。',
+          '新增按月自动更新的 DB-IP Lite .mmdb Pulse GeoIP 与可信边缘地理头透传、统一 Beacon/Pulse/Notebook/会议共享卡片、Windows/Linux 96×96 全彩托盘图标位图及 40k 长消息支持。',
+        ],
+      },
       {
         id: 'v1-0-9',
         version: 'v1.0.9',

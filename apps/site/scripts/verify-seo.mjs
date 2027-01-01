@@ -9,6 +9,8 @@ const distDir = path.resolve(siteRoot, 'dist');
 const errors = [];
 
 const NOINDEX_DIRS = new Set(['verify', 'reset', 'invite', 'oauth', 'magic-link', 'sso']);
+const STALE_TWIST_JAN_2027_RE =
+  /(?:Jan(?:uary)?\s+31,?\s*2027|\bTwist\b[^.\n]{0,120}\bJan(?:uary)?\s*(?:31,?\s*)?2027|\bJan(?:uary)?\s*(?:31,?\s*)?2027[^.\n]{0,80}\b(?:Twist|sunset|shut\s*down|discontinu))/i;
 
 // Enforce Zero-Framework SSG (`astro` as sole runtime dependency) and zero `.wasm` bundles in `dist/`.
 const pkgJson = JSON.parse(fs.readFileSync(path.resolve(siteRoot, 'package.json'), 'utf8'));
@@ -116,7 +118,7 @@ for (const rel of requiredFiles) {
     if (text.includes('/zh/')) {
       errors.push(`${rel}: machine/Markdown artifact must not reference deprecated /zh/ paths`);
     }
-    if (/Jan(uary)?\s*(31,?\s*)?2027/i.test(text)) {
+    if (STALE_TWIST_JAN_2027_RE.test(text)) {
       errors.push(`${rel}: outdated Twist sunset date (must be March 1, 2027, not Jan 2027)`);
     }
   }
@@ -379,7 +381,7 @@ for (const file of htmlFiles) {
     ['stale iOS 16 minimum OS', /\biOS\s+16(\.\d+)?\+/i],
     ['stale 98% code share claim', /\b98%\s+(shared|code)/i],
     ['stale 380ms cold start', /~?380\s*ms\s+cold/i],
-    ['outdated Twist Jan 2027 sunset date', /Jan(uary)?\s*(31,?\s*)?2027/i],
+    ['outdated Twist Jan 2027 sunset date', STALE_TWIST_JAN_2027_RE],
   ]) {
     if (re.test(html)) {
       errors.push(`${rel}: contains forbidden/stale copy (${label})`);
