@@ -234,32 +234,33 @@ const DOC_EXTS: &[&str] = &[
     "pdf", "doc", "docx", "wps", "rtf", "odt", "pages", "epub", "mobi", "ofd", "xmind", "mm",
     "opml", "md", "markdown", "mkd", "mkdown", "txt",
 ];
-const PREVIEW_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "log", "rs", "ts", "tsx",
-    "js", "jsx", "py", "go", "dart", "java", "kt", "swift", "c", "cpp", "h", "sql", "sh", "css",
-    "html", "svg",
-];
 const CODE_LANGS: &[(&[&str], &str)] = &[
     (&["rs"], "rust"),
     (&["ts", "tsx", "d.ts"], "typescript"),
     (&["js", "jsx", "mjs", "cjs"], "javascript"),
-    (&["json"], "json"),
+    (&["json", "jsonc", "jsonl", "ndjson"], "json"),
     (&["toml"], "toml"),
     (&["yaml", "yml"], "yaml"),
-    (&["xml", "svg"], "xml"),
-    (&["html", "htm"], "html"),
-    (&["css", "scss"], "css"),
+    (&["xml", "svg", "plist", "xsl", "rss"], "xml"),
+    (&["html", "htm", "xhtml", "vue", "svelte"], "html"),
+    (&["css", "scss", "sass", "less"], "css"),
     (&["py"], "python"),
     (&["go"], "go"),
     (&["dart"], "dart"),
-    (&["java"], "java"),
-    (&["kt"], "kotlin"),
+    (&["java", "gradle"], "java"),
+    (&["kt", "kts"], "kotlin"),
     (&["swift"], "swift"),
     (&["c", "h"], "c"),
     (&["cc", "cpp", "hpp"], "cpp"),
+    (&["cs"], "csharp"),
+    (&["rb"], "ruby"),
+    (&["php"], "php"),
+    (&["lua"], "lua"),
     (&["sql"], "sql"),
-    (&["sh", "bash", "zsh"], "bash"),
-    (&["md", "markdown"], "markdown"),
+    (&["sh", "bash", "zsh", "fish"], "bash"),
+    (&["diff", "patch"], "diff"),
+    (&["ini", "cfg", "conf", "env", "properties"], "ini"),
+    (&["md", "markdown", "mkd", "mkdown"], "markdown"),
 ];
 
 macro_rules! att_fns {
@@ -411,11 +412,8 @@ att_fns! {
         CODE_LANGS.iter().find_map(|(exts, lang)| exts.contains(&ext.as_str()).then_some(*lang))
     };
     pub fn is_inline_previewable(name: &str, mime: &str, size_bytes: u64) -> bool => {
-        if size_bytes > 2 * 1024 * 1024 { return false; }
-        let m = mime.to_ascii_lowercase();
-        m.starts_with("text/")
-            || matches!(m.as_str(), "application/json" | "application/xml" | "application/javascript" | "application/x-yaml" | "application/toml")
-            || PREVIEW_EXTS.contains(&file_extension_lower(name).as_str())
+        let fmt = crate::file_preview::classify_preview_format(name, mime);
+        fmt.is_supported() && size_bytes <= fmt.max_download_bytes() as u64
     };
     pub fn file_badge_style(name: &str, mime: &str) -> FileBadgeStyle => {
         use FileCategory as C;
@@ -540,16 +538,48 @@ att_fns! {
     fn open_file_preview_modal(s: ClientStore, att: &AttachmentItem, origin: Option<crate::state::PreviewOrigin>) => {
         s.trigger_haptic(nsh_core::Haptic::Selection);
         let _ = s.begin_file_preview_request();
+        let local_body = s
+            .local_snippet_bodies
+            .with(|m| m.get(&att.id).cloned())
+            .or_else(|| {
+                s.inline_snippet_previews
+                    .with_untracked(|m| m.get(&att.id).cloned())
+            })
+            .unwrap_or_default();
         s.overlay.set(Some(ActiveOverlay::FilePreview {
             file_id: Some(att.id),
             name: display_attachment_name(&att.name).to_string(),
             mime: att.mime.clone(),
             size_bytes: att.size_bytes,
-            snippet: String::new(),
+            snippet: local_body.clone(),
             origin: resolve_preview_origin(s, origin),
         }));
         if is_inline_previewable(&att.name, &att.mime, att.size_bytes) {
-            crate::live_api_ext::fetch_file_text_preview(s, att.id, att.name.clone(), att.mime.clone());
+            if s.is_live_connected_untracked() {
+                crate::live_api_ext::fetch_file_preview(
+                    s,
+                    att.id,
+                    att.name.clone(),
+                    att.mime.clone(),
+                    att.size_bytes,
+                );
+            } else if !local_body.is_empty()
+                && let Some(parsed) =
+                    crate::file_preview::decode_text_preview(&att.name, &att.mime, &local_body)
+            {
+                s.file_preview_content.set(Some((att.id, local_body)));
+                s.file_preview_parsed.set(Some((att.id, std::sync::Arc::new(parsed))));
+            }
+        } else {
+            let fmt = crate::file_preview::classify_preview_format(&att.name, &att.mime);
+            if fmt.is_supported() && att.size_bytes > fmt.max_download_bytes() as u64 {
+                s.file_preview_error.set(Some((
+                    att.id,
+                    crate::file_preview::FilePreviewDecodeError::TooLarge {
+                        max_bytes: fmt.max_download_bytes() as u64,
+                    },
+                )));
+            }
         }
     };
     fn open_image_lightbox(s: ClientStore, gallery: Vec<AttachmentItem>, index: usize, origin: Option<crate::state::PreviewOrigin>) => {
@@ -1657,7 +1687,226 @@ att_fns! {
         }
         area
     };
+    pub fn is_inline_snippet_card_attachment(name: &str, mime: &str, size_bytes: u64) -> bool => {
+        if size_bytes > crate::file_preview::MAX_TEXT_PREVIEW_BYTES as u64 {
+            return false;
+        }
+        matches!(
+            crate::file_preview::classify_preview_format(name, mime),
+            crate::file_preview::PreviewFormat::StructuredData
+                | crate::file_preview::PreviewFormat::UnifiedDiff
+                | crate::file_preview::PreviewFormat::Markdown
+                | crate::file_preview::PreviewFormat::CodeOrText
+        )
+    };
+    fn render_inline_snippet_card(
+        s: ClientStore,
+        att: &AttachmentItem,
+        preview_text: &str,
+        touch: bool,
+        origin: Option<crate::state::PreviewOrigin>,
+    ) -> View => {
+        let fid = att.id;
+        let badge = file_badge_style(&att.name, &att.mime);
+        let att_open_hdr = att.clone();
+        let att_open_body = att.clone();
+        let copy_text = preview_text.to_string();
+        let btn_h = [24.0, 36.0][touch as usize];
+        let ext_lbl = if badge.short_label.is_empty() {
+            "TXT".to_string()
+        } else {
+            badge.short_label.clone()
+        };
+        let ext_pill = view()
+            .flex_shrink_0()
+            .px(px(5.5))
+            .py(px(1.5))
+            .rounded(px(4.0))
+            .bg(badge.bg)
+            .child(
+                text(ext_lbl)
+                    .font_family(TideFontFamilies::MONO)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(badge.fg),
+            );
+        let sz_lbl = (att.size_bytes > 0).then(|| format_file_size(att.size_bytes));
+        let mut hdr_left = ui_row(7.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .items_center()
+            .child(ext_pill)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(extension_preserving_filename(
+                        display_attachment_name(&att.name),
+                        [12.5, 13.0][touch as usize],
+                    )),
+            );
+        if let Some(sz) = sz_lbl {
+            hdr_left = hdr_left.child(
+                text(sz)
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(P::ink3()),
+            );
+        }
+        let copy_btn = ui_pressable(&format!("att-snippet-copy-{fid}"), move || {
+            s.trigger_haptic(nsh_core::Haptic::Selection);
+            crate::live_api_ext::copy_full_snippet_attachment(s, fid, copy_text.clone());
+        })
+        .flex_shrink_0()
+        .min_h(px(btn_h))
+        .px(px(6.5))
+        .rounded(px(R::XS))
+        .bg(P::transparent())
+        .hover(|st| st.bg(P::well()))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("nshCodeCopy"))))
+        .child(tide_icon(I::Copy, 11.5, P::ink2()));
+        let preview_btn = ui_pressable(&format!("att-snippet-preview-{fid}"), move || {
+            open_file_preview_modal(s, &att_open_hdr, origin);
+        })
+        .flex_shrink_0()
+        .min_h(px(btn_h))
+        .px(px(7.5))
+        .rounded(px(R::XS))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .hover(|st| st.bg(P::well()).border_color(P::line_strong()))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(tide_icon(I::Maximize2, 11.0, P::accent()))
+        .child(ui_txt(
+            s.t("snippetCardPreview"),
+            11.0,
+            FontWeight::SEMIBOLD,
+            P::accent(),
+        ));
+        let hdr = ui_row(6.0)
+            .w_full()
+            .px(px(10.0))
+            .py(px([6.5, 5.5][touch as usize]))
+            .bg(P::sheet_bg())
+            .border_b_1()
+            .border_color(P::line())
+            .justify_between()
+            .items_center()
+            .child(hdr_left)
+            .child(
+                ui_row(4.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(copy_btn)
+                    .child(preview_btn)
+                    .child(ghost_download_button(s, fid, touch)),
+            );
+
+        let mut lines_col = ui_col(1.5).w_full();
+        for (idx, line) in preview_text.lines().take(5).enumerate() {
+            let ln = format!("{:>2}", idx + 1);
+            lines_col = lines_col.child(
+                ui_row(10.0)
+                    .w_full()
+                    .items_start()
+                    .child(
+                        text(ln)
+                            .flex_shrink_0()
+                            .w(px(18.0))
+                            .font_family(TideFontFamilies::MONO)
+                            .tabular_nums()
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(P::ink4()),
+                    )
+                    .child(
+                        text(line.to_string())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family(TideFontFamilies::MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(17.5))
+                            .text_color(P::ink2()),
+                    ),
+            );
+        }
+        let body = ui_pressable(&format!("att-snippet-body-{fid}"), move || {
+            open_file_preview_modal(s, &att_open_body, origin);
+        })
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .bg(P::subtle())
+        .hover(|st| st.bg(P::paper2()))
+        .flex_col()
+        .child(lines_col);
+
+        let mut card = ui_col(0.0)
+            .test_id(&format!("att-snippet-card-{fid}"))
+            .w_full()
+            .max_w(px([520.0, 560.0][touch as usize]))
+            .rounded(px(12.0))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(hdr)
+            .child(body);
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            card = card.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
+        card
+    };
     fn render_document_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        let fid = att.id;
+        if is_inline_snippet_card_attachment(&att.name, &att.mime, att.size_bytes) {
+            if s.is_live_connected_untracked() {
+                crate::live_api_ext::fetch_inline_snippet_head(
+                    s,
+                    fid,
+                    att.name.clone(),
+                    att.mime.clone(),
+                );
+            }
+            let att_c = att.clone();
+            let preview_sig = computed(move || s.inline_snippet_previews.with(|m| m.get(&fid).cloned()));
+            return view()
+                .test_id(&format!("att-{fid}"))
+                .w_full()
+                .child(dynamic(move || {
+                    if let Some(ref preview_txt) = preview_sig.get() {
+                        render_inline_snippet_card(s, &att_c, preview_txt, touch, origin)
+                            .key("att-doc-snippet")
+                    } else {
+                        ui_row(0.0)
+                            .key("att-doc-compact")
+                            .w_full()
+                            .max_w(px([420.0, 560.0][touch as usize]))
+                            .rounded(px(12.0))
+                            .bg(P::subtle())
+                            .border_1()
+                            .border_color(P::line())
+                            .hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
+                            .pr(px([8.0, 4.0][touch as usize]))
+                            .child(doc_tap_area(s, &att_c, touch, false, "", origin))
+                            .child(ghost_download_button(s, fid, touch))
+                    }
+                }));
+        }
         ui_row(0.0).test_id(&format!("att-{}", att.id)).w_full().max_w(px([420.0, 560.0][touch as usize]))
             .rounded(px(12.0)).bg(P::subtle()).border_1().border_color(P::line())
             .hover(|st| st.bg(P::paper2()).border_color(P::line_strong())).pr(px([8.0, 4.0][touch as usize]))
@@ -1762,8 +2011,8 @@ fn tray_corner_remove_btn(
             .flex_col()
             .items_end()
             .justify_start()
-            .pt(px(1.0))
-            .pr(px(1.0))
+            .pt(px(2.0))
+            .pr(px(2.0))
             .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
             .child(badge);
     }
@@ -2247,7 +2496,7 @@ fn render_staged_attachment_tile(
     } else {
         10.0
     };
-    let pad_over = if touch { 8.0 } else { 6.0 };
+    let pad_over = if touch { 12.0 } else { 6.0 };
 
     if is_img {
         let tile_w = card_h;
@@ -2573,7 +2822,7 @@ fn render_upload_item_tile(
     } else {
         10.0
     };
-    let pad_over = if touch { 8.0 } else { 6.0 };
+    let pad_over = if touch { 12.0 } else { 6.0 };
     let phase = item.phase;
     let total_bytes = item.size_bytes;
     let live_prog =
@@ -2984,7 +3233,7 @@ fn render_add_more_tail_tile(
     } else {
         10.0
     };
-    let pad_over = if touch { 8.0 } else { 6.0 };
+    let pad_over = if touch { 12.0 } else { 6.0 };
     let hov = signal(false);
     let mut inner = ui_col(2.5).items_center().justify_center().child(tide_icon(
         I::Plus,
@@ -3094,6 +3343,8 @@ pub fn render_composer_upload_status_badge(s: ClientStore, scope: ComposerScope)
                     } else {
                         s.tr_plural("composerUploadingSimple", active_count as i64, &[])
                     }
+                } else if crate::media_staging::is_stashed_media_preparing_for_scope(s, scope) {
+                    s.tr("mediaStagingPreparingTitle")
                 } else {
                     s.tr("uploading")
                 }
@@ -3286,8 +3537,10 @@ struct AttachmentTrayStructKey {
     pending_ids: Vec<Uuid>,
     uploads: Vec<UploadItemStructKey>,
     legacy_ids: Vec<Uuid>,
-    stashed_media: Vec<(Uuid, u8, bool, Option<SharedString>)>,
+    stashed_media: Vec<(Uuid, u8, bool, u64, Option<SharedString>)>,
     stashed_original: bool,
+    stashed_preparing: Option<(usize, usize, u8)>,
+    stashed_sending: bool,
 }
 
 /// Structurally-memoized composer attachment tray: live byte-progress ticks
@@ -3316,6 +3569,8 @@ pub fn render_composer_attachment_tray(
                 legacy_ids: Vec::new(),
                 stashed_media: Vec::new(),
                 stashed_original: false,
+                stashed_preparing: None,
+                stashed_sending: false,
             };
         }
         let pending_ids = s
@@ -3344,36 +3599,36 @@ pub fn render_composer_attachment_tray(
         } else {
             Vec::new()
         };
-        let active_ch = s.active_channel_id.get();
-        let active_thread = (scope == ComposerScope::Thread)
-            .then(|| s.active_thread_root_id.get())
-            .flatten();
-        let (stashed_media, stashed_original) = s.stashed_media_staging.with(|opt| match opt {
-            Some(st)
-                if crate::media_staging::stashed_matches_active_scope(
-                    st,
-                    scope,
-                    active_ch,
-                    active_thread,
-                ) =>
-            {
-                (
-                    st.items
-                        .iter()
-                        .map(|it| {
-                            (
-                                it.id,
-                                it.rotation_quarter_turns,
-                                it.is_spoiler,
-                                it.preview_uri.clone(),
-                            )
-                        })
-                        .collect(),
-                    st.original_quality,
-                )
-            }
-            _ => (Vec::new(), false),
-        });
+        let (stashed_media, stashed_original, stashed_preparing, stashed_sending) =
+            crate::media_staging::with_stashed_for_scope(s, scope, |opt| match opt {
+                Some(st) => {
+                    let prep = st.preparing.as_ref().map(|p| {
+                        (
+                            p.completed,
+                            p.total,
+                            (p.fraction.clamp(0.0, 1.0) * 100.0).round() as u8,
+                        )
+                    });
+                    (
+                        st.items
+                            .iter()
+                            .map(|it| {
+                                (
+                                    it.id,
+                                    it.rotation_quarter_turns,
+                                    it.is_spoiler,
+                                    it.estimated_std_bytes,
+                                    it.preview_uri.clone(),
+                                )
+                            })
+                            .collect(),
+                        st.original_quality,
+                        prep,
+                        st.sending,
+                    )
+                }
+                None => (Vec::new(), false, None, false),
+            });
         AttachmentTrayStructKey {
             locale,
             editing: false,
@@ -3382,6 +3637,8 @@ pub fn render_composer_attachment_tray(
             legacy_ids,
             stashed_media,
             stashed_original,
+            stashed_preparing,
+            stashed_sending,
         }
     });
 
@@ -3391,7 +3648,8 @@ pub fn render_composer_attachment_tray(
             || (key.pending_ids.is_empty()
                 && key.uploads.is_empty()
                 && key.legacy_ids.is_empty()
-                && key.stashed_media.is_empty())
+                && key.stashed_media.is_empty()
+                && key.stashed_preparing.is_none())
         {
             return view();
         }
@@ -3404,6 +3662,425 @@ pub fn render_composer_attachment_tray(
             show_upload_status_in_header,
         )
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stashed_media_tile(
+    s: ClientStore,
+    scope: ComposerScope,
+    idx: usize,
+    draft: &crate::media_staging::StagedMediaDraft,
+    original_quality: bool,
+    sending: bool,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+) -> View {
+    let ring_bg = if embedded {
+        P::sheet_bg()
+    } else {
+        P::surface()
+    };
+    let card_h = if touch {
+        68.0
+    } else if compact {
+        52.0
+    } else {
+        64.0
+    };
+    let tile_w = card_h;
+    let radius = if touch {
+        12.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    };
+    let pad_over = if touch { 12.0 } else { 6.0 };
+    let rot_deg = (draft.rotation_quarter_turns as f32) * 90.0;
+    let is_spoiler = draft.is_spoiler;
+    let can_rotate = crate::media_staging::can_rotate_staged_media(draft);
+    let badge = file_badge_style(&draft.name, &draft.mime);
+    let tile_hov = signal(false);
+
+    let sz = if original_quality {
+        draft.original_size_bytes
+    } else {
+        draft.estimated_std_bytes
+    };
+    let tip_name = display_attachment_name(&draft.name).to_string();
+    let thumb_body = if let Some(ref uri) = draft.preview_uri {
+        view()
+            .w(px(tile_w))
+            .h(px(card_h))
+            .bg(if draft.is_video {
+                P::video_stage_bg()
+            } else {
+                P::subtle()
+            })
+            .items_center()
+            .justify_center()
+            .child(
+                view()
+                    .w(px(tile_w))
+                    .h(px(card_h))
+                    .rotate(deg(rot_deg))
+                    .child(
+                        image(uri.clone())
+                            .w(px(tile_w))
+                            .h(px(card_h))
+                            .object_fit(ResizeMode::Cover),
+                    ),
+            )
+    } else {
+        view()
+            .w(px(tile_w))
+            .h(px(card_h))
+            .bg(if draft.is_video {
+                P::video_poster_bg()
+            } else {
+                badge.bg
+            })
+            .items_center()
+            .justify_center()
+            .child(tide_icon(
+                if draft.is_video { I::Video } else { I::Image },
+                if compact { 18.0 } else { 20.0 },
+                if draft.is_video {
+                    P::lightbox_ink_muted()
+                } else {
+                    badge.fg
+                },
+            ))
+    };
+
+    let open_idx = idx;
+    let mut tile = ui_pressable(&format!("media-staging-stashed-chip-{idx}"), move || {
+        if !sending {
+            if touch {
+                s.trigger_haptic(nsh_core::Haptic::Selection);
+            }
+            crate::media_staging::reopen_stashed_media_staging(s, scope, Some(open_idx));
+        }
+    })
+    .relative()
+    .w(px(tile_w))
+    .h(px(card_h))
+    .rounded(px(radius))
+    .bg(P::subtle())
+    .border_1()
+    .border_color(if is_spoiler {
+        P::accent_border()
+    } else {
+        P::line_strong()
+    })
+    .hover(|st| st.border_color(P::accent_border()))
+    .overflow_hidden()
+    .tooltip(oarchat_tooltip(move || {
+        let base = s.tr_args("composerPreviewAttachmentTooltip", &[("name", &tip_name)]);
+        let mode_lbl = s.tr(if original_quality {
+            "mediaStagingOriginalToggle"
+        } else {
+            "mediaStagingStandardMode"
+        });
+        SharedString::from(format!("{base} · {} · {mode_lbl}", format_file_size(sz)))
+    }))
+    .child(thumb_body);
+
+    if is_spoiler {
+        tile = tile.child(
+            view()
+                .test_id(&format!("media-staging-stashed-spoiler-veil-{idx}"))
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .bg(P::media_scrim_top())
+                .backdrop_blur(px(8.0))
+                .items_center()
+                .justify_center()
+                .child(tide_icon(
+                    I::EyeOff,
+                    if compact { 14.0 } else { 16.0 },
+                    P::lightbox_ink(),
+                )),
+        );
+    } else if draft.is_video {
+        let dur_lbl = draft
+            .duration_secs
+            .map(crate::media_staging::format_media_duration)
+            .unwrap_or_else(|| s.tr("mediaStagingVideoBadge"));
+        let show_pill = move || touch || compact || !tile_hov.get();
+        tile = tile
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .w(px(if compact { 20.0 } else { 24.0 }))
+                            .h(px(if compact { 20.0 } else { 24.0 }))
+                            .rounded(px(R::FULL))
+                            .bg(P::media_play_circle_bg())
+                            .border_1()
+                            .border_color(P::media_play_circle_border())
+                            .pl(px(1.5))
+                            .items_center()
+                            .justify_center()
+                            .child(tide_icon(
+                                I::Play,
+                                if compact { 9.5 } else { 11.0 },
+                                P::lightbox_ink(),
+                            )),
+                    ),
+            )
+            .child(when(show_pill, move || {
+                staged_media_micro_pill(dur_lbl.clone())
+            }));
+    } else if file_extension_lower(&draft.name) == "gif" {
+        let show_pill = move || touch || compact || !tile_hov.get();
+        tile = tile.child(when(show_pill, || staged_media_micro_pill("GIF".into())));
+    }
+
+    if sending {
+        tile = tile.child(
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .bg(P::backdrop())
+                .items_center()
+                .justify_center()
+                .child(oarchat_progress_ring(
+                    35,
+                    if compact { 22.0 } else { 26.0 },
+                    P::lightbox_ink(),
+                    P::lightbox_border(),
+                )),
+        );
+    }
+
+    let (ow, oh) = (tile_w + pad_over, card_h + pad_over);
+    let mut outer = view()
+        .key(format!("stashed-media-{}", draft.id))
+        .relative()
+        .flex_shrink_0()
+        .w(px(ow))
+        .h(px(oh))
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if !touch {
+                tile_hov.set(true);
+            }
+        })
+        .on_mouse_leave(move |_: &MouseEvent| tile_hov.set(false))
+        .child(
+            view()
+                .absolute()
+                .top(px(pad_over))
+                .left(px(0.0))
+                .child(tile),
+        );
+
+    // Desktop hover micro-tools (Rotate + Spoiler) placed as sibling overlays outside the
+    // thumbnail pressable so clicking them mutates in-place without opening the lightbox.
+    if !touch && !compact && !sending {
+        let rot_idx = idx;
+        let sp_idx = idx;
+        let micro_bar = when(
+            move || tile_hov.get(),
+            move || {
+                let mut bar = ui_row(2.0)
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(P::media_badge_bg())
+                    .border_1()
+                    .border_color(P::lightbox_border())
+                    .items_center();
+                if can_rotate {
+                    bar = bar.child(
+                        ui_pressable(
+                            &format!("media-staging-stashed-rotate-{rot_idx}"),
+                            move || {
+                                crate::media_staging::rotate_stashed_media_item(s, scope, rot_idx);
+                            },
+                        )
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.5))
+                        .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
+                        .items_center()
+                        .justify_center()
+                        .tooltip(oarchat_tooltip(move || {
+                            SharedString::from(s.tr("mediaStagingRotateTooltip"))
+                        }))
+                        .child(tide_icon(
+                            I::RotateCw,
+                            11.5,
+                            P::lightbox_ink(),
+                        )),
+                    );
+                }
+                bar = bar.child(
+                    ui_pressable(
+                        &format!("media-staging-stashed-spoiler-{sp_idx}"),
+                        move || {
+                            crate::media_staging::toggle_stashed_media_spoiler(s, scope, sp_idx);
+                        },
+                    )
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(4.5))
+                    .bg(if is_spoiler {
+                        P::obsidian_sheet_accent_bg()
+                    } else {
+                        P::transparent()
+                    })
+                    .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
+                    .items_center()
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(move || {
+                        SharedString::from(s.tr("mediaStagingSpoilerAction"))
+                    }))
+                    .child(tide_icon(
+                        I::EyeOff,
+                        11.5,
+                        if is_spoiler {
+                            P::obsidian_sheet_accent_fg()
+                        } else {
+                            P::lightbox_ink()
+                        },
+                    )),
+                );
+                view().absolute().left(px(4.0)).bottom(px(4.0)).child(bar)
+            },
+        );
+        outer = outer.child(micro_bar);
+    }
+
+    if !sending {
+        let rm_idx = idx;
+        let rm_btn = tray_corner_remove_btn(
+            &format!("media-staging-stashed-remove-{idx}"),
+            s,
+            "composerRemoveAttachmentTooltip",
+            touch,
+            ring_bg,
+            move || {
+                if touch {
+                    s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                }
+                crate::media_staging::remove_stashed_media_item(s, scope, rm_idx);
+            },
+        );
+        outer = outer.child(view().absolute().top(px(0.0)).right(px(0.0)).child(rm_btn));
+    }
+
+    outer
+}
+
+fn render_stashed_preparing_tile(
+    s: ClientStore,
+    scope: ComposerScope,
+    prog: &crate::media_staging::MediaPrepareProgress,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+) -> View {
+    let ring_bg = if embedded {
+        P::sheet_bg()
+    } else {
+        P::surface()
+    };
+    let card_h = if touch {
+        68.0
+    } else if compact {
+        52.0
+    } else {
+        64.0
+    };
+    let radius = if touch {
+        12.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    };
+    let pad_over = if touch { 12.0 } else { 6.0 };
+    let pct = (prog.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let ring_sz = if compact { 26.0 } else { 32.0 };
+
+    let tile = view()
+        .test_id("composer-media-preparing-tile")
+        .w(px(card_h))
+        .h(px(card_h))
+        .rounded(px(radius))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::accent_border())
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .relative()
+                .w(px(ring_sz))
+                .h(px(ring_sz))
+                .items_center()
+                .justify_center()
+                .child(oarchat_progress_ring(
+                    pct.max(8),
+                    ring_sz,
+                    P::accent(),
+                    P::line_strong(),
+                ))
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            ui_txt(format!("{pct}%"), 9.5, FontWeight::BOLD, P::ink2())
+                                .tabular_nums(),
+                        ),
+                ),
+        );
+
+    let cancel_btn = tray_corner_remove_btn(
+        "media-staging-cancel-preparing",
+        s,
+        "uploadCancelTooltip",
+        touch,
+        ring_bg,
+        move || {
+            if touch {
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+            }
+            crate::media_staging::cancel_stashed_media_preparing(s, scope);
+        },
+    );
+
+    view()
+        .key("stashed-media-preparing")
+        .relative()
+        .flex_shrink_0()
+        .w(px(card_h + pad_over))
+        .h(px(card_h + pad_over))
+        .child(
+            view()
+                .absolute()
+                .top(px(pad_over))
+                .left(px(0.0))
+                .child(tile),
+        )
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .child(cancel_btn),
+        )
 }
 
 fn render_composer_attachment_tray_inner(
@@ -3435,19 +4112,14 @@ fn render_composer_attachment_tray_inner(
             }
         }
     }
-    let active_ch = s.active_channel_id.get_untracked();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| s.active_thread_root_id.get_untracked())
-        .flatten();
-    let stashed_state = s.stashed_media_staging.get_untracked().filter(|st| {
-        crate::media_staging::stashed_matches_active_scope(st, scope, active_ch, active_thread)
-            && !st.items.is_empty()
-    });
+    let stashed_state = crate::media_staging::find_stashed_for_scope_cloned(s, scope)
+        .filter(|st| !st.items.is_empty() || st.preparing.is_some());
     if pending.is_empty() && uploads.is_empty() && stashed_state.is_none() {
         return view();
     }
 
     let stashed_count = stashed_state.as_ref().map_or(0, |st| st.items.len());
+    let stashed_preparing = stashed_state.as_ref().and_then(|st| st.preparing.clone());
     let active_count = uploads.iter().filter(|u| u.is_active()).count();
     let failed_count = uploads
         .iter()
@@ -3455,7 +4127,7 @@ fn render_composer_attachment_tray_inner(
         .count();
     let total_slot_count = pending.len() + active_count + stashed_count;
     let total_visible = pending.len() + uploads.len() + stashed_count;
-    let single_item = total_visible == 1;
+    let single_item = total_visible == 1 && stashed_preparing.is_none();
     let show_count = total_slot_count >= 2;
     let count_text = format!("{total_slot_count} / {MAX_ATTACHMENTS_PER_MSG}");
     let stashed_bytes: u64 = stashed_state.as_ref().map_or(0, |st| {
@@ -3479,11 +4151,17 @@ fn render_composer_attachment_tray_inner(
 
     let show_hdr_upload = show_upload_status_in_header && active_count > 0;
     let show_hdr_failed = failed_count > 0;
-    let show_header_row = show_hdr_upload || show_hdr_failed || show_count;
+    let show_hdr_preparing = !show_hdr_upload && stashed_preparing.is_some();
+    let show_header_row =
+        show_hdr_upload || show_hdr_failed || show_hdr_preparing || show_count || stashed_count > 0;
 
-    let mut shelf_col = ui_col(if touch { 2.0 } else { 4.0 }).w_full();
+    let mut shelf_col = ui_col(if touch { 3.0 } else { 4.0 }).w_full();
     if show_header_row {
-        let mut left = ui_row(10.0).flex_1().min_w(px(0.0)).flex_wrap();
+        let mut left = ui_row(8.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .items_center()
+            .flex_wrap();
         if show_hdr_upload {
             let hdr_st = active_upload_status_memo(s, scope);
             let hdr_pct = computed(move || hdr_st.get().2.unwrap_or(5));
@@ -3518,6 +4196,39 @@ fn render_composer_attachment_tray_inner(
                         .text_size(px(if touch { 12.0 } else { 11.0 }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(P::ink2())
+                        .tabular_nums()
+                        .truncate(),
+                    ),
+            );
+        } else if let Some(ref prog) = stashed_preparing {
+            let done_s = prog.completed.to_string();
+            let total_s = prog.total.max(1).to_string();
+            let pct = (prog.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let prog_lbl = format!(
+                "{} · {}",
+                s.tr("mediaStagingPreparingTitle"),
+                s.tr_args(
+                    "mediaStagingPreparingProgress",
+                    &[("done", &done_s), ("total", &total_s)],
+                )
+            );
+            left = left.child(
+                ui_row(5.5)
+                    .test_id("composer-tray-preparing-status")
+                    .items_center()
+                    .child(oarchat_progress_ring(
+                        pct.max(8),
+                        if touch { 13.5 } else { 12.5 },
+                        P::accent(),
+                        P::line_strong(),
+                    ))
+                    .child(
+                        ui_txt(
+                            prog_lbl,
+                            if touch { 12.0 } else { 11.0 },
+                            FontWeight::MEDIUM,
+                            P::ink2(),
+                        )
                         .tabular_nums()
                         .truncate(),
                     ),
@@ -3574,7 +4285,12 @@ fn render_composer_attachment_tray_inner(
             }
             left = left.child(fail_row);
         }
-        if !show_hdr_upload && !show_hdr_failed && show_count && total_bytes > 0 {
+        if !show_hdr_upload
+            && !show_hdr_failed
+            && !show_hdr_preparing
+            && total_slot_count >= 1
+            && total_bytes > 0
+        {
             let sz = format_file_size(total_bytes);
             let sum_lbl = s.tr_plural(
                 "composerAttachmentsSummary",
@@ -3593,8 +4309,98 @@ fn render_composer_attachment_tray_inner(
             );
         }
 
-        let mut right = ui_row(8.0).flex_shrink_0();
-        if total_visible >= 3 && !compact {
+        let mut right = ui_row(6.0).flex_shrink_0().items_center();
+        if let Some(ref st) = stashed_state
+            && !st.items.is_empty()
+        {
+            let is_orig = st.original_quality;
+            let sending = st.sending;
+            let has_video = st.items.iter().any(|it| it.is_video);
+            let orig_total: u64 = st.items.iter().map(|it| it.original_size_bytes).sum();
+            let std_total: u64 = st.items.iter().map(|it| it.estimated_std_bytes).sum();
+            let savings_pct = (!is_orig)
+                .then(|| crate::media_staging::format_savings_pct(orig_total, std_total))
+                .flatten();
+
+            let mut pill_row = ui_row(4.5).items_center();
+            if is_orig {
+                pill_row = pill_row
+                    .child(tide_icon(I::Check, 11.0, P::accent()))
+                    .child(ui_txt(
+                        s.tr("mediaStagingOriginalToggle"),
+                        if touch { 11.5 } else { 11.0 },
+                        FontWeight::SEMIBOLD,
+                        P::accent(),
+                    ));
+            } else {
+                pill_row = pill_row.child(ui_txt(
+                    s.tr("mediaStagingStandardMode"),
+                    if touch { 11.5 } else { 11.0 },
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ));
+                if let Some(pct) = savings_pct
+                    && !compact
+                {
+                    let pct_s = pct.to_string();
+                    pill_row = pill_row.child(
+                        ui_txt(
+                            s.tr_args("mediaStagingSavedBadge", &[("pct", &pct_s)]),
+                            10.5,
+                            FontWeight::SEMIBOLD,
+                            P::green_text(),
+                        )
+                        .tabular_nums(),
+                    );
+                }
+            }
+
+            let quality_capsule = view()
+                .h(px(if touch { 28.0 } else { 22.0 }))
+                .px(px(if touch { 9.0 } else { 8.0 }))
+                .rounded(px(R::FULL))
+                .bg(if is_orig {
+                    P::accent_soft()
+                } else {
+                    P::subtle()
+                })
+                .border_1()
+                .border_color(if is_orig {
+                    P::accent_border()
+                } else {
+                    P::line()
+                })
+                .items_center()
+                .justify_center()
+                .child(pill_row);
+
+            let mut quality_btn = ui_pressable("composer-media-quality-toggle", move || {
+                if !sending {
+                    if touch {
+                        s.trigger_haptic(nsh_core::Haptic::Selection);
+                    }
+                    crate::media_staging::toggle_stashed_media_quality(s, scope);
+                }
+            })
+            .min_h(px(if touch { 44.0 } else { 22.0 }))
+            .items_center()
+            .justify_center()
+            .child(quality_capsule);
+            if !touch {
+                quality_btn = quality_btn.tooltip(oarchat_tooltip(move || {
+                    SharedString::from(s.tr(if is_orig {
+                        "mediaStagingSpecOriginal"
+                    } else if has_video {
+                        "mediaStagingSpecMixed"
+                    } else {
+                        "mediaStagingSpecPhotos"
+                    }))
+                }));
+            }
+            right = right.child(quality_btn);
+        }
+
+        if total_visible >= 2 && !compact {
             let clr_hov = signal(false);
             let clr_btn = ui_pressable("composer-clear-attachments", move || {
                 if touch {
@@ -3641,6 +4447,7 @@ fn render_composer_attachment_tray_inner(
         }
         let hdr = ui_row(8.0)
             .w_full()
+            .items_center()
             .justify_between()
             .px(px(if !embedded && touch { 2.0 } else { 0.0 }))
             .child(left)
@@ -3648,7 +4455,57 @@ fn render_composer_attachment_tray_inner(
         shelf_col = shelf_col.child(hdr);
     }
 
-    let item_gap = if touch { 2.0 } else { 10.0 };
+    // Inline over-limit warning when Original quality exceeds workspace upload limit
+    if let Some(ref st) = stashed_state
+        && !st.items.is_empty()
+    {
+        let max_bytes = s.effective_max_upload_bytes_untracked();
+        if let Some(over_msg) = crate::media_staging::over_limit_message(s, st, max_bytes) {
+            let sending = st.sending;
+            let warn_bar = ui_row(8.0)
+                .test_id("composer-media-over-limit-bar")
+                .w_full()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(R::SM))
+                .bg(P::amber_soft())
+                .border_1()
+                .border_color(P::amber_border())
+                .items_center()
+                .justify_between()
+                .child(
+                    ui_txt(over_msg, 11.0, FontWeight::MEDIUM, P::amber_text())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                )
+                .child(
+                    ui_pressable("composer-media-switch-standard-btn", move || {
+                        if !sending {
+                            crate::media_staging::set_stashed_media_quality(s, scope, false);
+                        }
+                    })
+                    .flex_shrink_0()
+                    .min_h(px(if touch { 44.0 } else { 22.0 }))
+                    .px(px(8.0))
+                    .rounded(px(R::XS))
+                    .bg(P::surface())
+                    .border_1()
+                    .border_color(P::amber_border())
+                    .items_center()
+                    .justify_center()
+                    .child(ui_txt(
+                        s.tr("mediaStagingSwitchToStandard"),
+                        11.0,
+                        FontWeight::SEMIBOLD,
+                        P::amber_text(),
+                    )),
+                );
+            shelf_col = shelf_col.child(warn_bar);
+        }
+    }
+
+    let item_gap = if touch { 0.0 } else { 8.0 };
     let mut strip = ui_row(item_gap).items_center();
     for att in &pending {
         strip = strip.child(render_staged_attachment_tile(
@@ -3674,124 +4531,25 @@ fn render_composer_attachment_tray_inner(
     }
     if let Some(ref st) = stashed_state {
         for (idx, draft) in st.items.iter().enumerate() {
-            let sz = if st.original_quality {
-                draft.original_size_bytes
-            } else {
-                draft.estimated_std_bytes
-            };
-            let rot_deg = (draft.rotation_quarter_turns as f32) * 90.0;
-            let thumb = if let Some(ref uri) = draft.preview_uri {
-                view()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(R::XS))
-                    .overflow_hidden()
-                    .bg(P::video_stage_bg())
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        view().w_full().h_full().rotate(deg(rot_deg)).child(
-                            image(uri.clone())
-                                .w_full()
-                                .h_full()
-                                .object_fit(ResizeMode::Cover),
-                        ),
-                    )
-            } else {
-                view()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(R::XS))
-                    .bg(P::subtle())
-                    .items_center()
-                    .justify_center()
-                    .child(tide_icon(
-                        if draft.is_video { I::Video } else { I::Image },
-                        14.0,
-                        P::ink3(),
-                    ))
-            };
-            let open_idx = idx;
-            let chip_body = ui_pressable(&format!("media-staging-stashed-chip-{idx}"), move || {
-                crate::media_staging::reopen_stashed_media_staging(s, scope, Some(open_idx));
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .child(thumb)
-            .child(
-                ui_txt(
-                    display_attachment_name(&draft.name).to_string(),
-                    12.0,
-                    FontWeight::MEDIUM,
-                    P::ink(),
-                )
-                .max_w(px(120.0))
-                .truncate(),
-            )
-            .child(
-                ui_txt(format_file_size(sz), 11.0, FontWeight::NORMAL, P::ink3())
-                    .font_family(TideFontFamilies::MONO)
-                    .tabular_nums(),
-            );
-            let rm_idx = idx;
-            let rm_btn = ui_pressable(&format!("media-staging-stashed-remove-{idx}"), move || {
-                crate::media_staging::remove_stashed_media_item(s, scope, rm_idx);
-            })
-            .w(px(if touch { 44.0 } else { 20.0 }))
-            .h(px(if touch { 44.0 } else { 20.0 }))
-            .rounded(px(R::FULL))
-            .hover(|h| h.bg(P::red_soft()))
-            .items_center()
-            .justify_center()
-            .child(tide_icon(
-                I::Close,
-                if touch { 14.0 } else { 11.5 },
-                P::ink3(),
+            strip = strip.child(render_stashed_media_tile(
+                s,
+                scope,
+                idx,
+                draft,
+                st.original_quality,
+                st.sending,
+                compact,
+                touch,
+                embedded,
             ));
-            strip = strip.child(
-                ui_row(if touch { 2.0 } else { 6.0 })
-                    .key(format!("stashed-media-{}", draft.id))
-                    .h(px(if touch { 44.0 } else { 38.0 }))
-                    .pl(px(5.0))
-                    .pr(px(if touch { 0.0 } else { 6.0 }))
-                    .rounded(px(9.0))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line_strong())
-                    .items_center()
-                    .child(chip_body)
-                    .child(rm_btn),
-            );
         }
-        strip = strip.child(
-            ui_pressable("media-staging-reopen-btn", move || {
-                crate::media_staging::reopen_stashed_media_staging(s, scope, None);
-            })
-            .key("media-staging-reopen-pill")
-            .h(px(if touch { 44.0 } else { 34.0 }))
-            .px(px(10.0))
-            .rounded(px(R::SM))
-            .bg(P::accent_soft())
-            .border_1()
-            .border_color(P::accent_border())
-            .hover(|h| h.bg(P::accent_soft_hover()))
-            .items_center()
-            .justify_center()
-            .child(
-                ui_row(5.0)
-                    .items_center()
-                    .child(tide_icon(I::Maximize2, 12.5, P::accent()))
-                    .child(ui_txt(
-                        s.tr("mediaStagingReopenPreview"),
-                        12.0,
-                        FontWeight::SEMIBOLD,
-                        P::accent(),
-                    )),
-            ),
-        );
+        if let Some(ref prog) = st.preparing {
+            strip = strip.child(render_stashed_preparing_tile(
+                s, scope, prog, compact, touch, embedded,
+            ));
+        }
     }
-    if total_slot_count < MAX_ATTACHMENTS_PER_MSG {
+    if total_slot_count < MAX_ATTACHMENTS_PER_MSG && stashed_preparing.is_none() {
         strip = strip.child(render_add_more_tail_tile(s, scope, compact, touch));
     }
 

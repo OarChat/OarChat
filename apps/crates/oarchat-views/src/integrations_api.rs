@@ -1153,8 +1153,9 @@ pub fn delete_scheduled_message(store: ClientStore, schedule_id: Uuid) {
 
 // ── Workspace Bots ───────────────────────────────────────────────────────────
 
-const RESERVED_BUILTIN_SLASH_COMMANDS: &[&str] =
-    &["meet", "status", "dnd", "me", "remind", "note", "help"];
+const RESERVED_BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "meet", "status", "dnd", "me", "remind", "note", "issue", "help",
+];
 
 fn is_valid_slash_command_name(cmd: &str) -> bool {
     let len = cmd.len();
@@ -1933,6 +1934,10 @@ pub fn try_execute_composer_slash_command(
                 return true;
             }
             send_plain_or_internal_message(store, channel_id, parent_id, args.to_string(), true);
+            true
+        }
+        "issue" => {
+            crate::issues_api::create_issue_from_slash_command(store, channel_id, args);
             true
         }
         "remind" => {

@@ -16,7 +16,6 @@ use crate::state::{
 };
 use crate::{with_icon_btn_feedback_store, with_row_press_feedback, with_row_press_feedback_touch};
 use chrono::{DateTime, Local, Utc};
-use nsh_core::ScrollbarSetting;
 use nsh_core::element::ElementRef;
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_short_datetime;
@@ -1591,6 +1590,11 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
         .mentions_list
         .with_untracked(|list| list.iter().find(|m| m.id == message_id).cloned());
     let Some(msg) = msg_opt else {
+        if store.overlay.get_untracked()
+            == Some(crate::state::ActiveOverlay::MentionActionSheet(message_id))
+        {
+            store.overlay.set(None);
+        }
         return view();
     };
     let cid = msg.channel_id;
@@ -1943,7 +1947,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                     .horizontal()
                     .bounces(false)
                     .oarchat_horizontal_scroll()
-                    .scrollbar(ScrollbarSetting::Hidden)
+                    .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .child(strip),
             )
     });
@@ -2118,6 +2122,8 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
         .test_id("mentions-pane-root")
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_col()
         .bg(P::surface())
         .child(hdr)
@@ -2287,6 +2293,8 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
         .test_id("mobile-mentions-tab-view")
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_col()
         .child(filters)
         .child(body)

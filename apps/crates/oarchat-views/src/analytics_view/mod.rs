@@ -28,6 +28,7 @@ use crate::analytics_state::{
     AnalyticsDeviceSubDim, AnalyticsGeoSubDim, AnalyticsMobileBdTab, AnalyticsModal,
     AnalyticsSection, AnalyticsSourceSubDim,
 };
+use crate::apps_view::{apps_header_pin_button, build_apps_switcher};
 use crate::state::{ClientStore, RailView, RightPanel, ViewportFlags, WorkspaceAppId};
 use crate::workspace_chrome::SidebarChromeLayout;
 use nsh_core::prelude::*;
@@ -98,10 +99,11 @@ fn effective_pane_width(store: ClientStore, vp: ViewportProfile, vf: ViewportFla
         0.0
     };
     let apps_sidebar_w = if store.rail_view.get() == RailView::Apps
+        && store.active_workspace_app_has_canvas_sidebar()
         && !store.apps_sidebar_collapsed.get()
         && !vf.sidebar_as_drawer
     {
-        if vp.width < 900.0 { 216.0 } else { 232.0 }
+        if vp.width < 900.0 { 212.0 } else { 224.0 }
     } else {
         0.0
     };
@@ -125,6 +127,7 @@ fn effective_pane_width(store: ClientStore, vp: ViewportProfile, vf: ViewportFla
                     RightPanel::None => 0.0,
                     RightPanel::Pinned => 364.0 + 8.0,
                     RightPanel::ChannelNotebook => 400.0 + 8.0,
+                    RightPanel::ChannelIssues => 364.0 + 8.0,
                     RightPanel::ChannelSettings => 344.0 + 8.0,
                     _ => 320.0 + 8.0,
                 }
@@ -248,12 +251,15 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
             .w_full()
             .bounces(false)
             .oarchat_vertical_scroll(true)
+            .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(sc_inner);
 
         view()
             .test_id("pulse-analytics-pane")
             .relative()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .flex_col()
             .bg(if is_mobile_shell {
                 P::canvas()
@@ -280,6 +286,8 @@ pub fn analytics_pane_view(store: ClientStore) -> View {
     view()
         .relative()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .child(root)
         .child(dialogs::render_analytics_modal(store))
 }
@@ -365,53 +373,29 @@ fn render_desktop_header(
     let an = store.analytics;
     let is_touch = vp.is_touch;
     let min_h = if is_touch { 44.0 } else { 32.0 };
-    let vf = store.viewport_flags_memo.get();
     let in_apps_shell = store.rail_view.get() == RailView::Apps;
 
     let mut left_row = ui_row(8.0).items_center().flex_wrap();
-    if in_apps_shell && vf.sidebar_as_drawer {
-        left_row = left_row.child(
-            ui_pressable("apps-back-to-hub-btn", move || {
-                store.dismiss_workspace_app_transient_overlays(false);
-                store.active_workspace_app.set(None);
-            })
-            .min_w(px(min_h))
-            .min_h(px(min_h))
-            .px(px(6.0))
-            .items_center()
-            .justify_center()
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(P::line())
-            .tooltip(oarchat_tooltip(store.t("appsAllApps")))
-            .child(tide_icon(I::ArrowLeft, 15.0, P::ink2())),
-        );
-    } else if in_apps_shell && store.apps_sidebar_collapsed.get() {
-        left_row = left_row.child(
-            ui_pressable("apps-reopen-sidebar-btn", move || {
-                store.apps_sidebar_collapsed.set(false);
-            })
-            .min_w(px(min_h))
-            .min_h(px(min_h))
-            .px(px(6.0))
-            .items_center()
-            .justify_center()
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(P::line())
-            .tooltip(oarchat_tooltip(store.t("appsExpandSidebar")))
-            .child(tide_icon(I::PanelLeft, 15.0, P::ink2())),
-        );
+    let mut switcher_menu_host: Option<View> = None;
+    if in_apps_shell {
+        let (switcher_btn, menu_host) =
+            build_apps_switcher(store, WorkspaceAppId::Pulse, false, vp);
+        let pin_btn = apps_header_pin_button(store, WorkspaceAppId::Pulse, false, vp);
+        switcher_menu_host = Some(menu_host);
+        left_row = left_row.child(switcher_btn).child(pin_btn);
+        if active_site.is_some() {
+            left_row = left_row.child(ui_txt("/", T::SUBHEAD, FontWeight::NORMAL, P::ink4()));
+        }
+    } else {
+        left_row = left_row
+            .child(tide_icon(I::TrendingUp, 16.5, P::accent()))
+            .child(ui_txt(
+                store.tr("pulseTitle"),
+                T::SUBHEAD,
+                FontWeight::SEMIBOLD,
+                P::ink(),
+            ));
     }
-
-    left_row = left_row
-        .child(tide_icon(I::TrendingUp, 16.5, P::accent()))
-        .child(ui_txt(
-            store.tr("pulseTitle"),
-            T::SUBHEAD,
-            FontWeight::SEMIBOLD,
-            P::ink(),
-        ));
 
     if let Some(site) = active_site {
         let initial = site
@@ -506,42 +490,6 @@ fn render_desktop_header(
     if active_site.is_some() {
         actions = actions.child(render_period_segmented_control(store, vp, false));
     }
-    if in_apps_shell {
-        let is_pinned = store.is_workspace_app_pinned(WorkspaceAppId::Pulse);
-        let tip = if is_pinned {
-            store.t("appsUnpinFromRail")
-        } else {
-            store.t("appsPinToRail")
-        };
-        actions = actions.child(
-            ui_pressable("apps-header-pin-btn", move || {
-                store.toggle_pin_workspace_app(WorkspaceAppId::Pulse);
-            })
-            .min_w(px(min_h))
-            .min_h(px(min_h))
-            .px(px(8.0))
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(if is_pinned {
-                P::accent_border()
-            } else {
-                P::line()
-            })
-            .bg(if is_pinned {
-                P::accent_soft()
-            } else {
-                P::transparent()
-            })
-            .items_center()
-            .justify_center()
-            .tooltip(oarchat_tooltip(tip))
-            .child(tide_icon(
-                I::Pin,
-                14.5,
-                if is_pinned { P::accent() } else { P::ink2() },
-            )),
-        );
-    }
     actions = actions.child(
         ui_pressable("pulse-refresh-btn", move || {
             an.dismiss_popovers();
@@ -605,7 +553,7 @@ fn render_desktop_header(
     }
 
     let h_pad = if is_compact { 14.0 } else { 18.0 };
-    view()
+    let header_row = view()
         .w_full()
         .bg(P::surface())
         .pl(px(h_pad + vp.chrome.safe_left))
@@ -618,7 +566,18 @@ fn render_desktop_header(
         .flex_wrap()
         .gap(px(10.0))
         .child(left_row)
-        .child(actions)
+        .child(actions);
+
+    if let Some(menu_host) = switcher_menu_host {
+        view()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(header_row)
+            .child(menu_host)
+    } else {
+        header_row
+    }
 }
 
 fn render_mobile_header(
@@ -822,10 +781,15 @@ fn render_section_tabs(
         row = row.child(tab_btn);
     }
 
-    view()
-        .w_full()
-        .bg(P::surface())
-        .child(scroll().w_full().horizontal().bounces(false).child(row))
+    view().w_full().bg(P::surface()).child(
+        scroll()
+            .w_full()
+            .horizontal()
+            .bounces(false)
+            .oarchat_horizontal_scroll()
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
+            .child(row),
+    )
 }
 
 fn render_overlays(
@@ -1082,7 +1046,7 @@ fn render_overlays(
             .w_full()
             .max_h(px(280.0))
             .bounces(false)
-            .oarchat_vertical_scroll(true)
+            .oarchat_vertical_scroll(false)
             .child(site_rows);
         let mut col = ui_col(2.0).w_full().child(site_scroll);
         if is_admin {
@@ -1307,6 +1271,12 @@ fn render_overlays(
             ));
     }
 
+    let more_scroll = scroll()
+        .w_full()
+        .max_h(px(340.0))
+        .bounces(false)
+        .oarchat_vertical_scroll(false)
+        .child(menu);
     let more_card = view()
         .test_id("pulse-more-popover")
         .absolute()
@@ -1320,7 +1290,7 @@ fn render_overlays(
         .border_color(P::line_strong())
         .shadow_lg()
         .on_press(|_: &()| {})
-        .child(menu);
+        .child(more_scroll);
 
     view().absolute().inset_0().child(backdrop).child(more_card)
 }
@@ -3405,29 +3375,39 @@ fn render_visitors_section(store: ClientStore, vp: ViewportProfile) -> View {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(8.0))
             .child(
                 ui_col(2.0)
-                    .child(ui_txt(
-                        format!("{} · {}", v.visitor_id, v.user_agent_summary),
-                        T::SUBHEAD,
-                        FontWeight::MEDIUM,
-                        P::ink(),
-                    ))
-                    .child(ui_txt(
-                        format!(
-                            "{} · {} · {} {}",
-                            v.country,
-                            v.asn_label,
-                            v.events,
-                            store.tr("pulseMetricEvents")
-                        ),
-                        T::CAPTION,
-                        FontWeight::NORMAL,
-                        P::ink3(),
-                    )),
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        ui_txt(
+                            format!("{} · {}", v.visitor_id, v.user_agent_summary),
+                            T::SUBHEAD,
+                            FontWeight::MEDIUM,
+                            P::ink(),
+                        )
+                        .truncate(),
+                    )
+                    .child(
+                        ui_txt(
+                            format!(
+                                "{} · {} · {} {}",
+                                v.country,
+                                v.asn_label,
+                                v.events,
+                                store.tr("pulseMetricEvents")
+                            ),
+                            T::CAPTION,
+                            FontWeight::NORMAL,
+                            P::ink3(),
+                        )
+                        .truncate(),
+                    ),
             )
             .child(
                 ui_row(8.0)
+                    .flex_shrink_0()
                     .items_center()
                     .child(ui_txt(
                         format!("{} ({})", v.verdict, v.bot_score),
@@ -3466,12 +3446,17 @@ fn render_ranking_section(store: ClientStore) -> View {
                 .p(px(10.0))
                 .rounded(px(R::SM))
                 .bg(P::subtle())
-                .child(ui_txt(
-                    format!("#{} {}", idx + 1, r.site_name),
-                    T::SUBHEAD,
-                    FontWeight::SEMIBOLD,
-                    P::ink(),
-                ))
+                .child(
+                    ui_txt(
+                        format!("#{} {}", idx + 1, r.site_name),
+                        T::SUBHEAD,
+                        FontWeight::SEMIBOLD,
+                        P::ink(),
+                    )
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate(),
+                )
                 .child(
                     ui_txt(
                         format!(
@@ -3486,6 +3471,7 @@ fn render_ranking_section(store: ClientStore) -> View {
                         FontWeight::MEDIUM,
                         P::ink2(),
                     )
+                    .flex_shrink_0()
                     .tabular_nums(),
                 ),
         );

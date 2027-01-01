@@ -15,8 +15,12 @@ pub mod composer_editor;
 pub mod desktop_updater;
 pub mod developer_view;
 pub mod emoji_picker;
+pub mod file_preview;
 pub mod files_view;
 pub mod integrations_api;
+pub mod issues_api;
+pub mod issues_state;
+pub mod issues_view;
 pub mod later_view;
 pub mod link_preview;
 pub mod live_api;
@@ -55,8 +59,8 @@ pub use analytics_state::{
 };
 pub use analytics_view::analytics_pane_view;
 pub use apps_view::{
-    apps_desktop_island, apps_desktop_sidebar, apps_mobile_center_screen,
-    apps_mobile_detail_screen, apps_pane_view,
+    apps_desktop_island, apps_desktop_sidebar, apps_desktop_sidebar_drawer,
+    apps_mobile_center_screen, apps_mobile_detail_screen, apps_pane_view,
 };
 pub use attachments::WorkspaceFileCategory;
 pub use auth::auth_screen;
@@ -66,6 +70,14 @@ pub use composer::{
     trigger_composer_pick_files,
 };
 pub use developer_view::mobile_developer_docs_screen;
+pub use issues_state::{
+    IssuesClientState, IssuesGroupBy, IssuesModal, IssuesNavSection, IssuesPopover, IssuesViewMode,
+    MobileIssuesTab,
+};
+pub use issues_view::{
+    channel_issues_panel, issues_mobile_channel_screen, issues_mobile_detail_screen,
+    issues_mobile_list_screen, issues_pane_view, render_issues_overlays,
+};
 pub use message_stream::message_stream;
 pub use monitor_state::{
     MonitorClientState, MonitorFleetViewMode, MonitorGroupFilter, MonitorInstallPlatform,
@@ -77,6 +89,7 @@ pub use notebook_state::{
     NotebookVaultStage,
 };
 pub type NotebookFolderId = uuid::Uuid;
+pub type IssueChannelId = uuid::Uuid;
 pub use notebook_view::{
     notebook_context_menu_host_view, notebook_mobile_detail_screen, notebook_mobile_folder_screen,
     notebook_mobile_folders_screen, notebook_mobile_reorder_screen, notebook_mobile_root_screen,
@@ -89,16 +102,16 @@ pub use settings::{
     mobile_settings_detail_view, mobile_settings_index_view, settings_view, wire_settings_hydration,
 };
 pub use state::{
-    ActiveOverlay, AttachmentItem, AuditLogItem, AuthStage, BillingSummary, ChannelItem,
-    ChatMessageItem, ClientStore, ComposerScope, ConnectionUiState, DesktopUnreadConversation,
-    DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState, DeviceSessionItem, DraftMention,
-    EndpointRegion, FilesSortOrder, FilesViewMode, InstallBlockedReason, LaterMeta,
-    LocalePreference, MemberItem, MembersFilter, MentionMeta, MessageDensity,
-    MobileMessagesSegment, MobileTab, PendingPostAuthAction, PinnedMeta, RailView, ReactionItem,
-    ReactionPickerAnchor, RightPanel, SavedMeta, SearchCategory, SettingsSection, ThemePreference,
-    ThreadSummaryMeta, ThreadsFilter, WorkspaceAppCategory, WorkspaceAppDescriptor, WorkspaceAppId,
-    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView,
-    wire_system_locale_sync,
+    ActiveOverlay, AppsViewMode, AttachmentItem, AuditLogItem, AuthStage, BillingSummary,
+    ChannelItem, ChatMessageItem, ClientStore, ComposerScope, ConnectionUiState,
+    DesktopUnreadConversation, DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState,
+    DeviceSessionItem, DraftMention, EndpointRegion, FilesSortOrder, FilesViewMode,
+    InstallBlockedReason, LaterMeta, LocalePreference, MemberItem, MembersFilter, MentionMeta,
+    MessageDensity, MobileMessagesSegment, MobileTab, PendingPostAuthAction, PinnedMeta, RailView,
+    ReactionItem, ReactionPickerAnchor, RightPanel, SavedMeta, SearchCategory, SettingsSection,
+    ThemePreference, ThreadSummaryMeta, ThreadsFilter, WorkspaceAppCategory,
+    WorkspaceAppDescriptor, WorkspaceAppId, WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem,
+    WorkspaceOverviewSubView, wire_system_locale_sync,
 };
 pub use support_view::{
     mobile_hub_support_card, support_desktop_chat_island, support_desktop_queue_sidebar,
@@ -4157,6 +4170,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         });
         store.pending_attachments.set(vec![AttachmentItem {
             id: att_pending,
@@ -10307,6 +10322,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         });
         store.toggle_link_preview_collapsed("k1".into());
         store.settings_section.set(SettingsSection::About);
@@ -23739,6 +23756,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         };
         let x_meta = link_preview::clean_link_preview_meta(&x_item, "微信公众平台");
         assert_eq!(x_meta.site_line, "X · Andrej Karpathy");
@@ -23758,6 +23777,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         };
         let bili_meta = link_preview::clean_link_preview_meta(&bili_item, "微信公众平台");
         assert!(bili_meta.is_video_provider);
@@ -23822,6 +23843,8 @@ mod tests {
             image_url: Some(cover_svg.clone()),
             image_width: Some(640),
             image_height: Some(360),
+            image_kind: None,
+            avatar_url: None,
         });
         store.insert_link_preview(state::LinkPreviewItem {
             url: u_video.clone(),
@@ -23833,6 +23856,8 @@ mod tests {
             image_url: Some(cover_svg),
             image_width: Some(640),
             image_height: Some(360),
+            image_kind: None,
+            avatar_url: None,
         });
         store.insert_link_preview(state::LinkPreviewItem {
             url: u_wiki.clone(),
@@ -23844,6 +23869,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         });
         // Empty fallback metadata for standalone LAN link -> must hide card cleanly
         store.insert_link_preview(state::LinkPreviewItem {
@@ -23856,6 +23883,8 @@ mod tests {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         });
 
         let mk = |id: uuid::Uuid, body: String| {
@@ -24014,6 +24043,8 @@ mod tests {
             image_url: Some(cover_svg),
             image_width: Some(640),
             image_height: Some(360),
+            image_kind: None,
+            avatar_url: None,
         });
         let mut m = ChatMessageItem::new_base(
             m_wide,
@@ -29240,6 +29271,7 @@ mod tests {
                     slug: "shared".into(),
                     version: 1,
                 }],
+                messaging_limits: None,
             };
             let (sgen5, apply_ws, switched) =
                 crate::live_api::apply_restored_me_envelope(store_web, sgen4, req_seq, me_b);
@@ -29871,6 +29903,7 @@ mod tests {
                     slug: "team".into(),
                     version: 1,
                 }],
+                messaging_limits: None,
             };
             let req_seq = crate::local_cache::next_cache_op_seq();
             let (next_sg, apply_ws, switched) =
@@ -30171,6 +30204,7 @@ mod tests {
                     slug: "server-a".into(),
                     version: 1,
                 }],
+                messaging_limits: None,
             };
 
             // 1. Start restore on Server A with an unverified pending token in flight.
@@ -34372,6 +34406,8 @@ mod tests {
                 image_url: None,
                 image_width: None,
                 image_height: None,
+                image_kind: None,
+                avatar_url: None,
             });
             store
                 .unfurl_negative_cache
@@ -34737,6 +34773,8 @@ mod tests {
                 image_url: None,
                 image_width: None,
                 image_height: None,
+                image_kind: None,
+                avatar_url: None,
             };
             store.insert_link_preview(base_lp.clone());
             store.link_preview_remote_images.with(|m| {
@@ -37510,6 +37548,7 @@ mod tests {
                         version: 1,
                     },
                 ],
+                messaging_limits: None,
             };
             let _ = crate::live_api::apply_restored_me_envelope_for_origin(
                 web_reloaded,
@@ -39332,6 +39371,8 @@ mod tests {
             image_url: None,
             image_width: Some(1200),
             image_height: Some(675),
+            image_kind: None,
+            avatar_url: None,
         };
         let cleaned = link_preview::clean_link_preview_meta(&x_item, "微信公众平台");
         assert_eq!(cleaned.site_line, "X · 高松灯");
@@ -39372,6 +39413,8 @@ mod tests {
                     image_url: Some(tiny_png),
                     image_width: Some(1200),
                     image_height: Some(675),
+                    image_kind: Some("media".to_string()),
+                    avatar_url: None,
                 },
                 128,
             );
@@ -39455,6 +39498,8 @@ mod tests {
                     image_url: Some(tiny_png),
                     image_width: Some(1200),
                     image_height: Some(675),
+                    image_kind: Some("media".to_string()),
+                    avatar_url: None,
                 },
                 128,
             );
@@ -50944,17 +50989,46 @@ mod tests {
                         )
                         .child(
                             text(move || {
-                                let orig = store
-                                    .media_staging
-                                    .with(|o| o.as_ref().map(|s| s.original_quality));
-                                let cnt = store
-                                    .media_staging
-                                    .with(|o| o.as_ref().map(|s| s.items.len()).unwrap_or(0));
-                                format!("staging_cnt={cnt} orig={orig:?}")
+                                let ov = matches!(
+                                    store.overlay.get(),
+                                    Some(ActiveOverlay::MediaStaging)
+                                );
+                                let (lb_cnt, lb_orig) = store.media_staging.with(|o| {
+                                    o.as_ref().map_or((0, None), |s| {
+                                        (s.items.len(), Some(s.original_quality))
+                                    })
+                                });
+                                let (st_cnt, st_orig, st_rot) =
+                                    crate::media_staging::with_stashed_for_scope(
+                                        store,
+                                        ComposerScope::Main,
+                                        |o| {
+                                            o.map_or((0, None, 0), |s| {
+                                                (
+                                                    s.items.len(),
+                                                    Some(s.original_quality),
+                                                    s.items
+                                                        .first()
+                                                        .map_or(0, |i| i.rotation_quarter_turns),
+                                                )
+                                            })
+                                        },
+                                    );
+                                format!(
+                                    "ov={ov} lb_cnt={lb_cnt} lb_orig={lb_orig:?} st_cnt={st_cnt} st_orig={st_orig:?} st_rot={st_rot}"
+                                )
                             })
                             .test_id("test-staging-state"),
                         ),
                 )
+                .child(crate::attachments::render_composer_attachment_tray(
+                    store,
+                    ComposerScope::Main,
+                    false,
+                    true,
+                    false,
+                    true,
+                ))
                 .child(active_overlay_layer(store))
         }
 
@@ -51000,64 +51074,79 @@ mod tests {
         app.press("id:camera-permission-dismiss-btn")
             .expect("dismiss camera perm dialog");
 
-        // 4. Pre-Send Media Staging Sheet: navigate items, type caption without remounting input,
-        //    toggle Original quality without remounting input, remove 1 item, close.
+        // 4. Slack-style Direct-to-Composer Mobile Flow: picked/captured media lands straight
+        //    in the inline attachment tray (NO blocking modal!), with inline quality toggle and
+        //    optional click-to-preview Lightbox that preserves all edits on close.
         app.press("id:test-open-staging")
-            .expect("seed 2 staged media items");
+            .expect("seed 2 staged media items straight into mobile composer tray");
+        app.wait_for("ov=false lb_cnt=0 lb_orig=None st_cnt=2 st_orig=Some(false) st_rot=0")
+            .expect("media must land straight in composer tray with zero blocking modal");
+        app.wait_for("id:media-staging-stashed-chip-0")
+            .expect("first square thumbnail rendered inline in mobile tray");
+        app.wait_for("id:media-staging-stashed-chip-1")
+            .expect("second square thumbnail rendered inline in mobile tray");
+        app.wait_for("id:composer-media-quality-toggle")
+            .expect("inline Smart Compress / Original pill rendered in mobile tray");
+        let inline_q_bounds = app
+            .screen()
+            .layout("id:composer-media-quality-toggle")
+            .expect("inline quality toggle layout query")
+            .expect("inline quality toggle layout present")
+            .bounds;
+        assert!(
+            inline_q_bounds.size.height.0 >= 44.0,
+            "Mobile inline quality toggle must meet >= 44pt touch target (got {})",
+            inline_q_bounds.size.height.0
+        );
+        let cnt_bounds = app
+            .screen()
+            .layout("id:composer-attachment-count")
+            .expect("count layout query")
+            .expect("count layout present")
+            .bounds;
+        assert!(
+            cnt_bounds.origin.x.0 + cnt_bounds.size.width.0 <= 390.5,
+            "Mobile attachment tray header must never overflow 390px viewport (got right={})",
+            cnt_bounds.origin.x.0 + cnt_bounds.size.width.0
+        );
+        app.press("id:composer-media-quality-toggle")
+            .expect("toggle Original inline in mobile composer tray");
+        app.wait_for("ov=false lb_cnt=0 lb_orig=None st_cnt=2 st_orig=Some(true) st_rot=0")
+            .expect("inline quality toggle switches to Original with zero modal");
+        app.press("id:composer-media-quality-toggle")
+            .expect("toggle back to Smart Compress inline");
+        app.wait_for("ov=false lb_cnt=0 lb_orig=None st_cnt=2 st_orig=Some(false) st_rot=0")
+            .expect("inline quality toggle switches back to Smart Compress");
+
+        // Explicitly tap first thumbnail -> opens optional lightweight click-to-preview Lightbox
+        app.press("id:media-staging-stashed-chip-0")
+            .expect("tap thumbnail to open optional mobile preview lightbox");
         app.wait_for("id:media-staging-overlay")
-            .expect("staging overlay mounted");
+            .expect("mobile preview lightbox mounted on demand");
         app.wait_for("1 / 2").expect("shows 1 / 2 counter");
         app.wait_for("id:media-staging-film-0")
             .expect("first filmstrip tile visible");
         app.wait_for("id:media-staging-film-1")
             .expect("second filmstrip tile visible");
-        app.wait_for("staging_cnt=2 orig=Some(false)")
-            .expect("defaults to Standard compression mode");
-
-        let caption_node_before = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("caption input mounted");
-        app.type_text("id:media-staging-caption-input", "hello world")
-            .expect("type caption into staging input");
-        app.settle();
-        let caption_node_after_type = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("caption input still mounted after typing");
-        assert_eq!(
-            caption_node_before, caption_node_after_type,
-            "typing a caption must NEVER remount media-staging-caption-input"
+        assert!(
+            app.screen()
+                .layout("id:media-staging-caption-input")
+                .unwrap()
+                .is_none(),
+            "lightweight preview lightbox must NOT duplicate the composer caption input"
         );
 
         // Rotate image 90° CW via top-bar button (before advancing to video)
         app.press("id:media-staging-rotate-btn")
             .expect("rotate image 90 deg cw");
         app.settle();
-        let caption_node_after_rotate = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("caption input still mounted after rotate");
-        assert_eq!(
-            caption_node_before, caption_node_after_rotate,
-            "rotating an item must NEVER remount media-staging-caption-input"
-        );
 
         app.press("id:media-staging-next-btn")
             .expect("advance to video item");
         app.wait_for("2 / 2").expect("counter updates to 2 / 2");
 
         app.press("id:media-staging-original-toggle")
-            .expect("toggle Original quality");
+            .expect("toggle Original quality in lightbox");
         let orig_toggle_layout = app
             .screen()
             .layout("id:media-staging-original-toggle")
@@ -51069,21 +51158,10 @@ mod tests {
             "Original quality toggle must meet >= 44pt mobile touch target (got {})",
             orig_toggle_layout.size.height.0
         );
-        app.wait_for("staging_cnt=2 orig=Some(true)")
-            .expect("Original quality enabled");
-        let caption_node_after_toggle = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("caption input still mounted after quality toggle");
-        assert_eq!(
-            caption_node_before, caption_node_after_toggle,
-            "toggling Original quality must NEVER remount media-staging-caption-input"
-        );
+        app.wait_for("ov=true lb_cnt=2 lb_orig=Some(true) st_cnt=0 st_orig=None st_rot=0")
+            .expect("Original quality enabled in lightbox");
 
-        // Open `···` more menu, toggle Spoiler blur, then remove active item (drops to single-item destination pill)
+        // Open `···` more menu, toggle Spoiler blur, then remove video item (drops to 1 remaining item)
         app.press("id:media-staging-more-btn")
             .expect("open mobile more menu");
         app.wait_for("id:media-staging-more-menu")
@@ -51097,13 +51175,20 @@ mod tests {
         app.wait_for("id:media-staging-dest-pill").expect(
             "single remaining item shows clean destination pill instead of redundant 1 / 1",
         );
-        app.wait_for("staging_cnt=1 orig=Some(true)")
+        app.wait_for("ov=true lb_cnt=1 lb_orig=Some(true) st_cnt=0 st_orig=None st_rot=0")
             .expect("one staged item remains");
 
+        // Closing preview lightbox returns cleanly to composer tray PRESERVING rotation + Original!
         app.press("id:media-staging-close-btn")
-            .expect("close staging overlay");
-        app.wait_for("staging_cnt=0 orig=None")
-            .expect("closing staging clears state cleanly");
+            .expect("close mobile preview lightbox back to composer");
+        app.wait_for("ov=false lb_cnt=0 lb_orig=None st_cnt=1 st_orig=Some(true) st_rot=1")
+            .expect("closing mobile preview returns rotated item intact to composer tray");
+
+        // Inline corner × removes remaining item directly from composer tray
+        app.press("id:media-staging-stashed-remove-0")
+            .expect("remove remaining item directly in mobile composer tray");
+        app.wait_for("ov=false lb_cnt=0 lb_orig=None st_cnt=0 st_orig=None st_rot=0")
+            .expect("composer tray clears cleanly when last item is removed");
     }
 
     #[test]
@@ -51155,6 +51240,25 @@ mod tests {
                     items,
                 );
             };
+            let append_one = move || {
+                let target = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(
+                    store,
+                    ComposerScope::Main,
+                )
+                .expect("capture main target");
+                let append_sid = crate::media_staging::matching_append_session_id(store, target);
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    100 * 1024 * 1024,
+                    append_sid,
+                    vec![oarchat_nshm::NativePickedMedia::Read {
+                        name: "extra_shot.jpg".into(),
+                        mime: "image/jpeg".into(),
+                        bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+                    }],
+                );
+            };
 
             view()
                 .size_full()
@@ -51168,7 +51272,15 @@ mod tests {
                                 .child(text("desk-stage")),
                         )
                         .child(
+                            oarchat_ui::ui_pressable("test-append-desk-staging", append_one)
+                                .child(text("desk-append")),
+                        )
+                        .child(
                             text(move || {
+                                let ov = matches!(
+                                    store.overlay.get(),
+                                    Some(ActiveOverlay::MediaStaging)
+                                );
                                 let (cnt, idx, orig, rot, spoiler) = store.media_staging.with(|o| {
                                     o.as_ref().map_or((0, 0, None, 0, false), |s| {
                                         let cur = s.items.get(s.active_index);
@@ -51181,12 +51293,24 @@ mod tests {
                                         )
                                     })
                                 });
-                                let stashed = store
-                                    .stashed_media_staging
-                                    .with(|o| o.as_ref().map_or(0, |s| s.items.len()));
-                                let auto = store.pending_media_auto_send.get().is_some();
+                                let (stashed, st_orig, st_rot, st_sp) =
+                                    crate::media_staging::with_stashed_for_scope(
+                                        store,
+                                        ComposerScope::Main,
+                                        |o| {
+                                            o.map_or((0, None, 0, false), |s| {
+                                                let first = s.items.first();
+                                                (
+                                                    s.items.len(),
+                                                    Some(s.original_quality),
+                                                    first.map_or(0, |c| c.rotation_quarter_turns),
+                                                    first.is_some_and(|c| c.is_spoiler),
+                                                )
+                                            })
+                                        },
+                                    );
                                 format!(
-                                    "desk_cnt={cnt} idx={idx} orig={orig:?} rot={rot} spoiler={spoiler} stashed={stashed} auto={auto}"
+                                    "ov={ov} lb={cnt} idx={idx} orig={orig:?} rot={rot} sp={spoiler} st={stashed} st_orig={st_orig:?} st_rot={st_rot} st_sp={st_sp}"
                                 )
                             })
                             .test_id("test-desk-staging-state"),
@@ -51208,91 +51332,121 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start DesktopMediaStagingFixture");
         app.wait_for("id:test-open-desk-staging").expect("mounted");
 
+        // 1. Pasting/dropping/picking media goes STRAIGHT into composer tray (NO blocking modal!)
         app.press("id:test-open-desk-staging")
-            .expect("open desktop media staging");
-        app.wait_for("id:media-staging-desktop-dialog")
-            .expect("centered ceramic desktop dialog rendered");
-        app.wait_for("id:media-staging-dest-pill")
-            .expect("destination channel pill rendered in header");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
-            .expect("defaults to Smart compress mode");
+            .expect("paste/pick media straight into desktop composer tray");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=2 st_orig=Some(false) st_rot=0 st_sp=false")
+            .expect("defaults to Smart compress straight in composer tray with zero modal");
+        app.wait_for("id:media-staging-stashed-chip-0")
+            .expect("first 64x64 ceramic media tile rendered inline");
+        app.wait_for("id:media-staging-stashed-chip-1")
+            .expect("second 64x64 ceramic media tile rendered inline");
+        app.wait_for("id:composer-media-quality-toggle")
+            .expect("quiet inline Smart Compress / Original pill rendered");
+        assert!(
+            app.screen()
+                .layout("id:media-staging-reopen-btn")
+                .unwrap()
+                .is_none(),
+            "old 'Back to preview' pill must be completely removed"
+        );
 
-        // Keyboard ArrowRight / ArrowLeft switches active media item when caption is unfocused
+        // 2. Subsequent paste/drop appends cleanly inline without opening any modal
+        app.press("id:test-append-desk-staging")
+            .expect("append third item directly into composer tray");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=3 st_orig=Some(false) st_rot=0 st_sp=false")
+            .expect("third item appended cleanly in composer tray");
+        app.press("id:media-staging-stashed-remove-2")
+            .expect("remove third item inline via floating corner ×");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=2 st_orig=Some(false) st_rot=0 st_sp=false")
+            .expect("third item removed cleanly inline");
+
+        // 3. Inline 1-tap quality toggle works directly in composer tray without modal
+        app.press("id:composer-media-quality-toggle")
+            .expect("toggle Original inline");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=2 st_orig=Some(true) st_rot=0 st_sp=false")
+            .expect("inline toggle switched to Original");
+        app.press("id:composer-media-quality-toggle")
+            .expect("toggle Smart compress inline");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=2 st_orig=Some(false) st_rot=0 st_sp=false")
+            .expect("inline toggle switched back to Smart compress");
+
+        // 4. Clicking a thumbnail explicitly opens the lightweight on-demand preview Lightbox
+        app.press("id:media-staging-stashed-chip-0")
+            .expect("click thumbnail to open optional preview lightbox");
+        app.wait_for("id:media-staging-desktop-dialog")
+            .expect("lightweight desktop preview lightbox mounted");
+        app.wait_for("id:media-staging-dest-pill")
+            .expect("destination channel pill rendered in top bar");
+        app.wait_for("id:media-staging-lightbox-dock")
+            .expect("floating obsidian action dock rendered");
+        assert!(
+            app.screen()
+                .layout("id:media-staging-caption-input")
+                .unwrap()
+                .is_none(),
+            "lightweight preview lightbox must NOT render duplicate caption input"
+        );
+        assert!(
+            app.screen()
+                .layout("id:media-staging-stash-btn")
+                .unwrap()
+                .is_none(),
+            "lightweight preview lightbox must NOT render old 'Keep in composer' button"
+        );
+
+        // Keyboard ArrowRight / ArrowLeft switches active media item
         app.press_key("right").expect("arrow right to second item");
-        app.wait_for("desk_cnt=2 idx=1 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+        app.wait_for("ov=true lb=2 idx=1 orig=Some(false) rot=0 sp=false st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("arrow right advances to item 1");
         app.press_key("left")
             .expect("arrow left back to first item");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+        app.wait_for("ov=true lb=2 idx=0 orig=Some(false) rot=0 sp=false st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("arrow left returns to item 0");
 
-        let cap_before = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("desktop caption mounted");
-        app.type_text("id:media-staging-caption-input", "desktop review")
-            .expect("type desktop caption");
-
         app.press("id:media-staging-rotate-btn")
-            .expect("rotate desktop image");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=false stashed=0 auto=false")
+            .expect("rotate desktop image in preview lightbox");
+        app.wait_for("ov=true lb=2 idx=0 orig=Some(false) rot=1 sp=false st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("rotation quarter-turn incremented");
 
         app.press("id:media-staging-spoiler-btn")
             .expect("toggle spoiler on desktop");
         app.wait_for("id:media-staging-spoiler-veil")
             .expect("desktop spoiler veil rendered");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
+        app.wait_for("ov=true lb=2 idx=0 orig=Some(false) rot=1 sp=true st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("spoiler flag enabled");
 
         app.press("id:media-staging-original-toggle")
-            .expect("switch to Original segmented mode");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(true) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("switch to Original in lightbox dock");
+        app.wait_for("ov=true lb=2 idx=0 orig=Some(true) rot=1 sp=true st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("Original mode enabled");
         app.press("id:media-staging-standard-mode-btn")
-            .expect("switch back to Smart compress");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
+            .expect("switch back to Smart compress in lightbox dock");
+        app.wait_for("ov=true lb=2 idx=0 orig=Some(false) rot=1 sp=true st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("Smart compress re-enabled");
 
-        let cap_after = app
-            .screen()
-            .layout_nodes()
-            .into_iter()
-            .find(|n| n.test_id.as_deref() == Some("media-staging-caption-input"))
-            .map(|n| n.id)
-            .expect("desktop caption still mounted");
-        assert_eq!(
-            cap_before, cap_after,
-            "desktop caption input must NEVER remount across rotate/spoiler/quality toggles"
-        );
+        // 5. Closing preview lightbox (Done / Close / Esc) returns cleanly to composer PRESERVING
+        //    rotation, spoiler, and items — with spoiler veil immediately reflected on the inline tile!
+        app.press("id:media-staging-done-btn")
+            .expect("close preview lightbox via Done button");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=2 st_orig=Some(false) st_rot=1 st_sp=true")
+            .expect("closing lightbox preserves rotation and spoiler back in composer tray");
+        app.wait_for("id:media-staging-stashed-spoiler-veil-0")
+            .expect("spoiler veil reflected directly on inline composer thumbnail");
 
-        // Non-destructive Stash to Composer -> renders tray chips + "Back to preview" pill,
-        // and reopening restores rotation + spoiler + items intact!
-        app.press("id:media-staging-stash-btn")
-            .expect("stash media staging to composer");
-        app.wait_for("desk_cnt=0 idx=0 orig=None rot=0 spoiler=false stashed=2 auto=false")
-            .expect("staging session moved cleanly to stashed_media_staging");
-        app.wait_for("id:media-staging-reopen-btn")
-            .expect("reopen preview button rendered in composer attachment tray");
-        app.press("id:media-staging-reopen-btn")
-            .expect("reopen stashed media staging");
+        // Re-click thumbnail, remove active item inside lightbox, and close back to composer
+        app.press("id:media-staging-stashed-chip-0")
+            .expect("reopen preview lightbox from inline tile");
         app.wait_for("id:media-staging-desktop-dialog")
-            .expect("desktop dialog reopened from stashed state");
-        app.wait_for("desk_cnt=2 idx=0 orig=Some(false) rot=1 spoiler=true stashed=0 auto=false")
-            .expect("rotation and spoiler preserved across stash/reopen round-trip");
-
+            .expect("lightbox reopened");
         app.press("id:media-staging-remove-btn")
-            .expect("remove first item on desktop");
-        app.wait_for("desk_cnt=1 idx=0 orig=Some(false) rot=0 spoiler=false stashed=0 auto=false")
+            .expect("remove first item inside lightbox");
+        app.wait_for("ov=true lb=1 idx=0 orig=Some(false) rot=0 sp=false st=0 st_orig=None st_rot=0 st_sp=false")
             .expect("video item remains after removing photo");
-
         app.press("id:media-staging-close-btn")
-            .expect("close desktop dialog");
-        app.wait_for("desk_cnt=0 idx=0 orig=None rot=0 spoiler=false stashed=0 auto=false")
-            .expect("closing desktop dialog cleans up cleanly");
+            .expect("close lightbox back to composer");
+        app.wait_for("ov=false lb=0 idx=0 orig=None rot=0 sp=false st=1 st_orig=Some(false) st_rot=0 st_sp=false")
+            .expect("closing lightbox returns remaining video item cleanly to composer tray");
     }
 
     #[test]
@@ -51387,7 +51541,8 @@ mod tests {
                 )
                 .expect("capture main target");
 
-                // 1. Progress(1.0) -> Done(item) via unified channel clears preparing and preserves item
+                // 1. Progress(1.0) -> Done(item) via unified channel routes straight into
+                //    stashed_media_staging (NO blocking modal!), clears preparing, preserves item
                 let sid1 = uuid::Uuid::new_v4();
                 let keep_going = crate::media_staging::handle_native_picker_event(
                     store,
@@ -51407,16 +51562,21 @@ mod tests {
                 );
                 assert!(keep_going);
                 assert!(
-                    store
-                        .media_staging
-                        .with_untracked(|o| { o.as_ref().is_some_and(|s| s.preparing.is_some()) })
+                    store.overlay.get_untracked().is_none(),
+                    "native picker progress must stay inline in composer tray without opening modal"
                 );
-                // While preparing, commit_media_staging_send MUST refuse early submission.
-                crate::media_staging::commit_media_staging_send(store);
                 assert!(
-                    store
-                        .media_staging
-                        .with_untracked(|o| { o.as_ref().is_some_and(|s| !s.sending) })
+                    crate::media_staging::find_stashed_for_scope_cloned(store, ComposerScope::Main)
+                        .is_some_and(|s| s.preparing.is_some())
+                );
+                // While preparing, try_commit_stashed_media_for_scope MUST refuse early submission.
+                let _ = crate::media_staging::try_commit_stashed_media_for_scope(
+                    store,
+                    ComposerScope::Main,
+                );
+                assert!(
+                    crate::media_staging::find_stashed_for_scope_cloned(store, ComposerScope::Main)
+                        .is_some_and(|s| !s.sending)
                 );
                 let more = crate::media_staging::handle_native_picker_event(
                     store,
@@ -51434,14 +51594,20 @@ mod tests {
                     ])),
                 );
                 assert!(!more, "Done must terminate single-channel consumer loop");
-                let (cnt1, prep1) = store.media_staging.with_untracked(|o| {
-                    let s = o.as_ref().expect("staging open");
-                    (s.items.len(), s.preparing.is_some())
-                });
-                assert_eq!((cnt1, prep1), (1, false));
-                crate::media_staging::dismiss_media_staging_and_cleanup(store);
+                assert!(
+                    store.overlay.get_untracked().is_none(),
+                    "native picker Done must land straight in composer tray without opening modal"
+                );
+                let s1 =
+                    crate::media_staging::find_stashed_for_scope_cloned(store, ComposerScope::Main)
+                        .expect("stashed media ready in composer tray");
+                assert_eq!((s1.items.len(), s1.preparing.is_some()), (1, false));
+                crate::media_staging::discard_stashed_media_staging_for_scope(
+                    store,
+                    ComposerScope::Main,
+                );
 
-                // 2. User cancels while Progress is shown -> late Done MUST NOT reopen staging
+                // 2. User cancels while Progress is shown -> late Done MUST NOT populate tray
                 let sid2 = uuid::Uuid::new_v4();
                 crate::media_staging::handle_native_picker_event(
                     store,
@@ -51459,7 +51625,7 @@ mod tests {
                         },
                     ),
                 );
-                crate::media_staging::dismiss_media_staging_and_cleanup(store);
+                crate::media_staging::cancel_stashed_media_preparing(store, ComposerScope::Main);
                 crate::media_staging::handle_native_picker_event(
                     store,
                     ComposerScope::Main,
@@ -51476,8 +51642,150 @@ mod tests {
                     ])),
                 );
                 assert!(
+                    crate::media_staging::find_stashed_for_scope_cloned(store, ComposerScope::Main)
+                        .is_none(),
+                    "cancelled picker Done must not populate composer tray"
+                );
+                assert!(
                     store.media_staging.with_untracked(Option::is_none),
                     "cancelled picker Done must not reopen MediaStaging"
+                );
+
+                // 2b. Rapid re-pick while prior pick is cancelled: stale Done for pick A
+                //     must stay dropped while pick B lands cleanly without losing existing item.
+                let pick_a = uuid::Uuid::new_v4();
+                let pick_b = uuid::Uuid::new_v4();
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    target,
+                    100 * 1024 * 1024,
+                    None,
+                    vec![oarchat_nshm::NativePickedMedia::Read {
+                        name: "base.jpg".into(),
+                        mime: "image/jpeg".into(),
+                        bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                    }],
+                );
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    pick_a,
+                    true,
+                    crate::media_staging::NativePickerEvent::Progress(
+                        oarchat_nshm::NativeMediaProgress {
+                            completed: 0,
+                            total: 1,
+                            current_name: "stale_a.mov".into(),
+                            fraction: 0.2,
+                        },
+                    ),
+                );
+                crate::media_staging::cancel_stashed_media_preparing(store, ComposerScope::Main);
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    pick_b,
+                    true,
+                    crate::media_staging::NativePickerEvent::Progress(
+                        oarchat_nshm::NativeMediaProgress {
+                            completed: 1,
+                            total: 1,
+                            current_name: "fresh_b.jpg".into(),
+                            fraction: 1.0,
+                        },
+                    ),
+                );
+                // Stale cancelled Done for pick_a arrives after pick_b started: must be ignored!
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    pick_a,
+                    true,
+                    crate::media_staging::NativePickerEvent::Done(Some(vec![
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name: "stale_a.mov".into(),
+                            mime: "video/mp4".into(),
+                            bytes: vec![9, 9, 9],
+                        },
+                    ])),
+                );
+                // Fresh Done for pick_b arrives: appends cleanly alongside base.jpg!
+                crate::media_staging::handle_native_picker_event(
+                    store,
+                    ComposerScope::Main,
+                    target,
+                    100 * 1024 * 1024,
+                    pick_b,
+                    true,
+                    crate::media_staging::NativePickerEvent::Done(Some(vec![
+                        oarchat_nshm::NativePickedMedia::Read {
+                            name: "fresh_b.jpg".into(),
+                            mime: "image/jpeg".into(),
+                            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                        },
+                    ])),
+                );
+                let names_after: Vec<String> =
+                    crate::media_staging::find_stashed_for_scope_cloned(store, ComposerScope::Main)
+                        .map(|s| s.items.into_iter().map(|i| i.name).collect())
+                        .unwrap_or_default();
+                assert_eq!(
+                    names_after,
+                    vec!["base.jpg".to_string(), "fresh_b.jpg".to_string()],
+                    "cancelled pick_a must stay dropped while fresh pick_b appends cleanly"
+                );
+
+                // 2c. Main Composer & Thread Composer simultaneously hold independent staged trays!
+                let thread_root = uuid::Uuid::new_v4();
+                store.active_thread_root_id.set(Some(thread_root));
+                let thread_target = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(
+                    store,
+                    ComposerScope::Thread,
+                )
+                .expect("capture thread target");
+                crate::media_staging::ingest_native_picked_into_staging(
+                    store,
+                    thread_target,
+                    100 * 1024 * 1024,
+                    None,
+                    vec![oarchat_nshm::NativePickedMedia::Read {
+                        name: "thread_only.png".into(),
+                        mime: "image/png".into(),
+                        bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                    }],
+                );
+                assert_eq!(
+                    crate::media_staging::stashed_media_count_untracked(store, ComposerScope::Main),
+                    2,
+                    "pasting in Thread composer must NEVER wipe Main composer's staged media"
+                );
+                assert_eq!(
+                    crate::media_staging::stashed_media_count_untracked(
+                        store,
+                        ComposerScope::Thread
+                    ),
+                    1,
+                    "Thread composer holds its own independent staged media tray"
+                );
+                crate::media_staging::discard_stashed_media_staging_for_scope(
+                    store,
+                    ComposerScope::Thread,
+                );
+                assert_eq!(
+                    crate::media_staging::stashed_media_count_untracked(store, ComposerScope::Main),
+                    2,
+                    "clearing Thread composer must leave Main composer's staged media intact"
+                );
+                store.active_thread_root_id.set(None);
+                crate::media_staging::discard_stashed_media_staging_for_scope(
+                    store,
+                    ComposerScope::Main,
                 );
 
                 // 3. Delayed dirty-credential save of rt_2 MUST NOT clear in-flight attempt_id for rt_2,
@@ -51836,8 +52144,8 @@ mod tests {
         .expect("swipe left in mobile MediaStaging");
         app.wait_for("batch-probe ov=staging st_idx=1")
             .expect("staging swipe left advances to index 1");
-        app.wait_for("id:media-staging-send-btn")
-            .expect("staging swipe must not toggle clean view and hide send bar");
+        app.wait_for("id:media-staging-done-btn")
+            .expect("staging swipe must not toggle clean view and hide bottom dock");
         app.drag(
             "id:media-staging-mobile-stage",
             point(px(140.0), px(12.0)),
@@ -51854,10 +52162,627 @@ mod tests {
         app.settle();
         assert!(
             app.screen()
-                .layout("id:media-staging-send-btn")
+                .layout("id:media-staging-done-btn")
                 .unwrap()
                 .is_none(),
             "deliberate tap after post-pan guard must enter clean preview mode"
+        );
+    }
+
+    #[test]
+    fn missing_target_action_sheets_auto_clear_overlay_instead_of_trapping() {
+        use crate::panels::active_overlay_layer;
+        use crate::state::ActiveOverlay as AO;
+        use uuid::Uuid;
+
+        #[component]
+        fn MissingOverlayAutoClearHarness() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let missing_id = Uuid::new_v4();
+            let btn = |id: &'static str, ov: AO| {
+                view()
+                    .test_id(id)
+                    .role(AccessibilityRole::Button)
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move |_: &()| store.overlay.set(Some(ov.clone())))
+            };
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .child(btn(
+                            "open-missing-mention",
+                            AO::MentionActionSheet(missing_id),
+                        ))
+                        .child(btn(
+                            "open-missing-pinned",
+                            AO::PinnedActionSheet(missing_id),
+                        ))
+                        .child(btn(
+                            "open-missing-thread",
+                            AO::ThreadActionSheet(missing_id),
+                        ))
+                        .child(btn("open-missing-file", AO::FileActionSheet(missing_id))),
+                )
+                .child(text(move || {
+                    format!("ov_present={}", store.overlay.get().is_some())
+                }))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MissingOverlayAutoClearHarness>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MissingOverlayAutoClearHarness");
+        app.wait_for("ov_present=false")
+            .expect("initial overlay none");
+
+        for btn_id in [
+            "id:open-missing-mention",
+            "id:open-missing-pinned",
+            "id:open-missing-thread",
+            "id:open-missing-file",
+        ] {
+            app.press(btn_id).expect(btn_id);
+            app.settle();
+            app.wait_for("ov_present=false").unwrap_or_else(|e| {
+                panic!("{btn_id} with missing target must auto-clear store.overlay to None: {e}")
+            });
+        }
+    }
+
+    #[test]
+    fn desktop_zoomed_image_lightboxes_drag_pan_in_all_four_directions() {
+        use crate::media_staging::{MediaStagingState, StagedMediaDraft, StagedMediaSource};
+        use crate::panels::active_overlay_layer;
+        use crate::state::ActiveOverlay as AO;
+        use nsh_testing::DragOptions;
+        use oarchat_core::NoteImageItem;
+
+        #[component]
+        fn DesktopLightboxPanHarness() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+
+            let open_chat_lb = oarchat_ui::ui_pressable("pan-open-chat-lb", move || {
+                store.lightbox_zoom.set(oarchat_ui::ZoomViewportState {
+                    scale: 1.24,
+                    min_scale: 1.0,
+                    max_scale: 5.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                });
+                store.overlay.set(Some(AO::ImageLightbox {
+                    file_id: None,
+                    title: "IMG_1210.jpg".into(),
+                    url: Some(SharedString::from(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+                    )),
+                    size_bytes: 348_262,
+                    width: Some(945),
+                    height: Some(2048),
+                    gallery: Vec::new(),
+                    index: 0,
+                    origin: None,
+                }));
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let open_nb_lb = oarchat_ui::ui_pressable("pan-open-nb-lb", move || {
+                let item = NoteImageItem {
+                    id: "nb-pan-1".into(),
+                    blob_id: uuid::Uuid::new_v4(),
+                    thumb_blob_id: None,
+                    dek_b64: String::new(),
+                    nonce_b64: String::new(),
+                    thumb_nonce_b64: None,
+                    mime: "image/png".into(),
+                    width: 945,
+                    height: 2048,
+                    size_bytes: 2048,
+                    caption: "tall-note.png".into(),
+                    local_preview_b64: Some(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".into(),
+                    ),
+                    owner_note_id: None,
+                };
+                crate::notebook_api::open_notebook_image_lightbox(store, &[item], 0);
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let open_staging = oarchat_ui::ui_pressable("pan-open-staging", move || {
+                let ch_id = store.active_channel_id.get_untracked();
+                let item = StagedMediaDraft {
+                    id: uuid::Uuid::new_v4(),
+                    name: "tall.jpg".into(),
+                    mime: "image/jpeg".into(),
+                    is_video: false,
+                    original_size_bytes: 120_000,
+                    estimated_std_bytes: 40_000,
+                    width: Some(945),
+                    height: Some(2048),
+                    duration_secs: None,
+                    preview_uri: Some(SharedString::from(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+                    )),
+                    rotation_quarter_turns: 0,
+                    is_spoiler: false,
+                    source: StagedMediaSource::Bytes(std::sync::Arc::new(Vec::new())),
+                };
+                store.media_staging.set(Some(MediaStagingState {
+                    session_id: uuid::Uuid::new_v4(),
+                    scope: crate::state::ComposerScope::Main,
+                    channel_id: ch_id,
+                    thread_root_id: None,
+                    items: vec![item],
+                    active_index: 0,
+                    original_quality: false,
+                    sending: false,
+                    preparing: None,
+                }));
+                store.overlay.set(Some(AO::MediaStaging));
+            })
+            .w(px(24.0))
+            .h(px(24.0));
+
+            let probe = text(move || {
+                let z = store.lightbox_zoom.get();
+                let ov = match store.overlay.get() {
+                    Some(AO::ImageLightbox { .. }) => "chat",
+                    Some(AO::NotebookImageLightbox { .. }) => "nb",
+                    Some(AO::MediaStaging) => "staging",
+                    _ => "none",
+                };
+                format!(
+                    "pan-probe ov={ov} s={:.2} x={:.1} y={:.1}",
+                    z.scale, z.offset_x, z.offset_y
+                )
+            });
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(open_chat_lb)
+                        .child(open_nb_lb)
+                        .child(open_staging)
+                        .child(probe),
+                )
+                .child(active_overlay_layer(store))
+        }
+
+        let read_probe = |app: &Headless| -> (String, f32, f32, f32) {
+            let line = app
+                .screen()
+                .texts()
+                .into_iter()
+                .map(ToString::to_string)
+                .find(|t| t.starts_with("pan-probe "))
+                .expect("pan-probe text present");
+            let mut ov = String::new();
+            let (mut s, mut x, mut y) = (0.0f32, 0.0f32, 0.0f32);
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(v) = tok.strip_prefix("ov=") {
+                    ov = v.to_string();
+                } else if let Some(v) = tok.strip_prefix("s=") {
+                    s = v.parse().unwrap_or(0.0);
+                } else if let Some(v) = tok.strip_prefix("x=") {
+                    x = v.parse().unwrap_or(0.0);
+                } else if let Some(v) = tok.strip_prefix("y=") {
+                    y = v.parse().unwrap_or(0.0);
+                }
+            }
+            (ov, s, x, y)
+        };
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopLightboxPanHarness>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopLightboxPanHarness");
+        app.wait_for("id:pan-open-chat-lb")
+            .expect("controls mounted");
+
+        // 1. Desktop Chat Image Lightbox at 124% (tall 945x2048 screenshot):
+        //    Dragging DIRECTLY on the image frame must pan right, left, down, and up!
+        app.press("id:pan-open-chat-lb")
+            .expect("open chat lightbox");
+        app.wait_for("id:image-preview-image-frame")
+            .expect("image frame mounted");
+        let (ov, sc, x0, y0) = read_probe(&app);
+        assert_eq!(ov, "chat");
+        assert!((sc - 1.24).abs() < 0.02);
+        assert!(x0.abs() < 0.5 && y0.abs() < 0.5);
+
+        // Drag right (+70) & down (+60) directly on `image-preview-image-frame`
+        app.drag(
+            "id:image-preview-image-frame",
+            point(px(70.0), px(60.0)),
+            DragOptions::default(),
+        )
+        .expect("drag image frame right+down");
+        let (ov, _, x1, y1) = read_probe(&app);
+        assert_eq!(ov, "chat", "drag on zoomed image must keep lightbox open");
+        assert!(
+            x1 > 20.0,
+            "dragging right must increase offset_x (got {x1})"
+        );
+        assert!(y1 > 20.0, "dragging down must increase offset_y (got {y1})");
+
+        // Drag left (-140) & up (-120) -> must cross into negative offsets!
+        app.drag(
+            "id:image-preview-image-frame",
+            point(px(-140.0), px(-120.0)),
+            DragOptions::default(),
+        )
+        .expect("drag image frame left+up");
+        let (ov, _, x2, y2) = read_probe(&app);
+        assert_eq!(ov, "chat");
+        assert!(
+            x2 < -20.0,
+            "dragging left must reach negative offset_x (got {x2})"
+        );
+        assert!(
+            y2 < -20.0,
+            "dragging up must reach negative offset_y (got {y2})"
+        );
+
+        // Dragging on the backdrop around the scaled image must also pan cleanly without closing
+        app.drag(
+            "id:lightbox-backdrop-dismiss",
+            point(px(90.0), px(80.0)),
+            DragOptions::default(),
+        )
+        .expect("drag zoomed backdrop right+down");
+        let (ov, _, x3, y3) = read_probe(&app);
+        assert_eq!(
+            ov, "chat",
+            "drag on zoomed backdrop must not dismiss lightbox"
+        );
+        assert!(
+            x3 > x2 + 20.0,
+            "backdrop drag right must pan offset_x ({x2} -> {x3})"
+        );
+        assert!(
+            y3 > y2 + 20.0,
+            "backdrop drag down must pan offset_y ({y2} -> {y3})"
+        );
+
+        // Arrow keys pan while zoomed
+        app.press_key("ArrowDown").expect("pan via ArrowDown");
+        let (_, _, _, y4) = read_probe(&app);
+        assert!(
+            y4 < y3 - 10.0,
+            "ArrowDown must pan viewport down (offset_y {y3} -> {y4})"
+        );
+
+        app.press("id:lightbox-close").expect("close chat lightbox");
+        app.wait_for("pan-probe ov=none s=1.00 x=0.0 y=0.0")
+            .expect("chat lightbox closed");
+
+        // 2. Desktop Notebook Image Lightbox: zoom in, drag on stage, verify still open and zoomed
+        app.press("id:pan-open-nb-lb")
+            .expect("open notebook lightbox");
+        app.wait_for("id:nb-lb-stage")
+            .expect("notebook stage mounted");
+        app.press("id:nb-lb-zoom-in")
+            .expect("zoom in notebook lightbox");
+        app.wait_for("125%").expect("notebook zoomed to 125%");
+        app.drag(
+            "id:nb-lb-img-frame",
+            point(px(60.0), px(-50.0)),
+            DragOptions::default(),
+        )
+        .expect("drag notebook image frame");
+        let (ov, _, _, _) = read_probe(&app);
+        assert_eq!(
+            ov, "nb",
+            "dragging zoomed notebook image must keep lightbox open"
+        );
+        app.press("id:nb-lb-close")
+            .expect("close notebook lightbox");
+        app.wait_for("pan-probe ov=none s=1.00 x=0.0 y=0.0")
+            .expect("notebook lightbox closed");
+
+        // 3. Desktop Media Staging Lightbox: toggle zoom, drag on image frame without unzooming
+        app.press("id:pan-open-staging")
+            .expect("open media staging");
+        app.wait_for("id:media-staging-desktop-image-frame")
+            .expect("desktop staging image frame mounted");
+        app.press("id:media-staging-zoom-btn")
+            .expect("zoom desktop staging image");
+        app.drag(
+            "id:media-staging-desktop-image-frame",
+            point(px(80.0), px(-70.0)),
+            DragOptions::default(),
+        )
+        .expect("drag zoomed desktop staging image");
+        let (ov, _, _, _) = read_probe(&app);
+        assert_eq!(
+            ov, "staging",
+            "dragging zoomed desktop staging image must keep staging open"
+        );
+    }
+
+    #[test]
+    fn x_ssr_profiles_avatars_and_pending_outbox_inline_stability() {
+        // 1. X SSR title cleanup for English & Chinese profile + status headers, plus tracking query stripping
+        assert_eq!(
+            link_preview::format_compact_url_display(
+                "https://x.com/ShenHuang/status/2138398262608757211?I9=sF9P9CX&s=46",
+                80
+            ),
+            "x.com/ShenHuang/status/2138398262608757211"
+        );
+        assert_eq!(
+            link_preview::format_compact_url_display("https://x.com/OpenBot_?t=abc123", 80),
+            "x.com/OpenBot_"
+        );
+        assert_eq!(
+            link_preview::infer_link_provider("https://bsky.app/profile/bsky.app", ""),
+            "bluesky"
+        );
+        assert_eq!(
+            link_preview::infer_link_provider("https://news.ycombinator.com/item?id=8863", ""),
+            "hackernews"
+        );
+        assert_eq!(
+            link_preview::infer_link_provider("https://www.threads.com/@zuck", ""),
+            "threads"
+        );
+        assert_eq!(
+            link_preview::infer_link_provider("https://pypi.org/project/requests/", ""),
+            "pypi"
+        );
+
+        let ob_en = state::LinkPreviewItem {
+            url: "https://x.com/OpenBot_".to_string(),
+            title: "OpenBot (@OpenBot_) on X".to_string(),
+            description: "One workspace for your team and AI coworkers.".to_string(),
+            site_name: "X (formerly Twitter)".to_string(),
+            host: "x.com".to_string(),
+            provider: "x".to_string(),
+            image_url: None,
+            image_width: None,
+            image_height: None,
+            image_kind: Some("banner".to_string()),
+            avatar_url: None,
+        };
+        let ob_en_meta = link_preview::clean_link_preview_meta(&ob_en, "微信公众平台");
+        assert_eq!(ob_en_meta.site_line, "X · @OpenBot_");
+        assert_eq!(ob_en_meta.title.as_deref(), Some("OpenBot (@OpenBot_)"));
+        assert_eq!(
+            ob_en_meta.description.as_deref(),
+            Some("One workspace for your team and AI coworkers.")
+        );
+
+        let ob_zh = state::LinkPreviewItem {
+            title: "X 上的 OpenBot (@OpenBot_)".to_string(),
+            ..ob_en.clone()
+        };
+        let ob_zh_meta = link_preview::clean_link_preview_meta(&ob_zh, "微信公众平台");
+        assert_eq!(ob_zh_meta.site_line, "X · @OpenBot_");
+        assert_eq!(ob_zh_meta.title.as_deref(), Some("OpenBot (@OpenBot_)"));
+
+        let tweet_zh = state::LinkPreviewItem {
+            url: "https://x.com/dotey/status/2138373951344853121".to_string(),
+            title: "X 上的 宝玉 (@dotey)".to_string(),
+            description: "可以 Codex 里面设置一个定时任务".to_string(),
+            site_name: "X (formerly Twitter)".to_string(),
+            host: "x.com".to_string(),
+            provider: "x".to_string(),
+            image_url: None,
+            image_width: Some(400),
+            image_height: Some(400),
+            image_kind: Some("avatar".to_string()),
+            avatar_url: None,
+        };
+        let tweet_zh_meta = link_preview::clean_link_preview_meta(&tweet_zh, "微信公众平台");
+        assert_eq!(tweet_zh_meta.site_line, "X · 宝玉 · @dotey");
+        assert_eq!(
+            tweet_zh_meta.title.as_deref(),
+            Some("可以 Codex 里面设置一个定时任务")
+        );
+        assert_eq!(tweet_zh_meta.description, None);
+
+        // 2. Headless Desktop verification:
+        //    - X profile banner renders at 126pt (not 180pt)
+        //    - Text-only X tweet with image_kind="avatar" does NOT render wide 180pt cover
+        //    - Grouped pending_outbox message in quiet grace shows gutter dot (no orange pill, no orphan status row)
+        //    - Grouped pending_outbox message past grace shows inline pill on line 1 + gutter clock (NEVER orphan collapsed-status row!)
+        let msg_banner_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f901);
+        let msg_avatar_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f902);
+        let msg_grace_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f903);
+        let msg_queued_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f904);
+
+        #[component]
+        fn XAndPendingStabilityFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1200.0,
+                ..Default::default()
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let me_id = store.current_user_id.get_untracked();
+            let me_name = store.current_user_name.get_untracked();
+            let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z2ZkAAAAASUVORK5CYII=".to_string();
+
+            let u_profile = "https://x.com/OpenBot_".to_string();
+            let u_text_tweet = "https://x.com/dotey/status/2138373951344853121".to_string();
+            store.insert_link_preview_with_bytes(
+                state::LinkPreviewItem {
+                    url: u_profile.clone(),
+                    title: "OpenBot (@OpenBot_) on X".to_string(),
+                    description: "One workspace for your team and AI coworkers.".to_string(),
+                    site_name: "X".to_string(),
+                    host: "x.com".to_string(),
+                    provider: "x".to_string(),
+                    image_url: Some(tiny_png.clone()),
+                    image_width: Some(1500),
+                    image_height: Some(500),
+                    image_kind: Some("banner".to_string()),
+                    avatar_url: Some(tiny_png.clone()),
+                },
+                128,
+            );
+            store.insert_link_preview_with_bytes(
+                state::LinkPreviewItem {
+                    url: u_text_tweet.clone(),
+                    title: "宝玉 (@dotey) on X".to_string(),
+                    description: "可以 Codex 里面设置一个定时任务".to_string(),
+                    site_name: "X".to_string(),
+                    host: "x.com".to_string(),
+                    provider: "x".to_string(),
+                    image_url: Some(tiny_png),
+                    image_width: Some(400),
+                    image_height: Some(400),
+                    image_kind: Some("avatar".to_string()),
+                    avatar_url: None,
+                },
+                128,
+            );
+
+            let base_ts = chrono::Utc::now();
+            let m_banner_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f901);
+            let m_avatar_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f902);
+            let m_grace_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f903);
+            let m_queued_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_f904);
+
+            let mk = |id: uuid::Uuid, seq: i64, offset_ms: i64, body: String, pending: bool| {
+                let ts = base_ts + chrono::Duration::milliseconds(offset_ms);
+                let mut m = ChatMessageItem::new_base(
+                    id,
+                    ch_id,
+                    me_id,
+                    me_name.clone(),
+                    body,
+                    ts,
+                    store.format_date_group(ts),
+                );
+                m.client_key = Some(id);
+                m.seq = seq;
+                m.pending_outbox = pending;
+                m
+            };
+
+            store.pending_outbox_grace_ids.update(|g| {
+                g.insert(m_grace_id);
+            });
+            store.messages.set(vec![
+                mk(m_banner_id, 1, 0, u_profile, false),
+                mk(m_avatar_id, 2, 1000, u_text_tweet, false),
+                mk(m_grace_id, 0, 2000, "秒发宽限期消息".to_string(), true),
+                mk(m_queued_id, 0, 3000, "1".to_string(), true),
+            ]);
+            view().size_full().child(message_stream(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<XAndPendingStabilityFixture>());
+        cfg.viewport = Size::new(Points(1200.0), Points(900.0));
+        let mut app = Headless::start(cfg).expect("start XAndPendingStabilityFixture");
+
+        // X profile banner renders at 126pt height
+        app.wait_for(&format!("id:link-preview-cover-{msg_banner_id}"))
+            .expect("X profile banner must render");
+        let banner_b = app
+            .screen()
+            .layout(&format!("id:link-preview-cover-{msg_banner_id}"))
+            .unwrap()
+            .expect("banner bounds")
+            .bounds;
+        assert!(
+            (banner_b.size.height.0 - 126.0).abs() <= 1.0,
+            "desktop X profile banner height must be 126pt, got {:?}",
+            banner_b
+        );
+
+        // Text-only X tweet with image_kind="avatar" must NOT render a 180pt wide cover!
+        assert!(
+            app.screen()
+                .layout(&format!("id:link-preview-cover-{msg_avatar_id}"))
+                .unwrap()
+                .is_none(),
+            "text-only X tweet with author avatar must use compact thumbnail, not 180pt cover"
+        );
+
+        // Grouped pending message inside 800ms grace: gutter dot visible, NO orange pill, NO orphan collapsed-status row
+        app.wait_for(&format!("id:msg-pending-gutter-dot-{msg_grace_id}"))
+            .expect("grace pending row must show quiet gutter dot");
+        assert!(
+            app.screen()
+                .layout(&format!("id:msg-pending-pill-{msg_grace_id}"))
+                .unwrap()
+                .is_none(),
+            "grace pending row must NOT flash orange pill during 0..800ms"
+        );
+
+        // Grouped pending message past grace: gutter clock + inline pill on same horizontal row, NO orphan collapsed-status row!
+        app.wait_for(&format!("id:msg-pending-gutter-clock-{msg_queued_id}"))
+            .expect("queued grouped row must show gutter clock");
+        app.wait_for(&format!("id:msg-pending-pill-{msg_queued_id}"))
+            .expect("queued grouped row must show inline pending pill");
+        assert!(
+            app.screen()
+                .layout(&format!("id:msg-collapsed-status-{msg_queued_id}"))
+                .unwrap()
+                .is_none(),
+            "queued grouped row must NEVER render orphan bottom msg-collapsed-status row"
+        );
+        let clock_b = app
+            .screen()
+            .layout(&format!("id:msg-pending-gutter-clock-{msg_queued_id}"))
+            .unwrap()
+            .expect("gutter clock bounds")
+            .bounds;
+        let pill_b = app
+            .screen()
+            .layout(&format!("id:msg-pending-pill-{msg_queued_id}"))
+            .unwrap()
+            .expect("inline pill bounds")
+            .bounds;
+        assert!(
+            (pill_b.origin.y.0 - clock_b.origin.y.0).abs() <= 10.0,
+            "inline pending pill must align horizontally with line 1 (clock_y={}, pill_y={})",
+            clock_b.origin.y.0,
+            pill_b.origin.y.0
+        );
+
+        // Verify newly added client providers (`twitch`, `discord`, `netease_music`, `notion.com`)
+        assert_eq!(
+            crate::link_preview::infer_link_provider("https://www.twitch.tv/shroud", "twitch"),
+            "twitch"
+        );
+        assert_eq!(
+            crate::link_preview::infer_link_provider("https://discord.com/invite/rust-lang", ""),
+            "discord"
+        );
+        assert_eq!(
+            crate::link_preview::infer_link_provider("https://music.163.com/#/song?id=186016", ""),
+            "netease_music"
+        );
+        assert_eq!(
+            crate::link_preview::infer_link_provider("https://www.notion.com/", ""),
+            "notion"
+        );
+        assert_eq!(
+            crate::link_preview::extract_preview_urls(
+                "然后发送https://x.com/OpenBot_，这个也解析异常",
+                3
+            ),
+            vec!["https://x.com/OpenBot_".to_string()]
         );
     }
 }

@@ -855,8 +855,14 @@ pub async fn run_anomaly_alert_evaluation(state: &AppState) -> anyhow::Result<us
             generated_at: Some(Utc::now()),
         };
 
-        let Ok(mut body) = normalize_body_full_with_limits_and_card("", &[], None, true, 4000, 10)
-        else {
+        let Ok(mut body) = normalize_body_full_with_limits_and_card(
+            "",
+            &[],
+            None,
+            true,
+            crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+            10,
+        ) else {
             continue;
         };
         attach_analytics_card(&mut body, &card);

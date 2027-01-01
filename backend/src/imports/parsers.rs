@@ -4954,7 +4954,7 @@ pub fn parse_oarchat_archive_with_limits(
             }
         }
         if let Some(sys_src) = m.body.get("system_source").and_then(Value::as_str)
-            && matches!(sys_src, "pulse" | "beacon")
+            && matches!(sys_src, "pulse" | "beacon" | "issues")
         {
             extra_map.insert(
                 "system_source".to_string(),
@@ -5059,6 +5059,51 @@ pub fn parse_oarchat_archive_with_limits(
             }
             if let Ok(clean_card_val) = serde_json::to_value(card) {
                 extra_map.insert("monitor_card".to_string(), clean_card_val);
+            }
+        }
+        if let Some(card_val) = m.body.get("issue_card")
+            && let Ok(mut card) =
+                serde_json::from_value::<oarchat_protocol::IssueCardDto>(card_val.clone())
+        {
+            let clean_opt = |o: Option<String>, max: usize| {
+                o.map(|s| crate::analytics::scoring::truncate_clean_text(&s, max))
+                    .filter(|s| !s.is_empty())
+            };
+            if card.redacted {
+                card = oarchat_protocol::IssueCardDto::redacted_placeholder();
+            } else {
+                card.issue_key =
+                    crate::analytics::scoring::truncate_clean_text(&card.issue_key, 24);
+                card.title = crate::analytics::scoring::truncate_clean_text(&card.title, 200);
+                card.status =
+                    if oarchat_protocol::ALL_ISSUE_STATUSES.contains(&card.status.as_str()) {
+                        card.status
+                    } else {
+                        oarchat_protocol::ISSUE_STATUS_TODO.to_string()
+                    };
+                card.priority =
+                    if oarchat_protocol::ALL_ISSUE_PRIORITIES.contains(&card.priority.as_str()) {
+                        card.priority
+                    } else {
+                        oarchat_protocol::ISSUE_PRIORITY_MEDIUM.to_string()
+                    };
+                card.assignee_name = clean_opt(card.assignee_name, 120);
+                card.channel_name = clean_opt(card.channel_name, 80);
+                card.cycle_name = clean_opt(card.cycle_name, 80);
+                card.pr_ref = clean_opt(card.pr_ref, 120);
+                card.source_type =
+                    card.source_type
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(|s| match s {
+                            "chat" | "beacon" | "support" | "github" => Some(s.to_string()),
+                            _ => None,
+                        });
+                card.subtask_total = card.subtask_total.min(50);
+                card.subtask_done = card.subtask_done.min(card.subtask_total);
+            }
+            if let Ok(clean_card_val) = serde_json::to_value(card) {
+                extra_map.insert("issue_card".to_string(), clean_card_val);
             }
         }
         let pinned_by = pin_by_msg.get(&m.id).copied();

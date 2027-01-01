@@ -8,6 +8,8 @@ macro_rules! def_defaults { ($($n:ident : $t:ty = $v:expr;)*) => { $(fn $n() -> 
 def_defaults! {
     default_push_environment: String = "production"; default_push_locale: String = "zh";
     default_timezone_offset_minutes: i32 = 480; default_min_client_protocol: String = "1.0.0";
+    default_max_message_chars: usize = 40_000usize; default_max_draft_chars: usize = 40_000usize;
+    default_max_attachments_per_msg: usize = 10usize;
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -27,6 +29,11 @@ fn deserialize_string_or_int<'de, D: serde::Deserializer<'de>>(d: D) -> Result<S
 
 dto! {
     struct UserDto [PartialEq] { id: Uuid, email: String, display_name: String, email_verified: bool, avatar_file_id: Option<Uuid>, title: Option<String>, #[serde(default)] profile_version: i64 }
+    struct ClientMessagingLimitsDto [PartialEq, Eq] {
+        #[serde(default = "default_max_message_chars")] max_message_chars: usize,
+        #[serde(default = "default_max_draft_chars")] max_draft_chars: usize,
+        #[serde(default = "default_max_attachments_per_msg")] max_attachments_per_msg: usize,
+    }
     struct WorkspaceDto [PartialEq] { id: Uuid, name: String, slug: String, #[serde(default)] version: i64 }
     struct ChannelLastMessagePreviewDto [PartialEq] {
         seq: i64, #[serde(default, skip_serializing_if = "Option::is_none")] sender_id: Option<Uuid>, sender_name: String, text: String,
@@ -367,6 +374,7 @@ dto! {
         #[serde(default = "default_min_client_protocol", deserialize_with = "deserialize_string_or_int")] min_client_protocol: String,
         drain_mode: bool, maintenance_banner: Option<String>, tos_url: Option<String>, privacy_url: Option<String>,
         demo_sandbox_mode: bool, demo_reset_interval_hours: u64,
+        #[serde(default)] messaging_limits: ClientMessagingLimitsDto,
     }
     struct SearchResponse [PartialEq] { messages: Vec<MessageDto>, total: i64 }
     struct MessageBody [PartialEq] {
@@ -481,8 +489,20 @@ ws_server_events! {
     "support.config_updated" => SupportConfigUpdated { workspace_id: Uuid, enabled: bool, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
     "support.session_upserted" => SupportSessionUpserted { workspace_id: Uuid, session_id: Uuid, status: String, #[serde(default, skip_serializing_if = "Option::is_none")] assignee_id: Option<Uuid>, #[serde(default)] unread_count: i32, #[serde(default, skip_serializing_if = "Option::is_none")] visitor_online: Option<bool>, #[serde(default, skip_serializing_if = "Option::is_none")] current_page: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
     "support.message_created" => SupportMessageCreated { workspace_id: Uuid, session_id: Uuid, message: Box<crate::support::SupportMessageDto>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid> },
+    "issue.upserted" => IssueUpserted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, issue: Box<crate::issues::IssueDto> },
+    "issue.deleted" => IssueDeleted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, issue_id: Uuid },
     "pong" => Pong,
     "error" => Error { code: String, message: String, #[serde(default, skip_serializing_if = "Option::is_none")] client_msg_id: Option<Uuid> },
+}
+
+impl Default for ClientMessagingLimitsDto {
+    fn default() -> Self {
+        Self {
+            max_message_chars: default_max_message_chars(),
+            max_draft_chars: default_max_draft_chars(),
+            max_attachments_per_msg: default_max_attachments_per_msg(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -492,19 +512,35 @@ mod tests {
     #[test]
     fn client_config_deserializes_string_and_integer_min_client_protocol() {
         let from_str: ClientConfigResponse = serde_json::from_str(
-            r#"{"min_client_protocol":"1.0.0","drain_mode":true,"maintenance_banner":"Upgrading"}"#,
+            r#"{"min_client_protocol":"1.0.0","drain_mode":true,"maintenance_banner":"Upgrading","messaging_limits":{"max_message_chars":60000,"max_draft_chars":50000,"max_attachments_per_msg":12}}"#,
         )
         .expect("deserialize string min_client_protocol");
         assert_eq!(from_str.min_client_protocol, "1.0.0");
         assert!(from_str.drain_mode);
         assert_eq!(from_str.maintenance_banner.as_deref(), Some("Upgrading"));
+        assert_eq!(from_str.messaging_limits.max_message_chars, 60_000);
+        assert_eq!(from_str.messaging_limits.max_draft_chars, 50_000);
+        assert_eq!(from_str.messaging_limits.max_attachments_per_msg, 12);
 
         let from_int: ClientConfigResponse =
             serde_json::from_str(r#"{"min_client_protocol":2}"#).expect("deserialize int");
         assert_eq!(from_int.min_client_protocol, "2");
+        assert_eq!(from_int.messaging_limits.max_message_chars, 40_000);
+        assert_eq!(from_int.messaging_limits.max_draft_chars, 40_000);
+        assert_eq!(from_int.messaging_limits.max_attachments_per_msg, 10);
 
         let from_empty: ClientConfigResponse = serde_json::from_str(r#"{}"#).expect("default");
         assert_eq!(from_empty.min_client_protocol, "1.0.0");
+        assert_eq!(
+            from_empty.messaging_limits,
+            ClientMessagingLimitsDto::default()
+        );
+        assert_eq!(
+            ClientConfigResponse::default()
+                .messaging_limits
+                .max_message_chars,
+            40_000
+        );
     }
 
     #[test]

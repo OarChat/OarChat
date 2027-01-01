@@ -2091,7 +2091,15 @@ fn render_authed_shell(state: OpsConsoleState) -> View {
         .py(px(12.0))
         .child(brand_header)
         .child(cmd_trigger)
-        .child(scroll().flex_1().bounces(false).child(nav_groups))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .bounces(false)
+                .smooth_wheel(true)
+                .wheel_line_height(px(28.0))
+                .child(nav_groups),
+        )
         .child(
             ui_col(8.0)
                 .w_full()
@@ -2220,7 +2228,15 @@ fn render_authed_shell(state: OpsConsoleState) -> View {
             move || render_drain_banner(state),
         ))
         .child(island_header)
-        .child(scroll().flex_1().bounces(false).child(route_view))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .bounces(false)
+                .smooth_wheel(true)
+                .wheel_line_height(px(28.0))
+                .child(route_view),
+        )
         .child(when(
             move || state.route.get() == OpsRoute::Config,
             move || config_view::render_unsaved_bar(state),

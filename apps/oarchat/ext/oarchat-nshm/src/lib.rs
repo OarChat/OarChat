@@ -22,12 +22,13 @@ pub use fcm::{
     parse_push_deep_link_extras, record_fcm_registration, start_android_fcm_registration,
 };
 pub use media_picker::{
-    NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions, NativeMediaProgress,
-    NativePickedMedia, capture_native_camera, cleanup_staging_file, compress_image_bytes_standard,
+    IosExternalPickerSlot, NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions,
+    NativeMediaProgress, NativePickedMedia, acquire_ios_external_picker_slot,
+    capture_native_camera, cleanup_staging_file, compress_image_bytes_standard,
     compress_staged_media_standard, is_native_camera_supported, is_native_media_picker_supported,
     native_camera_requires_mode_choice, open_app_permission_settings, pick_native_media,
     pick_native_media_with_progress, rotate_image_bytes_original, rotate_staged_image_original,
-    sweep_stale_staging_files,
+    sweep_stale_staging_files, wait_for_ios_presentation_settled,
 };
 pub use notebook_context_menu::{
     NativeTextSelection, install_notebook_context_menu_bridge,
@@ -3223,6 +3224,39 @@ where
     }
 }
 
+/// Conservatively recovers an orphaned iOS modal presentation state on foreground resume
+/// (e.g., if a system sheet extension crashed or left `RootController` scaled/dimmed with
+/// no visible sheet on screen). No-op on non-iOS platforms.
+pub fn recover_orphaned_ios_presentation_if_needed() {
+    #[cfg(target_os = "ios")]
+    {
+        let when = dispatch2::DispatchTime::NOW.time(250_000_000);
+        let _ = dispatch2::DispatchQueue::main().after(when, || {
+            share::ios_impl::recover_orphaned_presentation_on_main();
+        });
+    }
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) const fn evaluate_ios_nav_pop_guard(
+    root_has_presented: bool,
+    root_being_presented: bool,
+    root_being_dismissed: bool,
+    root_has_transition_coordinator: bool,
+    nav_has_transition_coordinator: bool,
+) -> Option<NativeNavPopOutcome> {
+    if root_has_presented
+        || root_being_presented
+        || root_being_dismissed
+        || root_has_transition_coordinator
+        || nav_has_transition_coordinator
+    {
+        Some(NativeNavPopOutcome::InFlight)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "ios")]
 fn ios_pop_active_nav_controller(animated: bool) -> NativeNavPopOutcome {
     use objc2::{
@@ -3332,28 +3366,37 @@ fn ios_pop_active_nav_controller(animated: bool) -> NativeNavPopOutcome {
         return NativeNavPopOutcome::Unavailable;
     };
     let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*window, rootViewController] };
-    let Some(mut top_vc) = root else {
+    let Some(root) = root else {
         return NativeNavPopOutcome::Unavailable;
     };
-    for _ in 0..16 {
-        let presented: Option<Retained<AnyObject>> =
-            unsafe { msg_send![&*top_vc, presentedViewController] };
-        let Some(next) = presented else {
-            break;
-        };
-        let dismissing: Bool = unsafe { msg_send![&*next, isBeingDismissed] };
-        if dismissing.as_bool() {
-            break;
-        }
-        top_vc = next;
+    let root_presented: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*root, presentedViewController] };
+    let root_being_presented: Bool = unsafe { msg_send![&*root, isBeingPresented] };
+    let root_being_dismissed: Bool = unsafe { msg_send![&*root, isBeingDismissed] };
+    let root_coord: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*root, transitionCoordinator] };
+    // Never pop the underlying navigation stack while any native modal sheet (`PHPicker`,
+    // `UIDocumentPicker`, `UIActivityViewController`, camera, alert) is presenting, open,
+    // or dismissing — returning `InFlight` also prevents the caller's Rust fallback from
+    // mutating `UINavigationController` underneath an active sheet.
+    if let Some(blocked) = evaluate_ios_nav_pop_guard(
+        root_presented.is_some(),
+        root_being_presented.as_bool(),
+        root_being_dismissed.as_bool(),
+        root_coord.is_some(),
+        false,
+    ) {
+        return blocked;
     }
-    let Some(nav) = (unsafe { find_poppable_nav(&top_vc, nav_cls, 16) }) else {
+    let Some(nav) = (unsafe { find_poppable_nav(&root, nav_cls, 16) }) else {
         return NativeNavPopOutcome::Unavailable;
     };
     let coordinator: Option<Retained<AnyObject>> =
         unsafe { msg_send![&*nav, transitionCoordinator] };
-    if coordinator.is_some() {
-        return NativeNavPopOutcome::InFlight;
+    if let Some(blocked) =
+        evaluate_ios_nav_pop_guard(false, false, false, false, coordinator.is_some())
+    {
+        return blocked;
     }
     let top: Option<Retained<AnyObject>> = unsafe { msg_send![&*nav, topViewController] };
     if let Some(top) = top {
@@ -4183,5 +4226,22 @@ mod tests {
         assert_eq!(em2.skin_tone_updated_ms, 9000);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ios_nav_pop_guard_blocks_popping_during_active_or_dismissing_modal_sheets() {
+        assert_eq!(
+            evaluate_ios_nav_pop_guard(false, false, false, false, false),
+            None
+        );
+        for blocked in [
+            evaluate_ios_nav_pop_guard(true, false, false, false, false),
+            evaluate_ios_nav_pop_guard(false, true, false, false, false),
+            evaluate_ios_nav_pop_guard(false, false, true, false, false),
+            evaluate_ios_nav_pop_guard(false, false, false, true, false),
+            evaluate_ios_nav_pop_guard(false, false, false, false, true),
+        ] {
+            assert_eq!(blocked, Some(NativeNavPopOutcome::InFlight));
+        }
     }
 }

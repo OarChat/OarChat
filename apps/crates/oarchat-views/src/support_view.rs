@@ -1782,7 +1782,7 @@ fn queue_search_bar(store: ClientStore, mobile: bool) -> View {
 fn queue_filter_bar(store: ClientStore) -> View {
     let sup = store.support;
     let is_compact = move || store.viewport_flags_memo.get().is_compact_shell;
-    let tab_btn = |id: &'static str, f: SupportQueueFilter, key: &'static str| {
+    let tab_btn = move |id: &'static str, f: SupportQueueFilter, key: &'static str| {
         let active = move || sup.queue_filter.get() == f;
         let count_memo = computed(move || {
             let me = store.current_user_id.get();
@@ -1857,31 +1857,56 @@ fn queue_filter_bar(store: ClientStore) -> View {
             ))
     };
 
-    ui_row(2.0)
-        .w_full()
-        .p(px(3.0))
-        .rounded(move || px(if is_compact() { R::LG } else { R::SM }))
-        .bg(P::well())
-        .child(tab_btn(
-            "support-filter-unassigned",
-            SupportQueueFilter::Unassigned,
-            "supportFilterUnassigned",
-        ))
-        .child(tab_btn(
-            "support-filter-mine",
-            SupportQueueFilter::Mine,
-            "supportFilterMine",
-        ))
-        .child(tab_btn(
-            "support-filter-open",
-            SupportQueueFilter::Open,
-            "supportFilterOpen",
-        ))
-        .child(tab_btn(
-            "support-filter-resolved",
-            SupportQueueFilter::Resolved,
-            "supportFilterResolved",
-        ))
+    let is_narrow_mobile = computed(move || store.viewport.get().width < 380.0);
+    view().w_full().child(dynamic(move || {
+        let narrow = is_narrow_mobile.get();
+        let make_tab = |id: &'static str, f: SupportQueueFilter, key: &'static str| {
+            let b = tab_btn(id, f, key);
+            if narrow {
+                b.flex_none().flex_shrink_0().px(px(10.0))
+            } else {
+                b
+            }
+        };
+        let row = ui_row(2.0)
+            .p(px(3.0))
+            .rounded(move || px(if is_compact() { R::LG } else { R::SM }))
+            .bg(P::well())
+            .child(make_tab(
+                "support-filter-unassigned",
+                SupportQueueFilter::Unassigned,
+                "supportFilterUnassigned",
+            ))
+            .child(make_tab(
+                "support-filter-mine",
+                SupportQueueFilter::Mine,
+                "supportFilterMine",
+            ))
+            .child(make_tab(
+                "support-filter-open",
+                SupportQueueFilter::Open,
+                "supportFilterOpen",
+            ))
+            .child(make_tab(
+                "support-filter-resolved",
+                SupportQueueFilter::Resolved,
+                "supportFilterResolved",
+            ));
+        if narrow {
+            scroll()
+                .test_id("support-filter-bar-scroll")
+                .w_full()
+                .horizontal()
+                .bounces(false)
+                .oarchat_horizontal_scroll()
+                .scrollbar(nsh_core::ScrollbarSetting::Hidden)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                .child(row)
+                .into_element()
+        } else {
+            row.w_full().into_element()
+        }
+    }))
 }
 
 fn queue_list_view(store: ClientStore, mobile_push: bool) -> Scroll {
@@ -2149,6 +2174,7 @@ fn queue_list_view(store: ClientStore, mobile_push: bool) -> Scroll {
         .w_full()
         .bounces(false)
         .oarchat_vertical_scroll(false)
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
         .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
         .child(body)
 }
@@ -4544,29 +4570,50 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         }),
                     );
                 };
-                hdr_right = hdr_right.child(oarchat_action_button(
-                    "support-resolve-btn",
-                    Some(if is_resolved {
-                        I::RotateCcw
-                    } else {
-                        I::CheckCircle
-                    }),
-                    if is_resolved {
-                        store.t("supportReopenBtn")
-                    } else {
-                        store.t("supportResolveBtn")
-                    },
-                    if is_resolved {
-                        BVar::Secondary
-                    } else {
-                        BVar::Soft
-                    },
-                    vp,
-                    true,
-                    false,
-                    false,
-                    resolve_action,
-                ));
+                let esc_vname = vname.clone();
+                let esc_preview = s.last_message_preview.clone();
+                hdr_right = hdr_right
+                    .child(oarchat_action_button(
+                        "support-escalate-issue-btn",
+                        Some(I::Issues),
+                        store.t("issuesEscalateToIssue"),
+                        BVar::Ghost,
+                        vp,
+                        true,
+                        false,
+                        false,
+                        move || {
+                            crate::issues_api::open_escalate_from_support(
+                                store,
+                                sid,
+                                esc_vname.clone(),
+                                esc_preview.clone(),
+                            );
+                        },
+                    ))
+                    .child(oarchat_action_button(
+                        "support-resolve-btn",
+                        Some(if is_resolved {
+                            I::RotateCcw
+                        } else {
+                            I::CheckCircle
+                        }),
+                        if is_resolved {
+                            store.t("supportReopenBtn")
+                        } else {
+                            store.t("supportResolveBtn")
+                        },
+                        if is_resolved {
+                            BVar::Secondary
+                        } else {
+                            BVar::Soft
+                        },
+                        vp,
+                        true,
+                        false,
+                        false,
+                        resolve_action,
+                    ));
             }
 
             ui_row(10.0)
@@ -4715,14 +4762,8 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         .find(|x| x.id == sid)
                         .and_then(|x| x.assignee_id)
                 });
-                let mut menu = ui_col(2.0)
-                    .w(px(236.0))
-                    .p(px(5.0))
-                    .rounded(px(12.0))
-                    .bg(P::menu_surface())
-                    .border_1()
-                    .border_color(P::line_strong())
-                    .shadow_md()
+                let mut menu_items = ui_col(2.0)
+                    .w_full()
                     .child(
                         ui_pressable("support-hdr-unassign", move || {
                             sup.desktop_assignee_menu_open.set(false);
@@ -4754,7 +4795,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                 for a in agents {
                     let aid = a.user_id;
                     let selected = cur_assignee == Some(aid);
-                    menu = menu.child(
+                    menu_items = menu_items.child(
                         ui_pressable(&format!("support-hdr-assign-{aid}"), move || {
                             sup.desktop_assignee_menu_open.set(false);
                             update_support_session(
@@ -4801,6 +4842,25 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                         )),
                     );
                 }
+
+                let menu = view()
+                    .w(px(236.0))
+                    .p(px(5.0))
+                    .rounded(px(12.0))
+                    .bg(P::menu_surface())
+                    .border_1()
+                    .border_color(P::line_strong())
+                    .shadow_md()
+                    .overflow_hidden()
+                    .flex_col()
+                    .child(
+                        scroll()
+                            .w_full()
+                            .max_h(px(300.0))
+                            .bounces(false)
+                            .oarchat_vertical_scroll(false)
+                            .child(menu_items),
+                    );
 
                 let rm = store.viewport.get_untracked().reduce_motion;
                 view()
@@ -4898,6 +4958,7 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
                                     .min_h(px(0.0))
                                     .w_full()
                                     .bounces(false)
+                                    .oarchat_vertical_scroll(false)
                                     .child(view().p(px(16.0)).child(content)),
                             ),
                     )
@@ -5051,6 +5112,8 @@ fn chat_column_view(store: ClientStore, mobile: bool) -> View {
             .relative()
             .flex_1()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .bg(P::surface())
             .child(header)
             .child(msg_error_banner)
@@ -5359,6 +5422,7 @@ fn render_support_inspector_col(store: ClientStore) -> impl IntoElement {
                         .min_h(px(0.0))
                         .w_full()
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .child(view().p(px(16.0)).child(content)),
                 )
         },

@@ -7,6 +7,7 @@
 
 use crate::integrations_api;
 use crate::state::{ActiveOverlay, ClientStore, EphemeralMessageItem};
+use nsh_core::element::SubmitBehavior;
 use nsh_core::prelude::*;
 use oarchat_protocol::{
     CARD_TEMPLATE_ACTION_CARD, CARD_TEMPLATE_KPI_METRIC, CARD_TEMPLATE_KV_SUMMARY,
@@ -15,7 +16,7 @@ use oarchat_protocol::{
 use oarchat_theme::{TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
-    oarchat_button, oarchat_input, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
+    oarchat_button, oarchat_textarea, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -521,17 +522,29 @@ fn render_email_card_view(
                 let reply_ref_submit = reply_ref;
                 let reply_ref_btn = reply_ref;
                 let reply_composing = signal(false);
-                let inp = oarchat_input(
+                let inp = oarchat_textarea(
                     &format!("email-reply-input-{stable_key}"),
                     store.email_reply_draft,
                     &ph,
                     profile,
-                    false,
+                    64.0,
+                    160.0,
                 )
+                .w_full()
+                .submit_behavior(move || {
+                    if !profile.is_touch && store.enter_to_send.get() {
+                        SubmitBehavior::Submit
+                    } else {
+                        SubmitBehavior::Newline
+                    }
+                })
                 .element_ref(&reply_ref)
                 .on_composition_change(move |c: &Composition| reply_composing.set(c.composing))
                 .on_submit(move |_: &str| {
-                    if reply_composing.get_untracked() {
+                    if reply_composing.get_untracked()
+                        || profile.is_touch
+                        || !store.enter_to_send.get_untracked()
+                    {
                         return;
                     }
                     reply_ref_submit.commit_composition();

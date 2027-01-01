@@ -8917,6 +8917,7 @@ summary:focus-visible {
 .dl-sub-link {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   font-size: 11.5px;
   color: var(--ink-2);
   transition: color 140ms ease;
@@ -8924,6 +8925,33 @@ summary:focus-visible {
 
 .dl-sub-link:hover {
   color: var(--accent);
+}
+
+.dl-arrow-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.dl-svg-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dl-svg-arrow-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dl-svg-arrow-slot [data-arrow-icon] {
+  display: none;
+}
+
+.dl-svg-arrow-slot[data-arrow='down'] [data-arrow-icon='down'],
+.dl-svg-arrow-slot[data-arrow='ext'] [data-arrow-icon='ext'],
+.dl-svg-arrow-slot[data-arrow='right'] [data-arrow-icon='right'] {
+  display: block;
 }
 
 /* Dedicated /download/ Page Cards */
@@ -8968,6 +8996,16 @@ summary:focus-visible {
   font-size: 13.5px;
   line-height: 1.6;
   color: var(--ink-2);
+}
+
+@media (min-width: 721px) {
+  .dl-desktop-grid .dl-platform-note {
+    min-height: 3.2em;
+  }
+
+  .dl-mobile-grid .dl-platform-note {
+    min-height: 1.6em;
+  }
 }
 
 /* Calm Single-Line Architecture Rows (Zero Suffix / Size Clutter) */
@@ -9190,17 +9228,39 @@ summary:focus-visible {
 }
 
 .dl-arch-arrow {
-  font-size: 14px;
-  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
   color: var(--ink-3);
   transition:
     transform 150ms ease,
     color 150ms ease;
 }
 
-.dl-arch-row:hover .dl-arch-arrow {
+.dl-arch-row:hover .dl-arch-arrow,
+.dl-home-btn:hover .dl-arch-arrow,
+.dl-foot-link:hover .dl-arch-arrow {
   color: var(--accent);
-  transform: translateY(1px);
+}
+
+.dl-arch-row:hover .dl-arch-arrow--down,
+.dl-home-btn:hover .dl-arch-arrow--down,
+.dl-foot-link:hover .dl-arch-arrow--down {
+  transform: translateY(1.5px);
+}
+
+.dl-arch-row:hover .dl-arch-arrow--ext,
+.dl-home-btn:hover .dl-arch-arrow--ext,
+.dl-foot-link:hover .dl-arch-arrow--ext {
+  transform: translate(1.5px, -1.5px);
+}
+
+.dl-arch-row:hover .dl-arch-arrow--right,
+.dl-home-btn:hover .dl-arch-arrow--right {
+  transform: translateX(2px);
 }
 
 .dl-arch-arrow[hidden] {
@@ -9217,16 +9277,24 @@ summary:focus-visible {
 }
 
 .dl-foot-link {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 2px 0;
-  font-size: 11.5px;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--ink-3);
-  transition: color 140ms ease;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
 }
 
 .dl-foot-link:hover {
+  background: var(--paper-2);
   color: var(--accent);
 }
 
@@ -9243,6 +9311,10 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  padding: 2px 14px;
+  margin: 0 -14px;
+  border-radius: 8px;
   transition: color 140ms ease;
 }
 
@@ -9254,15 +9326,25 @@ summary:focus-visible {
   display: none;
 }
 
-.dl-tip-details summary::after {
-  content: '+';
+.dl-tip-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
   color: var(--ink-3);
-  font-size: 15px;
-  line-height: 1;
+  transition:
+    transform 160ms ease,
+    color 140ms ease;
 }
 
-.dl-tip-details[open] summary::after {
-  content: '−';
+.dl-tip-details summary:hover .dl-tip-chevron {
+  color: var(--ink);
+}
+
+.dl-tip-details[open] .dl-tip-chevron {
+  transform: rotate(180deg);
 }
 
 .dl-tip-details p {

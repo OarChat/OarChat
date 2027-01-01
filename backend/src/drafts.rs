@@ -12,7 +12,7 @@ type TrackMap<'a> = HashMap<usize, &'a DraftMentionDto>;
 type Win = (usize, usize, usize);
 type LineHashSig = (u64, usize, usize);
 
-const DRAFT_MAX_CHARS: usize = 4000;
+const DRAFT_MAX_CHARS: usize = crate::models::DEFAULT_MAX_MESSAGE_CHARS;
 const DRAFT_MAX_MENTIONS: usize = 50;
 const BROADCAST_MENTION_USER_ID: &str = "__all__";
 const MAX_DP_PAIR_BUDGET: usize = 120_000;

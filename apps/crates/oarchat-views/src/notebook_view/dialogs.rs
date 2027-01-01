@@ -2585,7 +2585,7 @@ pub(super) fn render_notebook_image_lightbox(
         let last = last_pan_end_ms.get();
         last > 0 && chrono::Utc::now().timestamp_millis().saturating_sub(last) < 260
     };
-    let drag_anchor: Stored<Option<(f32, f32)>> = stored(None);
+    let desktop_dragging = signal(false);
     let pan_prev: Stored<Option<(f32, f32)>> = stored(None);
     let tap_gen: Stored<u64> = stored(0);
     let ov_owner = nsh_core::prelude::Owner::current();
@@ -2774,8 +2774,30 @@ pub(super) fn render_notebook_image_lightbox(
                 close();
             }
         });
-        on_key_with("ArrowLeft", key_opts, move |_| step_kb_prev(-1));
-        on_key_with("ArrowRight", key_opts, move |_| step_kb_next(1));
+        let pan_step = move |dx: f32, dy: f32| {
+            let mut z = zoom_state.get_untracked();
+            if z.scale > 1.01 {
+                let (vw, vh) = stage_vw_vh();
+                z.pan_by(dx, dy, vw, vh);
+                zoom_state.set(z);
+            }
+        };
+        on_key_with("ArrowUp", key_opts, move |_| pan_step(0.0, 72.0));
+        on_key_with("ArrowDown", key_opts, move |_| pan_step(0.0, -72.0));
+        on_key_with("ArrowLeft", key_opts, move |_| {
+            if zoom_state.get_untracked().scale > 1.01 {
+                pan_step(72.0, 0.0);
+            } else {
+                step_kb_prev(-1);
+            }
+        });
+        on_key_with("ArrowRight", key_opts, move |_| {
+            if zoom_state.get_untracked().scale > 1.01 {
+                pan_step(-72.0, 0.0);
+            } else {
+                step_kb_next(1);
+            }
+        });
     }
 
     let stage = {
@@ -2815,7 +2837,7 @@ pub(super) fn render_notebook_image_lightbox(
             pinching.replace(true);
             pinch_start_scale.replace(zoom_state.get_untracked().scale);
             pan_prev.replace(None);
-            drag_anchor.replace(None);
+            desktop_dragging.set(false);
             swipe_state.with(GallerySwipeState::reset);
             mob_drag_x_anim.set(0.0);
             mob_drag_y.set(0.0);
@@ -2878,7 +2900,9 @@ pub(super) fn render_notebook_image_lightbox(
             }
         })
         .cursor(move || {
-            if zoom_state.get().scale > 1.02 {
+            if desktop_dragging.get() {
+                Cursor::Grabbing
+            } else if zoom_state.get().scale > 1.01 {
                 Cursor::Grab
             } else {
                 Cursor::Default
@@ -2889,37 +2913,28 @@ pub(super) fn render_notebook_image_lightbox(
             if is_touch {
                 backdrop = backdrop.pointer_events(PointerEvents::None);
             } else {
-                backdrop = backdrop
-                    .on_press_down(move |ev: &PressEvent| {
-                        if zoom_state.get_untracked().scale > 1.02 {
-                            drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
+                backdrop = backdrop.on_press(move |ev: &PressEvent| {
+                    if pinching.get() || in_post_pinch_guard() {
+                        return;
+                    }
+                    if menu_pos.with_untracked(Option::is_some) {
+                        menu_pos.set(None);
+                    } else if ev.clicks >= 2 {
+                        tap_gen.with(|c| *c = c.wrapping_add(1));
+                        let (vw, vh) = stage_vw_vh();
+                        let mut z = zoom_state.get_untracked();
+                        z.toggle_double_tap_at(ev.position.x.0, ev.position.y.0, vw, vh);
+                        pinch_anim_synced_to.replace(z.scale);
+                        zoom_state.set(z);
+                        if !store.reduce_motion_memo.get_untracked() {
+                            drop(pinch_anim.spring(z.scale, nsh_core::element::Spring::new(240.0)));
+                        } else {
+                            pinch_anim.set(z.scale);
                         }
-                    })
-                    .on_press(move |ev: &PressEvent| {
-                        if pinching.get() || in_post_pinch_guard() {
-                            return;
-                        }
-                        if menu_pos.with_untracked(Option::is_some) {
-                            menu_pos.set(None);
-                        } else if ev.clicks >= 2 {
-                            tap_gen.with(|c| *c = c.wrapping_add(1));
-                            let (vw, vh) = stage_vw_vh();
-                            let mut z = zoom_state.get_untracked();
-                            z.toggle_double_tap_at(ev.position.x.0, ev.position.y.0, vw, vh);
-                            pinch_anim_synced_to.replace(z.scale);
-                            zoom_state.set(z);
-                            if !store.reduce_motion_memo.get_untracked() {
-                                drop(
-                                    pinch_anim
-                                        .spring(z.scale, nsh_core::element::Spring::new(240.0)),
-                                );
-                            } else {
-                                pinch_anim.set(z.scale);
-                            }
-                        } else if zoom_state.get_untracked().scale <= 1.02 {
-                            close();
-                        }
-                    });
+                    } else if zoom_state.get_untracked().scale <= 1.01 {
+                        close();
+                    }
+                });
             }
             backdrop
         });
@@ -3088,27 +3103,57 @@ pub(super) fn render_notebook_image_lightbox(
                 .on_context_menu(move |ev: &ContextMenuEvent| {
                     menu_pos.set(Some((ev.page_position.x.0, ev.page_position.y.0)));
                 })
-                .on_press_down(move |ev: &PressEvent| {
-                    if zoom_state.get_untracked().scale > 1.02 {
-                        drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
-                    }
+                .claim_touches(
+                    nsh_core::element::TouchClaim::on_pan(
+                        nsh_core::PanActivation::default()
+                            .active_offset_x(px(3.0))
+                            .active_offset_y(px(3.0)),
+                    )
+                    .ask(move |req: &nsh_core::element::ClaimRequest| {
+                        if zoom_state.get_untracked().scale > 1.01
+                            && !pinching.get()
+                            && menu_pos.with_untracked(Option::is_none)
+                        {
+                            req.claim();
+                        }
+                    }),
+                )
+                .on_responder_grant(move |_: &nsh_core::element::ResponderEvent| {
+                    desktop_dragging.set(true);
+                    pan_prev.replace(None);
                 })
-                .on_mouse_move(move |ev: &MouseEvent| {
-                    if ev.pressed_button.is_none() {
-                        drag_anchor.replace(None);
+                .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                    if pinching.get() {
+                        desktop_dragging.set(false);
+                        pan_prev.replace(None);
                         return;
                     }
-                    if let Some((lx, ly)) = drag_anchor.with(|a| *a) {
-                        let (dx, dy) = (ev.page_position.x.0 - lx, ev.page_position.y.0 - ly);
-                        drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
+                    let z_cur = zoom_state.get_untracked();
+                    if z_cur.scale <= 1.01 {
+                        desktop_dragging.set(false);
+                        pan_prev.replace(None);
+                        return;
+                    }
+                    let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+                    let (dx, dy) = match pan_prev.with(|prev| *prev) {
+                        Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
+                        None => cur_delta,
+                    };
+                    pan_prev.replace(Some(cur_delta));
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
                         let (vw, vh) = stage_vw_vh();
-                        let mut z = zoom_state.get_untracked();
+                        let mut z = z_cur;
                         z.pan_by(dx, dy, vw, vh);
                         zoom_state.set(z);
                     }
                 })
-                .on_mouse_up(move |_: &MouseEvent| {
-                    drag_anchor.replace(None);
+                .on_responder_release(move |_: &nsh_core::element::ResponderEvent| {
+                    desktop_dragging.set(false);
+                    pan_prev.replace(None);
+                })
+                .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                    desktop_dragging.set(false);
+                    pan_prev.replace(None);
                 });
         }
         let stage_inner = stage_wrap

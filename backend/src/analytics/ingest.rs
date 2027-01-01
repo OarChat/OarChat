@@ -1861,11 +1861,11 @@ async fn flush_batch(
     }
 
     // Fast path: single transactional bulk UNNEST INSERT filtered to active sites only (High #12).
+    // Defer bumping `events_written` until trailing dirty-bucket / has_data / auto-blocklist
+    // queries finish so callers awaiting `events_written` never observe half-flushed batch state.
+    let mut batch_rows_written: u64 = 0;
     if let Some(rows_written) = insert_batch_events_tx(&runtime.ingest_pool, &batch).await {
-        runtime
-            .counters
-            .events_written
-            .fetch_add(rows_written, Ordering::Relaxed);
+        batch_rows_written = rows_written;
         for ev in &batch {
             let hour = ev
                 .received_at
@@ -1882,10 +1882,7 @@ async fn flush_batch(
             match insert_single_event(&runtime.ingest_pool, ev).await {
                 Ok(rows_written) => {
                     if rows_written > 0 {
-                        runtime
-                            .counters
-                            .events_written
-                            .fetch_add(rows_written, Ordering::Relaxed);
+                        batch_rows_written = batch_rows_written.saturating_add(rows_written);
                         let hour = ev
                             .received_at
                             .with_minute(0)
@@ -2017,6 +2014,13 @@ async fn flush_batch(
         {
             tracing::warn!(%err, "failed to batch persist auto-honeypot composite blocklist entries");
         }
+    }
+
+    if batch_rows_written > 0 {
+        runtime
+            .counters
+            .events_written
+            .fetch_add(batch_rows_written, Ordering::Release);
     }
 }
 

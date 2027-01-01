@@ -24,6 +24,9 @@ pub enum NativeShareResult {
     SavedToDownloads,
     /// User denied Photos library write permission.
     PermissionDenied,
+    /// Another native modal sheet or UIKit transition is already active; callers should
+    /// ignore duplicate taps silently rather than showing a false failure toast.
+    Busy,
     /// Platform has no native share sheet or Photos library API; caller should fall back gracefully.
     Unavailable,
     /// Native operation attempted but failed with a diagnostic error.
@@ -609,16 +612,108 @@ pub(crate) mod apple_helpers {
     }
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IosPresentationReadiness {
+    Ready,
+    Busy,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IosPresentationSnapshot {
+    pub has_window: bool,
+    pub has_presented: bool,
+    pub root_being_presented: bool,
+    pub root_being_dismissed: bool,
+    pub root_has_transition_coordinator: bool,
+    pub nav_has_transition_coordinator: bool,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) const fn evaluate_ios_presentation_readiness(
+    snap: IosPresentationSnapshot,
+) -> IosPresentationReadiness {
+    if snap.has_window
+        && !snap.has_presented
+        && !snap.root_being_presented
+        && !snap.root_being_dismissed
+        && !snap.root_has_transition_coordinator
+        && !snap.nav_has_transition_coordinator
+    {
+        IosPresentationReadiness::Ready
+    } else {
+        IosPresentationReadiness::Busy
+    }
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IosOrphanRecovery {
+    None,
+    ResetRootTransform,
+    DismissZombiePresented,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IosOrphanCheckSnapshot {
+    pub app_active: bool,
+    pub has_presented: bool,
+    pub root_transitioning: bool,
+    pub root_being_presented: bool,
+    pub root_being_dismissed: bool,
+    pub root_view_transformed: bool,
+    pub root_view_dimmed: bool,
+    pub root_view_interactive: bool,
+    pub presented_being_presented: bool,
+    pub presented_being_dismissed: bool,
+    pub presented_transitioning: bool,
+    pub presented_view_visible: bool,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) const fn evaluate_ios_orphan_recovery(
+    snap: IosOrphanCheckSnapshot,
+) -> IosOrphanRecovery {
+    if !snap.app_active
+        || snap.root_transitioning
+        || snap.root_being_presented
+        || snap.root_being_dismissed
+    {
+        return IosOrphanRecovery::None;
+    }
+    if snap.has_presented {
+        if !snap.presented_being_presented
+            && !snap.presented_being_dismissed
+            && !snap.presented_transitioning
+            && !snap.presented_view_visible
+        {
+            IosOrphanRecovery::DismissZombiePresented
+        } else {
+            IosOrphanRecovery::None
+        }
+    } else if snap.root_view_transformed || snap.root_view_dimmed || !snap.root_view_interactive {
+        IosOrphanRecovery::ResetRootTransform
+    } else {
+        IosOrphanRecovery::None
+    }
+}
+
 #[cfg(target_os = "ios")]
 pub(crate) mod ios_impl {
-    use super::{NativeShareResult, apple_helpers};
+    use super::{
+        IosOrphanCheckSnapshot, IosOrphanRecovery, IosPresentationReadiness,
+        IosPresentationSnapshot, NativeShareResult, apple_helpers, evaluate_ios_orphan_recovery,
+        evaluate_ios_presentation_readiness,
+    };
     use block2::RcBlock;
     use objc2::{
         msg_send,
         rc::{Allocated, Retained},
         runtime::{AnyClass, AnyObject, Bool},
     };
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -684,57 +779,337 @@ pub(crate) mod ios_impl {
         chosen_win.or_else(|| unsafe { msg_send![&*app, keyWindow] })
     }
 
-    pub(crate) unsafe fn top_presented_vc() -> Option<Retained<AnyObject>> {
-        let win = unsafe { active_window() }?;
-        let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, rootViewController] };
-        let mut top = root?;
-        for _ in 0..16 {
-            let presented: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*top, presentedViewController] };
-            let Some(next) = presented else {
-                break;
-            };
-            let dismissing: Bool = unsafe { msg_send![&*next, isBeingDismissed] };
-            if dismissing.as_bool() {
-                break;
+    pub(crate) unsafe fn has_transitioning_nav_child(
+        vc: &AnyObject,
+        nav_cls: &AnyClass,
+        depth: usize,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let is_nav: Bool = unsafe { msg_send![vc, isKindOfClass: nav_cls] };
+        if is_nav.as_bool() {
+            let coord: Option<Retained<AnyObject>> =
+                unsafe { msg_send![vc, transitionCoordinator] };
+            if coord.is_some() {
+                return true;
             }
-            top = next;
         }
-        Some(top)
+        let children: Option<Retained<AnyObject>> = unsafe { msg_send![vc, childViewControllers] };
+        if let Some(children) = children {
+            let count: usize = unsafe { msg_send![&*children, count] };
+            for i in 0..count {
+                let child: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*children, objectAtIndex: i] };
+                if let Some(child) = child
+                    && unsafe { has_transitioning_nav_child(&child, nav_cls, depth - 1) }
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum PresentationReadiness {
-        Ready,
+    pub(crate) enum RootPresentationTarget {
+        Ready(Retained<AnyObject>),
         Busy,
+        Unavailable,
     }
 
-    unsafe fn check_vc_ready_to_present(vc: &AnyObject) -> PresentationReadiness {
-        let existing_presented: Option<Retained<AnyObject>> =
-            unsafe { msg_send![vc, presentedViewController] };
-        let being_dismissed: Bool = unsafe { msg_send![vc, isBeingDismissed] };
-        if existing_presented.is_some() || being_dismissed.as_bool() {
-            PresentationReadiness::Busy
-        } else {
-            PresentationReadiness::Ready
+    /// Returns the active window's `rootViewController` ONLY when it is attached to a window,
+    /// has NO presented view controller (whether presenting, open, or dismissing), and neither
+    /// the root nor any descendant `UINavigationController` is in an active transition.
+    ///
+    /// OarChat renders all in-app overlays inside NSH's root surface rather than nested UIKit
+    /// modals, so any existing `root.presentedViewController` is already a native system sheet
+    /// (`PHPickerViewController`, `UIDocumentPickerViewController`, `UIActivityViewController`,
+    /// `UIImagePickerController`, or `UIAlertController`). Never stack a second system sheet on
+    /// top of or concurrently with an active/dismissing sheet, which can desynchronize UIKit's
+    /// `_UISheetPresentationController` and freeze the scaled/dimmed root card.
+    /// Checks UIKit's `rootViewController` readiness without consulting `NATIVE_PICKER_PRESENTATION_LOCK`
+    /// (for callers in `media_picker` that already own `NATIVE_PICKER_PRESENTATION_LOCK`).
+    pub(crate) unsafe fn root_vc_for_presentation_raw() -> RootPresentationTarget {
+        let Some(win) = (unsafe { active_window() }) else {
+            return RootPresentationTarget::Unavailable;
+        };
+        let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, rootViewController] };
+        let Some(root) = root else {
+            return RootPresentationTarget::Unavailable;
+        };
+        let view: Option<Retained<AnyObject>> = unsafe { msg_send![&*root, viewIfLoaded] };
+        let has_window = view.is_some_and(|v| {
+            let w: Option<Retained<AnyObject>> = unsafe { msg_send![&*v, window] };
+            w.is_some()
+        });
+        let presented: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, presentedViewController] };
+        let root_being_presented: Bool = unsafe { msg_send![&*root, isBeingPresented] };
+        let root_being_dismissed: Bool = unsafe { msg_send![&*root, isBeingDismissed] };
+        let root_coord: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, transitionCoordinator] };
+        let nav_transitioning = AnyClass::get(c"UINavigationController")
+            .is_some_and(|nav_cls| unsafe { has_transitioning_nav_child(&root, nav_cls, 16) });
+        let readiness = evaluate_ios_presentation_readiness(IosPresentationSnapshot {
+            has_window,
+            has_presented: presented.is_some() || crate::auth_session::is_ios_auth_session_active(),
+            root_being_presented: root_being_presented.as_bool(),
+            root_being_dismissed: root_being_dismissed.as_bool(),
+            root_has_transition_coordinator: root_coord.is_some(),
+            nav_has_transition_coordinator: nav_transitioning,
+        });
+        match readiness {
+            IosPresentationReadiness::Ready => RootPresentationTarget::Ready(root),
+            IosPresentationReadiness::Busy => RootPresentationTarget::Busy,
         }
+    }
+
+    pub(crate) unsafe fn root_vc_for_presentation() -> RootPresentationTarget {
+        if crate::media_picker::is_ios_picker_lock_held()
+            || crate::auth_session::is_ios_auth_session_active()
+        {
+            return RootPresentationTarget::Busy;
+        }
+        unsafe { root_vc_for_presentation_raw() }
+    }
+
+    fn is_non_identity_transform(t: CGAffineTransform) -> bool {
+        (t.a - 1.0).abs() > 0.005
+            || t.b.abs() > 0.005
+            || t.c.abs() > 0.005
+            || (t.d - 1.0).abs() > 0.005
+            || t.tx.abs() > 0.5
+            || t.ty.abs() > 0.5
+    }
+
+    unsafe fn reset_root_view_presentation_artifacts(root: &AnyObject) {
+        let view: Option<Retained<AnyObject>> = unsafe { msg_send![root, viewIfLoaded] };
+        if let Some(view) = view {
+            let identity = CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            };
+            let _: () = unsafe { msg_send![&*view, setTransform: identity] };
+            let _: () = unsafe { msg_send![&*view, setAlpha: 1.0 as CGFloat] };
+            let _: () = unsafe { msg_send![&*view, setUserInteractionEnabled: Bool::YES] };
+            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
+            if let Some(layer) = layer {
+                let _: () = unsafe { msg_send![&*layer, setCornerRadius: 0.0 as CGFloat] };
+            }
+        }
+        let _: () = unsafe { msg_send![root, setNeedsStatusBarAppearanceUpdate] };
+    }
+
+    /// Conservatively heals an orphaned iOS modal presentation state when the app returns to
+    /// the foreground (e.g., if an out-of-process `PHPickerViewController` /
+    /// `UIDocumentPickerViewController` extension crashed or a transition left `RootController`
+    /// scaled/dimmed with no visible sheet on screen). Never touches any live visible sheet or
+    /// active UIKit transition.
+    pub(crate) fn recover_orphaned_presentation_on_main() {
+        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+            return;
+        };
+        let app: Option<Retained<AnyObject>> = unsafe { msg_send![app_cls, sharedApplication] };
+        let Some(app) = app else {
+            return;
+        };
+        // UIApplicationStateActive = 0
+        let app_state: isize = unsafe { msg_send![&*app, applicationState] };
+        let app_active = app_state == 0;
+        let Some(win) = (unsafe { active_window() }) else {
+            return;
+        };
+        let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, rootViewController] };
+        let Some(root) = root else {
+            return;
+        };
+        let root_coord: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, transitionCoordinator] };
+        let root_being_presented: Bool = unsafe { msg_send![&*root, isBeingPresented] };
+        let root_being_dismissed: Bool = unsafe { msg_send![&*root, isBeingDismissed] };
+        let root_view: Option<Retained<AnyObject>> = unsafe { msg_send![&*root, viewIfLoaded] };
+        let (root_view_transformed, root_view_dimmed, root_view_interactive) = match root_view {
+            Some(ref v) => {
+                let t: CGAffineTransform = unsafe { msg_send![&**v, transform] };
+                let alpha: CGFloat = unsafe { msg_send![&**v, alpha] };
+                let interactive: Bool = unsafe { msg_send![&**v, isUserInteractionEnabled] };
+                (
+                    is_non_identity_transform(t),
+                    alpha < 0.99,
+                    interactive.as_bool(),
+                )
+            }
+            None => (false, false, true),
+        };
+        let presented: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, presentedViewController] };
+        let (
+            presented_being_presented,
+            presented_being_dismissed,
+            presented_transitioning,
+            presented_view_visible,
+        ) = match presented {
+            Some(ref p) => {
+                let bp: Bool = unsafe { msg_send![&**p, isBeingPresented] };
+                let bd: Bool = unsafe { msg_send![&**p, isBeingDismissed] };
+                let coord: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&**p, transitionCoordinator] };
+                let pview: Option<Retained<AnyObject>> = unsafe { msg_send![&**p, viewIfLoaded] };
+                let visible = pview.is_some_and(|v| {
+                    let vw: Option<Retained<AnyObject>> = unsafe { msg_send![&*v, window] };
+                    let hidden: Bool = unsafe { msg_send![&*v, isHidden] };
+                    let alpha: CGFloat = unsafe { msg_send![&*v, alpha] };
+                    let frame: CGRect = unsafe { msg_send![&*v, frame] };
+                    vw.is_some()
+                        && !hidden.as_bool()
+                        && alpha >= 0.01
+                        && frame.size.width >= 1.0
+                        && frame.size.height >= 1.0
+                });
+                (bp.as_bool(), bd.as_bool(), coord.is_some(), visible)
+            }
+            None => (false, false, false, false),
+        };
+
+        let action = evaluate_ios_orphan_recovery(IosOrphanCheckSnapshot {
+            app_active,
+            has_presented: presented.is_some(),
+            root_transitioning: root_coord.is_some(),
+            root_being_presented: root_being_presented.as_bool(),
+            root_being_dismissed: root_being_dismissed.as_bool(),
+            root_view_transformed,
+            root_view_dimmed,
+            root_view_interactive,
+            presented_being_presented,
+            presented_being_dismissed,
+            presented_transitioning,
+            presented_view_visible,
+        });
+        match action {
+            IosOrphanRecovery::None => {}
+            IosOrphanRecovery::ResetRootTransform => {
+                eprintln!(
+                    "[oarchat-nshm] recovering stale iOS root presentation transform/dimming state"
+                );
+                unsafe { reset_root_view_presentation_artifacts(&root) };
+                crate::media_picker::clear_stale_ios_picker_state_on_main();
+            }
+            IosOrphanRecovery::DismissZombiePresented => {
+                eprintln!(
+                    "[oarchat-nshm] dismissing orphaned invisible iOS presentedViewController to unfreeze root"
+                );
+                let done = RcBlock::new(move || {
+                    if let Some(win) = unsafe { active_window() } {
+                        let root: Option<Retained<AnyObject>> =
+                            unsafe { msg_send![&*win, rootViewController] };
+                        if let Some(root) = root {
+                            unsafe { reset_root_view_presentation_artifacts(&root) };
+                        }
+                    }
+                    crate::media_picker::clear_stale_ios_picker_state_on_main();
+                });
+                let _: () = unsafe {
+                    msg_send![
+                        &*root,
+                        dismissViewControllerAnimated: Bool::NO,
+                        completion: &*done
+                    ]
+                };
+            }
+        }
+    }
+
+    /// Waits on the main queue until any active `presentedViewController` or modal dismissal
+    /// transition on `rootViewController` has fully finished (or `retries_left` expires, max
+    /// ~1.2s) before invoking `on_done`. Used after external pickers (`UIDocumentPickerViewController`)
+    /// so `NativePickerGuard` / `IosExternalPickerSlot` never release mid-animation.
+    pub(crate) fn wait_until_presentation_settled_on_main(
+        retries_left: u8,
+        on_done: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>,
+    ) {
+        let finish = |cb_arc: &Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>| {
+            if let Some(cb) = cb_arc.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb();
+            }
+        };
+        let Some(win) = (unsafe { active_window() }) else {
+            finish(&on_done);
+            return;
+        };
+        let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, rootViewController] };
+        let Some(root) = root else {
+            finish(&on_done);
+            return;
+        };
+        let presented: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, presentedViewController] };
+        let root_being_dismissed: Bool = unsafe { msg_send![&*root, isBeingDismissed] };
+        let root_coord: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*root, transitionCoordinator] };
+        let still_settling =
+            presented.is_some() || root_being_dismissed.as_bool() || root_coord.is_some();
+        if !still_settling || retries_left == 0 {
+            finish(&on_done);
+            return;
+        }
+        let coord = presented
+            .as_deref()
+            .and_then(|p| {
+                let c: Option<Retained<AnyObject>> = unsafe { msg_send![p, transitionCoordinator] };
+                c
+            })
+            .or(root_coord);
+        if let Some(coord) = coord {
+            let nil_anim: *const AnyObject = std::ptr::null();
+            let cb_wait = on_done.clone();
+            let wait = RcBlock::new(move |_ctx: *mut AnyObject| {
+                let cb_inner = cb_wait.clone();
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    wait_until_presentation_settled_on_main(retries_left - 1, cb_inner);
+                });
+            });
+            let scheduled: Bool = unsafe {
+                msg_send![
+                    &*coord,
+                    animateAlongsideTransition: nil_anim,
+                    completion: &*wait
+                ]
+            };
+            if scheduled.as_bool() {
+                return;
+            }
+        }
+        let when = dispatch2::DispatchTime::NOW.time(120_000_000);
+        let _ = dispatch2::DispatchQueue::main().after(when, move || {
+            wait_until_presentation_settled_on_main(retries_left - 1, on_done);
+        });
     }
 
     pub(super) fn present_share_sheet_with_retry<F>(path: PathBuf, allow_retry: bool, on_done: F)
     where
         F: FnOnce(NativeShareResult) + Send + 'static,
     {
+        let retries_left: u8 = if allow_retry { 3 } else { 0 };
+        present_share_sheet_with_retries(path, retries_left, on_done);
+    }
+
+    fn present_share_sheet_with_retries<F>(path: PathBuf, retries_left: u8, on_done: F)
+    where
+        F: FnOnce(NativeShareResult) + Send + 'static,
+    {
         dispatch2::DispatchQueue::main().exec_async(move || match try_present_share_sheet(&path) {
             Ok(res) => on_done(res),
-            Err(()) if allow_retry => {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
-                    present_share_sheet_with_retry(path, false, on_done);
+            Err(()) if retries_left > 0 => {
+                let when = dispatch2::DispatchTime::NOW.time(220_000_000);
+                let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                    present_share_sheet_with_retries(path, retries_left - 1, on_done);
                 });
             }
-            Err(()) => on_done(NativeShareResult::Failed(
-                "view controller busy presenting or dismissing".into(),
-            )),
+            Err(()) => on_done(NativeShareResult::Busy),
         });
     }
 
@@ -744,12 +1119,11 @@ pub(crate) mod ios_impl {
                 "share file missing on disk".into(),
             ));
         }
-        let Some(top_vc) = (unsafe { top_presented_vc() }) else {
-            return Ok(NativeShareResult::Unavailable);
+        let top_vc = match unsafe { root_vc_for_presentation() } {
+            RootPresentationTarget::Ready(vc) => vc,
+            RootPresentationTarget::Busy => return Err(()),
+            RootPresentationTarget::Unavailable => return Ok(NativeShareResult::Unavailable),
         };
-        if unsafe { check_vc_ready_to_present(&top_vc) } == PresentationReadiness::Busy {
-            return Err(());
-        }
         let Some(url) = (unsafe { apple_helpers::nsurl_file_url(path) }) else {
             return Ok(NativeShareResult::Failed("invalid file URL".into()));
         };
@@ -808,18 +1182,28 @@ pub(crate) mod ios_impl {
     ) where
         F: FnOnce(NativeShareResult) + Send + 'static,
     {
+        let retries_left: u8 = if allow_retry { 3 } else { 0 };
+        present_document_export_picker_with_retries(path, retries_left, on_done);
+    }
+
+    fn present_document_export_picker_with_retries<F>(path: PathBuf, retries_left: u8, on_done: F)
+    where
+        F: FnOnce(NativeShareResult) + Send + 'static,
+    {
         dispatch2::DispatchQueue::main().exec_async(
             move || match try_present_document_export_picker(&path) {
                 Ok(res) => on_done(res),
-                Err(()) if allow_retry => {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                        present_document_export_picker_with_retry(path, false, on_done);
+                Err(()) if retries_left > 0 => {
+                    let when = dispatch2::DispatchTime::NOW.time(220_000_000);
+                    let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                        present_document_export_picker_with_retries(
+                            path,
+                            retries_left - 1,
+                            on_done,
+                        );
                     });
                 }
-                Err(()) => on_done(NativeShareResult::Failed(
-                    "view controller busy presenting or dismissing".into(),
-                )),
+                Err(()) => on_done(NativeShareResult::Busy),
             },
         );
     }
@@ -830,12 +1214,11 @@ pub(crate) mod ios_impl {
                 "export file missing on disk".into(),
             ));
         }
-        let Some(top_vc) = (unsafe { top_presented_vc() }) else {
-            return Ok(NativeShareResult::Unavailable);
+        let top_vc = match unsafe { root_vc_for_presentation() } {
+            RootPresentationTarget::Ready(vc) => vc,
+            RootPresentationTarget::Busy => return Err(()),
+            RootPresentationTarget::Unavailable => return Ok(NativeShareResult::Unavailable),
         };
-        if unsafe { check_vc_ready_to_present(&top_vc) } == PresentationReadiness::Busy {
-            return Err(());
-        }
         let Some(url) = (unsafe { apple_helpers::nsurl_file_url(path) }) else {
             return Ok(NativeShareResult::Failed("invalid file URL".into()));
         };
@@ -2415,5 +2798,157 @@ mod gallery_media_validation_tests {
 
         assert_eq!(sanitize_public_download_display_name(".."), "");
         assert_eq!(sanitize_public_download_display_name("   "), "");
+    }
+
+    #[test]
+    fn ios_presentation_readiness_blocks_overlapping_sheets_and_transitions() {
+        let ready = IosPresentationSnapshot {
+            has_window: true,
+            has_presented: false,
+            root_being_presented: false,
+            root_being_dismissed: false,
+            root_has_transition_coordinator: false,
+            nav_has_transition_coordinator: false,
+        };
+        assert_eq!(
+            evaluate_ios_presentation_readiness(ready),
+            IosPresentationReadiness::Ready
+        );
+        // Any detached window, existing presented sheet, in-flight modal transition, or
+        // active UINavigationController swipe/pop transition must reject concurrent presentation.
+        for busy_case in [
+            IosPresentationSnapshot {
+                has_window: false,
+                ..ready
+            },
+            IosPresentationSnapshot {
+                has_presented: true,
+                ..ready
+            },
+            IosPresentationSnapshot {
+                root_being_presented: true,
+                ..ready
+            },
+            IosPresentationSnapshot {
+                root_being_dismissed: true,
+                ..ready
+            },
+            IosPresentationSnapshot {
+                root_has_transition_coordinator: true,
+                ..ready
+            },
+            IosPresentationSnapshot {
+                nav_has_transition_coordinator: true,
+                ..ready
+            },
+        ] {
+            assert_eq!(
+                evaluate_ios_presentation_readiness(busy_case),
+                IosPresentationReadiness::Busy
+            );
+        }
+    }
+
+    #[test]
+    fn ios_orphan_recovery_preserves_live_sheets_and_heals_frozen_orphans() {
+        let healthy = IosOrphanCheckSnapshot {
+            app_active: true,
+            has_presented: false,
+            root_transitioning: false,
+            root_being_presented: false,
+            root_being_dismissed: false,
+            root_view_transformed: false,
+            root_view_dimmed: false,
+            root_view_interactive: true,
+            presented_being_presented: false,
+            presented_being_dismissed: false,
+            presented_transitioning: false,
+            presented_view_visible: false,
+        };
+        assert_eq!(
+            evaluate_ios_orphan_recovery(healthy),
+            IosOrphanRecovery::None
+        );
+
+        // Live visible sheet (e.g., user switched apps with PHPicker open and came back): never touch!
+        let live_sheet = IosOrphanCheckSnapshot {
+            has_presented: true,
+            root_view_transformed: true,
+            presented_view_visible: true,
+            ..healthy
+        };
+        assert_eq!(
+            evaluate_ios_orphan_recovery(live_sheet),
+            IosOrphanRecovery::None
+        );
+
+        // Transitioning sheet (still animating in or out): never interrupt!
+        for mid_transition in [
+            IosOrphanCheckSnapshot {
+                has_presented: true,
+                presented_being_presented: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                has_presented: true,
+                presented_being_dismissed: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                has_presented: true,
+                presented_transitioning: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                has_presented: true,
+                root_transitioning: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                app_active: false,
+                has_presented: true,
+                ..healthy
+            },
+        ] {
+            assert_eq!(
+                evaluate_ios_orphan_recovery(mid_transition),
+                IosOrphanRecovery::None
+            );
+        }
+
+        // Zombie invisible presentedViewController (sheet vanished / extension crashed while
+        // root stays scaled & dimmed): must dismiss to unfreeze app!
+        let zombie_sheet = IosOrphanCheckSnapshot {
+            has_presented: true,
+            root_view_transformed: true,
+            presented_view_visible: false,
+            ..healthy
+        };
+        assert_eq!(
+            evaluate_ios_orphan_recovery(zombie_sheet),
+            IosOrphanRecovery::DismissZombiePresented
+        );
+
+        // No presentedViewController at all, yet root view remained scaled/dimmed/non-interactive:
+        // must reset root transform/dimming/interaction!
+        for stale_root in [
+            IosOrphanCheckSnapshot {
+                root_view_transformed: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                root_view_dimmed: true,
+                ..healthy
+            },
+            IosOrphanCheckSnapshot {
+                root_view_interactive: false,
+                ..healthy
+            },
+        ] {
+            assert_eq!(
+                evaluate_ios_orphan_recovery(stale_root),
+                IosOrphanRecovery::ResetRootTransform
+            );
+        }
     }
 }

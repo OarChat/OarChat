@@ -1303,56 +1303,111 @@ fn trim_url(mut u: &str, (po, mut pc): (usize, usize), (bo, mut bc): (usize, usi
 const URL_SENTINEL_START: char = '\u{E000}';
 const URL_SENTINEL_END: char = '\u{E001}';
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SeenMdDelims {
-    star: bool,
-    dstar: bool,
-    under: bool,
-    dunder: bool,
-    dtilde: bool,
-    prev: u8,
+    star: usize,
+    dstar: usize,
+    under: usize,
+    dunder: usize,
+    dtilde: usize,
+    prev: Option<u8>,
 }
 
 impl SeenMdDelims {
     #[inline]
-    fn observe(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            match b {
-                b'*' => {
-                    self.star = true;
-                    if self.prev == b'*' {
-                        self.dstar = true;
-                    }
-                }
-                b'_' => {
-                    self.under = true;
-                    if self.prev == b'_' {
-                        self.dunder = true;
-                    }
-                }
-                b'~' if self.prev == b'~' => {
-                    self.dtilde = true;
-                }
-                _ => {}
-            }
-            self.prev = b;
+    fn observe_opaque(&mut self, bytes: &[u8]) {
+        if let Some(&last) = bytes.last() {
+            self.prev = Some(last);
         }
+    }
+
+    #[inline]
+    fn observe_plain_delim(&mut self, line: &[u8], idx: usize) -> usize {
+        let b = line[idx];
+        let run = line[idx..].iter().take_while(|&&c| c == b).count();
+        let before = self.prev;
+        let after = line.get(idx + run).copied();
+        let before_ws = before.is_none_or(|c| c.is_ascii_whitespace());
+        let after_ws = after.is_none_or(|c| c.is_ascii_whitespace());
+        let before_punct = before.is_some_and(|c| c.is_ascii_punctuation());
+        let after_punct = after.is_some_and(|c| c.is_ascii_punctuation());
+        let before_word = before.is_some_and(|c| c.is_ascii_alphanumeric() || c >= 0x80);
+        let after_word = after.is_some_and(|c| c.is_ascii_alphanumeric() || c >= 0x80);
+        let left_flanking = !after_ws && (!after_punct || before_ws || before_punct);
+        let right_flanking = !before_ws && (!before_punct || after_ws || after_punct);
+
+        match b {
+            b'*' => {
+                let mut rem = run;
+                while rem >= 2 {
+                    if right_flanking && self.dstar > 0 {
+                        self.dstar -= 1;
+                    } else if left_flanking {
+                        self.dstar += 1;
+                    }
+                    rem -= 2;
+                }
+                if rem == 1 {
+                    if right_flanking && self.star > 0 {
+                        self.star -= 1;
+                    } else if left_flanking {
+                        self.star += 1;
+                    }
+                }
+            }
+            b'_' => {
+                // CommonMark: intraword `_` (e.g. `foo_bar`, `my_var`) neither opens nor closes emphasis.
+                let can_open = left_flanking && (!before_word || before_punct);
+                let can_close = right_flanking && (!after_word || after_punct);
+                let mut rem = run;
+                while rem >= 2 {
+                    if can_close && self.dunder > 0 {
+                        self.dunder -= 1;
+                    } else if can_open {
+                        self.dunder += 1;
+                    }
+                    rem -= 2;
+                }
+                if rem == 1 {
+                    if can_close && self.under > 0 {
+                        self.under -= 1;
+                    } else if can_open {
+                        self.under += 1;
+                    }
+                }
+            }
+            b'~' if run >= 2 => {
+                if right_flanking && self.dtilde > 0 {
+                    self.dtilde -= 1;
+                } else if left_flanking {
+                    self.dtilde += 1;
+                }
+            }
+            _ => {}
+        }
+        self.prev = Some(b);
+        run
     }
 }
 
-fn trim_outer_md_delims<'a>(mut u: &'a str, seen: &SeenMdDelims) -> &'a str {
+fn trim_outer_md_delims<'a>(mut u: &'a str, rem: &mut SeenMdDelims) -> &'a str {
     loop {
         let before = u;
-        if u.ends_with("**") && seen.dstar {
+        if u.ends_with("**") && rem.dstar > 0 {
             u = &u[..u.len() - 2];
-        } else if u.ends_with('*') && seen.star {
+            rem.dstar -= 1;
+        } else if u.ends_with('*') && rem.star > 0 {
             u = &u[..u.len() - 1];
-        } else if u.ends_with("__") && seen.dunder {
+            rem.star -= 1;
+        } else if u.ends_with("__") && rem.dunder > 0 {
             u = &u[..u.len() - 2];
-        } else if u.ends_with('_') && seen.under {
+            rem.dunder -= 1;
+        } else if u.ends_with('_') && rem.under > 0 {
             u = &u[..u.len() - 1];
-        } else if u.ends_with("~~") && seen.dtilde {
+            rem.under -= 1;
+        } else if u.ends_with("~~") && rem.dtilde > 0 {
             u = &u[..u.len() - 2];
+            rem.dtilde -= 1;
         }
         if u.len() == before.len() {
             break;
@@ -1783,7 +1838,7 @@ fn protect_bare_urls_in_plain_line(
         if let Some(tick_len) = *open_code_ticks {
             if bytes[i] == b'`' {
                 let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                seen_md.observe(&bytes[i..i + run]);
+                seen_md.observe_opaque(&bytes[i..i + run]);
                 out.push_str(&line[i..i + run]);
                 i += run;
                 if run == tick_len {
@@ -1793,7 +1848,7 @@ fn protect_bare_urls_in_plain_line(
             }
             let ch = line[i..].chars().next().unwrap();
             let next_i = i + ch.len_utf8();
-            seen_md.observe(&bytes[i..next_i]);
+            seen_md.observe_opaque(&bytes[i..next_i]);
             out.push(ch);
             i = next_i;
             continue;
@@ -1802,7 +1857,7 @@ fn protect_bare_urls_in_plain_line(
         // Continue an open multi-line explicit Markdown link destination `(...\n...)`.
         if *open_link_dest_depth > 0 {
             if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
-                seen_md.observe(&bytes[i..i + 2]);
+                seen_md.observe_opaque(&bytes[i..i + 2]);
                 out.push_str(&line[i..i + 2]);
                 i += 2;
                 continue;
@@ -1814,16 +1869,16 @@ fn protect_bare_urls_in_plain_line(
                 _ => {}
             }
             let next_i = i + ch.len_utf8();
-            seen_md.observe(&bytes[i..next_i]);
+            seen_md.observe_opaque(&bytes[i..next_i]);
             out.push(ch);
             i = next_i;
             continue;
         }
 
         // Respect CommonMark backslash escapes outside code spans so `\` (escaped backtick),
-        // `\[`, `\<`, etc. never desync code-span or link/tag state.
+        // `\[`, `\<`, `\_`, etc. never desync code-span, link/tag, or emphasis state.
         if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
-            seen_md.observe(&bytes[i..i + 2]);
+            seen_md.observe_opaque(&bytes[i..i + 2]);
             out.push_str(&line[i..i + 2]);
             i += 2;
             continue;
@@ -1836,7 +1891,7 @@ fn protect_bare_urls_in_plain_line(
                 .as_ref()
                 .and_then(|ti| ti.find_closing_end(i + tick_len, tick_len))
             {
-                seen_md.observe(&bytes[i..end]);
+                seen_md.observe_opaque(&bytes[i..end]);
                 out.push_str(&line[i..end]);
                 i = end;
             } else if ParaLookahead::has_exact_ticks_after(para_cache, lines, line_idx, tick_len) {
@@ -1845,7 +1900,7 @@ fn protect_bare_urls_in_plain_line(
                 *open_code_ticks = Some(tick_len);
                 break;
             } else {
-                seen_md.observe(&bytes[i..i + tick_len]);
+                seen_md.observe_opaque(&bytes[i..i + tick_len]);
                 out.push_str(&line[i..i + tick_len]);
                 i += tick_len;
             }
@@ -1858,7 +1913,7 @@ fn protect_bare_urls_in_plain_line(
             && (bytes[i] == b'[' || (bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[')))
         {
             if let Some(end) = skip_explicit_markdown_link(bytes, i, delims) {
-                seen_md.observe(&bytes[i..end]);
+                seen_md.observe_opaque(&bytes[i..end]);
                 out.push_str(&line[i..end]);
                 i = end;
                 continue;
@@ -1884,7 +1939,7 @@ fn protect_bare_urls_in_plain_line(
                 .and_then(|d| d.paren_close.get(&(i + 1)))
             {
                 let end = close_paren + 1;
-                seen_md.observe(&bytes[i..end]);
+                seen_md.observe_opaque(&bytes[i..end]);
                 out.push_str(&line[i..end]);
                 i = end;
                 continue;
@@ -1906,7 +1961,7 @@ fn protect_bare_urls_in_plain_line(
         {
             if let Some(rel_gt) = line[i..].find('>') {
                 let end = i + rel_gt + 1;
-                seen_md.observe(&bytes[i..end]);
+                seen_md.observe_opaque(&bytes[i..end]);
                 out.push_str(&line[i..end]);
                 i = end;
                 continue;
@@ -2010,16 +2065,20 @@ fn protect_bare_urls_in_plain_line(
                     }
                 }
                 let raw_span = &line[i..end];
-                let mut trimmed_raw =
-                    trim_url(trim_outer_md_delims(raw_span, &seen_md), (po, pc), (bo, bc));
-                trimmed_raw = trim_outer_md_delims(trimmed_raw, &seen_md);
+                let mut rem_md = seen_md.clone();
+                let mut trimmed_raw = trim_url(
+                    trim_outer_md_delims(raw_span, &mut rem_md),
+                    (po, pc),
+                    (bo, bc),
+                );
+                trimmed_raw = trim_outer_md_delims(trimmed_raw, &mut rem_md);
                 while let Some(without_bs) = trimmed_raw.strip_suffix('\\') {
                     trimmed_raw = trim_url(
-                        trim_outer_md_delims(without_bs, &seen_md),
+                        trim_outer_md_delims(without_bs, &mut rem_md),
                         (po, pc),
                         (bo, bc),
                     );
-                    trimmed_raw = trim_outer_md_delims(trimmed_raw, &seen_md);
+                    trimmed_raw = trim_outer_md_delims(trimmed_raw, &mut rem_md);
                 }
                 let needs_protection = has_backslash_esc
                     || trimmed_raw.bytes().any(|b| {
@@ -2042,7 +2101,7 @@ fn protect_bare_urls_in_plain_line(
                         out.push_str(&idx.to_string());
                         out.push(URL_SENTINEL_END);
                         let next_i = i + trimmed_raw.len();
-                        seen_md.observe(&bytes[i..next_i]);
+                        seen_md.observe_opaque(&bytes[i..next_i]);
                         i = next_i;
                         continue;
                     }
@@ -2051,16 +2110,22 @@ fn protect_bare_urls_in_plain_line(
                 // is unnecessary so nested bare URLs such as repeated `https://a.example/(`
                 // never trigger quadratic suffix rescanning (F-8ecba56731).
                 if end > i {
-                    seen_md.observe(&bytes[i..end]);
+                    seen_md.observe_opaque(&bytes[i..end]);
                     out.push_str(&line[i..end]);
                     i = end;
                     continue;
                 }
             }
         }
+        if matches!(bytes[i], b'*' | b'_' | b'~') {
+            let run = seen_md.observe_plain_delim(bytes, i);
+            out.push_str(&line[i..i + run]);
+            i += run;
+            continue;
+        }
         let ch = line[i..].chars().next().unwrap();
         let next_i = i + ch.len_utf8();
-        seen_md.observe(&bytes[i..next_i]);
+        seen_md.observe_opaque(&bytes[i..next_i]);
         out.push(ch);
         i = next_i;
     }
@@ -3664,6 +3729,47 @@ mod tests {
                         "https://example.com/secret?a=1&b=2".into()
                     )],
                 },
+            ])])]
+        );
+
+        // 7. Trailing underscores in bare URLs (e.g. `https://x.com/OpenBot_`) must NEVER
+        //    be trimmed by earlier intraword `_`, code spans, closed emphasis, or earlier URLs,
+        //    while genuine wrapping emphasis (`_https://x.com/OpenBot__`) trims only the closing `_`.
+        for (input, expected_url) in [
+            ("https://x.com/OpenBot_", "https://x.com/OpenBot_"),
+            (r"https://x.com/OpenBot\_", "https://x.com/OpenBot_"),
+            ("prod_demo https://x.com/OpenBot_", "https://x.com/OpenBot_"),
+            ("`my_var` https://x.com/OpenBot_", "https://x.com/OpenBot_"),
+            ("_done_ https://x.com/OpenBot_", "https://x.com/OpenBot_"),
+            (
+                "https://x.com/foo_bar https://x.com/OpenBot_",
+                "https://x.com/OpenBot_",
+            ),
+        ] {
+            let parsed = parse_message(input);
+            let links: Vec<String> = match &parsed.blocks[0] {
+                MarkdownBlock::Paragraph(nodes) => nodes
+                    .iter()
+                    .filter_map(|n| match n {
+                        InlineNode::Link { url, .. } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                other => panic!("unexpected block for {input:?}: {other:?}"),
+            };
+            assert!(
+                links.contains(&expected_url.to_string()),
+                "trailing underscore URL lost for {input:?}, got links={links:?}"
+            );
+        }
+        let italic_trailing_under = parse_message("_https://x.com/OpenBot__");
+        assert_eq!(
+            italic_trailing_under.blocks,
+            vec![MarkdownBlock::Paragraph(vec![InlineNode::Emphasis(vec![
+                InlineNode::Link {
+                    url: "https://x.com/OpenBot_".into(),
+                    label: vec![InlineNode::Text("https://x.com/OpenBot_".into())],
+                }
             ])])]
         );
     }

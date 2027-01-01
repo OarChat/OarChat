@@ -176,7 +176,6 @@ fn close_overlays_targeting_notes(store: ClientStore, del_set: &std::collections
                     | Ov::ConfirmDestroyNotebookNote(id)
                     | Ov::ConfirmDeleteNotebookBlock { note_id: id, .. }
                     | Ov::ConfirmDeleteNotebookImage { note_id: id, .. }
-                    | Ov::ConfirmNotebookLocalFileDrop { note_id: id, .. }
             ) if del_set.contains(id)
         )
     });

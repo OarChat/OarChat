@@ -13,10 +13,10 @@ use nsh_core::element::ClipboardWrite;
 use nsh_core::prelude::*;
 use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as V, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
-    oarchat_action_button, oarchat_button, oarchat_confirm_dialog, oarchat_dialog_dismissible,
-    oarchat_input, oarchat_switch, tide_icon, ui_card, ui_col, ui_divider, ui_pressable, ui_row,
-    ui_txt,
+    OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
+    ViewportProfile, oarchat_action_button, oarchat_button, oarchat_confirm_dialog,
+    oarchat_dialog_dismissible, oarchat_input, oarchat_switch, oarchat_textarea, tide_icon,
+    ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 
 fn copy_text(store: ClientStore, val: String) {
@@ -142,6 +142,7 @@ fn build_alert_channel_picker(
             .max_h(px(140.0))
             .w_full()
             .bounces(false)
+            .oarchat_vertical_scroll(false)
             .child(list)
     })
 }
@@ -284,55 +285,53 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     |_| {},
                 ));
 
-            let body = scroll().max_h(px(420.0)).w_full().bounces(false).child(
-                ui_col(12.0)
-                    .w_full()
-                    .child(ui_txt(
-                        store.tr("pulseSettingsNameLabel"),
-                        T::CAPTION,
-                        FontWeight::MEDIUM,
-                        P::ink2(),
-                    ))
-                    .child(name_in)
-                    .child(ui_txt(
-                        store.tr("pulseSettingsDomainsLabel"),
-                        T::CAPTION,
-                        FontWeight::MEDIUM,
-                        P::ink2(),
-                    ))
-                    .child(dom_in)
-                    .child(cf_row)
-                    .child(ui_divider())
-                    .child(ui_txt(
-                        store.tr("pulseAlertChannelLabel"),
-                        T::CAPTION,
-                        FontWeight::MEDIUM,
-                        P::ink2(),
-                    ))
-                    .child(build_alert_channel_picker(
-                        store,
-                        "pulse-create-alert-ch",
-                        an.create_linked_channel_id,
-                        vp,
-                    ))
-                    .child(
-                        ui_row(10.0)
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(ui_txt(
-                                store.tr("pulsePushAlertsLabel"),
-                                T::SUBHEAD,
-                                FontWeight::MEDIUM,
-                                P::ink(),
-                            ))
-                            .child(oarchat_switch(
-                                "pulse-create-push-alerts",
-                                an.create_push_alerts,
-                                |_| {},
-                            )),
-                    ),
-            );
+            let body = ui_col(12.0)
+                .w_full()
+                .child(ui_txt(
+                    store.tr("pulseSettingsNameLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(name_in)
+                .child(ui_txt(
+                    store.tr("pulseSettingsDomainsLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(dom_in)
+                .child(cf_row)
+                .child(ui_divider())
+                .child(ui_txt(
+                    store.tr("pulseAlertChannelLabel"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                ))
+                .child(build_alert_channel_picker(
+                    store,
+                    "pulse-create-alert-ch",
+                    an.create_linked_channel_id,
+                    vp,
+                ))
+                .child(
+                    ui_row(10.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(ui_txt(
+                            store.tr("pulsePushAlertsLabel"),
+                            T::SUBHEAD,
+                            FontWeight::MEDIUM,
+                            P::ink(),
+                        ))
+                        .child(oarchat_switch(
+                            "pulse-create-push-alerts",
+                            an.create_push_alerts,
+                            |_| {},
+                        )),
+                );
 
             let footer = ui_row(8.0)
                 .w_full()
@@ -700,11 +699,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 ));
             }
 
-            let scroll_body = scroll()
-                .max_h(px(420.0))
-                .w_full()
-                .bounces(false)
-                .child(body);
+            let scroll_body = body;
 
             let mut footer = ui_row(8.0).w_full().justify_end().child(oarchat_button(
                 "pulse-set-cancel",
@@ -918,11 +913,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 vp,
                 || true,
                 close,
-                scroll()
-                    .max_h(px(420.0))
-                    .w_full()
-                    .bounces(false)
-                    .child(body),
+                body,
                 footer,
             )
         }
@@ -981,17 +972,20 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                     .max_h(px(220.0))
                     .w_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .child(ch_list)
             });
 
             let note_ref = element_ref();
-            let note_in = oarchat_input(
+            let note_in = oarchat_textarea(
                 "pulse-share-note",
                 an.share_note,
                 &store.tr("pulseShareChannelNote"),
                 vp,
-                false,
+                64.0,
+                140.0,
             )
+            .w_full()
             .element_ref(&note_ref);
             let body = ui_col(10.0).w_full().child(ch_picker).child(note_in);
             let footer = ui_row(8.0)
@@ -1235,11 +1229,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 vp,
                 || true,
                 close,
-                scroll()
-                    .max_h(px(380.0))
-                    .w_full()
-                    .bounces(false)
-                    .child(body),
+                body,
                 footer,
             )
         }
@@ -1534,11 +1524,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: Analytic
                 vp,
                 || true,
                 close,
-                scroll()
-                    .max_h(px(420.0))
-                    .w_full()
-                    .bounces(false)
-                    .child(body),
+                body,
                 footer,
             )
         }

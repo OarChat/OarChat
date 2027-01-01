@@ -16,12 +16,12 @@ use oarchat_ui::{
 };
 use oarchat_views::{
     ClientStore, ComposerScope, RailView, RightPanel, SidebarChromeLayout, ThemePreference,
-    apps_desktop_island, apps_desktop_sidebar, channel_file_drop_overlay, channel_island_header,
-    channel_notify_menu_overlay, handle_file_drop_for_scope, message_composer, message_stream,
-    rail_workspace_view, right_inspector_panel, support_desktop_chat_island,
-    support_desktop_queue_sidebar, workspace_channel_sidebar, workspace_channel_sidebar_book,
-    workspace_channel_sidebar_drawer, workspace_icon_rail, workspace_lifecycle_banner,
-    workspace_menu_overlay,
+    apps_desktop_island, apps_desktop_sidebar, apps_desktop_sidebar_drawer,
+    channel_file_drop_overlay, channel_island_header, channel_notify_menu_overlay,
+    handle_file_drop_for_scope, message_composer, message_stream, rail_workspace_view,
+    right_inspector_panel, support_desktop_chat_island, support_desktop_queue_sidebar,
+    workspace_channel_sidebar, workspace_channel_sidebar_book, workspace_channel_sidebar_drawer,
+    workspace_icon_rail, workspace_lifecycle_banner, workspace_menu_overlay,
 };
 
 macro_rules! st {
@@ -29,7 +29,7 @@ macro_rules! st {
 }
 
 fn island_card() -> View {
-    st!(view(); h_full, rounded(px(R::LG)), bg(P::surface()), border_1, border_color(P::line()), overflow_hidden)
+    st!(view(); h_full, min_w(px(0.0)), min_h(px(0.0)), rounded(px(R::LG)), bg(P::surface()), border_1, border_color(P::line()), overflow_hidden)
 }
 
 fn shadow_from_spec(spec: BoxShadowSpec) -> BoxShadow {
@@ -226,10 +226,12 @@ fn render_main_island(
     // (never smudging the outer 8pt canvas bezel), sized to the exposed click-away region.
     let sidebar_veil = when(
         move || {
-            !book_pane
-                && in_home_cluster.get()
-                && store.viewport_flags_memo.get().sidebar_as_drawer
-                && store.pad_sidebar_drawer_open.get()
+            let home_drawer =
+                in_home_cluster.get() && store.viewport_flags_memo.get().sidebar_as_drawer;
+            let apps_drawer = store.rail_view.get() == RailView::Apps
+                && store.active_workspace_app_has_canvas_sidebar()
+                && store.apps_sidebar_uses_drawer();
+            !book_pane && (home_drawer || apps_drawer) && store.pad_sidebar_drawer_open.get()
         },
         move || {
             let rm = store.viewport.get_untracked().reduce_motion;
@@ -341,6 +343,7 @@ fn render_flat_island_row(
             let panel_w = move || match store.right_panel.get() {
                 RightPanel::Pinned => px(364.0),
                 RightPanel::ChannelNotebook => px(400.0),
+                RightPanel::ChannelIssues => px(364.0),
                 RightPanel::ChannelSettings => px(344.0),
                 _ => px(320.0),
             };
@@ -382,13 +385,18 @@ fn render_flat_island_row(
         },
     );
 
-    // Apps module sidebar sits directly on `P::canvas()` beside the Left Icon Rail
-    // (collapsible for widescreen charts, 1:1 matching Home & Live Support).
+    // Scheme A (Sidebar Takeover + Full-Width Immersion):
+    // - Apps owning secondary navigation (e.g., Issues) take over the borderless `P::canvas()`
+    //   sidebar slot directly beside the Left Icon Rail (1:1 matching Home & Live Support,
+    //   saving +232pt and eliminating nested double sidebars).
+    // - Full-width data/dashboard apps (`Pulse`, `Beacon`) and the Apps Hub automatically run
+    //   as a full-width floating ceramic island (`56pt` Rail + 100% island).
     let docked_apps_sidebar = when(
         move || {
             store.rail_view.get() == RailView::Apps
+                && store.active_workspace_app_has_canvas_sidebar()
                 && !store.apps_sidebar_collapsed.get()
-                && !store.viewport_flags_memo.get().sidebar_as_drawer
+                && !store.apps_sidebar_uses_drawer()
         },
         move || {
             dynamic(move || {
@@ -402,9 +410,12 @@ fn render_flat_island_row(
     // (top 0..bottom 0, P::canvas(), zero muddy dark fog, exact Rail baseline alignment).
     let pad_sidebar_drawer = when(
         move || {
-            in_home_cluster.get()
-                && store.viewport_flags_memo.get().sidebar_as_drawer
-                && store.pad_sidebar_drawer_open.get()
+            let home_drawer =
+                in_home_cluster.get() && store.viewport_flags_memo.get().sidebar_as_drawer;
+            let apps_drawer = store.rail_view.get() == RailView::Apps
+                && store.active_workspace_app_has_canvas_sidebar()
+                && store.apps_sidebar_uses_drawer();
+            (home_drawer || apps_drawer) && store.pad_sidebar_drawer_open.get()
         },
         move || {
             let rm = store.viewport.get_untracked().reduce_motion;
@@ -421,7 +432,11 @@ fn render_flat_island_row(
                 shadow(left_sidebar_overlay_shadows(store)),
                 child(dynamic(move || {
                     let _ = layout.get();
-                    workspace_channel_sidebar_drawer(store)
+                    if store.rail_view.get() == RailView::Apps {
+                        apps_desktop_sidebar_drawer(store)
+                    } else {
+                        workspace_channel_sidebar_drawer(store)
+                    }
                 }))
             );
             st!(

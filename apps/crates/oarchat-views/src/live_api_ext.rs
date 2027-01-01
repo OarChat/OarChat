@@ -447,25 +447,6 @@ compact_items! {
         }
         Ok(r.body)
     }
-    pub(crate) async fn fetch_authed_bytes_bounded(
-        base_url: &str,
-        url: String,
-        bearer: Option<String>,
-        cache: HttpCache,
-        max_bytes: usize,
-        allow_partial_truncation: bool,
-    ) -> Option<Vec<u8>> {
-        fetch_authed_bytes_bounded_with_status(
-            base_url,
-            url,
-            bearer,
-            cache,
-            max_bytes,
-            allow_partial_truncation,
-        )
-        .await
-        .ok()
-    }
     /// Exposes single-flight 401 refresh for binary uploads outside `live_api_ext`.
     pub(crate) async fn refresh_auth_token_on_401(
         store: ClientStore,
@@ -5484,6 +5465,8 @@ compact_items! {
             image_url: None,
             image_width: None,
             image_height: None,
+            image_kind: None,
+            avatar_url: None,
         }
     }
 
@@ -5500,7 +5483,24 @@ compact_items! {
         let pending_remote_img = store
             .link_preview_remote_images
             .with(|m| m.get(&raw_url).cloned());
+        let pending_remote_av = store
+            .link_preview_remote_avatars
+            .with(|m| m.get(&raw_url).cloned());
         if let Some(existing) = store.link_previews.get_untracked(&raw_url) {
+            if existing.avatar_url.is_none()
+                && let Some(remote_av) = pending_remote_av
+            {
+                let base_url = store.api_base_url.get_untracked();
+                spawn_unfurl_avatar_fetch(
+                    store,
+                    raw_url.clone(),
+                    base_url,
+                    remote_av,
+                    sgen,
+                    wgen,
+                    cgen,
+                );
+            }
             if existing.image_url.is_none()
                 && let Some(remote_img) = pending_remote_img
             {
@@ -5952,6 +5952,61 @@ compact_items! {
         }
     }
 
+    fn spawn_unfurl_avatar_fetch(
+        store: ClientStore,
+        raw_url: String,
+        base_url: String,
+        av_path: String,
+        sgen: u64,
+        wgen: u64,
+        cgen: u64,
+    ) {
+        if !store
+            .unfurl_avatar_inflight
+            .with(|set| set.insert(raw_url.clone()))
+        {
+            return;
+        }
+        spawn_app(async move {
+            let valid_av = || {
+                current_session_generation() == sgen
+                    && store.workspace_generation.with(|g| *g) == wgen
+                    && store.current_cache_generation() == cgen
+            };
+            let outcome =
+                fetch_and_decode_unfurl_image(store, &base_url, &av_path, sgen, wgen, cgen).await;
+            if valid_av() {
+                store.unfurl_avatar_inflight.with(|set| {
+                    set.remove(&raw_url);
+                });
+            }
+            match outcome {
+                UnfurlImageFetchOutcome::Decoded(uri, _, av_bytes) => {
+                    if !valid_av() {
+                        crate::state::revoke_blob_url_if_needed(&uri);
+                        return;
+                    }
+                    store.link_preview_remote_avatars.with(|m| {
+                        m.remove(&raw_url);
+                    });
+                    if let Some(cur) = store.link_previews.get_untracked(&raw_url) {
+                        let mut updated = (*cur).clone();
+                        updated.avatar_url = Some(uri);
+                        store.insert_link_preview_with_bytes(updated, av_bytes);
+                    } else {
+                        crate::state::revoke_blob_url_if_needed(&uri);
+                    }
+                }
+                UnfurlImageFetchOutcome::PermanentMiss if valid_av() => {
+                    store.link_preview_remote_avatars.with(|m| {
+                        m.remove(&raw_url);
+                    });
+                }
+                UnfurlImageFetchOutcome::PermanentMiss | UnfurlImageFetchOutcome::TransientError => {}
+            }
+        });
+    }
+
     async fn unfurl_one_url(store: ClientStore, raw_url: &str, sgen: u64, wgen: u64, cgen: u64) {
         let valid = || {
             current_session_generation() == sgen
@@ -5978,6 +6033,9 @@ compact_items! {
                 let raw_img = gs("image_path")
                     .or_else(|| gs("image_url"))
                     .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let raw_avatar = gs("avatar_path")
+                    .filter(|s| s.starts_with('/') && !s.starts_with("//"))
                     .map(str::to_string);
                 let img_dims: Option<(u32, u32)> = p
                     .get("image_width")
@@ -6016,6 +6074,8 @@ compact_items! {
                         remote_image_path: raw_img
                             .clone()
                             .filter(|ri| ri.starts_with('/') && !ri.starts_with("//")),
+                        image_kind: base_item.image_kind.clone(),
+                        remote_avatar_path: raw_avatar.clone(),
                         cached_at_ts: Utc::now().timestamp(),
                     };
                     store.unfurl_negative_cache.with(|c| {
@@ -6038,7 +6098,21 @@ compact_items! {
                                 store,
                                 raw_url.to_string(),
                                 ri,
-                                base_item,
+                                base_item.clone(),
+                                sgen,
+                                wgen,
+                                cgen,
+                            );
+                        }
+                        if let Some(av_path) = raw_avatar {
+                            store.link_preview_remote_avatars.with(|m| {
+                                m.insert(raw_url.to_string(), av_path.clone());
+                            });
+                            spawn_unfurl_avatar_fetch(
+                                store,
+                                raw_url.to_string(),
+                                base_url.clone(),
+                                av_path,
                                 sgen,
                                 wgen,
                                 cgen,
@@ -6176,6 +6250,12 @@ compact_items! {
             let raw_h = crate::link_preview::extract_url_host(raw_url);
             host = raw_h.strip_prefix("www.").unwrap_or(&raw_h).to_string();
         }
+        let image_kind = p
+            .get("image_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         LinkPreviewItem {
             url: raw_url.to_string(),
             title: title.unwrap_or_default(),
@@ -6186,6 +6266,8 @@ compact_items! {
             image_url,
             image_width: image_dims.map(|(w, _)| w),
             image_height: image_dims.map(|(_, h)| h),
+            image_kind,
+            avatar_url: None,
         }
     }
 
@@ -8237,8 +8319,37 @@ compact_items! {
                     if !meta.instant_reused && let Ok(delta) = i64::try_from(size) {
                         store.adjust_local_storage_used_bytes(delta);
                     }
+                    if scope == ComposerScope::Main {
+                        store.composer_auto_convert_undo.update(|u| {
+                            if let Some((uid, _)) = u.as_mut()
+                                && *uid == upload_id
+                            {
+                                *uid = fid;
+                            }
+                        });
+                    }
                     if let Some(ref th) = thumbhash { crate::live_api::decode_thumbhash_async(store, fid, th.clone()); }
                     if let Some(ref uploaded_bytes) = retry_buf {
+                        if matches!(
+                            crate::file_preview::classify_preview_format(&filename, &mime),
+                            crate::file_preview::PreviewFormat::DelimitedTable
+                                | crate::file_preview::PreviewFormat::StructuredData
+                                | crate::file_preview::PreviewFormat::UnifiedDiff
+                                | crate::file_preview::PreviewFormat::Markdown
+                                | crate::file_preview::PreviewFormat::CodeOrText
+                        ) {
+                            let head_end = uploaded_bytes.len().min(4096);
+                            let head_text = crate::file_preview::parsers::decode_text_smart(
+                                &uploaded_bytes[..head_end],
+                            );
+                            store.cache_inline_snippet_preview(fid, &head_text);
+                            if uploaded_bytes.len() <= crate::file_preview::MAX_TEXT_PREVIEW_BYTES {
+                                let full_text = crate::file_preview::parsers::decode_text_smart(
+                                    uploaded_bytes,
+                                );
+                                store.cache_local_snippet_body(fid, full_text);
+                            }
+                        }
                         seed_uploaded_media_cache_async(
                             store,
                             fid,
@@ -8572,8 +8683,18 @@ compact_items! {
         mime: String,
         bytes: Vec<u8>,
     ) {
+        let _ = upload_file_and_attach_to_target_returning_id(store, target, filename, mime, bytes);
+    }
+
+    pub fn upload_file_and_attach_to_target_returning_id(
+        store: ClientStore,
+        target: AttachmentUploadTarget,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+    ) -> Option<Uuid> {
         use crate::state::{ComposerScope, ComposerUploadItem, ComposerUploadPhase};
-        if !target.matches_store(store) { return; }
+        if !target.matches_store(store) { return None; }
         let (filename, mime) = normalize_upload_filename_and_mime(filename, mime, &bytes);
         let (size, upload_id) = (bytes.len() as u64, Uuid::new_v4());
         let items_sig = store.upload_items_signal(target.scope);
@@ -8605,6 +8726,7 @@ compact_items! {
             std::sync::Arc::new(bytes),
             None,
         );
+        Some(upload_id)
     }
 
     pub fn cancel_composer_upload_item(store: ClientStore, scope: crate::state::ComposerScope, upload_id: Uuid) {
@@ -9132,6 +9254,10 @@ compact_items! {
             Some(ActiveOverlay::EditBot { bot_id }) => BotAvatarOrigin::EditBot(bot_id),
             _ => return,
         };
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return;
+        };
+        nsh_core::prelude::dismiss_keyboard();
         let upload_seq = store.bump_bot_form_avatar_upload_seq();
         let sgen = current_session_generation();
         let ws_id = store.active_workspace_id.get_untracked();
@@ -9141,9 +9267,11 @@ compact_items! {
             store.bot_form_error.set(None);
             store.bot_emoji_picker_open.set(false);
         });
-        let mut pick_req = nsh_core::picker::PickRequest::default();
-        pick_req.max_dimension = Some(nsh_core::prelude::DevicePixels(1024));
-        let pick_fut = nsh_core::prelude::pick_images(pick_req);
+        let pick_handle = crate::media_staging::GuardedSingleImagePick::start(
+            store,
+            1024,
+            crate::state::MAX_AVATAR_SOURCE_BYTES,
+        );
         let is_current_seq = move || store.current_bot_form_avatar_upload_seq() == upload_seq;
         let clear_uploading_if_current = move || {
             if is_current_seq() {
@@ -9164,30 +9292,31 @@ compact_items! {
                 && overlay_matches
         };
         spawn_app(async move {
-            let picked = pick_fut.await;
+            let picked = pick_handle.finish().await;
+            drop(picker_guard);
             if !dialog_valid() {
                 clear_uploading_if_current();
                 return;
             }
-            let Some(img) = picked.into_iter().next() else {
-                clear_uploading_if_current();
-                return;
-            };
-            if img.status == nsh_core::picker::PickedStatus::TooLarge {
-                let lim = format_upload_limit_label(crate::state::MAX_AVATAR_SOURCE_BYTES);
-                batch(|| {
+            let (img_name, raw) = match picked {
+                crate::media_staging::GuardedSingleImageOutcome::Cancelled => {
                     clear_uploading_if_current();
-                    store
-                        .bot_form_error
-                        .set(Some(store.tr_args("fileTooLarge", &[("limit", &lim)])));
-                });
-                return;
-            }
-            if img.status != nsh_core::picker::PickedStatus::Read {
-                clear_uploading_if_current();
-                return;
-            }
-            let raw = img.data.bytes().to_vec();
+                    return;
+                }
+                crate::media_staging::GuardedSingleImageOutcome::TooLarge => {
+                    let lim = format_upload_limit_label(crate::state::MAX_AVATAR_SOURCE_BYTES);
+                    batch(|| {
+                        clear_uploading_if_current();
+                        store
+                            .bot_form_error
+                            .set(Some(store.tr_args("fileTooLarge", &[("limit", &lim)])));
+                    });
+                    return;
+                }
+                crate::media_staging::GuardedSingleImageOutcome::Picked { name, bytes, .. } => {
+                    (name, bytes)
+                }
+            };
             if raw.len() as u64 > crate::state::MAX_AVATAR_SOURCE_BYTES {
                 let lim = format_upload_limit_label(crate::state::MAX_AVATAR_SOURCE_BYTES);
                 batch(|| {
@@ -9279,7 +9408,7 @@ compact_items! {
                     return;
                 }
             }
-            let upload_name = match img.name.rsplit_once('.') {
+            let upload_name = match img_name.rsplit_once('.') {
                 Some((stem, _)) if !stem.trim().is_empty() => format!("{}.png", stem.trim()),
                 _ => "bot-avatar.png".to_string(),
             };
@@ -9368,14 +9497,314 @@ compact_items! {
     }
 
     pub fn fetch_file_text_preview(store: ClientStore, file_id: Uuid, name: String, mime: String) {
+        fetch_file_preview(store, file_id, name, mime, 0);
+    }
+
+    /// Lazily fetches the first 4 KB of a text/code/log/markdown/json/diff attachment
+    /// in live mode so the chat stream renders a Discord/Slack-style 5-line inline snippet card.
+    pub fn fetch_inline_snippet_head(
+        store: ClientStore,
+        file_id: Uuid,
+        name: String,
+        mime: String,
+    ) {
+        if !store.is_live_connected_untracked() {
+            return;
+        }
+        if store
+            .inline_snippet_previews
+            .with_untracked(|m| m.contains_key(&file_id))
+        {
+            return;
+        }
+        let inserted = store.inline_snippet_inflight.with(|set| {
+            if set.contains(&file_id) || set.len() >= 128 {
+                false
+            } else {
+                set.insert(file_id)
+            }
+        });
+        if !inserted {
+            return;
+        }
+        let fmt = crate::file_preview::classify_preview_format(&name, &mime);
+        if !matches!(
+            fmt,
+            crate::file_preview::PreviewFormat::StructuredData
+                | crate::file_preview::PreviewFormat::UnifiedDiff
+                | crate::file_preview::PreviewFormat::Markdown
+                | crate::file_preview::PreviewFormat::CodeOrText
+        ) {
+            return;
+        }
+        let (base_url, me_id, sgen, wgen, cgen) = (
+            store.api_base_url.get_untracked(),
+            store.current_user_id.get_untracked(),
+            current_session_generation(),
+            store.workspace_generation.with(|g| *g),
+            store.current_cache_generation(),
+        );
+        let still_valid = move || {
+            current_session_generation() == sgen
+                && store.current_user_id.get_untracked() == me_id
+                && store.workspace_generation.with(|g| *g == wgen)
+                && store.current_cache_generation() == cgen
+        };
+        spawn_app(async move {
+            let Ok(resp) = authed_request_typed::<FileDownloadUrlResponse>(
+                store,
+                "GET",
+                &format!("/v1/files/{file_id}/download-url?variant=original"),
+                None,
+            )
+            .await
+            else {
+                return;
+            };
+            if !still_valid() {
+                return;
+            }
+            const MAX_SNIPPET_HEAD_BYTES: usize = 4096;
+            let mut body_bytes = if let Some(trimmed) = resp
+                .direct_url
+                .map(|d| d.trim().to_string())
+                .filter(|d| is_allowed_external_url(d, &base_url))
+            {
+                fetch_authed_bytes_bounded_with_status(
+                    &base_url,
+                    trimmed,
+                    None,
+                    HttpCache::NoStore,
+                    MAX_SNIPPET_HEAD_BYTES,
+                    true,
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            if body_bytes.is_none() && still_valid() {
+                let fb_url = resolve_backend_url(&base_url, resp.fallback_url);
+                let sent_tok = store.access_token.get_untracked();
+                match fetch_authed_bytes_bounded_with_status(
+                    &base_url,
+                    fb_url.clone(),
+                    sent_tok.clone(),
+                    HttpCache::NoStore,
+                    MAX_SNIPPET_HEAD_BYTES,
+                    true,
+                )
+                .await
+                {
+                    Ok(b) => body_bytes = Some(b),
+                    Err(401) if still_valid() => {
+                        let expected_origin = crate::state::normalize_api_origin(&base_url);
+                        if let Some(fresh) =
+                            resolve_401_token(store, sgen, &expected_origin, &sent_tok).await
+                            && still_valid()
+                        {
+                            body_bytes = fetch_authed_bytes_bounded_with_status(
+                                &base_url,
+                                fb_url,
+                                Some(fresh),
+                                HttpCache::NoStore,
+                                MAX_SNIPPET_HEAD_BYTES,
+                                true,
+                            )
+                            .await
+                            .ok();
+                        }
+                    }
+                    Err(code) if code == 0 || code >= 500 => {
+                        // Allow retry on transient network/5xx failure on next render.
+                        store.inline_snippet_inflight.with(|set| {
+                            set.remove(&file_id);
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !still_valid() {
+                return;
+            }
+            if let Some(bytes) = body_bytes
+                && !bytes.is_empty()
+            {
+                let text = crate::file_preview::parsers::decode_text_smart(&bytes);
+                if !text.trim().is_empty() {
+                    store.cache_inline_snippet_preview(file_id, &text);
+                }
+            }
+        });
+    }
+
+    /// Copies the FULL body of an inline snippet card to clipboard, fetching the original
+    /// attachment bytes on demand when `local_snippet_bodies` does not yet hold the full text
+    /// (so receivers and reloaded sessions never copy a 5-line truncated preview).
+    pub fn copy_full_snippet_attachment(
+        store: ClientStore,
+        file_id: Uuid,
+        fallback_preview: String,
+    ) {
+        if let Some(full) = store.local_snippet_bodies.with(|m| m.get(&file_id).cloned()) {
+            let write = nsh_core::prelude::set_clipboard_text(full);
+            spawn_app(async move {
+                if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                    store.show_toast(store.tr("toastCopyFailed"), oarchat_theme::OpsToastTone::Warning);
+                } else {
+                    store.show_toast(
+                        store.tr("snippetCardCopiedToast"),
+                        oarchat_theme::OpsToastTone::Success,
+                    );
+                }
+            });
+            return;
+        }
+        if let Some(full) = store.file_preview_content.get_untracked().and_then(|(k, b)| {
+            (k == file_id && !store.file_preview_truncated.get_untracked()).then_some(b)
+        }) {
+            store.cache_local_snippet_body(file_id, full.clone());
+            let write = nsh_core::prelude::set_clipboard_text(full);
+            spawn_app(async move {
+                if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                    store.show_toast(store.tr("toastCopyFailed"), oarchat_theme::OpsToastTone::Warning);
+                } else {
+                    store.show_toast(
+                        store.tr("snippetCardCopiedToast"),
+                        oarchat_theme::OpsToastTone::Success,
+                    );
+                }
+            });
+            return;
+        }
+        if !store.is_live_connected_untracked() {
+            let write = nsh_core::prelude::set_clipboard_text(fallback_preview);
+            spawn_app(async move {
+                if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                    store.show_toast(store.tr("toastCopyFailed"), oarchat_theme::OpsToastTone::Warning);
+                } else {
+                    store.show_toast(
+                        store.tr("snippetCardCopiedToast"),
+                        oarchat_theme::OpsToastTone::Success,
+                    );
+                }
+            });
+            return;
+        }
+        let sgen = current_session_generation();
+        let base_url = store.api_base_url.get_untracked();
+        spawn_app(async move {
+            let still_valid = || {
+                current_session_generation() == sgen && store.is_live_connected_untracked()
+            };
+            let max_bytes = crate::file_preview::MAX_TEXT_PREVIEW_BYTES;
+            let fetched_full: Option<String> = async {
+                let resp = authed_request_typed::<FileDownloadUrlResponse>(
+                    store,
+                    "GET",
+                    &format!("/v1/files/{file_id}/download-url?variant=original"),
+                    None,
+                )
+                .await
+                .ok()?;
+                if !still_valid() {
+                    return None;
+                }
+                let mut body_bytes = if let Some(trimmed) = resp
+                    .direct_url
+                    .map(|d| d.trim().to_string())
+                    .filter(|d| is_allowed_external_url(d, &base_url))
+                {
+                    fetch_authed_bytes_bounded_with_status(
+                        &base_url,
+                        trimmed,
+                        None,
+                        HttpCache::NoStore,
+                        max_bytes,
+                        false,
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+                if body_bytes.is_none() && still_valid() {
+                    let fb_url = resolve_backend_url(&base_url, resp.fallback_url);
+                    let sent_tok = store.access_token.get_untracked();
+                    body_bytes = fetch_authed_bytes_bounded_with_status(
+                        &base_url,
+                        fb_url,
+                        sent_tok,
+                        HttpCache::NoStore,
+                        max_bytes,
+                        false,
+                    )
+                    .await
+                    .ok();
+                }
+                let bytes = body_bytes?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let text = nsh_core::prelude::blocking(move || {
+                    crate::file_preview::parsers::decode_text_smart(&bytes)
+                })
+                .await
+                .ok()?;
+                #[cfg(target_arch = "wasm32")]
+                let text = crate::file_preview::parsers::decode_text_smart(&bytes);
+                (!text.is_empty()).then_some(text)
+            }
+            .await;
+
+            let text_to_copy = match fetched_full {
+                Some(full) => {
+                    if still_valid() {
+                        store.cache_local_snippet_body(file_id, full.clone());
+                    }
+                    full
+                }
+                None => fallback_preview,
+            };
+            let write = nsh_core::prelude::set_clipboard_text(text_to_copy);
+            if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                store.show_toast(store.tr("toastCopyFailed"), oarchat_theme::OpsToastTone::Warning);
+            } else {
+                store.show_toast(
+                    store.tr("snippetCardCopiedToast"),
+                    oarchat_theme::OpsToastTone::Success,
+                );
+            }
+        });
+    }
+
+    pub fn fetch_file_preview(
+        store: ClientStore,
+        file_id: Uuid,
+        name: String,
+        mime: String,
+        size_bytes: u64,
+    ) {
         let req_id = store.begin_file_preview_request();
         if !store.is_live_connected() {
             return;
         }
-        let textual = crate::attachments::is_inline_previewable(&name, &mime, 0);
-        if !textual {
+        let fmt = crate::file_preview::classify_preview_format(&name, &mime);
+        if !fmt.is_supported() {
             return;
         }
+        let max_bytes = fmt.max_download_bytes();
+        if size_bytes > max_bytes as u64 {
+            store.file_preview_error.set(Some((
+                file_id,
+                crate::file_preview::FilePreviewDecodeError::TooLarge {
+                    max_bytes: max_bytes as u64,
+                },
+            )));
+            return;
+        }
+        store.file_preview_loading_id.set(Some(file_id));
         let (base_url, me_id, sgen, wgen, cgen) = (
             store.api_base_url.get(),
             store.current_user_id.get(),
@@ -9395,26 +9824,65 @@ compact_items! {
                 )
         };
         spawn_app(async move {
-            let Ok(resp) = authed_request_typed::<FileDownloadUrlResponse>(store, "GET", &format!("/v1/files/{file_id}/download-url?variant=original"), None).await else { return };
-            if !still_valid() { return; }
+            let clear_loading = || {
+                if store.file_preview_loading_id.get_untracked() == Some(file_id) {
+                    store.file_preview_loading_id.set(None);
+                }
+            };
+            let Ok(resp) = authed_request_typed::<FileDownloadUrlResponse>(
+                store,
+                "GET",
+                &format!("/v1/files/{file_id}/download-url?variant=original"),
+                None,
+            )
+            .await
+            else {
+                if still_valid() {
+                    batch(|| {
+                        clear_loading();
+                        store.file_preview_parsed.set(None);
+                        store.file_preview_error.set(Some((
+                            file_id,
+                            crate::file_preview::FilePreviewDecodeError::FetchFailed,
+                        )));
+                    });
+                } else {
+                    clear_loading();
+                }
+                return;
+            };
+            if !still_valid() {
+                clear_loading();
+                return;
+            }
+            let allow_partial = !fmt.is_binary_rich();
+            let mut too_large = false;
             let mut body_bytes = if let Some(trimmed) = resp
                 .direct_url
                 .map(|d| d.trim().to_string())
                 .filter(|d| is_allowed_external_url(d, &base_url))
             {
-                fetch_authed_bytes_bounded(
+                match fetch_authed_bytes_bounded_with_status(
                     &base_url,
                     trimmed,
                     None,
                     HttpCache::NoStore,
-                    2 * 1024 * 1024,
-                    true,
+                    max_bytes,
+                    allow_partial,
                 )
                 .await
+                {
+                    Ok(b) => Some(b),
+                    Err(413) => {
+                        too_large = true;
+                        None
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
-            if body_bytes.is_none() && still_valid() {
+            if body_bytes.is_none() && !too_large && still_valid() {
                 let fb_url = resolve_backend_url(&base_url, resp.fallback_url);
                 let sent_tok = store.access_token.get_untracked();
                 match fetch_authed_bytes_bounded_with_status(
@@ -9422,47 +9890,154 @@ compact_items! {
                     fb_url.clone(),
                     sent_tok.clone(),
                     HttpCache::NoStore,
-                    2 * 1024 * 1024,
-                    true,
+                    max_bytes,
+                    allow_partial,
                 )
                 .await
                 {
                     Ok(b) => body_bytes = Some(b),
+                    Err(413) => too_large = true,
                     Err(401) if still_valid() => {
                         let expected_origin = crate::state::normalize_api_origin(&base_url);
                         if let Some(fresh) =
                             resolve_401_token(store, sgen, &expected_origin, &sent_tok).await
                             && still_valid()
                         {
-                            body_bytes = fetch_authed_bytes_bounded(
+                            match fetch_authed_bytes_bounded_with_status(
                                 &base_url,
                                 fb_url,
                                 Some(fresh),
                                 HttpCache::NoStore,
-                                2 * 1024 * 1024,
-                                true,
+                                max_bytes,
+                                allow_partial,
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(b) => body_bytes = Some(b),
+                                Err(413) => too_large = true,
+                                Err(_) => {}
+                            }
                         }
                     }
                     Err(_) => {}
                 }
             }
-            if let Some(body_bytes) = body_bytes
-                && still_valid()
-            {
-                const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-                let truncated = body_bytes.len() > MAX_PREVIEW_BYTES;
-                #[cfg(not(target_arch = "wasm32"))]
-                let text = nsh_core::prelude::blocking(move || String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(MAX_PREVIEW_BYTES)]).into_owned()).await.unwrap_or_default();
-                #[cfg(target_arch = "wasm32")]
-                let text = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(MAX_PREVIEW_BYTES)]).into_owned();
+            if too_large && still_valid() {
+                batch(|| {
+                    clear_loading();
+                    store.file_preview_parsed.set(None);
+                    store.file_preview_error.set(Some((
+                        file_id,
+                        crate::file_preview::FilePreviewDecodeError::TooLarge {
+                            max_bytes: max_bytes as u64,
+                        },
+                    )));
+                });
+                return;
+            }
+            let Some(body_bytes) = body_bytes else {
                 if still_valid() {
                     batch(|| {
-                        store.file_preview_content.set(Some((file_id, text)));
-                        store.file_preview_truncated.set(truncated);
+                        clear_loading();
+                        store.file_preview_parsed.set(None);
+                        store.file_preview_error.set(Some((
+                            file_id,
+                            crate::file_preview::FilePreviewDecodeError::FetchFailed,
+                        )));
+                    });
+                } else {
+                    clear_loading();
+                }
+                return;
+            };
+            if !still_valid() {
+                clear_loading();
+                return;
+            }
+            if fmt.is_binary_rich() {
+                let (n_bg, m_bg) = (name.clone(), mime.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                let decoded = nsh_core::prelude::blocking(move || {
+                    crate::file_preview::decode_file_preview(&n_bg, &m_bg, body_bytes)
+                })
+                .await
+                .unwrap_or(Err(crate::file_preview::FilePreviewDecodeError::Malformed));
+                #[cfg(target_arch = "wasm32")]
+                let decoded =
+                    crate::file_preview::decode_file_preview(&n_bg, &m_bg, body_bytes);
+                if still_valid() {
+                    batch(|| {
+                        clear_loading();
+                        match decoded {
+                            Ok(parsed) => {
+                                store
+                                    .file_preview_parsed
+                                    .set(Some((file_id, std::sync::Arc::new(parsed))));
+                                store.file_preview_error.set(None);
+                            }
+                            Err(err) => {
+                                store.file_preview_parsed.set(None);
+                                store.file_preview_error.set(Some((file_id, err)));
+                            }
+                        }
                     });
                 }
+                return;
+            }
+            const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+            let truncated = body_bytes.len() > MAX_PREVIEW_BYTES;
+            let (n_bg, m_bg) = (name.clone(), mime.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let (text, rich_opt) = nsh_core::prelude::blocking(move || {
+                let raw_text = crate::file_preview::parsers::decode_text_smart(
+                    &body_bytes[..body_bytes.len().min(MAX_PREVIEW_BYTES)],
+                );
+                let rich = if matches!(
+                    fmt,
+                    crate::file_preview::PreviewFormat::DelimitedTable
+                        | crate::file_preview::PreviewFormat::VectorSvg
+                        | crate::file_preview::PreviewFormat::StructuredData
+                        | crate::file_preview::PreviewFormat::UnifiedDiff
+                ) {
+                    let full_str = crate::file_preview::parsers::decode_text_smart(&body_bytes);
+                    crate::file_preview::decode_text_preview(&n_bg, &m_bg, &full_str)
+                        .map(std::sync::Arc::new)
+                } else {
+                    None
+                };
+                (raw_text, rich)
+            })
+            .await
+            .unwrap_or_else(|_| (String::new(), None));
+            #[cfg(target_arch = "wasm32")]
+            let (text, rich_opt) = {
+                let raw_text = crate::file_preview::parsers::decode_text_smart(
+                    &body_bytes[..body_bytes.len().min(MAX_PREVIEW_BYTES)],
+                );
+                let rich = if matches!(
+                    fmt,
+                    crate::file_preview::PreviewFormat::DelimitedTable
+                        | crate::file_preview::PreviewFormat::VectorSvg
+                        | crate::file_preview::PreviewFormat::StructuredData
+                        | crate::file_preview::PreviewFormat::UnifiedDiff
+                ) {
+                    let full_str = crate::file_preview::parsers::decode_text_smart(&body_bytes);
+                    crate::file_preview::decode_text_preview(&n_bg, &m_bg, &full_str)
+                        .map(std::sync::Arc::new)
+                } else {
+                    None
+                };
+                (raw_text, rich)
+            };
+            if still_valid() {
+                batch(|| {
+                    clear_loading();
+                    store.file_preview_content.set(Some((file_id, text)));
+                    store.file_preview_truncated.set(truncated);
+                    if let Some(parsed) = rich_opt {
+                        store.file_preview_parsed.set(Some((file_id, parsed)));
+                    }
+                });
             }
         });
     }
@@ -11895,6 +12470,7 @@ compact_items! {
             // - Android API 26–28: presents `ACTION_SEND` chooser via `FilesProvider` (`Presented`)
             // - iOS: presents `UIDocumentPickerViewController` export picker (`Presented`)
             let (tx, rx) = tokio::sync::oneshot::channel();
+            nsh_core::prelude::dismiss_keyboard();
             oarchat_nshm::export_document_to_user(
                 staged_path.clone(),
                 safe_name,
@@ -11918,6 +12494,10 @@ compact_items! {
                 // Picker/share sheet is now reading the staged file asynchronously; keep it
                 // intact until `prune_handoff_dir` TTL reclaims it, and avoid premature toast.
                 oarchat_nshm::NativeShareResult::Presented => false,
+                oarchat_nshm::NativeShareResult::Busy => {
+                    spawn_remove_staged_handoff_file(staged_path);
+                    false
+                }
                 _ => {
                     spawn_remove_staged_handoff_file(staged_path);
                     store.toast_err("downloadErrWriteFailed");
@@ -12369,6 +12949,7 @@ compact_items! {
                             }
                             _ => {
                                 let (stx, srx) = tokio::sync::oneshot::channel();
+                                nsh_core::prelude::dismiss_keyboard();
                                 oarchat_nshm::share_local_file(
                                     staged_path.clone(),
                                     eff_mime,
@@ -12380,7 +12961,10 @@ compact_items! {
                                     .await
                                     .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                                 clear_dl();
-                                if !matches!(sr, oarchat_nshm::NativeShareResult::Presented) {
+                                if matches!(sr, oarchat_nshm::NativeShareResult::Busy) {
+                                    spawn_remove_staged_handoff_file(staged_path);
+                                } else if !matches!(sr, oarchat_nshm::NativeShareResult::Presented)
+                                {
                                     spawn_remove_staged_handoff_file(staged_path);
                                     if is_same_live_session(store, sgen, expected_uid) {
                                         store.toast_err("downloadErrWriteFailed");
@@ -12649,6 +13233,7 @@ compact_items! {
                     return;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                nsh_core::prelude::dismiss_keyboard();
                 oarchat_nshm::share_local_file(path.clone(), eff_mime.clone(), move |res| {
                     let _ = tx.send(res);
                 });
@@ -12662,6 +13247,9 @@ compact_items! {
                 }
                 match res {
                     oarchat_nshm::NativeShareResult::Presented => {}
+                    oarchat_nshm::NativeShareResult::Busy => {
+                        spawn_remove_staged_handoff_file(path);
+                    }
                     oarchat_nshm::NativeShareResult::Unavailable => {
                         spawn_remove_staged_handoff_file(path);
                         store.overlay.set(Some(ActiveOverlay::ForwardAttachment {
@@ -12908,6 +13496,7 @@ compact_items! {
                     return;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                nsh_core::prelude::dismiss_keyboard();
                 oarchat_nshm::share_local_file(path.clone(), eff_mime, move |res| {
                     let _ = tx.send(res);
                 });
@@ -12915,7 +13504,9 @@ compact_items! {
                     .await
                     .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                 clear_dl();
-                if !matches!(res, oarchat_nshm::NativeShareResult::Presented) {
+                if matches!(res, oarchat_nshm::NativeShareResult::Busy) {
+                    spawn_remove_staged_handoff_file(path);
+                } else if !matches!(res, oarchat_nshm::NativeShareResult::Presented) {
                     spawn_remove_staged_handoff_file(path);
                     if is_same_live_session(store, sgen, expected_uid) {
                         store.toast_err("mediaNoLocalAppToast");
@@ -14568,6 +15159,7 @@ compact_items! {
                 return false;
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
+            nsh_core::prelude::dismiss_keyboard();
             oarchat_nshm::export_document_to_user(
                 staged_path.clone(),
                 safe_name,
@@ -14585,6 +15177,10 @@ compact_items! {
                     true
                 }
                 oarchat_nshm::NativeShareResult::Presented => false,
+                oarchat_nshm::NativeShareResult::Busy => {
+                    spawn_remove_staged_handoff_file(staged_path);
+                    false
+                }
                 _ => {
                     spawn_remove_staged_handoff_file(staged_path);
                     store.toast_err("downloadErrWriteFailed");
@@ -15939,15 +16535,20 @@ compact_items! {
             );
             return;
         }
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return;
+        };
+        nsh_core::prelude::dismiss_keyboard();
         let ws_id = store.active_workspace_id.get_untracked();
         let sgen = current_session_generation();
         let upload_seq = store.import_wizard_upload_seq.get_untracked().wrapping_add(1);
         store.import_wizard_upload_seq.set(upload_seq);
-        let pick_fut = nsh_core::prelude::pick_files(
+        let pick_handle = crate::media_staging::GuardedFilePick::start(
             nsh_core::picker::FilePickRequest::new(false, 1).max_size(MAX_IMPORT_ARCHIVE_BYTES),
         );
         spawn_app(async move {
-            let picked = pick_fut.await;
+            let picked = pick_handle.finish().await;
+            drop(picker_guard);
             if current_session_generation() != sgen
                 || store.active_workspace_id.get_untracked() != ws_id
                 || store.import_wizard_upload_seq.get_untracked() != upload_seq
@@ -18006,6 +18607,7 @@ compact_items! {
                 oarchat_theme::TidePalette::light().subtle().to_argb()
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
+            nsh_core::prelude::dismiss_keyboard();
             oarchat_nshm::start_in_app_auth_session(
                 url.clone(),
                 "oarchat".to_string(),

@@ -56,6 +56,8 @@ compact_items! {
         pub user: UserDto,
         #[serde(default)]
         pub workspaces: Vec<WorkspaceDto>,
+        #[serde(default)]
+        pub messaging_limits: Option<oarchat_protocol::models::ClientMessagingLimitsDto>,
     }
     impl MeEnvelopeResponse {
         pub fn from_json(json: &str) -> Result<Self, String> {
@@ -2655,6 +2657,9 @@ compact_items! {
         store.session_identity_verified.set(true);
         crate::local_cache::bind_cache_owner_for_origin(me_resp.user.id, &cur_origin);
         store.apply_user_dto(&me_resp.user);
+        if let Some(ref limits) = me_resp.messaging_limits {
+            store.apply_messaging_limits(limits);
+        }
         // Flush any DM export consent change toggled while restoring before `/v1/me` verified
         // identity so revocations are never silently dropped (F-9dca0be362).
         if !switched {
@@ -3208,6 +3213,12 @@ compact_items! {
                     == Some(crate::state::WorkspaceAppId::Pulse)
             {
                 crate::analytics_api::hydrate_analytics(store, false);
+            } else if store.rail_view.get_untracked() == RailView::Apps
+                && store.active_workspace_app.get_untracked().is_none()
+            {
+                crate::issues_api::hydrate_issues(store, false);
+                crate::analytics_api::hydrate_analytics(store, false);
+                crate::monitor_api::hydrate_monitor(store, false);
             }
         }
         store.consume_pending_post_auth_action();
@@ -3985,6 +3996,44 @@ compact_items! {
     ///   any sleeping exponential backoff timer immediately and restarts WS with a quiet grace window.
     /// - If currently marked connected, dispatches an immediate `Ping` and verifies activity
     ///   within 3.5s so half-open zombie sockets reconnect in seconds instead of waiting 65s.
+    pub fn trigger_manual_reconnect(store: ClientStore) {
+        if !store.live_mode.get_untracked() {
+            return;
+        }
+        if !store.os_network_online() || store.os_cellular_restricted() {
+            store.toast_warn("errOfflineCached");
+            return;
+        }
+        batch(|| {
+            store.ws_consecutive_failures.set(0);
+            store.clear_connection_grace_window();
+            store.end_reconnect_sync_indicator(0);
+        });
+        if store.needs_session_restore_untracked() {
+            let in_flight = store
+                .session_restore_inflight
+                .with(|(g, active)| *g == current_session_generation() && *active);
+            if !in_flight {
+                let next_gen = crate::local_cache::bump_session_generation();
+                store.session_generation.set(next_gen);
+                store.session_restore_inflight.replace((next_gen, false));
+                store.session_restore_backoff_pending.set(false);
+                store.session_restore_retry_attempt.replace(0);
+                store.session_restoring.set(false);
+                restore_saved_session_if_any(store);
+                store.clear_connection_grace_window();
+            } else {
+                store.session_restoring.set(true);
+            }
+            return;
+        }
+        if store.is_live_connected_untracked() {
+            start_live_websocket_inner(store, false);
+            return;
+        }
+        store.toast_warn("errOfflineCached");
+    }
+
     pub fn ensure_ws_alive_or_reconnect(store: ClientStore, force_reconnect: bool) {
         if !store.is_live_connected_untracked()
             || !store.os_network_online()
@@ -4137,6 +4186,15 @@ compact_items! {
             {
                 crate::monitor_api::hydrate_monitor(store, true);
             }
+            if store.issues.hydrated_workspace_id.get_untracked() == Some(ws_id)
+                || store.right_panel.get_untracked() == crate::state::RightPanel::ChannelIssues
+                || store.issues.mobile_channel_issues_id.get_untracked().is_some()
+                || (store.rail_view.get_untracked() == crate::state::RailView::Apps
+                    && store.active_workspace_app.get_untracked()
+                        == Some(crate::state::WorkspaceAppId::Issues))
+            {
+                crate::issues_api::hydrate_issues(store, true);
+            }
             let now_ms = Utc::now().timestamp_millis();
             let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {
                 if now_ms.saturating_sub(*last) >= 15_000 {
@@ -4203,6 +4261,7 @@ compact_items! {
         crate::local_cache::hydrate_cached_workspace_members(store, ws_id);
         crate::local_cache::hydrate_cached_workspace_rail_snapshots(store, ws_id);
         crate::local_cache::hydrate_cached_link_previews(store);
+        crate::issues_api::hydrate_issues(store, false);
         crate::live_api_ext::fetch_preferences(store);
         let req_seq = crate::local_cache::next_cache_op_seq();
         spawn_app(async move {
@@ -4999,7 +5058,9 @@ compact_items! {
                                         })
                                         && (m.channel_id != channel_id
                                             || m.parent_id.is_some()
-                                            || (m.pending_outbox && !client_ids.contains(&m.id))
+                                            || (m.pending_outbox
+                                                && !client_ids.contains(&m.id)
+                                                && !m.client_key.is_some_and(|ck| client_ids.contains(&ck)))
                                             || (preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq)
                                             || (max_seq > 0 && m.seq > max_seq))
                                 });
@@ -5054,7 +5115,19 @@ compact_items! {
         });
     }
     pub fn catch_up_channel_messages_after_seq(store: ClientStore, channel_id: Uuid) {
-        if !store.is_live_connected_untracked() { return; }
+        catch_up_channel_messages_after_seq_inner(store, channel_id, None);
+    }
+    fn catch_up_channel_messages_after_seq_inner(
+        store: ClientStore,
+        channel_id: Uuid,
+        sync_gen: Option<u64>,
+    ) {
+        if !store.is_live_connected_untracked() {
+            if let Some(g) = sync_gen {
+                store.end_reconnect_sync_indicator(g);
+            }
+            return;
+        }
         let (sgen, me_id, ws_id, req_seq) = (
             current_session_generation(),
             store.current_user_id.get_untracked(),
@@ -5070,6 +5143,15 @@ compact_items! {
             fetch_channel_messages(store, channel_id, None);
         }
         spawn_app(async move {
+            struct SyncIndicatorGuard(ClientStore, Option<u64>);
+            impl Drop for SyncIndicatorGuard {
+                fn drop(&mut self) {
+                    if let Some(g) = self.1 {
+                        self.0.end_reconnect_sync_indicator(g);
+                    }
+                }
+            }
+            let _sync_guard = SyncIndicatorGuard(store, sync_gen);
             let locale = store.locale.get_untracked();
             let after_fut = async move {
                 if channel_id.is_nil() || cursor <= 0 || in_archive_gap_start { return; }
@@ -5125,7 +5207,12 @@ compact_items! {
                     let ids: HashSet<Uuid> = caught.iter().map(|m| m.id).collect();
                     store.messages.update(|all| {
                         preserve_client_keys(all, &mut caught, &dto_clients);
-                        all.retain(|e| !ids.contains(&e.id) && !(e.pending_outbox && client_ids.contains(&e.id)));
+                        all.retain(|e| {
+                            !ids.contains(&e.id)
+                                && !(e.pending_outbox
+                                    && (client_ids.contains(&e.id)
+                                        || e.client_key.is_some_and(|ck| client_ids.contains(&ck))))
+                        });
                         all.extend(caught);
                         sort_channel_messages(all);
                     });
@@ -5742,7 +5829,9 @@ compact_items! {
                     all.retain(|m| {
                         !reply_ids.contains(&m.id)
                             && (m.parent_id != Some(root_id)
-                                || (m.pending_outbox && !client_ids.contains(&m.id))
+                                || (m.pending_outbox
+                                    && !client_ids.contains(&m.id)
+                                    && !m.client_key.is_some_and(|ck| client_ids.contains(&ck)))
                                 || (max_reply_seq > 0 && m.seq > max_reply_seq))
                     });
                     all.extend(replies);
@@ -5923,6 +6012,7 @@ compact_items! {
         let mut parsed_icons: Vec<(Uuid, Uuid, String)> = Vec::new();
         let mut parsed_an: Vec<(Uuid, Uuid, oarchat_protocol::AnalyticsCardDto)> = Vec::new();
         let mut parsed_mon: Vec<(Uuid, Uuid, oarchat_protocol::MonitorCardDto)> = Vec::new();
+        let mut parsed_iss: Vec<(Uuid, Uuid, oarchat_protocol::IssueCardDto)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -5975,6 +6065,19 @@ compact_items! {
                 };
                 parsed_mon.push((dto.id, dto.client_msg_id, effective));
             }
+            if let Some(val) = dto.body.get("issue_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::IssueCardDto>(val.clone())
+            {
+                let effective = if store.is_workspace_guest_untracked()
+                    && card.is_restricted_for_guest()
+                {
+                    oarchat_protocol::IssueCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                parsed_iss.push((dto.id, dto.client_msg_id, effective));
+            }
         }
         if !parsed.is_empty() {
             store.meeting_cards.update(|m| {
@@ -6026,6 +6129,16 @@ compact_items! {
                 }
             });
         }
+        if !parsed_iss.is_empty() {
+            store.issue_cards.update(|m| {
+                for (id, cid, card) in parsed_iss {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
         if !parsed_em.is_empty() {
             store.email_metas.update(|m| {
                 for (id, cid, meta) in parsed_em {
@@ -6065,6 +6178,266 @@ compact_items! {
         Option<ChannelLastMessagePreviewItem>,
     );
 
+    struct PendingSendJob {
+        sgen: u64,
+        user_id: Option<Uuid>,
+        ws_id: Uuid,
+        req_seq: u64,
+        channel_id: Uuid,
+        parent_id: Option<Uuid>,
+        optimistic_id: Uuid,
+        body_text: String,
+        attachments: Vec<AttachmentRequest>,
+        mention_user_ids: Vec<Uuid>,
+        reply_to_message_id: Option<Uuid>,
+        prev_thread_meta: Option<ThreadSummaryMeta>,
+        prev_channel_preview: Option<PrevChannelPreview>,
+    }
+
+    #[derive(Default)]
+    struct SendFifoState {
+        queues: HashMap<(u64, Uuid, Option<Uuid>), std::collections::VecDeque<PendingSendJob>>,
+        inflight: HashSet<(u64, Uuid, Option<Uuid>)>,
+    }
+
+    thread_local! {
+        static SEND_FIFO: std::cell::RefCell<SendFifoState> =
+            std::cell::RefCell::new(SendFifoState::default());
+    }
+
+    async fn execute_single_send_job(store: ClientStore, job: PendingSendJob) -> bool {
+        let PendingSendJob {
+            sgen,
+            user_id,
+            ws_id,
+            req_seq,
+            channel_id,
+            parent_id,
+            optimistic_id,
+            body_text,
+            attachments,
+            mention_user_ids,
+            reply_to_message_id,
+            prev_thread_meta,
+            prev_channel_preview,
+        } = job;
+        if current_session_generation() != sgen || store.current_user_id.get_untracked() != user_id {
+            return false;
+        }
+        let path = match parent_id {
+            Some(pid) => format!("/v1/messages/{pid}/replies"),
+            None => format!("/v1/channels/{channel_id}/messages"),
+        };
+        let req = SendMessageRequest {
+            text: body_text.clone(),
+            attachments: (!attachments.is_empty()).then(|| attachments.clone()),
+            blocks: None,
+            mention_user_ids: mention_user_ids.clone(),
+            mention_all: crate::composer::contains_broadcast_mention(&body_text),
+            reply_to_message_id,
+            client_msg_id: Some(optimistic_id),
+            meeting: None,
+            notebook_card: None,
+            card: None,
+            internal_only: false,
+        };
+        match authed_request_typed::<MessageDto>(store, "POST", &path, to_val(&req)).await {
+            Ok(dto) => {
+                crate::local_cache::remove_outbox_entry(optimistic_id);
+                let same_session = current_session_generation() == sgen
+                    && store.current_user_id.get_untracked() == user_id;
+                let ch_unpurged = store
+                    .channel_purge_seq
+                    .with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
+                    && (ws_id.is_nil() || !store.is_workspace_revoked_since(ws_id, req_seq));
+                if same_session && ch_unpurged {
+                    let confirmed = message_from_dto(&dto, store.locale.get_untracked());
+                    crate::local_cache::upsert_confirmed_message_in_cache(
+                        channel_id,
+                        dto.clone(),
+                        confirmed.clone(),
+                        req_seq,
+                    );
+                    if store.active_workspace_id.get_untracked() == ws_id
+                        && store.is_channel_live_and_unpurged(channel_id, req_seq)
+                    {
+                        if let Some(meeting_val) = dto.body.get("meeting")
+                            && let Ok(card) = serde_json::from_value::<
+                                oarchat_protocol::models::MeetingCardDto,
+                            >(meeting_val.clone())
+                        {
+                            let ckey = confirmed.stable_key();
+                            let sid = dto.id;
+                            store.meeting_cards.update(|m| {
+                                m.insert(ckey, card.clone());
+                                m.insert(sid, card.clone());
+                                if !optimistic_id.is_nil() {
+                                    m.insert(optimistic_id, card);
+                                }
+                            });
+                        }
+                        if let Some(nb_val) = dto.body.get("notebook_card")
+                            && let Ok(card) = serde_json::from_value::<
+                                oarchat_protocol::notebook::NotebookCardDto,
+                            >(nb_val.clone())
+                        {
+                            let ckey = confirmed.stable_key();
+                            let sid = dto.id;
+                            store.notebook_cards.update(|m| {
+                                m.insert(ckey, card.clone());
+                                m.insert(sid, card.clone());
+                                if !optimistic_id.is_nil() {
+                                    m.insert(optimistic_id, card);
+                                }
+                            });
+                        }
+                        if let Some(an_val) = dto.body.get("analytics_card")
+                            && let Ok(card) = serde_json::from_value::<
+                                oarchat_protocol::AnalyticsCardDto,
+                            >(an_val.clone())
+                        {
+                            let ckey = confirmed.stable_key();
+                            let sid = dto.id;
+                            store.analytics_cards.update(|m| {
+                                m.insert(ckey, card.clone());
+                                m.insert(sid, card.clone());
+                                if !optimistic_id.is_nil() {
+                                    m.insert(optimistic_id, card);
+                                }
+                            });
+                        }
+                        if let Some(mon_val) = dto.body.get("monitor_card")
+                            && let Ok(card) = serde_json::from_value::<
+                                oarchat_protocol::MonitorCardDto,
+                            >(mon_val.clone())
+                        {
+                            let ckey = confirmed.stable_key();
+                            let sid = dto.id;
+                            store.monitor_cards.update(|m| {
+                                m.insert(ckey, card.clone());
+                                m.insert(sid, card.clone());
+                                if !optimistic_id.is_nil() {
+                                    m.insert(optimistic_id, card);
+                                }
+                            });
+                        }
+                        if let Some(iss_val) = dto.body.get("issue_card")
+                            && let Ok(card) = serde_json::from_value::<
+                                oarchat_protocol::IssueCardDto,
+                            >(iss_val.clone())
+                        {
+                            let effective = if store.is_workspace_guest_untracked()
+                                && card.is_restricted_for_guest()
+                            {
+                                oarchat_protocol::IssueCardDto::redacted_placeholder()
+                            } else {
+                                card
+                            };
+                            let ckey = confirmed.stable_key();
+                            let sid = dto.id;
+                            store.issue_cards.update(|m| {
+                                m.insert(ckey, effective.clone());
+                                m.insert(sid, effective.clone());
+                                if !optimistic_id.is_nil() {
+                                    m.insert(optimistic_id, effective);
+                                }
+                            });
+                        }
+                        store.update_channel_preview_for_own_message(&confirmed);
+                        store.reconcile_confirmed_message(optimistic_id, confirmed, None);
+                    }
+                }
+                true
+            }
+            Err(err) if err.is_retryable() => {
+                if current_session_generation() == sgen
+                    && store.current_user_id.get() == user_id
+                    && store.can_enqueue_retryable_send(ws_id, channel_id, req_seq)
+                {
+                    store.end_pending_outbox_grace(optimistic_id);
+                    crate::local_cache::enqueue_outbox_entry(
+                        user_id,
+                        optimistic_id,
+                        channel_id,
+                        parent_id,
+                        body_text,
+                        attachments,
+                        mention_user_ids,
+                        reply_to_message_id,
+                    );
+                    if store.ws_connected.get_untracked() {
+                        crate::local_cache::schedule_outbox_retry(store);
+                    }
+                    if store.active_workspace_id.get_untracked() == ws_id {
+                        store.toast_warn("toastOutboxQueued");
+                    }
+                }
+                false
+            }
+            Err(err) => {
+                crate::local_cache::remove_outbox_entry(optimistic_id);
+                store.end_pending_outbox_grace(optimistic_id);
+                if current_session_generation() == sgen
+                    && store.current_user_id.get() == user_id
+                    && store.active_workspace_id.get_untracked() == ws_id
+                {
+                    batch(|| {
+                        store.messages.update(|all| {
+                            all.retain(|m| {
+                                m.id != optimistic_id && m.client_key != Some(optimistic_id)
+                            });
+                            if let Some(pid) = parent_id
+                                && let Some(root) = all.iter_mut().find(|m| m.id == pid)
+                            {
+                                root.reply_count = root.reply_count.saturating_sub(1);
+                            }
+                        });
+                        if parent_id.is_none()
+                            && let Some((opt_at, prev_at, prev_pv)) = prev_channel_preview.clone()
+                        {
+                            update_vec_item(store.channels, |c| c.id == channel_id, |ch| {
+                                if ch.last_message_at == Some(opt_at)
+                                    && ch.last_message_preview.as_ref().is_some_and(|p| {
+                                        p.text == body_text && p.sender_id == user_id
+                                    })
+                                {
+                                    ch.last_message_at = prev_at;
+                                    ch.last_message_preview = prev_pv.clone();
+                                }
+                            });
+                        }
+                        if let Some(pid) = parent_id {
+                            update_vec_item(store.threads_list, |m| m.id == pid, |root| {
+                                root.reply_count = root.reply_count.saturating_sub(1);
+                            });
+                            store.threads_meta.update(|meta| {
+                                if meta
+                                    .get(&pid)
+                                    .is_some_and(|e| e.last_reply_id == Some(optimistic_id))
+                                {
+                                    if let Some(prev) = prev_thread_meta.clone() {
+                                        meta.insert(pid, prev);
+                                    } else {
+                                        meta.remove(&pid);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    if err.code == "not_channel_member" {
+                        handle_not_channel_member_error(
+                            store, sgen, user_id, ws_id, channel_id, req_seq,
+                        );
+                        toast_err(store, &err);
+                    } else if store.is_channel_live_and_unpurged(channel_id, req_seq) {
+                        toast_err(store, &err);
+                    }
+                }
+                true
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_message_or_reply(
         store: ClientStore,
@@ -6078,184 +6451,126 @@ compact_items! {
         prev_thread_meta: Option<ThreadSummaryMeta>,
         prev_channel_preview: Option<PrevChannelPreview>,
     ) {
-        if !store.is_live_connected() { return; }
+        if !store.is_live_connected() {
+            return;
+        }
         let (sgen, user_id, ws_id, req_seq) = (
             current_session_generation(),
             store.current_user_id.get(),
             store.active_workspace_id.get_untracked(),
             crate::local_cache::next_cache_op_seq(),
         );
-        let path = match parent_id { Some(pid) => format!("/v1/messages/{pid}/replies"), None => format!("/v1/channels/{channel_id}/messages") };
+        let key = (sgen, channel_id, parent_id);
+        let fifo_busy = SEND_FIFO.with(|cell| cell.borrow().inflight.contains(&key));
+        let has_older_durable_outbox = !fifo_busy
+            && store.messages.with_untracked(|all| {
+                let target_pos = all
+                    .iter()
+                    .position(|m| m.id == optimistic_id || m.client_key == Some(optimistic_id));
+                let older_slice = match target_pos {
+                    Some(idx) => &all[..idx],
+                    None => all.as_slice(),
+                };
+                older_slice.iter().any(|m| {
+                    m.channel_id == channel_id
+                        && m.parent_id == parent_id
+                        && m.pending_outbox
+                        && m.id != optimistic_id
+                        && m.client_key != Some(optimistic_id)
+                })
+            });
+        if has_older_durable_outbox {
+            // Earlier messages in this channel/thread are already queued in durable outbox:
+            // append directly behind them instead of racing ahead out of order.
+            if store.can_enqueue_retryable_send(ws_id, channel_id, req_seq) {
+                store.end_pending_outbox_grace(optimistic_id);
+                crate::local_cache::enqueue_outbox_entry(
+                    user_id,
+                    optimistic_id,
+                    channel_id,
+                    parent_id,
+                    body_text,
+                    attachments,
+                    mention_user_ids,
+                    reply_to_message_id,
+                );
+                if store.ws_connected.get_untracked() {
+                    crate::local_cache::schedule_outbox_retry(store);
+                }
+            }
+            return;
+        }
+        let job = PendingSendJob {
+            sgen,
+            user_id,
+            ws_id,
+            req_seq,
+            channel_id,
+            parent_id,
+            optimistic_id,
+            body_text,
+            attachments,
+            mention_user_ids,
+            reply_to_message_id,
+            prev_thread_meta,
+            prev_channel_preview,
+        };
+        let should_spawn = SEND_FIFO.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.queues.entry(key).or_default().push_back(job);
+            st.inflight.insert(key)
+        });
+        if !should_spawn {
+            return;
+        }
         spawn_app(async move {
-            let req = SendMessageRequest {
-                text: body_text.clone(), attachments: (!attachments.is_empty()).then(|| attachments.clone()),
-                blocks: None, mention_user_ids: mention_user_ids.clone(),
-                mention_all: crate::composer::contains_broadcast_mention(&body_text),
-                reply_to_message_id, client_msg_id: Some(optimistic_id), meeting: None, notebook_card: None,
-                card: None, internal_only: false,
-            };
-            match authed_request_typed::<MessageDto>(store, "POST", &path, to_val(&req)).await {
-                Ok(dto) => {
-                    crate::local_cache::remove_outbox_entry(optimistic_id);
-                    let same_session = current_session_generation() == sgen
-                        && store.current_user_id.get_untracked() == user_id;
-                    let ch_unpurged = store
-                        .channel_purge_seq
-                        .with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
-                        && (ws_id.is_nil() || !store.is_workspace_revoked_since(ws_id, req_seq));
-                    if same_session && ch_unpurged {
-                        let confirmed = message_from_dto(&dto, store.locale.get_untracked());
-                        crate::local_cache::upsert_confirmed_message_in_cache(
-                            channel_id,
-                            dto.clone(),
-                            confirmed.clone(),
-                            req_seq,
-                        );
-                        if store.active_workspace_id.get_untracked() == ws_id
-                            && store.is_channel_live_and_unpurged(channel_id, req_seq)
+            loop {
+                let next_job = SEND_FIFO.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    let next = st.queues.get_mut(&key).and_then(|q| q.pop_front());
+                    if next.is_none() {
+                        st.queues.remove(&key);
+                        st.inflight.remove(&key);
+                    }
+                    next
+                });
+                let Some(job) = next_job else {
+                    break;
+                };
+                if !execute_single_send_job(store, job).await {
+                    // Retryable failure or session change: keep remaining jobs in durable
+                    // outbox in exact FIFO order without letting later sends race ahead.
+                    let deferred: Vec<PendingSendJob> = SEND_FIFO.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        st.inflight.remove(&key);
+                        st.queues
+                            .remove(&key)
+                            .map(|q| q.into_iter().collect())
+                            .unwrap_or_default()
+                    });
+                    for rem in deferred {
+                        if current_session_generation() == rem.sgen
+                            && store.current_user_id.get_untracked() == rem.user_id
+                            && store.can_enqueue_retryable_send(
+                                rem.ws_id,
+                                rem.channel_id,
+                                rem.req_seq,
+                            )
                         {
-                            if let Some(meeting_val) = dto.body.get("meeting")
-                                && let Ok(card) = serde_json::from_value::<oarchat_protocol::models::MeetingCardDto>(meeting_val.clone())
-                            {
-                                let ckey = confirmed.stable_key();
-                                let sid = dto.id;
-                                store.meeting_cards.update(|m| {
-                                    m.insert(ckey, card.clone());
-                                    m.insert(sid, card.clone());
-                                    if !optimistic_id.is_nil() {
-                                        m.insert(optimistic_id, card);
-                                    }
-                                });
-                            }
-                            if let Some(nb_val) = dto.body.get("notebook_card")
-                                && let Ok(card) = serde_json::from_value::<
-                                    oarchat_protocol::notebook::NotebookCardDto,
-                                >(nb_val.clone())
-                            {
-                                let ckey = confirmed.stable_key();
-                                let sid = dto.id;
-                                store.notebook_cards.update(|m| {
-                                    m.insert(ckey, card.clone());
-                                    m.insert(sid, card.clone());
-                                    if !optimistic_id.is_nil() {
-                                        m.insert(optimistic_id, card);
-                                    }
-                                });
-                            }
-                            if let Some(an_val) = dto.body.get("analytics_card")
-                                && let Ok(card) = serde_json::from_value::<
-                                    oarchat_protocol::AnalyticsCardDto,
-                                >(an_val.clone())
-                            {
-                                let ckey = confirmed.stable_key();
-                                let sid = dto.id;
-                                store.analytics_cards.update(|m| {
-                                    m.insert(ckey, card.clone());
-                                    m.insert(sid, card.clone());
-                                    if !optimistic_id.is_nil() {
-                                        m.insert(optimistic_id, card);
-                                    }
-                                });
-                            }
-                            if let Some(mon_val) = dto.body.get("monitor_card")
-                                && let Ok(card) = serde_json::from_value::<
-                                    oarchat_protocol::MonitorCardDto,
-                                >(mon_val.clone())
-                            {
-                                let ckey = confirmed.stable_key();
-                                let sid = dto.id;
-                                store.monitor_cards.update(|m| {
-                                    m.insert(ckey, card.clone());
-                                    m.insert(sid, card.clone());
-                                    if !optimistic_id.is_nil() {
-                                        m.insert(optimistic_id, card);
-                                    }
-                                });
-                            }
-                            store.update_channel_preview_for_own_message(&confirmed);
-                            store.reconcile_confirmed_message(optimistic_id, confirmed, None);
-                        }
-                    }
-                }
-                Err(err) if err.is_retryable() => {
-                    if current_session_generation() == sgen
-                        && store.current_user_id.get() == user_id
-                        && store.can_enqueue_retryable_send(ws_id, channel_id, req_seq)
-                    {
-                        crate::local_cache::enqueue_outbox_entry(
-                            user_id,
-                            optimistic_id,
-                            channel_id,
-                            parent_id,
-                            body_text,
-                            attachments,
-                            mention_user_ids,
-                            reply_to_message_id,
-                        );
-                        if store.ws_connected.get_untracked() {
-                            crate::local_cache::schedule_outbox_retry(store);
-                        }
-                        if store.active_workspace_id.get_untracked() == ws_id {
-                            store.toast_warn("toastOutboxQueued");
-                        }
-                    }
-                }
-                Err(err) => {
-                    crate::local_cache::remove_outbox_entry(optimistic_id);
-                    if current_session_generation() == sgen
-                        && store.current_user_id.get() == user_id
-                        && store.active_workspace_id.get_untracked() == ws_id
-                    {
-                        batch(|| {
-                            store.messages.update(|all| {
-                                all.retain(|m| m.id != optimistic_id && m.client_key != Some(optimistic_id));
-                                if let Some(pid) = parent_id && let Some(root) = all.iter_mut().find(|m| m.id == pid) {
-                                    root.reply_count = root.reply_count.saturating_sub(1);
-                                }
-                            });
-                            if parent_id.is_none()
-                                && let Some((opt_at, prev_at, prev_pv)) = prev_channel_preview.clone()
-                            {
-                                update_vec_item(store.channels, |c| c.id == channel_id, |ch| {
-                                    if ch.last_message_at == Some(opt_at)
-                                        && ch.last_message_preview.as_ref().is_some_and(|p| {
-                                            p.text == body_text && p.sender_id == user_id
-                                        })
-                                    {
-                                        ch.last_message_at = prev_at;
-                                        ch.last_message_preview = prev_pv.clone();
-                                    }
-                                });
-                            }
-                            if let Some(pid) = parent_id {
-                                update_vec_item(store.threads_list, |m| m.id == pid, |root| {
-                                    root.reply_count = root.reply_count.saturating_sub(1);
-                                });
-                                store.threads_meta.update(|meta| {
-                                    if meta.get(&pid).is_some_and(|e| e.last_reply_id == Some(optimistic_id)) {
-                                        if let Some(prev) = prev_thread_meta.clone() {
-                                            meta.insert(pid, prev);
-                                        } else {
-                                            meta.remove(&pid);
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        if err.code == "not_channel_member" {
-                            handle_not_channel_member_error(
-                                store,
-                                sgen,
-                                user_id,
-                                ws_id,
-                                channel_id,
-                                req_seq,
+                            store.end_pending_outbox_grace(rem.optimistic_id);
+                            crate::local_cache::enqueue_outbox_entry(
+                                rem.user_id,
+                                rem.optimistic_id,
+                                rem.channel_id,
+                                rem.parent_id,
+                                rem.body_text,
+                                rem.attachments,
+                                rem.mention_user_ids,
+                                rem.reply_to_message_id,
                             );
-                            toast_err(store, &err);
-                        } else if store.is_channel_live_and_unpurged(channel_id, req_seq) {
-                            toast_err(store, &err);
                         }
                     }
+                    break;
                 }
             }
         });
@@ -8633,6 +8948,7 @@ compact_items! {
             store.ws_connected.set(true);
             store.ws_consecutive_failures.set(0);
             store.clear_connection_grace_window();
+            store.end_reconnect_sync_indicator(0);
             crate::live_api_ext::retry_failed_orphan_file_deletes(store);
         });
         crate::local_cache::flush_pending_credential_save_if_needed();
@@ -8641,6 +8957,7 @@ compact_items! {
         store.bump_media_retry_epoch();
         crate::notebook_api::flush_pending_offline_saves(store);
         if *connected_once {
+            let sync_gen = store.begin_reconnect_sync_indicator();
             // Re-sync workspace members so teammate avatar/profile changes made while offline
             // are picked up immediately on reconnect.
             let ws_id = store.active_workspace_id.get_untracked();
@@ -8651,12 +8968,21 @@ compact_items! {
                 fetch_threads(store);
                 fetch_mentions(store, None);
                 crate::notebook_api::catch_up_notebook_after_reconnect(store, ws_id);
+                if store.issues.hydrated_workspace_id.get_untracked() == Some(ws_id)
+                    || store.right_panel.get_untracked() == crate::state::RightPanel::ChannelIssues
+                    || store.issues.mobile_channel_issues_id.get_untracked().is_some()
+                    || (store.rail_view.get_untracked() == crate::state::RailView::Apps
+                        && store.active_workspace_app.get_untracked()
+                            == Some(crate::state::WorkspaceAppId::Issues))
+                {
+                    crate::issues_api::hydrate_issues(store, true);
+                }
             }
             let active_ch = store.active_channel_id.get_untracked();
             // Evict inactive cached channels from RAM so switching back re-fetches fresh state
             // instead of showing stale pre-disconnect message gaps or missed edits/deletions.
             store.evict_inactive_channels_from_memory(active_ch);
-            catch_up_channel_messages_after_seq(store, active_ch);
+            catch_up_channel_messages_after_seq_inner(store, active_ch, Some(sync_gen));
             if let Some(root_id) = store.active_thread_root_id.get_untracked() {
                 let root_ch = store
                     .messages
@@ -9129,13 +9455,18 @@ compact_items! {
     }
 
     pub fn start_live_websocket(store: ClientStore) {
+        start_live_websocket_inner(store, true);
+    }
+
+    fn start_live_websocket_inner(store: ClientStore, arm_grace: bool) {
         let generation = store.ws_generation.get().wrapping_add(1);
         batch(|| {
             store.ws_generation.set(generation);
             store.ws_connected.set(false);
             store.ws_connecting.set(true);
         });
-        if store.ws_consecutive_failures.get_untracked() == 0
+        if arm_grace
+            && store.ws_consecutive_failures.get_untracked() == 0
             && store.os_network_online()
             && !store.os_cellular_restricted()
             && !store.connection_grace_active.get_untracked()
@@ -9530,7 +9861,8 @@ compact_items! {
                 return true;
             }
             if e.pending_outbox {
-                return !tail_clients.contains(&e.id);
+                return !tail_clients.contains(&e.id)
+                    && !e.client_key.is_some_and(|ck| tail_clients.contains(&ck));
             }
             if tail_ids.contains(&e.id) {
                 return false;
@@ -10330,7 +10662,7 @@ mod tests {
             .expect("transitions to ConnectingVisible after grace");
         app.wait_for("id:channel-connection-pill")
             .expect("connecting pill rendered after grace");
-        app.wait_for("连接中")
+        app.wait_for("连接中…")
             .expect("connecting label rendered after grace");
 
         // 3b. Restore attempt 0 fails and enters 2s backoff -> stays steadily ConnectingVisible (no flicker to Offline!)
@@ -10342,7 +10674,7 @@ mod tests {
         app.press("id:cs-fail-2").expect("bump failures");
         app.wait_for("text:cs=Offline|online=false")
             .expect("offline state after repeated failures");
-        app.wait_for("离线")
+        app.wait_for("离线 · 重试")
             .expect("offline label after repeated failures");
 
         // 5. Connected -> Online, pill hides
@@ -10375,6 +10707,199 @@ mod tests {
         .expect("set cellular restricted");
         app.press("id:cs-plan-retry")
             .expect("check cellular restricted retry pause");
+    }
+
+    #[test]
+    fn scheme_a_connection_headers_cover_desktop_mobile_syncing_custom_status_and_retry() {
+        use nsh_core::platform::{Network, NetworkKind};
+
+        #[component]
+        fn SchemeAConnectionFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-access-token".into()));
+            store.session_identity_verified.set(true);
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 393.0,
+                is_touch: true,
+                ..store.viewport.get_untracked()
+            });
+            // Active custom status must NEVER swallow Connecting / Syncing / Offline on Mobile Home Hub.
+            store.current_user_status.set("🍵 休假中".into());
+            store.current_user_status_emoji.set("🍵".into());
+            store.current_user_status_text.set("休假中".into());
+            store.ws_connected.set(false);
+            store.ws_connecting.set(true);
+            store.connection_grace_active.set(false);
+            store.ws_consecutive_failures.set(0);
+
+            let tab_sig = signal(0u8); // 0=desktop_hdr, 1=mobile_chat, 2=mobile_home, 3=mobile_msgs, 4=mobile_threads
+            let set_tab = |id: &'static str, idx: u8| {
+                oarchat_ui::ui_pressable(id, move || tab_sig.set(idx))
+                    .w(px(16.0))
+                    .h(px(16.0))
+            };
+            let to_syncing = oarchat_ui::ui_pressable("sa-syncing", move || {
+                batch(|| {
+                    store.ws_connecting.set(false);
+                    store.ws_connected.set(true);
+                    store.ws_syncing_visible.set(true);
+                });
+            })
+            .w(px(16.0))
+            .h(px(16.0));
+            let to_offline = oarchat_ui::ui_pressable("sa-offline", move || {
+                batch(|| {
+                    store.ws_syncing_visible.set(false);
+                    store.ws_connected.set(false);
+                    store.ws_connecting.set(false);
+                    store.ws_consecutive_failures.set(2);
+                });
+            })
+            .w(px(16.0))
+            .h(px(16.0));
+            let to_online = oarchat_ui::ui_pressable("sa-online", move || {
+                batch(|| {
+                    store.ws_syncing_visible.set(false);
+                    store.ws_connecting.set(false);
+                    store.ws_consecutive_failures.set(0);
+                    store.ws_connected.set(true);
+                });
+            })
+            .w(px(16.0))
+            .h(px(16.0));
+            let to_connecting = oarchat_ui::ui_pressable("sa-connecting", move || {
+                batch(|| {
+                    store.ws_syncing_visible.set(false);
+                    store.ws_connected.set(false);
+                    store.ws_consecutive_failures.set(0);
+                    store.connection_grace_active.set(false);
+                    store.ws_connecting.set(true);
+                });
+            })
+            .w(px(16.0))
+            .h(px(16.0));
+
+            let probe = text(move || {
+                format!(
+                    "state={:?}|online={}",
+                    store.connection_ui_state(),
+                    store.is_connection_online()
+                )
+            });
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .child(set_tab("sa-tab-desktop", 0))
+                        .child(set_tab("sa-tab-chat", 1))
+                        .child(set_tab("sa-tab-home", 2))
+                        .child(set_tab("sa-tab-msgs", 3))
+                        .child(set_tab("sa-tab-threads", 4))
+                        .child(to_connecting)
+                        .child(to_syncing)
+                        .child(to_offline)
+                        .child(to_online),
+                )
+                .child(probe)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(dynamic(move || match tab_sig.get() {
+                            0 => crate::workspace_chrome::channel_island_header(store),
+                            1 => crate::workspace_chrome::mobile_channel_chat_page_view(store),
+                            2 => crate::workspace_chrome::mobile_home_hub_view(store),
+                            3 => crate::workspace_chrome::mobile_dms_list_view(store),
+                            _ => crate::workspace_chrome::mobile_threads_list_view(store),
+                        })),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<SchemeAConnectionFixture>());
+        cfg.viewport = Size::new(Points(393.0), Points(852.0));
+        cfg.environment.network = Network::new(NetworkKind::Wifi);
+        let mut app = Headless::start(cfg).expect("start SchemeAConnectionFixture");
+
+        // 1. Desktop Channel Header: Connecting -> Syncing -> Offline -> tap retry -> Online
+        app.wait_for("id:channel-connection-pill")
+            .expect("desktop connecting pill");
+        app.wait_for("连接中…")
+            .expect("desktop connecting ellipsis");
+        app.press("id:sa-syncing").expect("switch to syncing");
+        app.wait_for("text:state=SyncingVisible|online=true")
+            .expect("SyncingVisible must report online=true");
+        app.wait_for("同步中…").expect("desktop syncing label");
+        app.press("id:sa-offline").expect("switch to offline");
+        app.wait_for("离线 · 重试")
+            .expect("desktop offline retry label");
+        app.press("id:channel-connection-pill")
+            .expect("tap desktop offline retry pill");
+        app.wait_for("text:state=ConnectingVisible|online=false")
+            .expect("tapping desktop offline pill must trigger reconnect immediately");
+
+        // 2. Mobile Channel Chat: preserves channel title + inline subtitle Connecting/Syncing/Offline
+        app.press("id:sa-tab-chat").expect("open mobile chat");
+        app.wait_for("id:mobile-chat-connection-status")
+            .expect("mobile chat inline connecting subtitle");
+        app.wait_for("连接中…")
+            .expect("mobile chat connecting label");
+        app.press("id:sa-syncing").expect("chat syncing");
+        app.wait_for("同步消息中…")
+            .expect("mobile chat syncing messages label");
+        app.press("id:sa-offline").expect("chat offline");
+        app.wait_for("离线 · 点击重试")
+            .expect("mobile chat offline tap-to-retry");
+        app.press("id:mobile-channel-title-btn")
+            .expect("tap mobile chat 44pt header while offline must trigger reconnect");
+        app.wait_for("text:state=ConnectingVisible|online=false")
+            .expect("tapping mobile chat offline header must trigger immediate ConnectingVisible without grace vanish");
+        app.press("id:sa-online").expect("chat online");
+        app.wait_for("text:state=Online|online=true")
+            .expect("chat online state");
+        assert!(
+            app.screen()
+                .layout("id:mobile-chat-connection-status")
+                .unwrap()
+                .is_none(),
+            "mobile chat connection subtitle must hide when online"
+        );
+
+        // 3. Mobile Home Hub: active custom status ("休假中") must NOT swallow Connecting/Offline!
+        app.press("id:sa-tab-home").expect("open mobile home");
+        app.wait_for("🍵 休假中 · 5 条未读")
+            .expect("custom status visible when online");
+        app.press("id:sa-connecting").expect("home connecting");
+        app.wait_for("id:mobile-home-connection-status")
+            .expect("mobile home must show connection status above custom status");
+        app.wait_for("连接中…")
+            .expect("mobile home connecting label");
+        app.press("id:sa-offline").expect("home offline");
+        app.wait_for("离线 · 点击重试")
+            .expect("mobile home offline retry label");
+
+        // 4. Mobile Messages Tab & Threads Tab inline pills beside titles
+        app.press("id:sa-tab-msgs").expect("open mobile messages");
+        app.wait_for("id:mobile-messages-connection-pill")
+            .expect("mobile messages inline connection pill");
+        app.press("id:sa-tab-threads").expect("open mobile threads");
+        app.wait_for("id:mobile-threads-connection-pill")
+            .expect("mobile threads inline connection pill");
+        app.press("id:sa-online").expect("threads online");
+        app.wait_for("text:state=Online|online=true")
+            .expect("online");
+        assert!(
+            app.screen()
+                .layout("id:mobile-threads-connection-pill")
+                .unwrap()
+                .is_none(),
+            "mobile threads pill must hide when online"
+        );
     }
 
     #[test]

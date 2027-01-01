@@ -34,6 +34,8 @@ pub struct NativeMediaPickerOptions {
     /// When `true`, picked items are streamed into private cache files on disk
     /// (`NativePickedMedia::StagedFile`) instead of loading whole batches into RAM.
     pub stage_to_disk: bool,
+    /// When `true`, restrict the native picker to images only (e.g., avatar uploads).
+    pub images_only: bool,
 }
 
 impl Default for NativeMediaPickerOptions {
@@ -43,6 +45,7 @@ impl Default for NativeMediaPickerOptions {
             max_bytes: 100 * 1024 * 1024,
             is_dark: None,
             stage_to_disk: true,
+            images_only: false,
         }
     }
 }
@@ -129,6 +132,7 @@ where
             max_bytes,
             is_dark: None,
             stage_to_disk: false,
+            images_only: false,
         },
         |_| {},
         on_done,
@@ -234,6 +238,115 @@ pub fn capture_native_camera<F>(
             "native camera capture is only available on iOS and Android".into(),
         ));
     }
+}
+
+/// Coordinates parallel payload preparation (e.g., `PHPicker` item-provider loading or
+/// camera JPEG encoding) with UIKit's animated `dismissViewControllerAnimated:YES` so
+/// `on_done` fires ONLY after **both** work and UIKit dismissal have completed — zero
+/// latency overhead while guaranteeing `NativePickerGuard` never releases mid-dismissal.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) struct DismissalResultGate<T> {
+    dismissed: bool,
+    result: Option<T>,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl<T> DismissalResultGate<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            dismissed: false,
+            result: None,
+        }
+    }
+
+    pub(crate) fn mark_dismissed(&mut self) -> Option<T> {
+        self.dismissed = true;
+        self.result.take()
+    }
+
+    pub(crate) fn set_result(&mut self, value: T) -> Option<T> {
+        if self.dismissed {
+            Some(value)
+        } else {
+            self.result = Some(value);
+            None
+        }
+    }
+}
+
+static EXTERNAL_PICKER_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// RAII slot held while an external OS file picker (`nsh_core::prelude::pick_files`) is
+/// active on iOS so `oarchat-nshm` sheets (`PHPicker`, Camera, Share, Export, `ASWebAuth`)
+/// and `nsh-platform-ios`'s `UIDocumentPickerViewController` are mutually exclusive.
+pub struct IosExternalPickerSlot {
+    armed: bool,
+}
+
+impl Drop for IosExternalPickerSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            EXTERNAL_PICKER_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Acquires the cross-picker single-flight slot before launching `nsh_core::prelude::pick_files`
+/// on iOS, waiting until `rootViewController` has no active modal sheet or navigation transition
+/// (up to `4 × 200ms`). Returns `None` if UIKit remains busy so callers never present into an
+/// active transition or wedge `native_picker_in_flight`. No-op on non-iOS platforms.
+pub fn acquire_ios_external_picker_slot<F>(on_done: F)
+where
+    F: FnOnce(Option<IosExternalPickerSlot>) + Send + 'static,
+{
+    #[cfg(target_os = "ios")]
+    {
+        let cb =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(on_done)
+                as Box<dyn FnOnce(Option<IosExternalPickerSlot>) + Send + 'static>)));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            ios_picker::acquire_external_picker_slot_on_main(4, cb);
+        });
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        on_done(Some(IosExternalPickerSlot { armed: false }));
+    }
+}
+
+/// Waits on the iOS main queue until any active `presentedViewController` dismissal animation
+/// completes (up to ~1.2s) before releasing `IosExternalPickerSlot` and `NativePickerGuard`.
+/// No-op on non-iOS platforms.
+pub fn wait_for_ios_presentation_settled<F>(on_done: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(target_os = "ios")]
+    {
+        let cb = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            Box::new(on_done) as Box<dyn FnOnce() + Send + 'static>
+        )));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            crate::share::ios_impl::wait_until_presentation_settled_on_main(10, cb);
+        });
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        on_done();
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn clear_stale_ios_picker_state_on_main() {
+    EXTERNAL_PICKER_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    ios_picker::clear_stale_picker_state_on_main();
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn is_ios_picker_lock_held() -> bool {
+    ios_picker::is_picker_lock_held()
+        || EXTERNAL_PICKER_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Opens the app's system settings page on iOS (`app-settings:`) so users who previously
@@ -1448,8 +1561,8 @@ mod ios_picker {
         read_picked_file_bounded, replace_extension, sweep_staging_dir,
     };
     use super::{
-        NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions, NativeMediaProgress,
-        NativePickedMedia,
+        DismissalResultGate, NativeCameraMode, NativeCameraOutcome, NativeMediaPickerOptions,
+        NativeMediaProgress, NativePickedMedia,
     };
     use crate::share::{apple_helpers, ios_impl};
     use block2::RcBlock;
@@ -1460,7 +1573,7 @@ mod ios_picker {
         rc::{Allocated, Retained, autoreleasepool},
         runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
     };
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, CString};
     use std::io::Write as _;
     use std::path::Path;
@@ -1614,6 +1727,9 @@ mod ios_picker {
         Arc<Mutex<Option<Box<dyn FnOnce(NativeCameraOutcome) + Send + 'static>>>>;
 
     static NEXT_PICKER_ID: AtomicU64 = AtomicU64::new(1);
+    /// Single-flight gate across the Engine-thread -> Main-queue dispatch gap so rapid
+    /// double-taps on `[🖼]` / Camera cannot queue overlapping UIKit modal presentations.
+    static NATIVE_PICKER_PRESENTATION_LOCK: AtomicBool = AtomicBool::new(false);
 
     struct ProgressBatch {
         id: u64,
@@ -1624,16 +1740,332 @@ mod ios_picker {
         on_progress: ProgressCallback,
     }
 
+    struct ShownPickerEntry {
+        id: u64,
+        picker: Retained<AnyObject>,
+        delegate: Retained<MediaPickerDelegate>,
+        installed_sheet_delegate: Cell<bool>,
+    }
+
+    struct ShownCameraEntry {
+        id: u64,
+        picker: Retained<AnyObject>,
+        delegate: Retained<CameraPickerDelegate>,
+    }
+
     thread_local! {
-        static SHOWN_PICKERS: RefCell<Vec<Retained<MediaPickerDelegate>>> =
+        static SHOWN_PICKERS: RefCell<Vec<ShownPickerEntry>> =
             const { RefCell::new(Vec::new()) };
-        static SHOWN_CAMERAS: RefCell<Vec<Retained<CameraPickerDelegate>>> =
+        static SHOWN_CAMERAS: RefCell<Vec<ShownCameraEntry>> =
             const { RefCell::new(Vec::new()) };
         static ACTIVE_PROGRESS: RefCell<Vec<ProgressBatch>> = const { RefCell::new(Vec::new()) };
     }
 
+    pub(crate) fn is_picker_lock_held() -> bool {
+        NATIVE_PICKER_PRESENTATION_LOCK.load(Ordering::Acquire)
+    }
+
+    pub(super) fn acquire_external_picker_slot_on_main(
+        retries_left: u8,
+        on_done: Arc<
+            Mutex<Option<Box<dyn FnOnce(Option<super::IosExternalPickerSlot>) + Send + 'static>>>,
+        >,
+    ) {
+        let finish = |slot: Option<super::IosExternalPickerSlot>| {
+            if let Some(cb) = on_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb(slot);
+            }
+        };
+        reap_detached_entries_on_main();
+        match unsafe { ios_impl::root_vc_for_presentation() } {
+            ios_impl::RootPresentationTarget::Ready(_) => {
+                if super::EXTERNAL_PICKER_IN_FLIGHT
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    finish(Some(super::IosExternalPickerSlot { armed: true }));
+                } else {
+                    finish(None);
+                }
+            }
+            ios_impl::RootPresentationTarget::Busy if retries_left > 0 => {
+                let when = dispatch2::DispatchTime::NOW.time(200_000_000);
+                let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                    acquire_external_picker_slot_on_main(retries_left - 1, on_done);
+                });
+            }
+            ios_impl::RootPresentationTarget::Busy
+            | ios_impl::RootPresentationTarget::Unavailable => {
+                finish(None);
+            }
+        }
+    }
+
+    pub(crate) fn clear_stale_picker_state_on_main() {
+        SHOWN_PICKERS.with_borrow_mut(|shown| {
+            for entry in shown.drain(..) {
+                unsafe {
+                    detach_picker_delegates(&entry.picker, entry.installed_sheet_delegate.get())
+                };
+                finish_once(&entry.delegate.ivars().on_done, Some(Vec::new()));
+            }
+        });
+        SHOWN_CAMERAS.with_borrow_mut(|shown| {
+            for entry in shown.drain(..) {
+                let nil_obj: *const AnyObject = std::ptr::null();
+                let _: () = unsafe { msg_send![&*entry.picker, setDelegate: nil_obj] };
+                finish_camera_once(
+                    &entry.delegate.ivars().on_done,
+                    NativeCameraOutcome::Cancelled,
+                );
+            }
+        });
+        NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+    }
+
+    /// Reaps any tracked picker/camera whose `presentingViewController` is already `nil`
+    /// (for example if UIKit dismissed a sheet without firing a delegate callback), preventing
+    /// `NATIVE_PICKER_PRESENTATION_LOCK` from ever wedging permanently.
+    fn reap_detached_entries_on_main() {
+        SHOWN_PICKERS.with_borrow_mut(|shown| {
+            let mut i = 0;
+            while i < shown.len() {
+                let presenter: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*shown[i].picker, presentingViewController] };
+                let being_presented: Bool =
+                    unsafe { msg_send![&*shown[i].picker, isBeingPresented] };
+                if presenter.is_none() && !being_presented.as_bool() {
+                    let entry = shown.remove(i);
+                    unsafe {
+                        detach_picker_delegates(
+                            &entry.picker,
+                            entry.installed_sheet_delegate.get(),
+                        );
+                    }
+                    finish_once(&entry.delegate.ivars().on_done, Some(Vec::new()));
+                } else {
+                    i += 1;
+                }
+            }
+        });
+        SHOWN_CAMERAS.with_borrow_mut(|shown| {
+            let mut i = 0;
+            while i < shown.len() {
+                let presenter: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*shown[i].picker, presentingViewController] };
+                let being_presented: Bool =
+                    unsafe { msg_send![&*shown[i].picker, isBeingPresented] };
+                if presenter.is_none() && !being_presented.as_bool() {
+                    let entry = shown.remove(i);
+                    let nil_obj: *const AnyObject = std::ptr::null();
+                    let _: () = unsafe { msg_send![&*entry.picker, setDelegate: nil_obj] };
+                    finish_camera_once(
+                        &entry.delegate.ivars().on_done,
+                        NativeCameraOutcome::Cancelled,
+                    );
+                } else {
+                    i += 1;
+                }
+            }
+        });
+        let still_open = SHOWN_PICKERS.with_borrow(|s| !s.is_empty())
+            || SHOWN_CAMERAS.with_borrow(|s| !s.is_empty());
+        if !still_open {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    unsafe fn detach_picker_delegates(picker: &AnyObject, detach_sheet_delegate: bool) {
+        let nil_obj: *const AnyObject = std::ptr::null();
+        let _: () = unsafe { msg_send![picker, setDelegate: nil_obj] };
+        if detach_sheet_delegate {
+            let sheet: Option<Retained<AnyObject>> =
+                unsafe { msg_send![picker, presentationController] };
+            if let Some(sheet) = sheet {
+                let _: () = unsafe { msg_send![&*sheet, setDelegate: nil_obj] };
+            }
+        }
+    }
+
+    unsafe fn attach_sheet_delegate_if_empty(
+        picker: &AnyObject,
+        delegate: &MediaPickerDelegate,
+    ) -> bool {
+        let sheet: Option<Retained<AnyObject>> =
+            unsafe { msg_send![picker, presentationController] };
+        let Some(sheet) = sheet else {
+            return false;
+        };
+        let existing: Option<Retained<AnyObject>> = unsafe { msg_send![&*sheet, delegate] };
+        if existing.is_none() {
+            let _: () = unsafe { msg_send![&*sheet, setDelegate: delegate] };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_shown_picker_cleanup(id: u64) {
+        SHOWN_PICKERS.with_borrow_mut(|shown| {
+            if let Some(pos) = shown.iter().position(|e| e.id == id) {
+                let entry = shown.remove(pos);
+                unsafe {
+                    detach_picker_delegates(&entry.picker, entry.installed_sheet_delegate.get());
+                }
+            }
+        });
+        let still_open = SHOWN_PICKERS.with_borrow(|s| !s.is_empty())
+            || SHOWN_CAMERAS.with_borrow(|s| !s.is_empty());
+        if !still_open {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    fn finish_shown_camera_cleanup(id: u64) {
+        SHOWN_CAMERAS.with_borrow_mut(|shown| {
+            if let Some(pos) = shown.iter().position(|e| e.id == id) {
+                let entry = shown.remove(pos);
+                let nil_obj: *const AnyObject = std::ptr::null();
+                let _: () = unsafe { msg_send![&*entry.picker, setDelegate: nil_obj] };
+            }
+        });
+        let still_open = SHOWN_PICKERS.with_borrow(|s| !s.is_empty())
+            || SHOWN_CAMERAS.with_borrow(|s| !s.is_empty());
+        if !still_open {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    /// Safely dismisses a presented picker/camera VC without racing an in-flight
+    /// presentation or double-dismissing an interactive swipe-down, retaining the delegate
+    /// until UIKit's dismissal completion actually runs and then invoking `on_dismissed`.
+    fn dismiss_picker_entry_safely(
+        id: u64,
+        is_camera: bool,
+        retries_left: u8,
+        on_dismissed: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>,
+    ) {
+        let picker: Option<Retained<AnyObject>> = if is_camera {
+            SHOWN_CAMERAS
+                .with_borrow(|shown| shown.iter().find(|e| e.id == id).map(|e| e.picker.clone()))
+        } else {
+            SHOWN_PICKERS
+                .with_borrow(|shown| shown.iter().find(|e| e.id == id).map(|e| e.picker.clone()))
+        };
+        let cleanup_and_notify = {
+            let on_dismissed = on_dismissed.clone();
+            move || {
+                if is_camera {
+                    finish_shown_camera_cleanup(id);
+                } else {
+                    finish_shown_picker_cleanup(id);
+                }
+                if let Some(cb) = on_dismissed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    cb();
+                }
+            }
+        };
+        let Some(picker) = picker else {
+            cleanup_and_notify();
+            return;
+        };
+        unsafe {
+            let presenter: Option<Retained<AnyObject>> =
+                msg_send![&*picker, presentingViewController];
+            if presenter.is_none() {
+                cleanup_and_notify();
+                return;
+            }
+            let being_dismissed: Bool = msg_send![&*picker, isBeingDismissed];
+            let being_presented: Bool = msg_send![&*picker, isBeingPresented];
+            let coord: Option<Retained<AnyObject>> = msg_send![&*picker, transitionCoordinator];
+            if being_dismissed.as_bool() {
+                // Already dismissing (e.g., interactive swipe-down); never double-dismiss.
+                if let Some(coord) = coord {
+                    let nil_anim: *const AnyObject = std::ptr::null();
+                    let on_d = on_dismissed.clone();
+                    let wait = RcBlock::new(move |_ctx: *mut AnyObject| {
+                        let on_d = on_d.clone();
+                        dispatch2::DispatchQueue::main().exec_async(move || {
+                            if is_camera {
+                                finish_shown_camera_cleanup(id);
+                            } else {
+                                finish_shown_picker_cleanup(id);
+                            }
+                            if let Some(cb) = on_d.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                cb();
+                            }
+                        });
+                    });
+                    let scheduled: Bool = msg_send![
+                        &*coord,
+                        animateAlongsideTransition: nil_anim,
+                        completion: &*wait
+                    ];
+                    if scheduled.as_bool() {
+                        return;
+                    }
+                }
+                dispatch2::DispatchQueue::main().exec_async(cleanup_and_notify);
+                return;
+            }
+            if (being_presented.as_bool() || coord.is_some()) && retries_left > 0 {
+                // Presentation transition still running: wait for it to finish before dismissing,
+                // otherwise UIKit silently drops `dismissViewControllerAnimated:` and traps the sheet.
+                if let Some(coord) = coord {
+                    let nil_anim: *const AnyObject = std::ptr::null();
+                    let on_d = on_dismissed.clone();
+                    let wait = RcBlock::new(move |_ctx: *mut AnyObject| {
+                        let on_d = on_d.clone();
+                        dispatch2::DispatchQueue::main().exec_async(move || {
+                            dismiss_picker_entry_safely(id, is_camera, retries_left - 1, on_d);
+                        });
+                    });
+                    let scheduled: Bool = msg_send![
+                        &*coord,
+                        animateAlongsideTransition: nil_anim,
+                        completion: &*wait
+                    ];
+                    if scheduled.as_bool() {
+                        return;
+                    }
+                }
+                let when = dispatch2::DispatchTime::NOW.time(120_000_000);
+                let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                    dismiss_picker_entry_safely(id, is_camera, retries_left - 1, on_dismissed);
+                });
+                return;
+            }
+            let done = RcBlock::new(move || {
+                if is_camera {
+                    finish_shown_camera_cleanup(id);
+                } else {
+                    finish_shown_picker_cleanup(id);
+                }
+                if let Some(cb) = on_dismissed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    cb();
+                }
+            });
+            let _: () = msg_send![
+                &*picker,
+                dismissViewControllerAnimated: Bool::YES,
+                completion: &*done
+            ];
+        }
+    }
+
     struct DelegateIvars {
         id: u64,
+        dismissed: Cell<bool>,
         options: NativeMediaPickerOptions,
         on_progress: ProgressCallback,
         on_done: DoneCallback,
@@ -1641,6 +2073,7 @@ mod ios_picker {
 
     struct CameraDelegateIvars {
         id: u64,
+        dismissed: Cell<bool>,
         max_bytes: u64,
         on_done: CameraDoneCallback,
     }
@@ -2253,41 +2686,58 @@ mod ios_picker {
 
         impl MediaPickerDelegate {
             #[unsafe(method(picker:didFinishPicking:))]
-            fn did_finish(&self, picker: &AnyObject, results: &AnyObject) {
-                let nil_completion: *const AnyObject = std::ptr::null();
-                let _: () = unsafe {
-                    msg_send![
-                        picker,
-                        dismissViewControllerAnimated: Bool::YES,
-                        completion: nil_completion
-                    ]
-                };
+            fn did_finish(&self, _picker: &AnyObject, results: &AnyObject) {
                 let ivars = self.ivars();
+                if ivars.dismissed.replace(true) {
+                    return;
+                }
+                // Gate `on_done` behind BOTH item loading and UIKit's dismissal completion so
+                // `NativePickerGuard` stays held until the 350ms dismissal animation ends and
+                // follow-up sheets (`MediaStaging`, `UIDocumentPicker`, etc.) never collide.
+                let gate: Arc<Mutex<DismissalResultGate<Option<Vec<NativePickedMedia>>>>> =
+                    Arc::new(Mutex::new(DismissalResultGate::new()));
+                let real_done = ivars.on_done.clone();
+                let gate_on_dismiss = gate.clone();
+                let done_on_dismiss = real_done.clone();
+                let on_dismissed: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>> =
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        let ready = gate_on_dismiss
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_dismissed();
+                        if let Some(res) = ready {
+                            finish_once(&done_on_dismiss, res);
+                        }
+                    }))));
+                let gated_done: DoneCallback = Arc::new(Mutex::new(Some(Box::new(move |res| {
+                    let ready = gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_result(res);
+                    if let Some(res) = ready {
+                        finish_once(&real_done, res);
+                    }
+                }))));
+                dismiss_picker_entry_safely(ivars.id, false, 4, on_dismissed);
                 read_results(
                     results,
                     ivars.options,
                     ivars.on_progress.clone(),
-                    ivars.on_done.clone(),
+                    gated_done,
                 );
-                self.forget();
             }
 
             #[unsafe(method(presentationControllerDidDismiss:))]
             fn did_dismiss(&self, _controller: &AnyObject) {
-                finish_once(&self.ivars().on_done, Some(Vec::new()));
-                self.forget();
+                let ivars = self.ivars();
+                if ivars.dismissed.replace(true) {
+                    return;
+                }
+                finish_shown_picker_cleanup(ivars.id);
+                finish_once(&ivars.on_done, Some(Vec::new()));
             }
         }
     );
-
-    impl MediaPickerDelegate {
-        fn forget(&self) {
-            let id = self.ivars().id;
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                SHOWN_PICKERS.with_borrow_mut(|shown| shown.retain(|d| d.ivars().id != id));
-            });
-        }
-    }
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -2299,45 +2749,56 @@ mod ios_picker {
 
         impl CameraPickerDelegate {
             #[unsafe(method(imagePickerController:didFinishPickingMediaWithInfo:))]
-            fn did_finish_camera(&self, picker: &AnyObject, info: &AnyObject) {
-                let nil_completion: *const AnyObject = std::ptr::null();
-                let _: () = unsafe {
-                    msg_send![
-                        picker,
-                        dismissViewControllerAnimated: Bool::YES,
-                        completion: nil_completion
-                    ]
-                };
-                let max_bytes = self.ivars().max_bytes;
-                let cb = self.ivars().on_done.clone();
-                handle_camera_info(info, max_bytes, cb);
-                self.forget();
+            fn did_finish_camera(&self, _picker: &AnyObject, info: &AnyObject) {
+                let ivars = self.ivars();
+                if ivars.dismissed.replace(true) {
+                    return;
+                }
+                let gate: Arc<Mutex<DismissalResultGate<NativeCameraOutcome>>> =
+                    Arc::new(Mutex::new(DismissalResultGate::new()));
+                let real_done = ivars.on_done.clone();
+                let gate_on_dismiss = gate.clone();
+                let done_on_dismiss = real_done.clone();
+                let on_dismissed: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>> =
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        let ready = gate_on_dismiss
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_dismissed();
+                        if let Some(outcome) = ready {
+                            finish_camera_once(&done_on_dismiss, outcome);
+                        }
+                    }))));
+                let gated_done: CameraDoneCallback =
+                    Arc::new(Mutex::new(Some(Box::new(move |outcome| {
+                        let ready = gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_result(outcome);
+                        if let Some(outcome) = ready {
+                            finish_camera_once(&real_done, outcome);
+                        }
+                    }))));
+                dismiss_picker_entry_safely(ivars.id, true, 4, on_dismissed);
+                let max_bytes = ivars.max_bytes;
+                handle_camera_info(info, max_bytes, gated_done);
             }
 
             #[unsafe(method(imagePickerControllerDidCancel:))]
-            fn did_cancel_camera(&self, picker: &AnyObject) {
-                let nil_completion: *const AnyObject = std::ptr::null();
-                let _: () = unsafe {
-                    msg_send![
-                        picker,
-                        dismissViewControllerAnimated: Bool::YES,
-                        completion: nil_completion
-                    ]
-                };
-                finish_camera_once(&self.ivars().on_done, NativeCameraOutcome::Cancelled);
-                self.forget();
+            fn did_cancel_camera(&self, _picker: &AnyObject) {
+                let ivars = self.ivars();
+                if ivars.dismissed.replace(true) {
+                    return;
+                }
+                let cb = ivars.on_done.clone();
+                let on_dismissed: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>> =
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        finish_camera_once(&cb, NativeCameraOutcome::Cancelled);
+                    }))));
+                dismiss_picker_entry_safely(ivars.id, true, 4, on_dismissed);
             }
         }
     );
-
-    impl CameraPickerDelegate {
-        fn forget(&self) {
-            let id = self.ivars().id;
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                SHOWN_CAMERAS.with_borrow_mut(|shown| shown.retain(|d| d.ivars().id != id));
-            });
-        }
-    }
 
     fn handle_camera_info(info: &AnyObject, max_bytes: u64, on_done: CameraDoneCallback) {
         spawn_sweep_staging_dir();
@@ -2528,40 +2989,94 @@ mod ios_picker {
         on_progress: ProgressCallback,
         on_done: DoneCallback,
     ) {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if MainThreadMarker::new().is_none() {
+            finish_once(&on_done, Some(Vec::new()));
+            return;
+        }
+        if AnyClass::get(c"PHPickerConfiguration").is_none()
+            || AnyClass::get(c"PHPickerFilter").is_none()
+            || AnyClass::get(c"PHPickerViewController").is_none()
+            || AnyClass::get(c"NSMutableArray").is_none()
+        {
+            // PhotosUI genuinely unavailable -> allow caller fallback to generic file picker.
             finish_once(&on_done, None);
             return;
+        }
+        // Reap any already-detached picker before acquiring the single-flight lock (both run
+        // synchronously on the main queue). Never return `None` when busy (`None` triggers
+        // `nsh_core::prelude::pick_files` fallback!).
+        reap_detached_entries_on_main();
+        if crate::auth_session::is_ios_auth_session_active()
+            || super::EXTERNAL_PICKER_IN_FLIGHT.load(Ordering::Acquire)
+            || NATIVE_PICKER_PRESENTATION_LOCK
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            finish_once(&on_done, Some(Vec::new()));
+            return;
+        }
+        present_photos_and_videos_picker_locked(options, 3, on_progress, on_done);
+    }
+
+    fn present_photos_and_videos_picker_locked(
+        options: NativeMediaPickerOptions,
+        retries_left: u8,
+        on_progress: ProgressCallback,
+        on_done: DoneCallback,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+            finish_once(&on_done, Some(Vec::new()));
+            return;
         };
-        let (Some(config_cls), Some(filter_cls), Some(picker_cls), Some(arr_cls), Some(top_vc)) = (
+        let (Some(config_cls), Some(filter_cls), Some(picker_cls), Some(arr_cls)) = (
             AnyClass::get(c"PHPickerConfiguration"),
             AnyClass::get(c"PHPickerFilter"),
             AnyClass::get(c"PHPickerViewController"),
             AnyClass::get(c"NSMutableArray"),
-            unsafe { ios_impl::top_presented_vc() },
         ) else {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
             finish_once(&on_done, None);
             return;
         };
 
-        unsafe {
-            let existing_presented: Option<Retained<AnyObject>> =
-                msg_send![&*top_vc, presentedViewController];
-            let being_dismissed: Bool = msg_send![&*top_vc, isBeingDismissed];
-            if existing_presented.is_some() || being_dismissed.as_bool() {
-                finish_once(&on_done, None);
+        let top_vc = match unsafe { ios_impl::root_vc_for_presentation_raw() } {
+            ios_impl::RootPresentationTarget::Ready(vc) => vc,
+            ios_impl::RootPresentationTarget::Busy if retries_left > 0 => {
+                let when = dispatch2::DispatchTime::NOW.time(220_000_000);
+                let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                    present_photos_and_videos_picker_locked(
+                        options,
+                        retries_left - 1,
+                        on_progress,
+                        on_done,
+                    );
+                });
                 return;
             }
+            ios_impl::RootPresentationTarget::Busy
+            | ios_impl::RootPresentationTarget::Unavailable => {
+                NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+                finish_once(&on_done, Some(Vec::new()));
+                return;
+            }
+        };
 
+        unsafe {
             let config: Retained<AnyObject> = msg_send![config_cls, new];
             let _: () = msg_send![&*config, setSelectionLimit: options.limit as isize];
             let img_filter: Retained<AnyObject> = msg_send![filter_cls, imagesFilter];
-            let vid_filter: Retained<AnyObject> = msg_send![filter_cls, videosFilter];
-            let subfilters: Retained<AnyObject> = msg_send![arr_cls, arrayWithCapacity: 2usize];
-            let _: () = msg_send![&*subfilters, addObject: &*img_filter];
-            let _: () = msg_send![&*subfilters, addObject: &*vid_filter];
-            let combined: Retained<AnyObject> =
-                msg_send![filter_cls, anyFilterMatchingSubfilters: &*subfilters];
-            let _: () = msg_send![&*config, setFilter: &*combined];
+            if options.images_only {
+                let _: () = msg_send![&*config, setFilter: &*img_filter];
+            } else {
+                let vid_filter: Retained<AnyObject> = msg_send![filter_cls, videosFilter];
+                let subfilters: Retained<AnyObject> = msg_send![arr_cls, arrayWithCapacity: 2usize];
+                let _: () = msg_send![&*subfilters, addObject: &*img_filter];
+                let _: () = msg_send![&*subfilters, addObject: &*vid_filter];
+                let combined: Retained<AnyObject> =
+                    msg_send![filter_cls, anyFilterMatchingSubfilters: &*subfilters];
+                let _: () = msg_send![&*config, setFilter: &*combined];
+            }
             // PHPickerConfigurationAssetRepresentationModeCompatible = 2:
             // delivers browser/cross-platform compatible JPEG/H.264 representations.
             let _: () = msg_send![&*config, setPreferredAssetRepresentationMode: 2isize];
@@ -2577,7 +3092,8 @@ mod ios_picker {
             let picker: Option<Retained<AnyObject>> =
                 msg_send![alloc, initWithConfiguration: &*config];
             let Some(picker) = picker else {
-                finish_once(&on_done, None);
+                NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+                finish_once(&on_done, Some(Vec::new()));
                 return;
             };
 
@@ -2593,24 +3109,44 @@ mod ios_picker {
             let id = NEXT_PICKER_ID.fetch_add(1, Ordering::Relaxed);
             let delegate = MediaPickerDelegate::alloc(mtm).set_ivars(DelegateIvars {
                 id,
+                dismissed: Cell::new(false),
                 options,
                 on_progress,
                 on_done: on_done.clone(),
             });
             let delegate: Retained<MediaPickerDelegate> = msg_send![super(delegate), init];
             let _: () = msg_send![&*picker, setDelegate: &*delegate];
-            let sheet: Option<Retained<AnyObject>> = msg_send![&*picker, presentationController];
-            if let Some(sheet) = sheet {
-                let _: () = msg_send![&*sheet, setDelegate: &*delegate];
-            }
+            let installed = attach_sheet_delegate_if_empty(&picker, &delegate);
 
-            SHOWN_PICKERS.with_borrow_mut(|shown| shown.push(delegate));
-            let nil_completion: *const AnyObject = std::ptr::null();
+            SHOWN_PICKERS.with_borrow_mut(|shown| {
+                shown.push(ShownPickerEntry {
+                    id,
+                    picker: picker.clone(),
+                    delegate,
+                    installed_sheet_delegate: Cell::new(installed),
+                });
+            });
+            // Re-verify sheet presentation delegate once presentation finishes in case iOS
+            // adapted/re-allocated `presentationController` during the transition, without
+            // clobbering any system-owned delegate.
+            let presented = RcBlock::new(move || {
+                SHOWN_PICKERS.with_borrow(|shown| {
+                    if let Some(entry) = shown.iter().find(|e| e.id == id)
+                        && !entry.installed_sheet_delegate.get()
+                    {
+                        let attached =
+                            attach_sheet_delegate_if_empty(&entry.picker, &entry.delegate);
+                        if attached {
+                            entry.installed_sheet_delegate.set(true);
+                        }
+                    }
+                });
+            });
             let _: () = msg_send![
                 &*top_vc,
                 presentViewController: &*picker,
                 animated: Bool::YES,
-                completion: nil_completion
+                completion: &*presented
             ];
         }
     }
@@ -2621,13 +3157,13 @@ mod ios_picker {
         is_dark: Option<bool>,
         on_done: CameraDoneCallback,
     ) {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if MainThreadMarker::new().is_none() {
             finish_camera_once(
                 &on_done,
                 NativeCameraOutcome::Unavailable("camera must launch on main thread".into()),
             );
             return;
-        };
+        }
         unsafe {
             let Some(picker_cls) = AnyClass::get(c"UIImagePickerController") else {
                 finish_camera_once(
@@ -2683,23 +3219,73 @@ mod ios_picker {
                 }
             }
 
-            let Some(top_vc) = ios_impl::top_presented_vc() else {
+            reap_detached_entries_on_main();
+            if crate::auth_session::is_ios_auth_session_active()
+                || super::EXTERNAL_PICKER_IN_FLIGHT.load(Ordering::Acquire)
+                || NATIVE_PICKER_PRESENTATION_LOCK
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                finish_camera_once(&on_done, NativeCameraOutcome::Cancelled);
+                return;
+            }
+            present_camera_picker_locked(mode, max_bytes, is_dark, 3, on_done);
+        }
+    }
+
+    fn present_camera_picker_locked(
+        mode: NativeCameraMode,
+        max_bytes: u64,
+        is_dark: Option<bool>,
+        retries_left: u8,
+        on_done: CameraDoneCallback,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+            finish_camera_once(
+                &on_done,
+                NativeCameraOutcome::Unavailable("camera must launch on main thread".into()),
+            );
+            return;
+        };
+        unsafe {
+            let Some(picker_cls) = AnyClass::get(c"UIImagePickerController") else {
+                NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
                 finish_camera_once(
                     &on_done,
-                    NativeCameraOutcome::Unavailable("no presenting view controller".into()),
+                    NativeCameraOutcome::Unavailable("UIImagePickerController unavailable".into()),
                 );
                 return;
             };
-            let existing_presented: Option<Retained<AnyObject>> =
-                msg_send![&*top_vc, presentedViewController];
-            let being_dismissed: Bool = msg_send![&*top_vc, isBeingDismissed];
-            if existing_presented.is_some() || being_dismissed.as_bool() {
-                finish_camera_once(
-                    &on_done,
-                    NativeCameraOutcome::Unavailable("another modal is currently presented".into()),
-                );
-                return;
-            }
+            let top_vc = match ios_impl::root_vc_for_presentation_raw() {
+                ios_impl::RootPresentationTarget::Ready(vc) => vc,
+                ios_impl::RootPresentationTarget::Busy if retries_left > 0 => {
+                    let when = dispatch2::DispatchTime::NOW.time(220_000_000);
+                    let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                        present_camera_picker_locked(
+                            mode,
+                            max_bytes,
+                            is_dark,
+                            retries_left - 1,
+                            on_done,
+                        );
+                    });
+                    return;
+                }
+                ios_impl::RootPresentationTarget::Busy => {
+                    NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+                    finish_camera_once(&on_done, NativeCameraOutcome::Cancelled);
+                    return;
+                }
+                ios_impl::RootPresentationTarget::Unavailable => {
+                    NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
+                    finish_camera_once(
+                        &on_done,
+                        NativeCameraOutcome::Unavailable("no presenting view controller".into()),
+                    );
+                    return;
+                }
+            };
 
             let picker: Retained<AnyObject> = msg_send![picker_cls, new];
             let _: () = msg_send![&*picker, setSourceType: 1isize];
@@ -2726,6 +3312,7 @@ mod ios_picker {
                     ok.as_bool()
                 });
                 if matches!(mode, NativeCameraMode::Video) && !has_mov {
+                    NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
                     finish_camera_once(
                         &on_done,
                         NativeCameraOutcome::Unavailable(
@@ -2735,6 +3322,7 @@ mod ios_picker {
                     return;
                 }
                 if matches!(mode, NativeCameraMode::Photo) && !has_img {
+                    NATIVE_PICKER_PRESENTATION_LOCK.store(false, Ordering::Release);
                     finish_camera_once(
                         &on_done,
                         NativeCameraOutcome::Unavailable(
@@ -2766,13 +3354,20 @@ mod ios_picker {
             let id = NEXT_PICKER_ID.fetch_add(1, Ordering::Relaxed);
             let delegate = CameraPickerDelegate::alloc(mtm).set_ivars(CameraDelegateIvars {
                 id,
+                dismissed: Cell::new(false),
                 max_bytes,
                 on_done: on_done.clone(),
             });
             let delegate: Retained<CameraPickerDelegate> = msg_send![super(delegate), init];
             let _: () = msg_send![&*picker, setDelegate: &*delegate];
 
-            SHOWN_CAMERAS.with_borrow_mut(|shown| shown.push(delegate));
+            SHOWN_CAMERAS.with_borrow_mut(|shown| {
+                shown.push(ShownCameraEntry {
+                    id,
+                    picker: picker.clone(),
+                    delegate,
+                });
+            });
             let nil_completion: *const AnyObject = std::ptr::null();
             let _: () = msg_send![
                 &*top_vc,
@@ -2933,6 +3528,7 @@ mod android_picker {
     fn build_system_photo_picker_intent<'local>(
         env: &mut JNIEnv<'local>,
         limit: u32,
+        images_only: bool,
     ) -> Result<JObject<'local>, String> {
         let action = env
             .new_string("android.provider.action.PICK_IMAGES")
@@ -2944,8 +3540,21 @@ mod android_picker {
                 &[JValue::Object(&action)],
             )
             .map_err(|e| e.to_string())?;
-        // IMPORTANT: Do NOT call `setType("image/*")` — omitting `setType` on
-        // `MediaStore.ACTION_PICK_IMAGES` shows BOTH photos AND videos natively!
+        // On `MediaStore.ACTION_PICK_IMAGES`, calling `setType("image/*")` restricts the picker
+        // strictly to photos (e.g., avatar upload), while omitting `setType` shows BOTH photos
+        // AND videos natively.
+        if images_only {
+            let img_type = env.new_string("image/*").map_err(|e| e.to_string())?;
+            let set_type = env.call_method(
+                &intent,
+                "setType",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&img_type)],
+            );
+            if clear_exc(env) || set_type.is_err() {
+                return Err("failed to set image/* type on photo picker intent".into());
+            }
+        }
         if limit > 1 {
             let sys_max = env
                 .call_static_method(
@@ -2985,9 +3594,10 @@ mod android_picker {
     fn build_get_content_media_intent<'local>(
         env: &mut JNIEnv<'local>,
         limit: u32,
+        images_only: bool,
     ) -> Result<JObject<'local>, String> {
         // API 26–29 fallback (or stripped AOSP without Photo Picker):
-        // `ACTION_GET_CONTENT` strictly filtered to `image/*` + `video/*`.
+        // `ACTION_GET_CONTENT` strictly filtered to `image/*` (when `images_only`) or `image/*` + `video/*`.
         let action = env
             .new_string("android.intent.action.GET_CONTENT")
             .map_err(|e| e.to_string())?;
@@ -3010,44 +3620,57 @@ mod android_picker {
         if clear_exc(env) || add_cat.is_err() {
             return Err("failed to add OPENABLE category to media intent".into());
         }
-        let all_type = env.new_string("*/*").map_err(|e| e.to_string())?;
-        let set_type = env.call_method(
-            &intent,
-            "setType",
-            "(Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(&all_type)],
-        );
-        if clear_exc(env) || set_type.is_err() {
-            return Err("failed to set MIME type on media intent".into());
-        }
-        let str_cls = env
-            .find_class("java/lang/String")
-            .map_err(|e| e.to_string())?;
-        let empty = env.new_string("").map_err(|e| e.to_string())?;
-        let mime_arr = env
-            .new_object_array(2, str_cls, &empty)
-            .map_err(|e| e.to_string())?;
-        let img_t = env.new_string("image/*").map_err(|e| e.to_string())?;
-        let vid_t = env.new_string("video/*").map_err(|e| e.to_string())?;
-        let set_0 = env.set_object_array_element(&mime_arr, 0, &img_t);
-        if clear_exc(env) || set_0.is_err() {
-            return Err("failed to populate MIME_TYPES[0]".into());
-        }
-        let set_1 = env.set_object_array_element(&mime_arr, 1, &vid_t);
-        if clear_exc(env) || set_1.is_err() {
-            return Err("failed to populate MIME_TYPES[1]".into());
-        }
-        let k_mimes = env
-            .new_string("android.intent.extra.MIME_TYPES")
-            .map_err(|e| e.to_string())?;
-        let put_mimes = env.call_method(
-            &intent,
-            "putExtra",
-            "(Ljava/lang/String;[Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(&k_mimes), JValue::Object(&mime_arr)],
-        );
-        if clear_exc(env) || put_mimes.is_err() {
-            return Err("failed to set MIME_TYPES extra on media intent".into());
+        if images_only {
+            let img_type = env.new_string("image/*").map_err(|e| e.to_string())?;
+            let set_type = env.call_method(
+                &intent,
+                "setType",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&img_type)],
+            );
+            if clear_exc(env) || set_type.is_err() {
+                return Err("failed to set image/* MIME type on media intent".into());
+            }
+        } else {
+            let all_type = env.new_string("*/*").map_err(|e| e.to_string())?;
+            let set_type = env.call_method(
+                &intent,
+                "setType",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&all_type)],
+            );
+            if clear_exc(env) || set_type.is_err() {
+                return Err("failed to set MIME type on media intent".into());
+            }
+            let str_cls = env
+                .find_class("java/lang/String")
+                .map_err(|e| e.to_string())?;
+            let empty = env.new_string("").map_err(|e| e.to_string())?;
+            let mime_arr = env
+                .new_object_array(2, str_cls, &empty)
+                .map_err(|e| e.to_string())?;
+            let img_t = env.new_string("image/*").map_err(|e| e.to_string())?;
+            let vid_t = env.new_string("video/*").map_err(|e| e.to_string())?;
+            let set_0 = env.set_object_array_element(&mime_arr, 0, &img_t);
+            if clear_exc(env) || set_0.is_err() {
+                return Err("failed to populate MIME_TYPES[0]".into());
+            }
+            let set_1 = env.set_object_array_element(&mime_arr, 1, &vid_t);
+            if clear_exc(env) || set_1.is_err() {
+                return Err("failed to populate MIME_TYPES[1]".into());
+            }
+            let k_mimes = env
+                .new_string("android.intent.extra.MIME_TYPES")
+                .map_err(|e| e.to_string())?;
+            let put_mimes = env.call_method(
+                &intent,
+                "putExtra",
+                "(Ljava/lang/String;[Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&k_mimes), JValue::Object(&mime_arr)],
+            );
+            if clear_exc(env) || put_mimes.is_err() {
+                return Err("failed to set MIME_TYPES extra on media intent".into());
+            }
         }
         if limit > 1 {
             if let Ok(k_multi) = env.new_string("android.intent.extra.ALLOW_MULTIPLE") {
@@ -3912,7 +4535,8 @@ mod android_picker {
         // to `ACTION_GET_CONTENT` (`image/*` + `video/*`) if `ActivityError::NotFound`.
         let res = with_android_ctx(|env, _ctx| {
             if supports_system_photo_picker(env) {
-                let intent = build_system_photo_picker_intent(env, options.limit)?;
+                let intent =
+                    build_system_photo_picker_intent(env, options.limit, options.images_only)?;
                 let fut = activity::start_for_result(env, &intent);
                 match block_on(fut) {
                     Ok(ans) => return Ok(ans),
@@ -3920,7 +4544,7 @@ mod android_picker {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            let fallback = build_get_content_media_intent(env, options.limit)?;
+            let fallback = build_get_content_media_intent(env, options.limit, options.images_only)?;
             let fut = activity::start_for_result(env, &fallback);
             block_on(fut).map_err(|e| e.to_string())
         })
@@ -3975,6 +4599,9 @@ mod android_picker {
                 let (raw_name, raw_mime, opt_size) =
                     query_uri_meta(env, &resolver, uri_ref.as_obj());
                 let preliminary_video = is_video_mime_or_name(&raw_mime, &raw_name);
+                if options.images_only && preliminary_video {
+                    return Err("skipped video when images_only is set".into());
+                }
                 let display_name = compose_filename(&raw_name, "", preliminary_video);
 
                 on_progress(NativeMediaProgress {
@@ -4463,5 +5090,37 @@ mod tests {
         assert!(defaults.stage_to_disk);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismissal_result_gate_waits_for_both_result_and_uikit_dismissal() {
+        // Order A: fast result (e.g. Cancel / cached photo) arrives before UIKit's 350ms
+        // dismiss animation completes -> must hold until `mark_dismissed`.
+        let mut gate_a = super::DismissalResultGate::new();
+        assert_eq!(gate_a.set_result("payload-a"), None);
+        assert_eq!(gate_a.mark_dismissed(), Some("payload-a"));
+        assert_eq!(gate_a.mark_dismissed(), None);
+
+        // Order B: slow result (e.g. iCloud video export / 48MP JPEG encode) arrives after
+        // UIKit dismissal completes -> must fire immediately on `set_result`.
+        let mut gate_b = super::DismissalResultGate::new();
+        assert_eq!(gate_b.mark_dismissed(), None);
+        assert_eq!(gate_b.set_result("payload-b"), Some("payload-b"));
+        assert_eq!(gate_b.mark_dismissed(), None);
+    }
+
+    #[test]
+    fn external_picker_slot_raii_releases_lock_on_drop() {
+        use std::sync::atomic::Ordering;
+        assert!(!super::EXTERNAL_PICKER_IN_FLIGHT.load(Ordering::Acquire));
+        super::EXTERNAL_PICKER_IN_FLIGHT.store(true, Ordering::Release);
+        {
+            let _slot = super::IosExternalPickerSlot { armed: true };
+            assert!(super::EXTERNAL_PICKER_IN_FLIGHT.load(Ordering::Acquire));
+        }
+        assert!(
+            !super::EXTERNAL_PICKER_IN_FLIGHT.load(Ordering::Acquire),
+            "dropping armed IosExternalPickerSlot must release EXTERNAL_PICKER_IN_FLIGHT"
+        );
     }
 }

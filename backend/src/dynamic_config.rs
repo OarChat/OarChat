@@ -362,7 +362,7 @@ domain_structs! {
         blocked_extensions: Vec<String> = [".exe", ".bat", ".cmd", ".scr", ".pif", ".msi", ".vbs"].into_iter().map(Into::into).collect(),
     }
     MessagingDomainConfig {
-        max_message_chars: usize = 4000, max_draft_chars: usize = 4000, max_attachments_per_msg: usize = 10,
+        max_message_chars: usize = 40_000, max_draft_chars: usize = 40_000, max_attachments_per_msg: usize = 10,
         max_dm_participants: usize = 8, invite_default_max_uses: i32 = 20, invite_default_ttl_days: i64 = 7,
         search_max_query_chars: usize = 200, search_max_terms: usize = 12,
         presence_ttl_secs: i64 = 60, ws_ping_interval_secs: u64 = 20,

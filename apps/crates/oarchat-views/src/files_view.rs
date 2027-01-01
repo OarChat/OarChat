@@ -146,26 +146,33 @@ pub(crate) fn open_file_preview(store: ClientStore, file: &WorkspaceFileItem) {
         return;
     }
     let _ = store.begin_file_preview_request();
-    let snip = format!(
-        "{} \u{00B7} {} \u{00B7} {}",
-        file.name,
-        file.mime,
-        att::format_file_size(file.size_bytes)
-    );
     store.overlay.set(Some(Ov::FilePreview {
         file_id: Some(file.id),
         name: file.name.clone(),
         mime: file.mime.clone(),
         size_bytes: file.size_bytes,
-        snippet: snip,
+        snippet: String::new(),
         origin,
     }));
-    // Gate text preview fetches on file size (L2) so multi-hundred-MB text/JSON files
-    // never blow client memory on preview open.
-    if file.size_bytes <= 2 * 1024 * 1024
-        && att::is_inline_previewable(&file.name, &file.mime, file.size_bytes)
-    {
-        live_api_ext::fetch_file_text_preview(store, file.id, file.name.clone(), file.mime.clone());
+    // Gate inline preview fetches by format-specific memory cap (15 MB rich binary / 2 MB text)
+    if att::is_inline_previewable(&file.name, &file.mime, file.size_bytes) {
+        live_api_ext::fetch_file_preview(
+            store,
+            file.id,
+            file.name.clone(),
+            file.mime.clone(),
+            file.size_bytes,
+        );
+    } else {
+        let fmt = crate::file_preview::classify_preview_format(&file.name, &file.mime);
+        if fmt.is_supported() && file.size_bytes > fmt.max_download_bytes() as u64 {
+            store.file_preview_error.set(Some((
+                file.id,
+                crate::file_preview::FilePreviewDecodeError::TooLarge {
+                    max_bytes: fmt.max_download_bytes() as u64,
+                },
+            )));
+        }
     }
 }
 
@@ -2774,6 +2781,8 @@ pub fn files_pane_view(store: ClientStore) -> View {
             .test_id("files-pane-root")
             .flex_1()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .pb(move || {
                 if compact {
                     px(keyboard_height().0.max(0.0))
@@ -2810,7 +2819,13 @@ pub fn files_pane_view(store: ClientStore) -> View {
             )
     });
 
-    view().flex_1().size_full().flex_col().child(shell)
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .child(shell)
 }
 
 fn render_sheet_shell(store: ClientStore, test_id: &str, content: View) -> View {
@@ -2926,6 +2941,11 @@ pub fn overlay_file_action_sheet(store: ClientStore, file_id: Uuid) -> View {
         .workspace_files
         .with_untracked(|fs| fs.iter().find(|f| f.id == file_id).cloned())
     else {
+        if store.overlay.get_untracked()
+            == Some(crate::state::ActiveOverlay::FileActionSheet(file_id))
+        {
+            store.overlay.set(None);
+        }
         return view();
     };
     let vp = store.viewport.get_untracked();
@@ -3226,14 +3246,21 @@ pub fn overlay_files_channel_picker_sheet(store: ClientStore) -> View {
         }
     }
 
-    let content = ui_col(0.0).w_full().child(hdr).child(
-        scroll()
-            .w_full()
-            .max_h(px(360.0))
-            .bounces(false)
-            .oarchat_vertical_scroll(false)
-            .child(list_col),
-    );
+    let content = ui_col(0.0)
+        .w_full()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .child(hdr.flex_shrink_0())
+        .child(
+            scroll()
+                .w_full()
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                .child(list_col),
+        );
     render_sheet_shell(store, "files-channel-picker-sheet", content)
 }
 

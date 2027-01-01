@@ -118,23 +118,27 @@ pub fn oarchat_button(
         Danger => (P::danger_surface(), P::on_brand(), None),
         DangerSoft => (P::red_soft(), P::red_text(), Some(P::danger_border())),
     };
-    let v = ui_pressable(id, cb).flex_row().items_center();
-    let v = v.justify_center().min_h(px(p.control_height()));
-    let v = v.px(px([12.0, 16.0][t])).rounded(px([R::SM, R::MD][t]));
+    let mut v = ui_pressable(id, cb)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .min_h(px(p.control_height()))
+        .px(px([12.0, 16.0][t]))
+        .rounded(px([R::SM, R::MD][t]))
+        .bg(bg);
+    if let Some(bc) = bc {
+        v = v.border_1().border_color(bc);
+    }
     let v = v
-        .bg(bg)
         .active(|s| s.opacity(0.90).scale(0.98))
         .focus_visible(|s| s.border_color(P::accent()));
-    let mut v = match var {
+    let v = match var {
         Primary | Accent => v.hover(|s| s.bg(P::brand_surface_deep())),
         Secondary | Ghost => v.hover(|s| s.bg(P::subtle())),
         Soft => v.hover(|s| s.bg(P::well()).border_color(P::line_strong())),
         Danger => v.hover(|s| s.opacity(0.90)),
         DangerSoft => v.hover(|s| s.border_color(P::red()).opacity(0.92)),
     };
-    if let Some(bc) = bc {
-        v = v.border_1().border_color(bc);
-    }
     v.child(ui_txt(lbl, fsz, FontWeight::MEDIUM, fg))
 }
 
@@ -184,6 +188,9 @@ pub fn oarchat_action_button(
     if full_width {
         v = v.w_full();
     }
+    if let Some(bc) = bc {
+        v = v.border_1().border_color(bc);
+    }
     if enabled {
         v = v
             .active(|s| s.opacity(0.90).scale(0.98))
@@ -195,9 +202,6 @@ pub fn oarchat_action_button(
             Danger => v.hover(|s| s.opacity(0.90)),
             DangerSoft => v.hover(|s| s.border_color(P::red()).opacity(0.92)),
         };
-    }
-    if let Some(bc) = bc {
-        v = v.border_1().border_color(bc);
     }
     if let Some(ic) = icon {
         v = v.child(tide_icon(ic, [14.0, 15.0][t], fg));
@@ -290,9 +294,12 @@ pub fn oarchat_tooltip(lbl: impl IntoReactive<SharedString>) -> View {
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(R::SM))
-        .bg(P::ink());
-    let t = ui_txt(lbl, 11.0, FontWeight::MEDIUM, P::on_ink());
-    v.border_1().border_color(P::line()).child(t)
+        .bg(P::menu_surface())
+        .border_1()
+        .border_color(P::menu_border())
+        .shadow_sm();
+    let t = ui_txt(lbl, 11.0, FontWeight::MEDIUM, P::ink());
+    v.child(t)
 }
 
 pub trait TextSignal: Copy + 'static {
@@ -327,4 +334,107 @@ pub fn oarchat_input(
         .focus(|s| s.border_color(P::accent()));
     let v = v.text_size(px(p.ui_body_size())).text_color(P::ink());
     v.on_change(move |next: &str| val.set_text(next.to_string()))
+}
+
+/// Multiline auto-wrapping Quiet Precision text field (`multiline(true)`).
+///
+/// Use for descriptions, notes, replies, and multi-sentence bodies so long text
+/// wraps vertically instead of horizontally clipping characters.
+pub fn oarchat_textarea(
+    id: &str,
+    val: impl TextSignal,
+    ph: &str,
+    p: ViewportProfile,
+    min_h: f32,
+    max_h: f32,
+) -> Input {
+    let body_sz = p.ui_body_size();
+    let line_h = (body_sz * 1.48).round().max(20.0);
+    input()
+        .test_id(id)
+        .multiline(true)
+        .value(move || val.get_text())
+        .placeholder(ph.to_string())
+        .px(px(12.0))
+        .py(px(9.0))
+        .min_h(px(min_h.max(p.control_height())))
+        .max_h(px(max_h.max(min_h)))
+        .bg(P::surface())
+        .rounded(px([R::SM, R::MD][p.is_touch as usize]))
+        .border_1()
+        .border_color(P::line_strong())
+        .transition()
+        .hover(|s| s.border_color(P::ink4()))
+        .focus(|s| s.border_color(P::accent()))
+        .text_size(px(body_sz))
+        .line_height(px(line_h))
+        .text_color(P::ink())
+        .on_change(move |next: &str| val.set_text(next.to_string()))
+}
+
+/// Single-border Quiet Precision search input with leading search icon and optional
+/// clear button (zero nested "box-in-box" borders).
+pub fn oarchat_search_input(
+    id: &str,
+    clear_id: Option<&str>,
+    val: impl TextSignal,
+    ph: &str,
+    p: ViewportProfile,
+) -> View {
+    let focused = signal(false);
+    let h = p.control_height();
+    let radius = [R::SM, R::MD][p.is_touch as usize];
+    let icon_sz = if p.is_touch { 15.0 } else { 13.5 };
+    let mut row = ui_row(6.0)
+        .w_full()
+        .min_h(px(h))
+        .px(px(if p.is_touch { 10.0 } else { 9.0 }))
+        .rounded(px(radius))
+        .bg(P::surface())
+        .border_1()
+        .border_color(move || {
+            if focused.get() {
+                P::accent()
+            } else {
+                P::line_strong()
+            }
+        })
+        .transition()
+        .hover(|s| s.border_color(P::ink4()))
+        .items_center()
+        .child(tide_icon(TideIcon::Search, icon_sz, P::ink3()))
+        .child(
+            input()
+                .test_id(id)
+                .flex_1()
+                .min_w(px(0.0))
+                .py(px(4.0))
+                .bg(P::transparent())
+                .text_size(px(p.ui_body_size()))
+                .text_color(P::ink())
+                .value(move || val.get_text())
+                .placeholder(ph.to_string())
+                .on_focus(move |_: &()| focused.set(true))
+                .on_blur(move |_: &()| focused.set(false))
+                .on_change(move |next: &str| val.set_text(next.to_string())),
+        );
+    if let Some(cid) = clear_id {
+        let cid_s = cid.to_string();
+        row = row.child(when(
+            move || !val.get_text().is_empty(),
+            move || {
+                ui_icon_btn(
+                    &cid_s,
+                    TideIcon::Close,
+                    11.5,
+                    if p.is_touch { 28.0 } else { 22.0 },
+                    R::FULL,
+                    P::ink4(),
+                    false,
+                    move || val.set_text(String::new()),
+                )
+            },
+        ));
+    }
+    row
 }

@@ -2390,6 +2390,7 @@ fn build_issued_licenses_card(
                     .horizontal()
                     .bounces(false)
                     .oarchat_horizontal_scroll()
+                    .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .w_full()
                     .child(
                         text(lic.license_blob.clone())

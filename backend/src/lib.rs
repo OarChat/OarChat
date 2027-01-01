@@ -18,6 +18,7 @@ pub mod files;
 pub mod guests;
 pub mod imports;
 pub mod invites;
+pub mod issues;
 pub mod links;
 pub mod mail_templates;
 pub mod messages;

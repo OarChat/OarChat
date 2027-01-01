@@ -3708,7 +3708,7 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
     let snap_v1 = load_runtime_from_db(&harness.db.pool, &crypto, "development", TEST_JWT_SECRET)
         .await
         .unwrap();
-    assert_eq!(snap_v1.messaging.max_message_chars, 4000);
+    assert_eq!(snap_v1.messaging.max_message_chars, 40_000);
 
     let cfg_init: Value = owner.get("/ops/v1/config").await.json().await.unwrap();
     let mut msg_pub = cfg_init["domains"]["messaging"]["config_public"].clone();

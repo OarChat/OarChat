@@ -1,15 +1,16 @@
-//! Shared Pure Rust Pre-Send Media Review & Compression (`MediaStaging`),
+//! Shared Pure Rust Slack-Style Composer Media Staging (`stashed_media_staging`),
+//! Optional On-Demand Click-to-Preview Lightbox (`MediaStaging`),
 //! Mobile Camera Mode Picker, and Camera Permission Dialog.
 //!
 //! Strictly follows Quiet Precision v5.0 (`docs/brand/DESIGN_SYSTEM.md`):
 //! - Zero hardcoded hex/rgba colors (uses `TideAdaptivePalette` exclusively)
-//! - Single primary CTA (`P::brand_surface()`) per modal/viewport
-//! - Mobile: pure borderless obsidian stage (`P::video_stage_bg()`), crisp white OS status bar
-//!   via `mobile_hub_shell`, destination-aware top bar, on-demand `···` menu (spoiler, telemetry,
-//!   divider-isolated remove), dark-backed Tide Slate filmstrip selection ring, tap-to-clean view
-//! - Desktop: centered Quiet Precision ceramic modal (`748px`) over backdrop preserving channel
-//!   context, inset dark matte stage, segmented Standard/Original control, `←`/`→` + `⌘↵`/`Ctrl+↵`
-//!   shortcuts, and a "Keep in composer" fallback
+//! - Paste, drag-and-drop, desktop/web picker, mobile photo album, and mobile camera
+//!   land directly inside the inline composer attachment tray (`stashed_media_staging`)
+//!   with zero blocking modal popup
+//! - Clicking a staged thumbnail opens the lightweight on-demand preview lightbox
+//!   (Desktop floating obsidian lightbox; Mobile pure edge-to-edge swipe lightbox)
+//!   with Rotate / Spoiler / Smart Compress ⇄ Original / Remove — closing returns cleanly
+//!   to the composer with all edits preserved
 //! - All disk I/O, rotation, compression, thumbnailing, and video poster extraction off UI thread
 
 use crate::attachments::{
@@ -20,7 +21,6 @@ use crate::live_api_ext::{AttachmentUploadTarget, PendingUploadCandidate};
 use crate::state::{
     ActiveOverlay, ClientStore, ComposerScope, MAX_ATTACHMENTS_PER_MSG, ThemePreference,
 };
-use nsh_core::element::input;
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,10 +29,10 @@ use oarchat_nshm::{NativeCameraMode, NativePickedMedia};
 use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     GALLERY_SLIDE_GAP, GallerySwipeRelease, GallerySwipeState, OarChatButtonVariant as V,
-    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_dialog,
-    enter_modal_sheet, enter_popover, enter_surface_fade, fade_backdrop, oarchat_button,
-    oarchat_dialog_dismissible, oarchat_progress_ring, oarchat_tooltip, tide_icon, ui_col,
-    ui_divider, ui_pressable, ui_row, ui_txt,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet,
+    enter_popover, enter_surface_fade, fade_backdrop, oarchat_button, oarchat_dialog_dismissible,
+    oarchat_progress_ring, oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable, ui_row,
+    ui_txt,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -136,26 +136,82 @@ pub(crate) fn stashed_matches_active_scope(
     }
 }
 
-/// Returns the active `media_staging` session ID ONLY when it is not currently sending and
-/// targets the exact same `(scope, channel_id, thread_root_id)` as `target`.
+/// Returns the active staging session ID (`media_staging` if the optional click-to-preview
+/// lightbox is open, otherwise `stashed_media_staging` in the composer tray) ONLY when it is
+/// not currently sending and targets the exact same `(scope, channel_id, thread_root_id)`.
 pub fn matching_append_session_id(
     store: ClientStore,
     target: AttachmentUploadTarget,
 ) -> Option<Uuid> {
-    store.media_staging.with_untracked(|opt| {
+    let matches_target = |st: &MediaStagingState| {
+        !st.sending
+            && st.scope == target.scope
+            && st.channel_id == target.channel_id
+            && st.thread_root_id == target.thread_root_id
+    };
+    if matches!(
+        store.overlay.get_untracked(),
+        Some(ActiveOverlay::MediaStaging)
+    ) && let Some(sid) = store.media_staging.with_untracked(|opt| {
         opt.as_ref()
-            .filter(|st| {
-                !st.sending
-                    && st.scope == target.scope
-                    && st.channel_id == target.channel_id
-                    && st.thread_root_id == target.thread_root_id
-            })
+            .filter(|st| matches_target(st))
             .map(|st| st.session_id)
+    }) {
+        return Some(sid);
+    }
+    store.stashed_media_staging.with_untracked(|list| {
+        list.iter()
+            .find(|st| matches_target(st))
+            .map(|st| st.session_id)
+    })
+}
+
+/// Reactively reads the stashed media staging session matching `(scope, active_ch, active_thread)`.
+pub(crate) fn with_stashed_for_scope<R>(
+    store: ClientStore,
+    scope: ComposerScope,
+    f: impl FnOnce(Option<&MediaStagingState>) -> R,
+) -> R {
+    let active_ch = store.active_channel_id.get();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get())
+        .flatten();
+    store.stashed_media_staging.with(|list| {
+        let found = list
+            .iter()
+            .find(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread));
+        f(found)
+    })
+}
+
+/// Untracked clone of the stashed media staging session matching `(scope, active_ch, active_thread)`.
+pub(crate) fn find_stashed_for_scope_cloned(
+    store: ClientStore,
+    scope: ComposerScope,
+) -> Option<MediaStagingState> {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.with_untracked(|list| {
+        list.iter()
+            .find(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread))
+            .cloned()
+    })
+}
+
+pub(crate) fn is_stashed_media_preparing_for_scope(
+    store: ClientStore,
+    scope: ComposerScope,
+) -> bool {
+    with_stashed_for_scope(store, scope, |opt| {
+        opt.is_some_and(|st| st.preparing.is_some())
     })
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaPrepareProgress {
+    pub pick_id: Uuid,
     pub completed: usize,
     pub total: usize,
     pub current_name: String,
@@ -279,7 +335,7 @@ fn resolve_staging_destination(s: ClientStore, st: &MediaStagingState) -> (bool,
     }
 }
 
-fn format_savings_pct(orig_total: u64, std_total: u64) -> Option<u32> {
+pub(crate) fn format_savings_pct(orig_total: u64, std_total: u64) -> Option<u32> {
     if orig_total <= std_total || orig_total == 0 {
         return None;
     }
@@ -323,11 +379,13 @@ pub fn dismiss_media_staging_and_cleanup(store: ClientStore) {
     if let Some(ref st) = prev {
         store.cancelled_media_staging_sessions.with(|set| {
             set.insert(st.session_id);
+            if let Some(ref prep) = st.preparing {
+                set.insert(prep.pick_id);
+            }
         });
     }
     batch(|| {
         store.media_staging.set(None);
-        store.media_staging_caption.set(String::new());
         if matches!(
             store.overlay.get_untracked(),
             Some(ActiveOverlay::MediaStaging)
@@ -420,7 +478,14 @@ pub fn maybe_auto_send_after_upload_settled(
     }
     match scope {
         ComposerScope::Main => {
-            let _ = store.try_send_composer(true);
+            let draft_chars = store
+                .composer_draft
+                .with_untracked(|d| d.trim().chars().count());
+            if draft_chars > store.effective_max_message_chars_untracked() {
+                let _ = store.try_send_composer_split();
+            } else {
+                let _ = store.try_send_composer(true);
+            }
         }
         ComposerScope::Thread => {
             let _ = store.send_thread_reply();
@@ -540,12 +605,13 @@ fn spawn_preview_generation(store: ClientStore, session_id: Uuid, drafts: Vec<St
                 }
             });
             if !applied {
-                store.stashed_media_staging.update(|opt| {
-                    if let Some(st) = opt.as_mut()
-                        && let Some(it) = st.items.iter_mut().find(|x| x.id == item_id)
-                    {
-                        it.preview_uri = Some(uri.clone());
-                        applied = true;
+                store.stashed_media_staging.update(|list| {
+                    for st in list.iter_mut() {
+                        if let Some(it) = st.items.iter_mut().find(|x| x.id == item_id) {
+                            it.preview_uri = Some(uri.clone());
+                            applied = true;
+                            break;
+                        }
                     }
                 });
             }
@@ -724,28 +790,46 @@ pub fn ingest_native_picked_into_staging(
 
     cleanup_staging_paths_async(empty_paths);
 
-    // Truncate to available attachment slots BEFORE opening/updating MediaStaging or showing
-    // quota dialogs so overflow files are cleaned up immediately and empty staging is never stranded.
-    let remaining_slots = store.remaining_attachment_slots_untracked(target.scope);
-    let can_append_existing = append_session_id.is_some_and(|existing_sid| {
-        store.media_staging.with_untracked(|opt| {
-            opt.as_ref().is_some_and(|st| {
-                st.session_id == existing_sid
-                    && !st.sending
-                    && st.scope == target.scope
-                    && st.channel_id == target.channel_id
-                    && st.thread_root_id == target.thread_root_id
-            })
-        })
-    });
-    let existing_count = if can_append_existing {
-        store
-            .media_staging
-            .with_untracked(|opt| opt.as_ref().map(|st| st.items.len()).unwrap_or(0))
-    } else {
-        0
+    let matches_target = |st: &MediaStagingState| {
+        st.scope == target.scope
+            && st.channel_id == target.channel_id
+            && st.thread_root_id == target.thread_root_id
     };
-    let allow_more = remaining_slots.saturating_sub(existing_count);
+
+    // If the inline composer tray is already encoding/sending this target's staged batch,
+    // ask the user to wait briefly rather than clobbering in-flight staging files.
+    let stashed_busy = store
+        .stashed_media_staging
+        .with_untracked(|list| list.iter().any(|st| st.sending && matches_target(st)));
+    if stashed_busy {
+        let busy_paths = collect_staging_file_paths(&drafts);
+        cleanup_staging_paths_async(busy_paths);
+        store.show_uploading_wait_toast();
+        return;
+    }
+
+    // Only append into `media_staging` when the user explicitly has the optional click-to-preview
+    // lightbox open for this exact target. All normal paste, drag-and-drop, desktop file picker,
+    // mobile photo library, and camera flows go straight into the inline composer attachment tray
+    // (`stashed_media_staging`) with zero blocking modal and full per-channel/per-thread isolation.
+    let target_open_lightbox = matches!(
+        store.overlay.get_untracked(),
+        Some(ActiveOverlay::MediaStaging)
+    ) && store.media_staging.with_untracked(|opt| {
+        opt.as_ref()
+            .is_some_and(|st| !st.sending && matches_target(st))
+    });
+
+    let remaining_slots = store.remaining_attachment_slots_untracked(target.scope);
+    let allow_more = if target_open_lightbox {
+        let lb_count = store
+            .media_staging
+            .with_untracked(|opt| opt.as_ref().map(|st| st.items.len()).unwrap_or(0));
+        remaining_slots.saturating_sub(lb_count)
+    } else {
+        // `remaining_attachment_slots_untracked` already subtracts matching `stashed_media_staging` items.
+        remaining_slots
+    };
     let mut overflow = Vec::new();
     if drafts.len() > allow_more {
         overflow = drafts.split_off(allow_more);
@@ -769,21 +853,36 @@ pub fn ingest_native_picked_into_staging(
     }
 
     if drafts.is_empty() {
-        let should_close = store
-            .media_staging
-            .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.items.is_empty()));
-        if should_close {
-            dismiss_media_staging_and_cleanup(store);
+        if target_open_lightbox {
+            let should_close = store
+                .media_staging
+                .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.items.is_empty()));
+            if should_close {
+                dismiss_media_staging_and_cleanup(store);
+            } else {
+                store.media_staging.update(|opt| {
+                    if let Some(st) = opt.as_mut() {
+                        st.preparing = None;
+                    }
+                });
+            }
         } else {
-            store.media_staging.update(|opt| {
-                if let Some(st) = opt.as_mut() {
-                    st.preparing = None;
+            store.stashed_media_staging.update(|list| {
+                for st in list.iter_mut() {
+                    if matches_target(st) {
+                        st.preparing = None;
+                    }
                 }
+                list.retain(|st| !st.items.is_empty() || st.preparing.is_some());
             });
         }
         if !too_large.is_empty() {
-            let staging_still_open = store.media_staging.with_untracked(Option::is_some);
-            if staging_still_open {
+            let tray_has_items = target_open_lightbox
+                || store.stashed_media_staging.with_untracked(|list| {
+                    list.iter()
+                        .any(|st| matches_target(st) && !st.items.is_empty())
+                });
+            if tray_has_items {
                 let limit_label = format_file_size(max_bytes);
                 let msg = if too_large.len() == 1 {
                     store.tr_args(
@@ -809,52 +908,45 @@ pub fn ingest_native_picked_into_staging(
     }
 
     let spawned_drafts = drafts.clone();
-    let session_id = if can_append_existing && let Some(existing_sid) = append_session_id {
-        batch(|| {
-            store.media_staging.update(|opt| {
-                if let Some(st) = opt.as_mut() {
-                    let first_new = st.items.len();
-                    st.items.extend(drafts);
-                    st.active_index = first_new.min(st.items.len().saturating_sub(1));
-                    st.preparing = None;
-                }
-            });
-            store.overlay.set(Some(ActiveOverlay::MediaStaging));
+    let session_id = if target_open_lightbox {
+        let existing_sid = store
+            .media_staging
+            .with_untracked(|opt| opt.as_ref().map(|st| st.session_id))
+            .or(append_session_id)
+            .unwrap_or_else(Uuid::new_v4);
+        store.media_staging.update(|opt| {
+            if let Some(st) = opt.as_mut() {
+                let first_new = st.items.len();
+                st.items.extend(drafts);
+                st.active_index = first_new.min(st.items.len().saturating_sub(1));
+                st.preparing = None;
+            }
         });
         existing_sid
     } else {
-        // Clean up any stale prior staging state before opening fresh session.
-        if let Some(prev) = store.media_staging.get_untracked() {
-            let mut prev_paths = Vec::new();
-            for item in &prev.items {
-                if let Some(ref uri) = item.preview_uri {
-                    crate::state::revoke_blob_url_if_needed(uri.as_str());
-                }
-                if !prev.sending
-                    && let StagedMediaSource::FilePath(ref p) = item.source
-                {
-                    prev_paths.push(p.clone());
-                }
+        let mut chosen_sid = append_session_id.unwrap_or_else(Uuid::new_v4);
+        store.stashed_media_staging.update(|list| {
+            if let Some(st) = list.iter_mut().find(|st| !st.sending && matches_target(st)) {
+                let first_new = st.items.len();
+                st.items.extend(drafts);
+                st.active_index = first_new.min(st.items.len().saturating_sub(1));
+                st.preparing = None;
+                chosen_sid = st.session_id;
+            } else {
+                list.push(MediaStagingState {
+                    session_id: chosen_sid,
+                    scope: target.scope,
+                    channel_id: target.channel_id,
+                    thread_root_id: target.thread_root_id,
+                    items: drafts,
+                    active_index: 0,
+                    original_quality: false,
+                    preparing: None,
+                    sending: false,
+                });
             }
-            cleanup_staging_paths_async(prev_paths);
-        }
-        let sid = append_session_id.unwrap_or_else(Uuid::new_v4);
-        batch(|| {
-            store.media_staging_caption.set(String::new());
-            store.media_staging.set(Some(MediaStagingState {
-                session_id: sid,
-                scope: target.scope,
-                channel_id: target.channel_id,
-                thread_root_id: target.thread_root_id,
-                items: drafts,
-                active_index: 0,
-                original_quality: false,
-                preparing: None,
-                sending: false,
-            }));
-            store.overlay.set(Some(ActiveOverlay::MediaStaging));
         });
-        sid
+        chosen_sid
     };
 
     if !too_large.is_empty() {
@@ -880,7 +972,9 @@ pub(crate) enum NativePickerEvent {
 }
 
 /// Processes one sequential event from the unified native picker stream.
-/// Exposed `pub(crate)` so unit tests can deterministically exercise out-of-order,
+/// Routes preparing progress and completed items directly into the inline composer attachment
+/// tray (`stashed_media_staging`) unless the optional preview lightbox is already open for this
+/// session. Exposed `pub(crate)` so unit tests can deterministically exercise out-of-order,
 /// cancellation, and post-completion progress edge cases.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn handle_native_picker_event(
@@ -900,32 +994,93 @@ pub(crate) fn handle_native_picker_event(
         .cancelled_media_staging_sessions
         .with(|set| set.contains(&session_id));
 
+    let clear_preparing_for_session = || {
+        let lb_matches = store.media_staging.with_untracked(|opt| {
+            opt.as_ref().is_some_and(|st| {
+                st.session_id == session_id
+                    || st
+                        .preparing
+                        .as_ref()
+                        .is_some_and(|p| p.pick_id == session_id)
+            })
+        });
+        if lb_matches {
+            let is_empty = store
+                .media_staging
+                .with_untracked(|opt| opt.as_ref().is_none_or(|st| st.items.is_empty()));
+            if is_empty {
+                dismiss_media_staging_and_cleanup(store);
+            } else {
+                store.media_staging.update(|opt| {
+                    if let Some(st) = opt.as_mut()
+                        && (st.session_id == session_id
+                            || st
+                                .preparing
+                                .as_ref()
+                                .is_some_and(|p| p.pick_id == session_id))
+                    {
+                        st.preparing = None;
+                    }
+                });
+            }
+        }
+        store.stashed_media_staging.update(|list| {
+            for st in list.iter_mut() {
+                if st.session_id == session_id
+                    || st
+                        .preparing
+                        .as_ref()
+                        .is_some_and(|p| p.pick_id == session_id)
+                {
+                    st.preparing = None;
+                }
+            }
+            list.retain(|st| !st.items.is_empty() || st.preparing.is_some());
+        });
+    };
+
     match ev {
         NativePickerEvent::Progress(p) => {
             if cancelled || in_edit_now || !target.matches_store(store) {
                 return true;
             }
             let progress = MediaPrepareProgress {
+                pick_id: session_id,
                 completed: p.completed,
                 total: p.total,
                 current_name: p.current_name,
                 fraction: p.fraction,
             };
-            let exists = store
-                .media_staging
-                .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.session_id == session_id));
-            if exists {
+            let lb_exists = matches!(
+                store.overlay.get_untracked(),
+                Some(ActiveOverlay::MediaStaging)
+            ) && store.media_staging.with_untracked(|opt| {
+                opt.as_ref().is_some_and(|st| {
+                    !st.sending
+                        && st.scope == scope
+                        && st.channel_id == target.channel_id
+                        && st.thread_root_id == target.thread_root_id
+                })
+            });
+            if lb_exists {
                 store.media_staging.update(|opt| {
-                    if let Some(st) = opt.as_mut()
-                        && st.session_id == session_id
-                    {
+                    if let Some(st) = opt.as_mut() {
                         st.preparing = Some(progress);
                     }
                 });
-            } else if !is_append {
-                batch(|| {
-                    store.media_staging_caption.set(String::new());
-                    store.media_staging.set(Some(MediaStagingState {
+                return true;
+            }
+            store.stashed_media_staging.update(|list| {
+                if let Some(st) = list.iter_mut().find(|st| {
+                    !st.sending
+                        && (st.session_id == session_id
+                            || (st.scope == scope
+                                && st.channel_id == target.channel_id
+                                && st.thread_root_id == target.thread_root_id))
+                }) {
+                    st.preparing = Some(progress);
+                } else if !is_append {
+                    list.push(MediaStagingState {
                         session_id,
                         scope,
                         channel_id: target.channel_id,
@@ -935,10 +1090,9 @@ pub(crate) fn handle_native_picker_event(
                         original_quality: false,
                         preparing: Some(progress),
                         sending: false,
-                    }));
-                    store.overlay.set(Some(ActiveOverlay::MediaStaging));
-                });
-            }
+                    });
+                }
+            });
             true
         }
         NativePickerEvent::Done(res) => {
@@ -956,26 +1110,13 @@ pub(crate) fn handle_native_picker_event(
                             })
                             .collect();
                         cleanup_staging_paths_async(paths);
-                        if !cancelled && !is_append {
-                            dismiss_media_staging_and_cleanup(store);
+                        if !cancelled {
+                            clear_preparing_for_session();
                         }
                         return false;
                     }
                     if native_items.is_empty() {
-                        let is_empty = store.media_staging.with_untracked(|opt| {
-                            opt.as_ref().is_none_or(|st| st.items.is_empty())
-                        });
-                        if is_empty {
-                            dismiss_media_staging_and_cleanup(store);
-                        } else {
-                            store.media_staging.update(|opt| {
-                                if let Some(st) = opt.as_mut()
-                                    && st.session_id == session_id
-                                {
-                                    st.preparing = None;
-                                }
-                            });
-                        }
+                        clear_preparing_for_session();
                         return false;
                     }
                     ingest_native_picked_into_staging(
@@ -987,26 +1128,171 @@ pub(crate) fn handle_native_picker_event(
                     );
                 }
                 None => {
-                    let is_empty = store
-                        .media_staging
-                        .with_untracked(|opt| opt.as_ref().is_none_or(|st| st.items.is_empty()));
-                    if is_empty {
-                        dismiss_media_staging_and_cleanup(store);
-                    } else {
-                        store.media_staging.update(|opt| {
-                            if let Some(st) = opt.as_mut()
-                                && st.session_id == session_id
-                            {
-                                st.preparing = None;
-                            }
-                        });
-                    }
+                    clear_preparing_for_session();
                     if !cancelled && !in_edit_now && target.matches_store(store) {
                         crate::composer::trigger_composer_pick_files_for_scope(store, scope);
                     }
                 }
             }
             false
+        }
+    }
+}
+
+/// Cross-platform file picker wrapper:
+/// - On Web / Desktop / Android (`not(target_os = "ios")`): invokes `nsh_core::prelude::pick_files`
+///   synchronously inside the click handler so Web transient user activation is 100% preserved.
+/// - On iOS: acquires `oarchat_nshm::acquire_ios_external_picker_slot` first (waiting until
+///   `rootViewController` has no active sheet or transition, refusing to present if still busy
+///   so `nsh-platform-ios`'s `UIDocumentPickerViewController` can never collide or wedge
+///   `native_picker_in_flight`), then awaits `nsh_core::prelude::pick_files`, and finally awaits
+///   `oarchat_nshm::wait_for_ios_presentation_settled` before releasing the slot.
+pub(crate) struct GuardedFilePick {
+    #[cfg(target_os = "ios")]
+    req: nsh_core::picker::FilePickRequest,
+    #[cfg(not(target_os = "ios"))]
+    fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<nsh_core::picker::PickedFile>> + 'static>,
+    >,
+}
+
+impl GuardedFilePick {
+    pub(crate) fn start(req: nsh_core::picker::FilePickRequest) -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            Self { req }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Self {
+                fut: Box::pin(nsh_core::prelude::pick_files(req)),
+            }
+        }
+    }
+
+    pub(crate) async fn finish(self) -> Vec<nsh_core::picker::PickedFile> {
+        #[cfg(target_os = "ios")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            oarchat_nshm::acquire_ios_external_picker_slot(move |slot| {
+                let _ = tx.send(slot);
+            });
+            let Ok(Some(ios_slot)) = rx.await else {
+                return Vec::new();
+            };
+            let picked = nsh_core::prelude::pick_files(self.req).await;
+            let (stx, srx) = tokio::sync::oneshot::channel();
+            oarchat_nshm::wait_for_ios_presentation_settled(move || {
+                let _ = stx.send(());
+            });
+            let _ = srx.await;
+            drop(ios_slot);
+            picked
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.fut.await
+        }
+    }
+}
+
+pub(crate) enum GuardedSingleImageOutcome {
+    Cancelled,
+    TooLarge,
+    Picked {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Cross-platform single-image picker wrapper (used for custom user & bot avatars):
+/// - On iOS: uses `oarchat-nshm`'s hardened `PHPickerViewController` (`images_only: true`,
+///   `NATIVE_PICKER_PRESENTATION_LOCK`, `root_vc_for_presentation_raw` retry, safe
+///   `transitionCoordinator`-aware dismiss, and `DismissalResultGate`), bypassing
+///   `nsh-platform-ios`'s unguarded `pick_images` delegate completely.
+/// - On Web / Desktop / Android: invokes `nsh_core::prelude::pick_images` synchronously inside
+///   the click handler to preserve Web transient user activation.
+pub(crate) struct GuardedSingleImagePick {
+    #[cfg(target_os = "ios")]
+    max_bytes: u64,
+    #[cfg(target_os = "ios")]
+    is_dark: Option<bool>,
+    #[cfg(not(target_os = "ios"))]
+    fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<nsh_core::picker::PickedFile>> + 'static>,
+    >,
+}
+
+impl GuardedSingleImagePick {
+    pub(crate) fn start(store: ClientStore, max_dimension: i32, max_bytes: u64) -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = max_dimension;
+            let is_dark = match store.theme.get_untracked() {
+                crate::state::ThemePreference::Dark => Some(true),
+                crate::state::ThemePreference::Light => Some(false),
+                crate::state::ThemePreference::System => None,
+            };
+            Self { max_bytes, is_dark }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (store, max_bytes);
+            let mut pick_req = nsh_core::picker::PickRequest::default();
+            pick_req.max_dimension = Some(nsh_core::prelude::DevicePixels(max_dimension));
+            Self {
+                fut: Box::pin(nsh_core::prelude::pick_images(pick_req)),
+            }
+        }
+    }
+
+    pub(crate) async fn finish(self) -> GuardedSingleImageOutcome {
+        #[cfg(target_os = "ios")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let options = oarchat_nshm::NativeMediaPickerOptions {
+                limit: 1,
+                max_bytes: self.max_bytes,
+                is_dark: self.is_dark,
+                stage_to_disk: false,
+                images_only: true,
+            };
+            oarchat_nshm::pick_native_media_with_progress(
+                options,
+                |_| {},
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            );
+            let Ok(Some(items)) = rx.await else {
+                return GuardedSingleImageOutcome::Cancelled;
+            };
+            match items.into_iter().next() {
+                Some(oarchat_nshm::NativePickedMedia::Read {
+                    name, mime, bytes, ..
+                }) => GuardedSingleImageOutcome::Picked { name, mime, bytes },
+                Some(oarchat_nshm::NativePickedMedia::TooLarge { .. }) => {
+                    GuardedSingleImageOutcome::TooLarge
+                }
+                _ => GuardedSingleImageOutcome::Cancelled,
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let picked = self.fut.await;
+            let Some(img) = picked.into_iter().next() else {
+                return GuardedSingleImageOutcome::Cancelled;
+            };
+            match img.status {
+                nsh_core::picker::PickedStatus::TooLarge => GuardedSingleImageOutcome::TooLarge,
+                nsh_core::picker::PickedStatus::Read => GuardedSingleImageOutcome::Picked {
+                    name: img.name,
+                    mime: img.mime,
+                    bytes: img.data.bytes().to_vec(),
+                },
+                _ => GuardedSingleImageOutcome::Cancelled,
+            }
         }
     }
 }
@@ -1026,11 +1312,10 @@ pub fn trigger_native_mobile_media_picker(
     if !oarchat_nshm::is_native_media_picker_supported() {
         return false;
     }
-    let session_id = append_session_id.unwrap_or_else(Uuid::new_v4);
+    // Always mint a fresh pick_id per native picker invocation so cancelling an in-flight
+    // pick can never be un-cancelled by a subsequent append pick on the same composer session.
+    let session_id = Uuid::new_v4();
     let is_append = append_session_id.is_some();
-    store.cancelled_media_staging_sessions.with(|set| {
-        set.remove(&session_id);
-    });
     let is_dark = effective_is_dark(store);
     // Allow picking larger raw videos on iOS so Standard-mode hardware compression
     // can bring them safely under the workspace upload limit.
@@ -1042,6 +1327,10 @@ pub fn trigger_native_mobile_media_picker(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return true;
+        };
+        dismiss_keyboard();
         // Single ordered mpsc channel guarantees `Progress` events can NEVER overtake
         // `Done` or re-stick `st.preparing = Some(...)` after completion.
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NativePickerEvent>();
@@ -1051,6 +1340,7 @@ pub fn trigger_native_mobile_media_picker(
             max_bytes: picker_read_cap,
             is_dark,
             stage_to_disk: true,
+            images_only: false,
         };
         oarchat_nshm::pick_native_media_with_progress(
             options,
@@ -1063,13 +1353,19 @@ pub fn trigger_native_mobile_media_picker(
         );
 
         crate::live_api::spawn_app(async move {
+            let mut picker_guard = Some(picker_guard);
             while let Some(ev) = ev_rx.recv().await {
+                if matches!(ev, NativePickerEvent::Done(_)) {
+                    // Release before handling `Done(None)` fallback so `pick_files` can acquire it.
+                    let _ = picker_guard.take();
+                }
                 if !handle_native_picker_event(
                     store, scope, target, max_bytes, session_id, is_append, ev,
                 ) {
                     break;
                 }
             }
+            drop(picker_guard);
         });
         true
     }
@@ -1089,41 +1385,6 @@ pub fn trigger_native_mobile_media_picker(
         );
         false
     }
-}
-
-/// Triggers adding more media into an active staging session across Mobile (native picker)
-/// and Desktop/Web (`pick_files` filtered to photos & videos).
-fn trigger_add_more_for_staging(
-    store: ClientStore,
-    scope: ComposerScope,
-    session_id: Uuid,
-    remaining_slots: usize,
-) {
-    if remaining_slots == 0 {
-        return;
-    }
-    let Some(target) = AttachmentUploadTarget::capture_for_scope(store, scope) else {
-        return;
-    };
-    let max_bytes = store.effective_max_upload_bytes_untracked();
-    if trigger_native_mobile_media_picker(
-        store,
-        scope,
-        target,
-        remaining_slots,
-        max_bytes,
-        Some(session_id),
-    ) {
-        return;
-    }
-    crate::composer::trigger_desktop_pick_more_media_for_staging(
-        store,
-        scope,
-        target,
-        session_id,
-        remaining_slots,
-        max_bytes,
-    );
 }
 
 /// Entrypoint for the `+` tray "Camera" action (`mobile-plus-camera-tile`).
@@ -1187,15 +1448,28 @@ pub fn trigger_mobile_camera_for_scope(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return;
+        };
+        dismiss_keyboard();
         let (tx, rx) = tokio::sync::oneshot::channel();
         oarchat_nshm::capture_native_camera(mode, capture_read_cap, is_dark, move |outcome| {
             let _ = tx.send(outcome);
         });
         crate::live_api::spawn_app(async move {
-            let Ok(outcome) = rx.await else { return };
+            let outcome = rx.await;
+            drop(picker_guard);
+            let Ok(outcome) = outcome else { return };
             match outcome {
                 NativeCameraOutcome::Captured(item) => {
-                    ingest_native_picked_into_staging(store, target, max_bytes, None, vec![item]);
+                    let append_sid = matching_append_session_id(store, target);
+                    ingest_native_picked_into_staging(
+                        store,
+                        target,
+                        max_bytes,
+                        append_sid,
+                        vec![item],
+                    );
                 }
                 NativeCameraOutcome::Cancelled => {}
                 NativeCameraOutcome::PermissionDenied => {
@@ -1473,7 +1747,11 @@ fn cleanup_staging_state_resources(st: &MediaStagingState) {
     cleanup_staging_paths_async(to_remove);
 }
 
-fn over_limit_message(s: ClientStore, st: &MediaStagingState, max_bytes: u64) -> Option<String> {
+pub(crate) fn over_limit_message(
+    s: ClientStore,
+    st: &MediaStagingState,
+    max_bytes: u64,
+) -> Option<String> {
     if !st.original_quality {
         return None;
     }
@@ -1489,40 +1767,10 @@ fn over_limit_message(s: ClientStore, st: &MediaStagingState, max_bytes: u64) ->
     ))
 }
 
-fn merge_caption_into_composer_draft(store: ClientStore, scope: ComposerScope, caption: String) {
-    if caption.is_empty() {
-        return;
-    }
-    match scope {
-        ComposerScope::Main => {
-            store.composer_draft.update(|d| {
-                if d.trim().is_empty() {
-                    *d = caption.clone();
-                } else {
-                    d.push('\n');
-                    d.push_str(&caption);
-                }
-            });
-        }
-        ComposerScope::Thread => {
-            store.thread_reply_draft.update(|d| {
-                if d.trim().is_empty() {
-                    *d = caption.clone();
-                } else {
-                    d.push('\n');
-                    d.push_str(&caption);
-                }
-            });
-        }
-    }
-}
-
-fn commit_media_staging_state_async(
+fn commit_stashed_media_state_async(
     store: ClientStore,
     st: MediaStagingState,
     target: AttachmentUploadTarget,
-    caption: String,
-    from_active_overlay: bool,
 ) {
     let max_bytes = store.effective_max_upload_bytes_untracked();
     let original_quality = st.original_quality;
@@ -1545,7 +1793,7 @@ fn commit_media_staging_state_async(
 
         #[cfg(target_arch = "wasm32")]
         let prepared_candidates: Vec<PendingUploadCandidate> = {
-            // Yield first so `st.sending = true` ("Sending...") paints immediately on Web.
+            // Yield first so `st.sending = true` paints immediately on Web.
             nsh_core::prelude::next_frame().await;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -1557,65 +1805,51 @@ fn commit_media_staging_state_async(
             out
         };
 
-        if from_active_overlay {
-            let still_same = store
-                .media_staging
-                .with_untracked(|opt| opt.as_ref().is_some_and(|s| s.session_id == session_id));
-            if !still_same {
-                cleanup_staging_paths_async(staging_paths);
-                return;
-            }
-            if !target.matches_store(store) {
-                dismiss_media_staging_and_cleanup(store);
-                cleanup_staging_paths_async(staging_paths);
-                return;
-            }
-            if let Some(cur) = store.media_staging.get_untracked() {
-                for item in &cur.items {
-                    if let Some(ref uri) = item.preview_uri {
-                        crate::state::revoke_blob_url_if_needed(uri.as_str());
+        let still_same_stashed = store
+            .stashed_media_staging
+            .with_untracked(|list| list.iter().any(|s| s.session_id == session_id));
+        if !still_same_stashed {
+            cleanup_staging_paths_async(staging_paths);
+            return;
+        }
+        if !target.matches_store(store) {
+            if target.matches_workspace_session(store) {
+                // User switched to another channel/thread while compressing: restore
+                // `sending = false` so stashed items + temp files stay intact on return.
+                store.stashed_media_staging.update(|list| {
+                    if let Some(cur) = list.iter_mut().find(|c| c.session_id == session_id) {
+                        cur.sending = false;
                     }
-                }
-            }
-        } else {
-            let still_same_stashed = store
-                .stashed_media_staging
-                .with_untracked(|opt| opt.as_ref().is_some_and(|s| s.session_id == session_id));
-            if !still_same_stashed {
-                cleanup_staging_paths_async(staging_paths);
-                return;
-            }
-            if !target.matches_store(store) {
-                if target.matches_workspace_session(store) {
-                    // User switched to another channel/thread while compressing: restore
-                    // `sending = false` so stashed items + temp files stay intact on return.
-                    store.stashed_media_staging.update(|opt| {
-                        if let Some(cur) = opt.as_mut()
-                            && cur.session_id == session_id
-                        {
-                            cur.sending = false;
-                        }
-                    });
-                } else {
-                    if let Some(cur) = store.stashed_media_staging.get_untracked()
-                        && cur.session_id == session_id
-                    {
-                        store.stashed_media_staging.set(None);
-                        for item in &cur.items {
-                            if let Some(ref uri) = item.preview_uri {
-                                crate::state::revoke_blob_url_if_needed(uri.as_str());
-                            }
+                });
+            } else {
+                let mut removed = None;
+                store.stashed_media_staging.update(|list| {
+                    if let Some(pos) = list.iter().position(|c| c.session_id == session_id) {
+                        removed = Some(list.remove(pos));
+                    }
+                });
+                if let Some(cur) = removed {
+                    for item in &cur.items {
+                        if let Some(ref uri) = item.preview_uri {
+                            crate::state::revoke_blob_url_if_needed(uri.as_str());
                         }
                     }
-                    cleanup_staging_paths_async(staging_paths);
                 }
-                return;
+                cleanup_staging_paths_async(staging_paths);
             }
-            if let Some(cur) = store.stashed_media_staging.get_untracked() {
-                for item in &cur.items {
-                    if let Some(ref uri) = item.preview_uri {
-                        crate::state::revoke_blob_url_if_needed(uri.as_str());
-                    }
+            return;
+        }
+
+        let mut removed = None;
+        store.stashed_media_staging.update(|list| {
+            if let Some(pos) = list.iter().position(|c| c.session_id == session_id) {
+                removed = Some(list.remove(pos));
+            }
+        });
+        if let Some(cur) = removed {
+            for item in &cur.items {
+                if let Some(ref uri) = item.preview_uri {
+                    crate::state::revoke_blob_url_if_needed(uri.as_str());
                 }
             }
         }
@@ -1626,21 +1860,6 @@ fn commit_media_staging_state_async(
             .count();
         let all_candidates_valid =
             expected_valid > 0 && expected_valid == prepared_candidates.len();
-        batch(|| {
-            if from_active_overlay {
-                store.media_staging.set(None);
-                store.media_staging_caption.set(String::new());
-                if matches!(
-                    store.overlay.get_untracked(),
-                    Some(ActiveOverlay::MediaStaging)
-                ) {
-                    store.overlay.set(None);
-                }
-            } else {
-                store.stashed_media_staging.set(None);
-            }
-            merge_caption_into_composer_draft(store, scope, caption);
-        });
         cleanup_staging_paths_async(staging_paths);
 
         let summary = crate::live_api_ext::ingest_composer_upload_candidates_detailed(
@@ -1671,97 +1890,171 @@ fn commit_media_staging_state_async(
     });
 }
 
-/// Runs Standard compression (when `!original_quality`), single-pass rotation, and spoiler
-/// naming off the UI thread, cleans up staging files, applies the caption, and triggers
-/// composer upload + auto-send once all items finish uploading.
-pub fn commit_media_staging_send(store: ClientStore) {
+/// Non-destructively closes the optional click-to-preview Lightbox and returns remaining
+/// staged items (along with any rotation, spoiler, or quality adjustments) straight back
+/// to the composer attachment tray (`stashed_media_staging`).
+pub fn close_media_staging_preview(store: ClientStore) {
     let Some(st) = store.media_staging.get_untracked() else {
-        return;
-    };
-    if st.sending || st.preparing.is_some() || st.items.is_empty() {
-        return;
-    }
-    let Some(target) = AttachmentUploadTarget::capture_for_scope(store, st.scope) else {
-        dismiss_media_staging_and_cleanup(store);
-        return;
-    };
-    if target.channel_id != st.channel_id || target.thread_root_id != st.thread_root_id {
-        dismiss_media_staging_and_cleanup(store);
-        return;
-    }
-    let max_bytes = store.effective_max_upload_bytes_untracked();
-    if let Some(msg) = over_limit_message(store, &st, max_bytes) {
-        store.show_toast(msg, OpsToastTone::Warning);
-        return;
-    }
-    store.media_staging.update(|opt| {
-        if let Some(s) = opt.as_mut() {
-            s.sending = true;
-        }
-    });
-    let caption = store
-        .media_staging_caption
-        .get_untracked()
-        .trim()
-        .to_string();
-    commit_media_staging_state_async(store, st, target, caption, true);
-}
-
-/// Non-destructively stashes the active `MediaStagingState` into the composer attachment tray
-/// so desktop users can continue writing a longer message and click "Back to preview" at any
-/// time without losing rotation, spoiler, or Standard/Original settings.
-pub fn stash_media_staging_to_composer(store: ClientStore) {
-    let Some(mut st) = store.media_staging.get_untracked() else {
-        return;
-    };
-    if st.sending || st.preparing.is_some() || st.items.is_empty() {
-        return;
-    }
-    let caption = store
-        .media_staging_caption
-        .get_untracked()
-        .trim()
-        .to_string();
-    let scope = st.scope;
-    let prev_stashed = store.stashed_media_staging.get_untracked();
-    if let Some(mut prev) = prev_stashed {
-        if prev.sending {
-            store.show_uploading_wait_toast();
-            return;
-        }
-        if prev.scope == st.scope
-            && prev.channel_id == st.channel_id
-            && prev.thread_root_id == st.thread_root_id
-            && prev.session_id != st.session_id
-        {
-            let slots = MAX_ATTACHMENTS_PER_MSG.saturating_sub(prev.items.len());
-            let take = st.items.len().min(slots);
-            let mut overflow = st.items.split_off(take);
-            prev.items.extend(st.items);
-            prev.original_quality = st.original_quality;
-            for drop_it in overflow.drain(..) {
-                cleanup_draft_resources(&drop_it);
-            }
-            st = prev;
-        } else {
-            cleanup_staging_state_resources(&prev);
-        }
-    }
-    batch(|| {
-        store.media_staging.set(None);
-        store.media_staging_caption.set(String::new());
-        store.stashed_media_staging.set(Some(st));
         if matches!(
             store.overlay.get_untracked(),
             Some(ActiveOverlay::MediaStaging)
         ) {
             store.overlay.set(None);
         }
-        merge_caption_into_composer_draft(store, scope, caption);
+        return;
+    };
+    if st.sending {
+        return;
+    }
+    if st.items.is_empty() && st.preparing.is_none() {
+        dismiss_media_staging_and_cleanup(store);
+        return;
+    }
+    stash_media_staging_to_composer(store);
+}
+
+/// Toggles Smart Compress vs Original quality directly inside the composer attachment tray.
+pub fn toggle_stashed_media_quality(store: ClientStore, scope: ComposerScope) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) {
+            st.original_quality = !st.original_quality;
+        }
     });
 }
 
-/// Reopens the stashed desktop media staging session directly in the centered preview modal.
+/// Sets Smart Compress (`false`) or Original (`true`) quality directly inside the composer tray.
+pub fn set_stashed_media_quality(store: ClientStore, scope: ComposerScope, original: bool) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) {
+            st.original_quality = original;
+        }
+    });
+}
+
+/// Rotates a single staged image 90° clockwise directly inside the composer attachment tray.
+pub fn rotate_stashed_media_item(store: ClientStore, scope: ComposerScope, idx: usize) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) && idx < st.items.len()
+            && can_rotate_staged_media(&st.items[idx])
+        {
+            st.items[idx].rotation_quarter_turns = (st.items[idx].rotation_quarter_turns + 1) % 4;
+        }
+    });
+}
+
+/// Toggles spoiler blur protection on a single staged item directly inside the composer tray.
+pub fn toggle_stashed_media_spoiler(store: ClientStore, scope: ComposerScope, idx: usize) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) && idx < st.items.len()
+        {
+            st.items[idx].is_spoiler = !st.items[idx].is_spoiler;
+        }
+    });
+}
+
+/// Cancels an active native photo/video preparing session directly from the composer tray so
+/// late `Done` events cannot repopulate cancelled items.
+pub fn cancel_stashed_media_preparing(store: ClientStore, scope: ComposerScope) {
+    let active_ch = store.active_channel_id.get_untracked();
+    let active_thread = (scope == ComposerScope::Thread)
+        .then(|| store.active_thread_root_id.get_untracked())
+        .flatten();
+    let mut cancelled_sid = None;
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) && let Some(prep) = st.preparing.take()
+        {
+            cancelled_sid = Some(prep.pick_id);
+        }
+        list.retain(|st| !st.items.is_empty() || st.preparing.is_some());
+    });
+    if let Some(sid) = cancelled_sid {
+        store.cancelled_media_staging_sessions.with(|set| {
+            set.insert(sid);
+        });
+    }
+}
+
+/// Non-destructively stashes the active `MediaStagingState` back into the composer attachment tray
+/// so users return cleanly to the composer without losing rotation, spoiler, or quality edits.
+pub fn stash_media_staging_to_composer(store: ClientStore) {
+    let Some(mut st) = store.media_staging.get_untracked() else {
+        return;
+    };
+    if st.sending || (st.items.is_empty() && st.preparing.is_none()) {
+        return;
+    }
+    let same_target_busy = store.stashed_media_staging.with_untracked(|list| {
+        list.iter().any(|prev| {
+            prev.sending
+                && prev.scope == st.scope
+                && prev.channel_id == st.channel_id
+                && prev.thread_root_id == st.thread_root_id
+        })
+    });
+    if same_target_busy {
+        store.show_uploading_wait_toast();
+        return;
+    }
+    let mut dropped_overflow = Vec::new();
+    batch(|| {
+        store.media_staging.set(None);
+        store.stashed_media_staging.update(|list| {
+            if let Some(prev) = list.iter_mut().find(|prev| {
+                prev.scope == st.scope
+                    && prev.channel_id == st.channel_id
+                    && prev.thread_root_id == st.thread_root_id
+            }) {
+                let slots = MAX_ATTACHMENTS_PER_MSG.saturating_sub(prev.items.len());
+                let take = st.items.len().min(slots);
+                dropped_overflow = st.items.split_off(take);
+                prev.items.extend(st.items);
+                prev.original_quality = st.original_quality;
+                if st.preparing.is_some() {
+                    prev.preparing = st.preparing;
+                }
+            } else {
+                list.push(st);
+            }
+        });
+        if matches!(
+            store.overlay.get_untracked(),
+            Some(ActiveOverlay::MediaStaging)
+        ) {
+            store.overlay.set(None);
+        }
+    });
+    for drop_it in dropped_overflow {
+        cleanup_draft_resources(&drop_it);
+    }
+}
+
+/// Reopens the stashed media staging session for `scope` in the optional click-to-preview Lightbox.
 pub fn reopen_stashed_media_staging(
     store: ClientStore,
     scope: ComposerScope,
@@ -1771,21 +2064,23 @@ pub fn reopen_stashed_media_staging(
     let active_thread = (scope == ComposerScope::Thread)
         .then(|| store.active_thread_root_id.get_untracked())
         .flatten();
-    let Some(mut st) = store.stashed_media_staging.get_untracked() else {
+    let mut extracted = None;
+    store.stashed_media_staging.update(|list| {
+        if let Some(pos) = list.iter().position(|st| {
+            !st.sending
+                && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+                && !st.items.is_empty()
+        }) {
+            extracted = Some(list.remove(pos));
+        }
+    });
+    let Some(mut st) = extracted else {
         return;
     };
-    if st.sending
-        || !stashed_matches_active_scope(&st, scope, active_ch, active_thread)
-        || st.items.is_empty()
-    {
-        return;
-    }
     if let Some(idx) = focus_index {
         st.active_index = idx.min(st.items.len().saturating_sub(1));
     }
     batch(|| {
-        store.stashed_media_staging.set(None);
-        store.media_staging_caption.set(String::new());
         store.media_staging.set(Some(st));
         store.overlay.set(Some(ActiveOverlay::MediaStaging));
     });
@@ -1797,26 +2092,20 @@ pub fn remove_stashed_media_item(store: ClientStore, scope: ComposerScope, idx: 
         .then(|| store.active_thread_root_id.get_untracked())
         .flatten();
     let mut removed = None;
-    let mut empty = false;
-    store.stashed_media_staging.update(|opt| {
-        if let Some(st) = opt.as_mut()
-            && !st.sending
-            && stashed_matches_active_scope(st, scope, active_ch, active_thread)
-            && idx < st.items.len()
+    store.stashed_media_staging.update(|list| {
+        if let Some(st) = list.iter_mut().find(|st| {
+            !st.sending && stashed_matches_active_scope(st, scope, active_ch, active_thread)
+        }) && idx < st.items.len()
         {
             removed = Some(st.items.remove(idx));
-            if st.items.is_empty() {
-                empty = true;
-            } else {
+            if !st.items.is_empty() {
                 st.active_index = st.active_index.min(st.items.len() - 1);
             }
         }
+        list.retain(|st| !st.items.is_empty() || st.preparing.is_some());
     });
     if let Some(r) = removed {
         cleanup_draft_resources(&r);
-    }
-    if empty {
-        store.stashed_media_staging.set(None);
     }
 }
 
@@ -1825,22 +2114,45 @@ pub fn discard_stashed_media_staging_for_scope(store: ClientStore, scope: Compos
     let active_thread = (scope == ComposerScope::Thread)
         .then(|| store.active_thread_root_id.get_untracked())
         .flatten();
-    let matches = store.stashed_media_staging.with_untracked(|opt| {
-        opt.as_ref()
-            .is_some_and(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread))
+    let mut drained = Vec::new();
+    store.stashed_media_staging.update(|list| {
+        let mut i = 0;
+        while i < list.len() {
+            if stashed_matches_active_scope(&list[i], scope, active_ch, active_thread) {
+                drained.push(list.remove(i));
+            } else {
+                i += 1;
+            }
+        }
     });
-    if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
-        store.stashed_media_staging.set(None);
+    for prev in drained {
+        if let Some(ref prep) = prev.preparing {
+            store.cancelled_media_staging_sessions.with(|set| {
+                set.insert(prep.pick_id);
+            });
+        }
         cleanup_staging_state_resources(&prev);
     }
 }
 
 pub fn discard_stashed_media_staging_for_channel(store: ClientStore, channel_id: Uuid) {
-    let matches = store
-        .stashed_media_staging
-        .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.channel_id == channel_id));
-    if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
-        store.stashed_media_staging.set(None);
+    let mut drained = Vec::new();
+    store.stashed_media_staging.update(|list| {
+        let mut i = 0;
+        while i < list.len() {
+            if list[i].channel_id == channel_id {
+                drained.push(list.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    });
+    for prev in drained {
+        if let Some(ref prep) = prev.preparing {
+            store.cancelled_media_staging_sessions.with(|set| {
+                set.insert(prep.pick_id);
+            });
+        }
         cleanup_staging_state_resources(&prev);
     }
 }
@@ -1853,48 +2165,57 @@ pub fn discard_stashed_media_staging_for_channel_or_roots(
     if channel_id.is_none() && root_ids.is_empty() {
         return;
     }
-    let matches = store.stashed_media_staging.with_untracked(|opt| {
-        opt.as_ref().is_some_and(|st| {
-            channel_id.is_some_and(|cid| st.channel_id == cid)
-                || st.thread_root_id.is_some_and(|rid| root_ids.contains(&rid))
-        })
+    let mut drained = Vec::new();
+    store.stashed_media_staging.update(|list| {
+        let mut i = 0;
+        while i < list.len() {
+            let matches = channel_id.is_some_and(|cid| list[i].channel_id == cid)
+                || list[i]
+                    .thread_root_id
+                    .is_some_and(|rid| root_ids.contains(&rid));
+            if matches {
+                drained.push(list.remove(i));
+            } else {
+                i += 1;
+            }
+        }
     });
-    if matches && let Some(prev) = store.stashed_media_staging.get_untracked() {
-        store.stashed_media_staging.set(None);
+    for prev in drained {
+        if let Some(ref prep) = prev.preparing {
+            store.cancelled_media_staging_sessions.with(|set| {
+                set.insert(prep.pick_id);
+            });
+        }
         cleanup_staging_state_resources(&prev);
     }
 }
 
 pub fn discard_all_stashed_media_staging(store: ClientStore) {
-    if let Some(prev) = store.stashed_media_staging.get_untracked() {
-        store.stashed_media_staging.set(None);
+    let mut drained = Vec::new();
+    store.stashed_media_staging.update(|list| {
+        drained = std::mem::take(list);
+    });
+    for prev in drained {
+        if let Some(ref prep) = prev.preparing {
+            store.cancelled_media_staging_sessions.with(|set| {
+                set.insert(prep.pick_id);
+            });
+        }
         cleanup_staging_state_resources(&prev);
     }
 }
 
 pub fn has_stashed_media_for_scope(store: ClientStore, scope: ComposerScope) -> bool {
-    let active_ch = store.active_channel_id.get();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| store.active_thread_root_id.get())
-        .flatten();
-    store.stashed_media_staging.with(|opt| {
-        opt.as_ref().is_some_and(|st| {
-            stashed_matches_active_scope(st, scope, active_ch, active_thread)
-                && !st.items.is_empty()
-        })
+    with_stashed_for_scope(store, scope, |opt| {
+        opt.is_some_and(|st| !st.items.is_empty() && st.preparing.is_none())
     })
 }
 
 pub fn is_stashed_media_sending_for_scope(store: ClientStore, scope: ComposerScope) -> bool {
-    let active_ch = store.active_channel_id.get();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| store.active_thread_root_id.get())
-        .flatten();
-    store.stashed_media_staging.with(|opt| {
-        opt.as_ref().is_some_and(|st| {
-            st.sending
-                && stashed_matches_active_scope(st, scope, active_ch, active_thread)
-                && !st.items.is_empty()
+    with_stashed_for_scope(store, scope, |opt| {
+        opt.is_some_and(|st| {
+            (st.sending || st.preparing.is_some())
+                && (!st.items.is_empty() || st.preparing.is_some())
         })
     })
 }
@@ -1903,45 +2224,25 @@ pub fn is_stashed_media_sending_for_scope_untracked(
     store: ClientStore,
     scope: ComposerScope,
 ) -> bool {
-    let active_ch = store.active_channel_id.get_untracked();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| store.active_thread_root_id.get_untracked())
-        .flatten();
-    store.stashed_media_staging.with_untracked(|opt| {
-        opt.as_ref().is_some_and(|st| {
-            st.sending
-                && stashed_matches_active_scope(st, scope, active_ch, active_thread)
-                && !st.items.is_empty()
-        })
+    find_stashed_for_scope_cloned(store, scope).is_some_and(|st| {
+        (st.sending || st.preparing.is_some()) && (!st.items.is_empty() || st.preparing.is_some())
     })
 }
 
 pub fn stashed_media_count_untracked(store: ClientStore, scope: ComposerScope) -> usize {
-    let active_ch = store.active_channel_id.get_untracked();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| store.active_thread_root_id.get_untracked())
-        .flatten();
-    store.stashed_media_staging.with_untracked(|opt| {
-        opt.as_ref()
-            .filter(|st| stashed_matches_active_scope(st, scope, active_ch, active_thread))
-            .map_or(0, |st| st.items.len())
-    })
+    find_stashed_for_scope_cloned(store, scope).map_or(0, |st| st.items.len())
 }
 
 /// Invoked from `try_send_composer` / `send_thread_reply` when the composer sends while
-/// stashed desktop media items are waiting in the tray.
+/// stashed media items are waiting in the tray.
 pub fn try_commit_stashed_media_for_scope(store: ClientStore, scope: ComposerScope) -> bool {
-    let active_ch = store.active_channel_id.get_untracked();
-    let active_thread = (scope == ComposerScope::Thread)
-        .then(|| store.active_thread_root_id.get_untracked())
-        .flatten();
-    let Some(mut st) = store.stashed_media_staging.get_untracked() else {
+    let Some(mut st) = find_stashed_for_scope_cloned(store, scope) else {
         return false;
     };
-    if !stashed_matches_active_scope(&st, scope, active_ch, active_thread) || st.items.is_empty() {
+    if st.items.is_empty() {
         return false;
     }
-    if st.sending {
+    if st.sending || st.preparing.is_some() {
         store.show_uploading_wait_toast();
         return true;
     }
@@ -1959,51 +2260,16 @@ pub fn try_commit_stashed_media_for_scope(store: ClientStore, scope: ComposerSco
     let max_bytes = store.effective_max_upload_bytes_untracked();
     if let Some(msg) = over_limit_message(store, &st, max_bytes) {
         store.show_toast(msg, OpsToastTone::Warning);
-        reopen_stashed_media_staging(store, scope, None);
         return true;
     }
     st.sending = true;
-    store.stashed_media_staging.update(|opt| {
-        if let Some(cur) = opt.as_mut()
-            && cur.session_id == st.session_id
-        {
+    store.stashed_media_staging.update(|list| {
+        if let Some(cur) = list.iter_mut().find(|c| c.session_id == st.session_id) {
             cur.sending = true;
         }
     });
-    commit_media_staging_state_async(store, st, target, String::new(), false);
+    commit_stashed_media_state_async(store, st, target);
     true
-}
-
-fn handle_staging_caption_paste(s: ClientStore, ev: &PasteEvent) {
-    if ev.files.is_empty() && ev.uris.is_empty() && ev.too_large.is_empty() {
-        return;
-    }
-    let Some((scope, busy)) = s
-        .media_staging
-        .with_untracked(|opt| opt.as_ref().map(|st| (st.scope, st.sending)))
-    else {
-        return;
-    };
-    if busy {
-        return;
-    }
-    let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
-        .files
-        .iter()
-        .map(|f| crate::composer::PastedAttachmentInput {
-            name: &f.name,
-            mime: &f.mime,
-            data: &f.data,
-        })
-        .collect();
-    let too_large: Vec<(String, Option<u64>)> = ev
-        .too_large
-        .iter()
-        .map(|f| (f.name.clone(), (f.len > 0).then_some(f.len)))
-        .collect();
-    crate::composer::handle_pasted_attachments_with_too_large(
-        s, scope, &pasted, &ev.uris, &too_large,
-    );
 }
 
 fn mutate_active_rotate_cw(s: ClientStore) {
@@ -2114,15 +2380,12 @@ pub fn overlay_media_staging(s: ClientStore, p: ViewportProfile) -> View {
     }
 }
 
-/// Mobile Pre-Send Media Review & Compression Sheet:
-/// - Pure borderless obsidian stage (`P::video_stage_bg()`) paired with white OS status bar
-/// - Destination-aware top bar (zero redundant `1 / 1` or duplicated size pill on single item)
-/// - Balanced right actions (`Rotate 90°` + `···` more menu with Spoiler, Details, Remove)
-/// - Dark-backed Tide Slate filmstrip selection ring (never blinding white on black)
-/// - Compact `32px` Original capsule wrapped in `>= 44pt` hit target + one-tap over-limit recovery
+/// Mobile On-Demand Click-to-Preview Lightbox for staged composer media:
+/// - Opened ONLY when the user explicitly taps a staged media thumbnail in the composer tray
+/// - Pure borderless obsidian stage (`P::video_stage_bg()`) with native horizontal swipe & tap-to-clean view
+/// - Closing (`←` / `完成`) returns cleanly to the composer preserving all photos & edits
+/// - Zero duplicate caption input or blocking modal Send button
 fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
-    let caption_ref = element_ref();
-    let caption_composing = signal(false);
     let clean_view = signal(false);
     let more_menu_open = signal(false);
     let mobile_drag_x_anim = animated_value(0.0_f32);
@@ -2142,11 +2405,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
         .bg(P::video_stage_bg())
         .flex_col()
         .pt(move || px(s.viewport_chrome_memo.get().safe_top.max(8.0)))
-        .pb(move || {
-            let kb = keyboard_height().0.max(0.0);
-            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
-            px(if kb > 0.0 { kb } else { sb })
-        });
+        .pb(move || px(s.viewport_chrome_memo.get().safe_bottom.max(0.0)));
 
     let top_bar = dynamic(move || {
         let _loc = s.locale.get();
@@ -2179,7 +2438,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
         let back_btn = ui_pressable("media-staging-close-btn", move || {
             if !sending {
                 more_menu_open.set(false);
-                dismiss_media_staging_and_cleanup(s);
+                close_media_staging_preview(s);
             }
         })
         .w(px(44.0))
@@ -3029,16 +3288,13 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             return view().into_element();
         };
         let total = st.items.len();
-        let remaining_slots = s.remaining_attachment_slots_untracked(st.scope);
-        let can_add_more = total < remaining_slots && !st.sending;
         let orig_total: u64 = st.items.iter().map(|i| i.original_size_bytes).sum();
         let std_total: u64 = st.items.iter().map(|i| i.estimated_std_bytes).sum();
         let max_bytes = s.effective_max_upload_bytes_untracked();
-        let kb_open = keyboard_height().0 > 40.0;
 
         let mut col = ui_col(8.0).w_full();
 
-        if !kb_open {
+        if total > 1 {
             let mut film_row = ui_row(8.0).items_center();
             for (idx, item) in st.items.iter().enumerate() {
                 let is_active = idx == st.active_index.min(total.saturating_sub(1));
@@ -3132,27 +3388,6 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 })
                 .child(tile_inner);
                 film_row = film_row.child(tile);
-            }
-
-            if can_add_more {
-                let sid = st.session_id;
-                let scope = st.scope;
-                let rem = remaining_slots.saturating_sub(total);
-                let add_btn = ui_pressable("media-staging-add-more-btn", move || {
-                    more_menu_open.set(false);
-                    trigger_add_more_for_staging(s, scope, sid, rem);
-                })
-                .key("media-staging-add-more")
-                .w(px(46.0))
-                .h(px(46.0))
-                .rounded(px(9.0))
-                .bg(P::obsidian_sheet_card())
-                .border_1()
-                .border_color(P::lightbox_border())
-                .items_center()
-                .justify_center()
-                .child(tide_icon(I::Plus, 18.0, P::lightbox_ink_soft()));
-                film_row = film_row.child(add_btn);
             }
 
             let filmstrip = scroll()
@@ -3252,22 +3487,57 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
             }
         };
 
+        let done_btn = ui_pressable("media-staging-done-btn", move || {
+            more_menu_open.set(false);
+            close_media_staging_preview(s);
+        })
+        .flex_shrink_0()
+        .min_h(px(44.0))
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .h(px(34.0))
+                .px(px(14.0))
+                .rounded(px(R::FULL))
+                .bg(P::obsidian_sheet_card())
+                .border_1()
+                .border_color(P::lightbox_border_strong())
+                .items_center()
+                .justify_center()
+                .child(ui_txt(
+                    s.tr("done"),
+                    13.0,
+                    FontWeight::SEMIBOLD,
+                    P::lightbox_ink(),
+                )),
+        );
+
         let quality_row = ui_row(8.0)
             .w_full()
             .items_center()
             .justify_between()
-            .child(orig_toggle)
             .child(
-                ui_txt(
-                    size_summary,
-                    11.0,
-                    FontWeight::MEDIUM,
-                    P::lightbox_ink_soft(),
-                )
-                .test_id("media-staging-size-summary")
-                .tabular_nums()
-                .truncate(),
-            );
+                ui_row(8.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .child(orig_toggle)
+                    .child(
+                        ui_txt(
+                            size_summary,
+                            11.0,
+                            FontWeight::MEDIUM,
+                            P::lightbox_ink_soft(),
+                        )
+                        .test_id("media-staging-size-summary")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .tabular_nums()
+                        .truncate(),
+                    ),
+            )
+            .child(done_btn);
 
         let over_limit_msg = over_limit_message(s, &st, max_bytes);
         let has_over_limit = over_limit_msg.is_some();
@@ -3327,128 +3597,8 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
         col.child(quality_row).child(over_limit_warn).into_element()
     });
 
-    // Statically mounted caption `input()` OUTSIDE `dynamic(...)` so typing, CJK IME preedit,
-    // toggling Original/Standard, or async preview loads NEVER remount the text field.
-    let cap_ref = caption_ref;
-    let cap_comp = caption_composing;
-    let caption_input = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(44.0))
-        .px(px(14.0))
-        .rounded(px(22.0))
-        .bg(P::obsidian_sheet_card())
-        .border_1()
-        .border_color(P::lightbox_border())
-        .items_center()
-        .child(
-            input()
-                .test_id("media-staging-caption-input")
-                .element_ref(&cap_ref)
-                .w_full()
-                .paste_max_size(move || s.effective_max_upload_bytes())
-                .value(move || s.media_staging_caption.get())
-                .text_size(px(14.0))
-                .text_color(P::lightbox_ink())
-                .placeholder(s.tr("mediaStagingCaptionPlaceholder"))
-                .placeholder_color(P::lightbox_ink_muted().dark)
-                .on_paste(move |ev: &PasteEvent| handle_staging_caption_paste(s, ev))
-                .on_composition_change(move |c: &Composition| cap_comp.set(c.composing))
-                .on_change(move |v: &str| {
-                    s.media_staging_caption.set(v.to_string());
-                })
-                .on_submit(move |_: &str| {
-                    if !cap_comp.get_untracked() {
-                        cap_ref.commit_composition();
-                        cap_comp.set(false);
-                        commit_media_staging_send(s);
-                    }
-                }),
-        );
-
-    let cap_ref_btn = caption_ref;
-    let send_btn = dynamic(move || {
-        let _loc = s.locale.get();
-        let max_bytes = s.effective_max_upload_bytes_untracked();
-        let (total, sending, preparing_active, over_limit) =
-            s.media_staging.with(|opt| match opt {
-                Some(st) => (
-                    st.items.len(),
-                    st.sending,
-                    st.preparing.is_some(),
-                    st.original_quality
-                        && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
-                ),
-                None => (0, false, false, false),
-            });
-        let send_lbl = if sending {
-            s.tr("mediaStagingSending")
-        } else if total <= 1 {
-            s.tr("mediaStagingSendSingle")
-        } else {
-            let cnt = total.to_string();
-            s.tr_args("mediaStagingSendCount", &[("count", &cnt)])
-        };
-        let can_send = total > 0 && !sending && !preparing_active && !over_limit;
-        ui_pressable("media-staging-send-btn", move || {
-            if can_send {
-                cap_ref_btn.commit_composition();
-                commit_media_staging_send(s);
-            }
-        })
-        .min_h(px(44.0))
-        .px(px(16.0))
-        .rounded(px(22.0))
-        .bg(if can_send {
-            P::brand_surface()
-        } else {
-            P::obsidian_sheet_card()
-        })
-        .hover(move |st_h| {
-            if can_send {
-                st_h.bg(P::brand_surface_deep())
-            } else {
-                st_h
-            }
-        })
-        .items_center()
-        .justify_center()
-        .child(
-            ui_row(5.0)
-                .items_center()
-                .child(
-                    ui_txt(
-                        send_lbl,
-                        14.0,
-                        FontWeight::SEMIBOLD,
-                        if can_send {
-                            P::on_brand()
-                        } else {
-                            P::lightbox_ink_disabled()
-                        },
-                    )
-                    .tabular_nums(),
-                )
-                .child(tide_icon(
-                    I::ArrowUp,
-                    15.0,
-                    if can_send {
-                        P::on_brand()
-                    } else {
-                        P::lightbox_ink_disabled()
-                    },
-                )),
-        )
-        .into_element()
-    });
-
-    let send_row = ui_row(8.0)
-        .w_full()
-        .items_center()
-        .child(caption_input)
-        .child(send_btn);
-
     let dock_shell = ui_col(6.0)
+        .test_id("media-staging-mobile-dock")
         .w_full()
         .px(px(12.0))
         .pt(move || px(if clean_view.get() { 0.0 } else { 8.0 }))
@@ -3468,20 +3618,7 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
                 P::lightbox_border()
             }
         })
-        .child(dock)
-        .child(
-            view()
-                .w_full()
-                .h(move || {
-                    if clean_view.get() {
-                        px(0.0).into()
-                    } else {
-                        Length::Auto
-                    }
-                })
-                .overflow_hidden()
-                .child(send_row),
-        );
+        .child(dock);
 
     enter_surface_fade(
         stage
@@ -3493,148 +3630,85 @@ fn overlay_media_staging_mobile(s: ClientStore, p: ViewportProfile) -> View {
     )
 }
 
-/// Desktop / Tablet Pre-Send Media Review & Compression Dialog (`748px` centered ceramic modal):
-/// - Preserves underlying workspace channel context over soft `P::backdrop()`
-/// - Inset dark matte stage (`P::video_stage_bg()`) with floating Rotate / Spoiler / 1:1 Zoom / Remove
-/// - Ceramic filmstrip with `2px` Tide Slate selection ring (`P::selection_border()`)
-/// - Segmented `Smart compress` / `Original` control + live savings badge + over-limit one-tap recovery
-/// - Secondary `Keep in composer` button + single primary Tide Slate `Send` CTA (`⌘↵` / `Ctrl+↵`)
+/// Desktop / Tablet On-Demand Click-to-Preview Lightbox for staged composer media:
+/// - Opened ONLY when the user explicitly clicks a staged thumbnail in the composer tray
+/// - Clean dark backdrop + top metadata bar + full matte media stage + floating bottom dock
+///   (Rotate / Spoiler / 1:1 Zoom | Smart compress ⇄ Original | Remove | Done)
+/// - `←`/`→` switch items; `Esc`, backdrop click, `×`, and `Done` return cleanly to the
+///   composer preserving all staged items, edits, and composer text
+/// - Zero duplicate caption input, zero "Keep in composer" detour, zero blocking Send modal
 fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
-    let caption_ref = element_ref();
-    let caption_composing = signal(false);
-    let caption_focused = signal(false);
-    let zoomed = signal(false);
+    let stage_zoom = signal(oarchat_ui::ZoomViewportState::default());
+    let desktop_dragging = signal(false);
+    let desktop_pan_prev: Stored<Option<(f32, f32)>> = stored(None);
     let desktop_stage_bounds: Signal<(f32, f32)> = signal((0.0_f32, 0.0_f32));
+    let stage_vw_vh = move || -> (f32, f32) {
+        let (bw, bh) = desktop_stage_bounds.get_untracked();
+        (
+            if bw > 1.0 { bw } else { 760.0 },
+            if bh > 1.0 { bh } else { 460.0 },
+        )
+    };
+    let reset_stage_zoom = move || {
+        stage_zoom.set(oarchat_ui::ZoomViewportState::default());
+        desktop_dragging.set(false);
+        desktop_pan_prev.replace(None);
+    };
+    let toggle_stage_zoom = move || {
+        let (vw, vh) = stage_vw_vh();
+        let mut z = stage_zoom.get_untracked();
+        if z.scale > 1.01 {
+            z.reset();
+        } else {
+            z.set_scale(1.75, vw, vh);
+        }
+        stage_zoom.set(z);
+    };
 
     let key_opts = KeyOptions {
         when: When::Always,
         ..Default::default()
     };
-    let cap_ref_cmd = caption_ref;
-    on_key_with("cmd+enter", key_opts, move |_| {
-        cap_ref_cmd.commit_composition();
-        commit_media_staging_send(s);
+    on_key_with("up", key_opts, move |_| {
+        let mut z = stage_zoom.get_untracked();
+        if z.scale > 1.01 {
+            let (vw, vh) = stage_vw_vh();
+            z.pan_by(0.0, 72.0, vw, vh);
+            stage_zoom.set(z);
+        }
     });
-    let cap_ref_ctrl = caption_ref;
-    on_key_with("ctrl+enter", key_opts, move |_| {
-        cap_ref_ctrl.commit_composition();
-        commit_media_staging_send(s);
+    on_key_with("down", key_opts, move |_| {
+        let mut z = stage_zoom.get_untracked();
+        if z.scale > 1.01 {
+            let (vw, vh) = stage_vw_vh();
+            z.pan_by(0.0, -72.0, vw, vh);
+            stage_zoom.set(z);
+        }
     });
     on_key_with("left", key_opts, move |_| {
-        if !caption_focused.get_untracked() {
-            zoomed.set(false);
+        let mut z = stage_zoom.get_untracked();
+        if z.scale > 1.01 {
+            let (vw, vh) = stage_vw_vh();
+            z.pan_by(72.0, 0.0, vw, vh);
+            stage_zoom.set(z);
+        } else {
+            reset_stage_zoom();
             mutate_step_index(s, -1);
         }
     });
     on_key_with("right", key_opts, move |_| {
-        if !caption_focused.get_untracked() {
-            zoomed.set(false);
+        let mut z = stage_zoom.get_untracked();
+        if z.scale > 1.01 {
+            let (vw, vh) = stage_vw_vh();
+            z.pan_by(-72.0, 0.0, vw, vh);
+            stage_zoom.set(z);
+        } else {
+            reset_stage_zoom();
             mutate_step_index(s, 1);
         }
     });
 
-    let header = dynamic(move || {
-        let _loc = s.locale.get();
-        let Some(st) = s.media_staging.get() else {
-            return view().into_element();
-        };
-        let total = st.items.len();
-        let remaining_slots = s.remaining_attachment_slots_untracked(st.scope);
-        let can_add_more = total < remaining_slots && !st.sending;
-        let (has_hash, dest_label) = resolve_staging_destination(s, &st);
-        let title_str = if total > 1 {
-            let cnt = total.to_string();
-            s.tr_args("mediaStagingTitleCount", &[("count", &cnt)])
-        } else {
-            s.tr("mediaStagingTitleSingle")
-        };
-
-        let dest_pill = view()
-            .test_id("media-staging-dest-pill")
-            .px(px(9.0))
-            .py(px(3.0))
-            .rounded(px(R::FULL))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
-            .child(
-                ui_row(4.0)
-                    .items_center()
-                    .child(when(
-                        move || has_hash,
-                        move || tide_icon(I::Hash, 11.5, P::ink3()),
-                    ))
-                    .child(ui_txt(dest_label, 12.0, FontWeight::MEDIUM, P::ink2()).truncate()),
-            );
-
-        let mut right = ui_row(6.0).items_center();
-        if can_add_more {
-            let sid = st.session_id;
-            let scope = st.scope;
-            let rem = remaining_slots.saturating_sub(total);
-            right = right.child(
-                ui_pressable("media-staging-add-more-top-btn", move || {
-                    trigger_add_more_for_staging(s, scope, sid, rem);
-                })
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(R::SM))
-                .bg(P::surface())
-                .border_1()
-                .border_color(P::line_strong())
-                .hover(|h| h.bg(P::subtle()))
-                .items_center()
-                .justify_center()
-                .child(
-                    ui_row(5.0)
-                        .items_center()
-                        .child(tide_icon(I::Plus, 13.0, P::ink2()))
-                        .child(ui_txt(
-                            s.tr("mediaStagingAddMoreBtn"),
-                            12.0,
-                            FontWeight::MEDIUM,
-                            P::ink2(),
-                        )),
-                ),
-            );
-        }
-        let sending = st.sending;
-        right = right.child(
-            ui_pressable("media-staging-close-btn", move || {
-                if !sending {
-                    dismiss_media_staging_and_cleanup(s);
-                }
-            })
-            .w(px(30.0))
-            .h(px(30.0))
-            .rounded(px(R::SM))
-            .hover(|h| h.bg(P::subtle()))
-            .items_center()
-            .justify_center()
-            .child(tide_icon(I::Close, 16.0, P::ink2())),
-        );
-
-        ui_row(10.0)
-            .w_full()
-            .h(px(52.0))
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(P::line())
-            .items_center()
-            .justify_between()
-            .child(
-                ui_row(9.0)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .child(ui_txt(title_str, 15.0, FontWeight::SEMIBOLD, P::ink()).tabular_nums())
-                    .child(dest_pill),
-            )
-            .child(right)
-            .into_element()
-    });
-
-    let stage_and_controls = dynamic(move || {
+    let top_bar = dynamic(move || {
         let _loc = s.locale.get();
         let Some(st) = s.media_staging.get() else {
             return view().into_element();
@@ -3642,26 +3716,202 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
         let total = st.items.len();
         let active_idx = st.active_index.min(total.saturating_sub(1));
         let cur_opt = st.items.get(active_idx);
-        let remaining_slots = s.remaining_attachment_slots_untracked(st.scope);
-        let can_add_more = total < remaining_slots && !st.sending;
+        let (has_hash, dest_label) = resolve_staging_destination(s, &st);
+        let sending = st.sending;
+
+        let mut left = ui_row(8.0).flex_1().min_w(px(0.0)).items_center();
+        if let Some(cur) = cur_opt {
+            left = left
+                .child(
+                    ui_txt(
+                        cur.name.clone(),
+                        13.0,
+                        FontWeight::SEMIBOLD,
+                        P::lightbox_ink(),
+                    )
+                    .max_w(px(300.0))
+                    .truncate(),
+                )
+                .child(
+                    ui_txt(
+                        item_format_and_dims(s, cur),
+                        11.5,
+                        FontWeight::NORMAL,
+                        P::lightbox_ink_muted(),
+                    )
+                    .font_family(F::MONO)
+                    .tabular_nums()
+                    .truncate(),
+                );
+        }
+        left = left.child(
+            view()
+                .test_id("media-staging-dest-pill")
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded(px(R::FULL))
+                .bg(P::obsidian_sheet_card())
+                .border_1()
+                .border_color(P::lightbox_border())
+                .child(
+                    ui_row(4.0)
+                        .items_center()
+                        .child(when(
+                            move || has_hash,
+                            move || tide_icon(I::Hash, 11.0, P::lightbox_ink_muted()),
+                        ))
+                        .child(
+                            ui_txt(dest_label, 11.5, FontWeight::MEDIUM, P::lightbox_ink_soft())
+                                .truncate(),
+                        ),
+                ),
+        );
+
+        let mut right = ui_row(8.0).items_center().flex_shrink_0();
+        if total > 1 {
+            right = right.child(
+                view()
+                    .px(px(9.0))
+                    .py(px(3.5))
+                    .rounded(px(R::FULL))
+                    .bg(P::obsidian_sheet_card())
+                    .border_1()
+                    .border_color(P::lightbox_border())
+                    .child(
+                        ui_txt(
+                            format!("{} / {total}", active_idx + 1),
+                            11.5,
+                            FontWeight::SEMIBOLD,
+                            P::lightbox_ink(),
+                        )
+                        .tabular_nums(),
+                    ),
+            );
+        }
+        right = right.child(
+            ui_pressable("media-staging-close-btn", move || {
+                if !sending {
+                    close_media_staging_preview(s);
+                }
+            })
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(R::FULL))
+            .bg(P::lightbox_circle_bg())
+            .border_1()
+            .border_color(P::lightbox_border())
+            .hover(|h| h.bg(P::lightbox_circle_hover()))
+            .items_center()
+            .justify_center()
+            .tooltip(oarchat_tooltip(s.t("close")))
+            .child(tide_icon(I::Close, 16.0, P::lightbox_ink())),
+        );
+
+        ui_row(12.0)
+            .w_full()
+            .h(px(44.0))
+            .px(px(4.0))
+            .items_center()
+            .justify_between()
+            .child(left)
+            .child(right)
+            .into_element()
+    });
+
+    let stage_and_dock = dynamic(move || {
+        let _loc = s.locale.get();
+        let Some(st) = s.media_staging.get() else {
+            return view().into_element();
+        };
+        let total = st.items.len();
+        let active_idx = st.active_index.min(total.saturating_sub(1));
+        let cur_opt = st.items.get(active_idx);
         let orig_total: u64 = st.items.iter().map(|i| i.original_size_bytes).sum();
         let std_total: u64 = st.items.iter().map(|i| i.estimated_std_bytes).sum();
         let max_bytes = s.effective_max_upload_bytes_untracked();
-        let has_video = st.items.iter().any(|i| i.is_video);
-        let is_zoomed = zoomed.get();
+        let is_orig = st.original_quality;
 
-        // Inset dark matte stage inside ceramic dialog
+        let cur_is_video = cur_opt.is_some_and(|c| c.is_video);
         let mut matte = view()
+            .test_id("media-staging-desktop-stage")
+            .flex_1()
             .w_full()
-            .h(px(320.0))
-            .rounded(px(R::MD))
+            .min_h(px(280.0))
+            .rounded(px(R::LG))
             .bg(P::video_stage_bg())
             .border_1()
-            .border_color(P::line())
+            .border_color(P::lightbox_border())
             .overflow_hidden()
             .relative()
             .items_center()
             .justify_center()
+            .cursor(move || {
+                if cur_is_video {
+                    Cursor::Default
+                } else if desktop_dragging.get() {
+                    Cursor::Grabbing
+                } else if stage_zoom.get().scale > 1.01 {
+                    Cursor::Grab
+                } else {
+                    Cursor::Default
+                }
+            })
+            .on_wheel(move |ev: &WheelEvent| {
+                if cur_is_video {
+                    return;
+                }
+                let dy = ev.delta.points(px(28.0)).y.0;
+                if dy.abs() > 0.1 {
+                    let (vw, vh) = stage_vw_vh();
+                    let mut z = stage_zoom.get_untracked();
+                    z.zoom_by(if dy < 0.0 { 1.12 } else { 0.89 }, vw, vh);
+                    stage_zoom.set(z);
+                }
+            })
+            .claim_touches(
+                nsh_core::element::TouchClaim::on_pan(
+                    nsh_core::PanActivation::default()
+                        .active_offset_x(px(3.0))
+                        .active_offset_y(px(3.0)),
+                )
+                .ask(move |req: &nsh_core::element::ClaimRequest| {
+                    if !cur_is_video && stage_zoom.get_untracked().scale > 1.01 {
+                        req.claim();
+                    }
+                }),
+            )
+            .on_responder_grant(move |_: &nsh_core::element::ResponderEvent| {
+                desktop_dragging.set(true);
+                desktop_pan_prev.replace(None);
+            })
+            .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                let z_cur = stage_zoom.get_untracked();
+                if cur_is_video || z_cur.scale <= 1.01 {
+                    desktop_dragging.set(false);
+                    desktop_pan_prev.replace(None);
+                    return;
+                }
+                let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+                let (dx, dy) = match desktop_pan_prev.with(|prev| *prev) {
+                    Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
+                    None => cur_delta,
+                };
+                desktop_pan_prev.replace(Some(cur_delta));
+                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    let (vw, vh) = stage_vw_vh();
+                    let mut z = z_cur;
+                    z.pan_by(dx, dy, vw, vh);
+                    stage_zoom.set(z);
+                }
+            })
+            .on_responder_release(move |_: &nsh_core::element::ResponderEvent| {
+                desktop_dragging.set(false);
+                desktop_pan_prev.replace(None);
+            })
+            .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                desktop_dragging.set(false);
+                desktop_pan_prev.replace(None);
+            })
             .on_layout(move |b: &Bounds<Points>| {
                 let (w, h) = (b.size.width.0, b.size.height.0);
                 if w > 1.0 && h > 1.0 {
@@ -3679,16 +3929,14 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             let is_spoiler = cur.is_spoiler;
 
             if let Some(ref uri) = cur.preview_uri {
-                let mut img_wrap = if turns % 2 == 1 {
-                    // Swap inner (w, h) to (stage_h, stage_w) before 90°/270° rotation so
-                    // images never get cropped by the matte's overflow_hidden bounds.
+                let img_wrap = if turns % 2 == 1 {
                     view()
                         .w(move || {
                             let (_, bh) = desktop_stage_bounds.get();
                             if bh > 20.0 {
                                 px((bh - 16.0).max(40.0))
                             } else {
-                                px(304.0)
+                                px(420.0)
                             }
                         })
                         .h(move || {
@@ -3696,7 +3944,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                             if bw > 20.0 {
                                 px((bw - 16.0).max(40.0))
                             } else {
-                                px(680.0)
+                                px(760.0)
                             }
                         })
                         .rotate(deg(rot_deg))
@@ -3712,7 +3960,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                     view()
                         .w_full()
                         .h_full()
-                        .p(px(8.0))
+                        .p(px(10.0))
                         .rotate(deg(rot_deg))
                         .items_center()
                         .justify_center()
@@ -3723,21 +3971,39 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                                 .object_fit(ResizeMode::Contain),
                         )
                 };
-                if is_zoomed && !is_video {
-                    img_wrap = img_wrap.scale(1.45);
-                }
+                let framed = if !is_video {
+                    view()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .translate_x(move || px(stage_zoom.get().offset_x))
+                        .translate_y(move || px(stage_zoom.get().offset_y))
+                        .child(
+                            view()
+                                .w_full()
+                                .h_full()
+                                .items_center()
+                                .justify_center()
+                                .scale(move || stage_zoom.get().scale)
+                                .child(img_wrap),
+                        )
+                } else {
+                    img_wrap
+                };
                 matte = matte.child(
                     view()
+                        .test_id("media-staging-desktop-image-frame")
                         .w_full()
                         .h_full()
                         .items_center()
                         .justify_center()
                         .on_press(move |_: &()| {
                             if !is_video {
-                                zoomed.update(|z| *z = !*z);
+                                toggle_stage_zoom();
                             }
                         })
-                        .child(img_wrap),
+                        .child(framed),
                 );
             } else {
                 matte = matte.child(
@@ -3747,7 +4013,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                         .px(px(20.0))
                         .child(tide_icon(
                             if is_video { I::Video } else { I::Image },
-                            34.0,
+                            36.0,
                             P::lightbox_ink_muted(),
                         ))
                         .child(
@@ -3812,174 +4078,14 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             }
 
             if total > 1 {
-                matte = matte.child(
-                    view()
-                        .absolute()
-                        .top(px(10.0))
-                        .left(px(10.0))
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded(px(R::FULL))
-                        .bg(P::obsidian_sheet_bg())
-                        .border_1()
-                        .border_color(P::lightbox_border())
-                        .child(
-                            ui_txt(
-                                format!("{} / {total}", active_idx + 1),
-                                11.0,
-                                FontWeight::SEMIBOLD,
-                                P::lightbox_ink(),
-                            )
-                            .tabular_nums(),
-                        ),
-                );
-            }
-
-            // Floating top-right stage mini toolbar (Rotate, Spoiler, Zoom | Remove)
-            let mut tools = ui_row(4.0)
-                .items_center()
-                .p(px(4.0))
-                .rounded(px(R::MD))
-                .bg(P::obsidian_sheet_bg())
-                .border_1()
-                .border_color(P::lightbox_border());
-
-            if can_rotate_staged_media(cur) {
-                tools = tools.child(
-                    ui_pressable("media-staging-rotate-btn", move || {
-                        mutate_active_rotate_cw(s);
-                    })
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(7.0))
-                    .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
-                    .items_center()
-                    .justify_center()
-                    .tooltip(oarchat_tooltip(s.t("mediaStagingRotateTooltip")))
-                    .child(tide_icon(
-                        I::RotateCw,
-                        15.0,
-                        P::lightbox_ink_soft(),
-                    )),
-                );
-            }
-
-            tools = tools.child(
-                ui_pressable("media-staging-spoiler-btn", move || {
-                    mutate_active_toggle_spoiler(s);
-                })
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded(px(7.0))
-                .bg(if is_spoiler {
-                    P::obsidian_sheet_accent_bg()
-                } else {
-                    P::transparent()
-                })
-                .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
-                .items_center()
-                .justify_center()
-                .tooltip(oarchat_tooltip(s.t("mediaStagingSpoilerAction")))
-                .child(tide_icon(
-                    I::EyeOff,
-                    15.0,
-                    if is_spoiler {
-                        P::obsidian_sheet_accent_fg()
-                    } else {
-                        P::lightbox_ink_soft()
-                    },
-                )),
-            );
-
-            if !is_video {
-                tools = tools.child(
-                    ui_pressable("media-staging-zoom-btn", move || {
-                        zoomed.update(|z| *z = !*z);
-                    })
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(7.0))
-                    .bg(if is_zoomed {
-                        P::obsidian_sheet_accent_bg()
-                    } else {
-                        P::transparent()
-                    })
-                    .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
-                    .items_center()
-                    .justify_center()
-                    .tooltip(oarchat_tooltip(s.t("mediaStagingZoomTooltip")))
-                    .child(tide_icon(
-                        I::Maximize2,
-                        14.5,
-                        if is_zoomed {
-                            P::obsidian_sheet_accent_fg()
-                        } else {
-                            P::lightbox_ink_soft()
-                        },
-                    )),
-                );
-            }
-
-            tools = tools
-                .child(
-                    view()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx(px(2.0))
-                        .bg(P::obsidian_sheet_line()),
-                )
-                .child(
-                    ui_pressable("media-staging-remove-btn", move || {
-                        zoomed.set(false);
-                        mutate_remove_item_at(s, None);
-                    })
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(7.0))
-                    .hover(|h| h.bg(P::obsidian_sheet_danger_bg()))
-                    .items_center()
-                    .justify_center()
-                    .tooltip(oarchat_tooltip(s.t("mediaStagingRemoveTooltip")))
-                    .child(tide_icon(
-                        I::Trash,
-                        15.0,
-                        P::obsidian_sheet_danger_fg(),
-                    )),
-                );
-
-            matte = matte.child(view().absolute().top(px(10.0)).right(px(10.0)).child(tools));
-
-            // Quiet bottom-left file & dimension telemetry inside stage
-            let meta_line = format!("{} · {}", cur.name, item_format_and_dims(s, cur));
-            matte = matte.child(
-                view()
-                    .absolute()
-                    .left(px(10.0))
-                    .bottom(px(10.0))
-                    .max_w(px(420.0))
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
-                    .bg(P::obsidian_sheet_bg())
-                    .border_1()
-                    .border_color(P::lightbox_border())
-                    .child(
-                        ui_txt(meta_line, 11.0, FontWeight::MEDIUM, P::lightbox_ink_soft())
-                            .font_family(F::MONO)
-                            .tabular_nums()
-                            .truncate(),
-                    ),
-            );
-
-            if total > 1 {
                 let prev_btn = ui_pressable("media-staging-prev-btn", move || {
-                    zoomed.set(false);
+                    reset_stage_zoom();
                     mutate_step_index(s, -1);
                 })
                 .absolute()
                 .left(px(12.0))
-                .w(px(36.0))
-                .h(px(36.0))
+                .w(px(38.0))
+                .h(px(38.0))
                 .rounded(px(R::FULL))
                 .bg(P::lightbox_circle_bg())
                 .border_1()
@@ -3990,13 +4096,13 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                 .child(tide_icon(I::ChevronLeft, 18.0, P::lightbox_ink()));
 
                 let next_btn = ui_pressable("media-staging-next-btn", move || {
-                    zoomed.set(false);
+                    reset_stage_zoom();
                     mutate_step_index(s, 1);
                 })
                 .absolute()
                 .right(px(12.0))
-                .w(px(36.0))
-                .h(px(36.0))
+                .w(px(38.0))
+                .h(px(38.0))
                 .rounded(px(R::FULL))
                 .bg(P::lightbox_circle_bg())
                 .border_1()
@@ -4010,373 +4116,100 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
             }
         }
 
-        if let Some(ref prog) = st.preparing {
-            let done_s = prog.completed.to_string();
-            let total_s = prog.total.max(1).to_string();
-            let pct = (prog.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
-            matte = matte.child(
-                view()
-                    .test_id("media-staging-preparing-banner")
-                    .absolute()
-                    .top(px(12.0))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(R::FULL))
-                    .bg(P::obsidian_sheet_bg())
-                    .border_1()
-                    .border_color(P::accent_border())
-                    .child(
-                        ui_row(8.0)
-                            .items_center()
-                            .child(oarchat_progress_ring(
-                                pct,
-                                18.0,
-                                P::accent(),
-                                P::lightbox_border(),
-                            ))
-                            .child(
-                                ui_txt(
-                                    s.tr_args(
-                                        "mediaStagingPreparingProgress",
-                                        &[("done", &done_s), ("total", &total_s)],
-                                    ),
-                                    12.0,
-                                    FontWeight::MEDIUM,
-                                    P::lightbox_ink(),
-                                )
-                                .tabular_nums(),
-                            ),
-                    ),
-            );
-        }
-
-        // Ceramic Filmstrip (Quiet Precision §5: surface + 2px selection_border)
-        let mut film_row = ui_row(8.0).items_center();
-        for (idx, item) in st.items.iter().enumerate() {
-            let is_active = idx == active_idx;
-            let rot_deg = (item.rotation_quarter_turns as f32) * 90.0;
-            let thumb_inner = if let Some(ref uri) = item.preview_uri {
-                view()
-                    .w_full()
-                    .h_full()
-                    .rounded(px(7.0))
-                    .overflow_hidden()
-                    .relative()
-                    .child(
-                        view().w_full().h_full().rotate(deg(rot_deg)).child(
-                            image(uri.clone())
-                                .w_full()
-                                .h_full()
-                                .object_fit(ResizeMode::Cover),
-                        ),
-                    )
-            } else {
-                view()
-                    .w_full()
-                    .h_full()
-                    .rounded(px(7.0))
-                    .bg(P::video_poster_bg())
-                    .items_center()
-                    .justify_center()
-                    .relative()
-                    .child(tide_icon(
-                        if item.is_video { I::Video } else { I::Image },
-                        18.0,
-                        P::lightbox_ink_muted(),
-                    ))
-            };
-            let mut inner = thumb_inner;
-            if total > 1 {
-                inner = inner.child(
-                    view()
-                        .absolute()
-                        .left(px(3.0))
-                        .top(px(3.0))
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(R::FULL))
-                        .bg(P::media_badge_bg())
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            ui_txt(
-                                (idx + 1).to_string(),
-                                11.0,
-                                FontWeight::BOLD,
-                                P::lightbox_ink(),
-                            )
-                            .tabular_nums(),
-                        ),
-                );
-            }
-            if item.is_video {
-                inner = inner.child(
-                    view()
-                        .absolute()
-                        .right(px(3.0))
-                        .bottom(px(3.0))
-                        .px(px(3.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(P::media_badge_bg())
-                        .child(tide_icon(I::Play, 9.0, P::lightbox_ink())),
-                );
-            }
-            let sending_tile = st.sending;
-            let tile_hov = signal(false);
-            let tile_main = ui_pressable(&format!("media-staging-film-{idx}"), move || {
-                zoomed.set(false);
-                s.media_staging.update(|opt| {
-                    if let Some(st) = opt.as_mut() {
-                        st.active_index = idx;
-                    }
-                });
-            })
-            .w(px(52.0))
-            .h(px(52.0))
-            .p(px(2.0))
-            .rounded(px(R::MD))
-            .bg(if is_active { P::surface() } else { P::subtle() })
-            .border(px(if is_active { 2.0 } else { 1.0 }))
-            .border_color(if is_active {
-                P::selection_border()
-            } else {
-                P::line_strong()
-            })
-            .child(inner);
-
-            let tile_wrap = view()
-                .key(format!("media-staging-item-{}", item.id))
-                .relative()
-                .pt(px(5.0))
-                .pr(px(5.0))
-                .on_mouse_enter(move |_: &MouseEvent| tile_hov.set(true))
-                .on_mouse_leave(move |_: &MouseEvent| tile_hov.set(false))
-                .child(tile_main)
-                .child(when(
-                    move || tile_hov.get() && !sending_tile,
-                    move || {
-                        ui_pressable(&format!("media-staging-film-remove-{idx}"), move || {
-                            zoomed.set(false);
-                            mutate_remove_item_at(s, Some(idx));
-                        })
-                        .absolute()
-                        .top(px(0.0))
-                        .right(px(0.0))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded(px(R::FULL))
-                        .bg(P::ink())
-                        .border(px(1.5))
-                        .border_color(P::surface())
-                        .items_center()
-                        .justify_center()
-                        .tooltip(oarchat_tooltip(s.t("mediaStagingRemoveTooltip")))
-                        .child(tide_icon(I::Close, 10.0, P::on_ink()))
-                    },
-                ));
-            film_row = film_row.child(tile_wrap);
-        }
-
-        if can_add_more {
-            let sid = st.session_id;
-            let scope = st.scope;
-            let rem = remaining_slots.saturating_sub(total);
-            film_row = film_row.child(
-                view().key("media-staging-add-more").pt(px(5.0)).child(
-                    ui_pressable("media-staging-add-more-btn", move || {
-                        trigger_add_more_for_staging(s, scope, sid, rem);
-                    })
-                    .w(px(52.0))
-                    .h(px(52.0))
-                    .rounded(px(R::MD))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line_strong())
-                    .hover(|h| h.bg(P::accent_soft()).border_color(P::accent_border()))
-                    .items_center()
-                    .justify_center()
-                    .tooltip(oarchat_tooltip(s.t("mediaStagingAddMoreTooltip")))
-                    .child(tide_icon(I::Plus, 18.0, P::ink3())),
-                ),
-            );
-        }
-
-        let filmstrip = scroll()
-            .horizontal()
-            .bounces(false)
-            .oarchat_horizontal_scroll()
-            .test_id("media-staging-filmstrip")
+        let mut col = ui_col(10.0)
+            .flex_1()
+            .min_h(px(0.0))
             .w_full()
-            .child(film_row);
-
-        // Quality Segmented Bar
-        let is_orig = st.original_quality;
-        let seg_std = ui_pressable("media-staging-standard-mode-btn", move || {
-            s.media_staging.update(|opt| {
-                if let Some(st) = opt.as_mut()
-                    && !st.sending
-                {
-                    st.original_quality = false;
-                }
-            });
-        })
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded(px(R::XS))
-        .bg(if !is_orig {
-            P::active_pill()
-        } else {
-            P::transparent()
-        })
-        .items_center()
-        .justify_center()
-        .child(ui_txt(
-            s.tr("mediaStagingStandardMode"),
-            12.0,
-            if !is_orig {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            },
-            if !is_orig { P::ink() } else { P::ink2() },
-        ));
-
-        let seg_orig = ui_pressable("media-staging-original-toggle", move || {
-            s.media_staging.update(|opt| {
-                if let Some(st) = opt.as_mut()
-                    && !st.sending
-                {
-                    st.original_quality = true;
-                }
-            });
-        })
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded(px(R::XS))
-        .bg(if is_orig {
-            P::active_pill()
-        } else {
-            P::transparent()
-        })
-        .items_center()
-        .justify_center()
-        .child(ui_txt(
-            s.tr("mediaStagingOriginalMode"),
-            12.0,
-            if is_orig {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            },
-            if is_orig { P::ink() } else { P::ink2() },
-        ));
-
-        let quality_seg = ui_row(2.0)
-            .p(px(2.0))
-            .rounded(px(R::SM))
-            .bg(P::well())
-            .border_1()
-            .border_color(P::line())
-            .child(seg_std)
-            .child(seg_orig);
-
-        let mut size_group = ui_row(6.0).items_center();
-        if is_orig {
-            let sz = format_file_size(orig_total);
-            size_group = size_group.child(
-                ui_txt(
-                    s.tr_args("mediaStagingOriginalSummary", &[("size", &sz)]),
-                    12.0,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                )
-                .test_id("media-staging-size-summary")
-                .tabular_nums(),
-            );
-        } else {
-            let sz = format_file_size(std_total);
-            size_group = size_group.child(
-                ui_txt(
-                    s.tr_args("mediaStagingStandardCompact", &[("size", &sz)]),
-                    12.0,
-                    FontWeight::MEDIUM,
-                    P::ink2(),
-                )
-                .test_id("media-staging-size-summary")
-                .tabular_nums(),
-            );
-            if let Some(pct) = format_savings_pct(orig_total, std_total) {
-                let pct_s = pct.to_string();
-                size_group = size_group.child(
-                    view()
-                        .px(px(7.0))
-                        .py(px(1.5))
-                        .rounded(px(R::FULL))
-                        .bg(P::green_soft())
-                        .border_1()
-                        .border_color(P::green_border())
-                        .child(
-                            ui_txt(
-                                s.tr_args("mediaStagingSavedBadge", &[("pct", &pct_s)]),
-                                11.0,
-                                FontWeight::SEMIBOLD,
-                                P::green_text(),
-                            )
-                            .tabular_nums(),
-                        ),
-                );
-            }
-        }
-
-        let spec_hint = s.tr(if is_orig {
-            "mediaStagingSpecOriginal"
-        } else if has_video {
-            "mediaStagingSpecMixed"
-        } else {
-            "mediaStagingSpecPhotos"
-        });
-
-        let quality_bar = ui_row(10.0)
-            .w_full()
-            .px(px(11.0))
-            .py(px(7.0))
-            .rounded(px(R::MD))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
             .items_center()
-            .justify_between()
-            .child(
-                ui_row(10.0)
-                    .items_center()
-                    .child(quality_seg)
-                    .child(size_group),
-            )
-            .child(
-                ui_txt(spec_hint, 11.0, FontWeight::NORMAL, P::ink3())
-                    .font_family(F::MONO)
-                    .truncate(),
+            .child(matte);
+
+        if total > 1 {
+            let mut film_row = ui_row(8.0).items_center();
+            for (idx, item) in st.items.iter().enumerate() {
+                let is_active = idx == active_idx;
+                let rot_deg = (item.rotation_quarter_turns as f32) * 90.0;
+                let thumb_inner = if let Some(ref uri) = item.preview_uri {
+                    view()
+                        .w_full()
+                        .h_full()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .child(
+                            view().w_full().h_full().rotate(deg(rot_deg)).child(
+                                image(uri.clone())
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ResizeMode::Cover),
+                            ),
+                        )
+                } else {
+                    view()
+                        .w_full()
+                        .h_full()
+                        .rounded(px(6.0))
+                        .bg(P::video_poster_bg())
+                        .items_center()
+                        .justify_center()
+                        .child(tide_icon(
+                            if item.is_video { I::Video } else { I::Image },
+                            16.0,
+                            P::lightbox_ink_muted(),
+                        ))
+                };
+                let tile_btn = ui_pressable(&format!("media-staging-film-{idx}"), move || {
+                    reset_stage_zoom();
+                    s.media_staging.update(|opt| {
+                        if let Some(st) = opt.as_mut() {
+                            st.active_index = idx;
+                        }
+                    });
+                })
+                .key(format!("media-staging-item-{}", item.id))
+                .w(px(44.0))
+                .h(px(44.0))
+                .p(px(2.0))
+                .rounded(px(9.0))
+                .bg(if is_active {
+                    P::video_stage_bg()
+                } else {
+                    P::obsidian_sheet_card()
+                })
+                .border(px(if is_active { 2.0 } else { 1.0 }))
+                .border_color(if is_active {
+                    P::obsidian_sheet_accent_fg()
+                } else {
+                    P::lightbox_border()
+                })
+                .child(thumb_inner);
+                film_row = film_row.child(tile_btn);
+            }
+            col = col.child(
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .test_id("media-staging-filmstrip")
+                    .max_w_full()
+                    .child(film_row),
             );
+        }
 
         let over_limit_msg = over_limit_message(s, &st, max_bytes);
-        let has_over_limit = over_limit_msg.is_some();
-        let over_limit_warn = when(
-            move || has_over_limit,
-            move || {
-                let msg = over_limit_msg.clone().unwrap_or_default();
+        if let Some(msg) = over_limit_msg {
+            col = col.child(
                 ui_row(10.0)
+                    .max_w(px(680.0))
                     .w_full()
                     .px(px(12.0))
-                    .py(px(8.0))
+                    .py(px(7.0))
                     .rounded(px(9.0))
-                    .bg(P::amber_soft())
+                    .bg(P::obsidian_sheet_amber_bg())
                     .border_1()
                     .border_color(P::amber_border())
                     .items_center()
                     .justify_between()
                     .child(
-                        ui_txt(msg, 12.0, FontWeight::MEDIUM, P::amber_text())
+                        ui_txt(msg, 12.0, FontWeight::MEDIUM, P::obsidian_sheet_amber_fg())
                             .flex_1()
                             .min_w(px(0.0)),
                     )
@@ -4394,246 +4227,295 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(R::XS))
-                        .bg(P::surface())
+                        .bg(P::obsidian_sheet_card())
                         .border_1()
                         .border_color(P::amber_border())
                         .child(ui_txt(
                             s.tr("mediaStagingSwitchToStandard"),
                             11.0,
                             FontWeight::SEMIBOLD,
-                            P::amber_text(),
+                            P::obsidian_sheet_amber_fg(),
                         )),
-                    )
-            },
-        );
+                    ),
+            );
+        }
 
-        ui_col(10.0)
-            .w_full()
-            .child(matte)
-            .child(filmstrip)
-            .child(quality_bar)
-            .child(over_limit_warn)
-            .into_element()
-    });
-
-    // Statically mounted desktop caption input OUTSIDE `dynamic(...)` so typing never remounts
-    let cap_ref = caption_ref;
-    let cap_comp = caption_composing;
-    let caption_box = view()
-        .w_full()
-        .min_h(px(42.0))
-        .px(px(12.0))
-        .rounded(px(R::MD))
-        .bg(P::sheet_bg())
-        .border_1()
-        .border_color(P::line_strong())
-        .items_center()
-        .child(
-            input()
-                .test_id("media-staging-caption-input")
-                .element_ref(&cap_ref)
-                .w_full()
-                .paste_max_size(move || s.effective_max_upload_bytes())
-                .value(move || s.media_staging_caption.get())
-                .text_size(px(13.0))
-                .text_color(P::ink())
-                .placeholder(s.tr("mediaStagingDesktopCaptionPlaceholder"))
-                .on_focus(move |_: &()| caption_focused.set(true))
-                .on_blur(move |_: &()| caption_focused.set(false))
-                .on_paste(move |ev: &PasteEvent| handle_staging_caption_paste(s, ev))
-                .on_composition_change(move |c: &Composition| cap_comp.set(c.composing))
-                .on_change(move |v: &str| {
-                    s.media_staging_caption.set(v.to_string());
-                })
-                .on_submit(move |_: &str| {
-                    if !cap_comp.get_untracked() {
-                        cap_ref.commit_composition();
-                        cap_comp.set(false);
-                        commit_media_staging_send(s);
-                    }
-                }),
-        );
-
-    let keycap = |k: &'static str| {
-        view()
-            .px(px(5.0))
-            .py(px(1.5))
-            .rounded(px(5.0))
-            .bg(P::keycap_bg())
-            .border_1()
-            .border_color(P::line_strong())
-            .child(ui_txt(k, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(F::MONO))
-    };
-
-    let cap_ref_stash = caption_ref;
-    let cap_ref_send = caption_ref;
-    let footer = dynamic(move || {
-        let _loc = s.locale.get();
-        let max_bytes = s.effective_max_upload_bytes_untracked();
-        let (total, sending, preparing_active, over_limit) =
-            s.media_staging.with(|opt| match opt {
-                Some(st) => (
-                    st.items.len(),
-                    st.sending,
-                    st.preparing.is_some(),
-                    st.original_quality
-                        && st.items.iter().any(|i| i.original_size_bytes > max_bytes),
-                ),
-                None => (0, false, false, false),
-            });
-        let can_act = total > 0 && !sending && !preparing_active && !over_limit;
-        let send_lbl = if sending {
-            s.tr("mediaStagingSending")
-        } else if total <= 1 {
-            s.tr("mediaStagingSendSingle")
-        } else {
-            let cnt = total.to_string();
-            s.tr_args("mediaStagingSendCount", &[("count", &cnt)])
+        // Compact floating obsidian action dock
+        let sep = || {
+            view()
+                .w(px(1.0))
+                .h(px(18.0))
+                .mx(px(2.0))
+                .bg(P::obsidian_sheet_line())
         };
-        let send_shortcut =
-            if nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos")) {
-                "⌘↵"
-            } else {
-                "Ctrl+↵"
-            };
+        let mut dock_row = ui_row(6.0)
+            .test_id("media-staging-lightbox-dock")
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(13.0))
+            .bg(P::obsidian_sheet_bg())
+            .border_1()
+            .border_color(P::lightbox_border_strong())
+            .shadow_xl()
+            .items_center();
 
-        let hints = ui_row(10.0)
-            .items_center()
-            .child(
-                ui_row(4.0)
+        if let Some(cur) = cur_opt {
+            let is_spoiler = cur.is_spoiler;
+            let is_video = cur.is_video;
+
+            if can_rotate_staged_media(cur) {
+                dock_row = dock_row.child(
+                    ui_pressable("media-staging-rotate-btn", move || {
+                        mutate_active_rotate_cw(s);
+                    })
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
                     .items_center()
-                    .child(keycap("←"))
-                    .child(keycap("→"))
-                    .child(ui_txt(
-                        s.tr("mediaStagingKbdNavigate"),
-                        11.0,
-                        FontWeight::NORMAL,
-                        P::ink3(),
-                    )),
-            )
-            .child(
-                ui_row(4.0)
-                    .items_center()
-                    .child(keycap(send_shortcut))
-                    .child(ui_txt(
-                        s.tr("mediaStagingKbdSend"),
-                        11.0,
-                        FontWeight::NORMAL,
-                        P::ink3(),
-                    )),
-            )
-            .child(
-                ui_row(4.0)
-                    .items_center()
-                    .child(keycap("Esc"))
-                    .child(ui_txt(
-                        s.tr("mediaStagingKbdCancel"),
-                        11.0,
-                        FontWeight::NORMAL,
-                        P::ink3(),
-                    )),
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(s.t("mediaStagingRotateTooltip")))
+                    .child(
+                        ui_row(5.0)
+                            .items_center()
+                            .child(tide_icon(I::RotateCw, 14.0, P::lightbox_ink_soft()))
+                            .child(ui_txt(
+                                s.tr("mediaStagingRotateTooltip"),
+                                12.0,
+                                FontWeight::MEDIUM,
+                                P::lightbox_ink_soft(),
+                            )),
+                    ),
+                );
+            }
+
+            dock_row = dock_row.child(
+                ui_pressable("media-staging-spoiler-btn", move || {
+                    mutate_active_toggle_spoiler(s);
+                })
+                .h(px(30.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .bg(if is_spoiler {
+                    P::obsidian_sheet_accent_bg()
+                } else {
+                    P::transparent()
+                })
+                .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
+                .items_center()
+                .justify_center()
+                .child(
+                    ui_row(5.0)
+                        .items_center()
+                        .child(tide_icon(
+                            I::EyeOff,
+                            14.0,
+                            if is_spoiler {
+                                P::obsidian_sheet_accent_fg()
+                            } else {
+                                P::lightbox_ink_soft()
+                            },
+                        ))
+                        .child(ui_txt(
+                            s.tr("mediaStagingSpoilerAction"),
+                            12.0,
+                            FontWeight::MEDIUM,
+                            if is_spoiler {
+                                P::obsidian_sheet_accent_fg()
+                            } else {
+                                P::lightbox_ink_soft()
+                            },
+                        )),
+                ),
             );
 
-        let stash_btn = ui_pressable("media-staging-stash-btn", move || {
-            if can_act {
-                cap_ref_stash.commit_composition();
-                stash_media_staging_to_composer(s);
+            if !is_video {
+                dock_row = dock_row.child(
+                    ui_pressable("media-staging-zoom-btn", move || {
+                        toggle_stage_zoom();
+                    })
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(move || {
+                        if stage_zoom.get().scale > 1.01 {
+                            P::obsidian_sheet_accent_bg()
+                        } else {
+                            P::transparent()
+                        }
+                    })
+                    .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
+                    .items_center()
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(s.t("mediaStagingZoomTooltip")))
+                    .child(tide_icon(I::Maximize2, 14.0, move || {
+                        if stage_zoom.get().scale > 1.01 {
+                            P::obsidian_sheet_accent_fg()
+                        } else {
+                            P::lightbox_ink_soft()
+                        }
+                    })),
+                );
             }
+            dock_row = dock_row.child(sep());
+        }
+
+        let seg_std = ui_pressable("media-staging-standard-mode-btn", move || {
+            s.media_staging.update(|opt| {
+                if let Some(st) = opt.as_mut()
+                    && !st.sending
+                {
+                    st.original_quality = false;
+                }
+            });
         })
-        .h(px(36.0))
-        .px(px(13.0))
-        .rounded(px(9.0))
-        .bg(P::surface())
-        .border_1()
-        .border_color(P::line_strong())
-        .hover(move |h| if can_act { h.bg(P::subtle()) } else { h })
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(if !is_orig {
+            P::obsidian_sheet_accent_bg()
+        } else {
+            P::transparent()
+        })
         .items_center()
         .justify_center()
         .child(ui_txt(
-            s.tr("mediaStagingStashBtn"),
-            13.0,
-            FontWeight::MEDIUM,
-            if can_act { P::ink2() } else { P::ink4() },
+            s.tr("mediaStagingStandardMode"),
+            11.5,
+            if !is_orig {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+            if !is_orig {
+                P::obsidian_sheet_accent_fg()
+            } else {
+                P::lightbox_ink_muted()
+            },
         ));
 
-        let send_btn = ui_pressable("media-staging-send-btn", move || {
-            if can_act {
-                cap_ref_send.commit_composition();
-                commit_media_staging_send(s);
-            }
+        let seg_orig = ui_pressable("media-staging-original-toggle", move || {
+            s.media_staging.update(|opt| {
+                if let Some(st) = opt.as_mut()
+                    && !st.sending
+                {
+                    st.original_quality = true;
+                }
+            });
         })
-        .h(px(36.0))
-        .px(px(16.0))
-        .rounded(px(9.0))
-        .bg(if can_act {
-            P::brand_surface()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(if is_orig {
+            P::obsidian_sheet_accent_bg()
         } else {
-            P::well()
-        })
-        .hover(move |h| {
-            if can_act {
-                h.bg(P::brand_surface_deep())
-            } else {
-                h
-            }
+            P::transparent()
         })
         .items_center()
         .justify_center()
-        .child(
-            ui_row(6.0)
-                .items_center()
-                .child(
-                    ui_txt(
-                        send_lbl,
-                        13.0,
-                        FontWeight::SEMIBOLD,
-                        if can_act { P::on_brand() } else { P::ink3() },
-                    )
-                    .tabular_nums(),
-                )
-                .child(tide_icon(
-                    I::ArrowUp,
-                    14.0,
-                    if can_act { P::on_brand() } else { P::ink3() },
-                )),
-        );
+        .child(ui_txt(
+            s.tr("mediaStagingOriginalToggle"),
+            11.5,
+            if is_orig {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+            if is_orig {
+                P::obsidian_sheet_accent_fg()
+            } else {
+                P::lightbox_ink_muted()
+            },
+        ));
 
-        ui_row(10.0)
-            .w_full()
-            .px(px(16.0))
-            .py(px(11.0))
-            .bg(P::dialog_footer_bg())
-            .border_t_1()
-            .border_color(P::line())
-            .items_center()
-            .justify_between()
-            .child(hints)
-            .child(ui_row(8.0).items_center().child(stash_btn).child(send_btn))
-            .into_element()
+        let quality_seg = ui_row(2.0)
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(P::obsidian_sheet_card())
+            .border_1()
+            .border_color(P::lightbox_border())
+            .child(seg_std)
+            .child(seg_orig);
+
+        let size_txt = if is_orig {
+            format_file_size(orig_total)
+        } else if let Some(pct) = format_savings_pct(orig_total, std_total) {
+            let sz = format_file_size(std_total);
+            let pct_s = pct.to_string();
+            format!(
+                "{sz} ({})",
+                s.tr_args("mediaStagingSavedBadge", &[("pct", &pct_s)])
+            )
+        } else {
+            format_file_size(std_total)
+        };
+
+        dock_row = dock_row
+            .child(quality_seg)
+            .child(
+                ui_txt(size_txt, 11.0, FontWeight::MEDIUM, P::lightbox_ink_muted())
+                    .test_id("media-staging-size-summary")
+                    .font_family(F::MONO)
+                    .tabular_nums(),
+            )
+            .child(sep())
+            .child(
+                ui_pressable("media-staging-remove-btn", move || {
+                    reset_stage_zoom();
+                    mutate_remove_item_at(s, None);
+                })
+                .h(px(30.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .hover(|h| h.bg(P::obsidian_sheet_danger_bg()))
+                .items_center()
+                .justify_center()
+                .tooltip(oarchat_tooltip(s.t("mediaStagingRemoveTooltip")))
+                .child(
+                    ui_row(5.0)
+                        .items_center()
+                        .child(tide_icon(I::Trash, 14.0, P::obsidian_sheet_danger_fg()))
+                        .child(ui_txt(
+                            s.tr("mediaStagingRemoveTooltip"),
+                            12.0,
+                            FontWeight::MEDIUM,
+                            P::obsidian_sheet_danger_fg(),
+                        )),
+                ),
+            )
+            .child(
+                ui_pressable("media-staging-done-btn", move || {
+                    close_media_staging_preview(s);
+                })
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(P::obsidian_sheet_card())
+                .border_1()
+                .border_color(P::lightbox_border_strong())
+                .hover(|h| h.bg(P::obsidian_sheet_card_hover()))
+                .items_center()
+                .justify_center()
+                .child(ui_txt(
+                    s.tr("done"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::lightbox_ink(),
+                )),
+            );
+
+        col.child(dock_row).into_element()
     });
 
-    let dialog_body = ui_col(10.0)
-        .w_full()
-        .px(px(16.0))
-        .pt(px(14.0))
-        .pb(px(12.0))
-        .child(stage_and_controls)
-        .child(caption_box);
-
-    let dialog = ui_col(0.0)
+    let lightbox = ui_col(10.0)
         .test_id("media-staging-desktop-dialog")
         .w_full()
-        .max_w(px(748.0))
-        .rounded(px(R::LG))
-        .bg(P::surface())
-        .border_1()
-        .border_color(P::line_strong())
-        .shadow_xl()
-        .overflow_hidden()
+        .max_w(px(920.0))
+        .h_full()
+        .max_h(px(740.0))
         .on_press(|_: &()| {})
-        .child(header)
-        .child(dialog_body)
-        .child(footer);
+        .child(top_bar)
+        .child(stage_and_dock);
 
     view()
         .test_id("media-staging-overlay")
@@ -4641,7 +4523,7 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
         .inset_0()
         .items_center()
         .justify_center()
-        .p(px(20.0))
+        .p(px(24.0))
         .on_file_drop(move |ev: &FileDropEvent| {
             let Some((scope, busy)) = s
                 .media_staging
@@ -4658,14 +4540,18 @@ fn overlay_media_staging_desktop(s: ClientStore, p: ViewportProfile) -> View {
                 .media_staging
                 .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.sending));
             if !busy {
-                dismiss_media_staging_and_cleanup(s);
+                close_media_staging_preview(s);
             }
         })
         .child(fade_backdrop(
-            view().absolute().inset_0().bg(P::backdrop()),
+            view()
+                .absolute()
+                .inset_0()
+                .bg(P::lightbox_scrim())
+                .backdrop_blur(px(10.0)),
             p.reduce_motion,
         ))
-        .child(enter_dialog(dialog.relative(), p.reduce_motion))
+        .child(enter_surface_fade(lightbox.relative(), p.reduce_motion))
 }
 
 /// Touch-native 2-row bottom modal sheet for choosing Photo vs Video on Android

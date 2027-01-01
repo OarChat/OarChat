@@ -100,6 +100,11 @@ fn is_as_web_auth_cancelled(domain: Option<&str>, code: isize) -> bool {
 }
 
 #[cfg(target_os = "ios")]
+pub(crate) fn is_ios_auth_session_active() -> bool {
+    ios_auth::is_auth_session_active()
+}
+
+#[cfg(target_os = "ios")]
 mod ios_auth {
     use super::{NativeAuthSessionResult, is_as_web_auth_cancelled};
     use crate::share::{apple_helpers, ios_impl};
@@ -152,6 +157,10 @@ mod ios_auth {
         static ACTIVE_SESSION: RefCell<Option<ActiveAuthSession>> = const { RefCell::new(None) };
     }
 
+    pub(crate) fn is_auth_session_active() -> bool {
+        ACTIVE_SESSION.with_borrow(Option::is_some)
+    }
+
     fn finish_once(cb: &DoneCallback, result: NativeAuthSessionResult) {
         if let Some(done) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
             done(result);
@@ -185,10 +194,54 @@ mod ios_auth {
         callback_scheme: &str,
         on_done: DoneCallback,
     ) {
+        present_web_auth_session_with_retries(
+            url.to_string(),
+            callback_scheme.to_string(),
+            3,
+            on_done,
+        );
+    }
+
+    fn present_web_auth_session_with_retries(
+        url: String,
+        callback_scheme: String,
+        retries_left: u8,
+        on_done: DoneCallback,
+    ) {
         let Some(mtm) = MainThreadMarker::new() else {
             finish_once(&on_done, NativeAuthSessionResult::Unavailable);
             return;
         };
+        // Never cancel and immediately re-start an active `ASWebAuthenticationSession` on the
+        // same main-queue turn while its `SFAuthenticationViewController` sheet is presenting
+        // or dismissing — reject duplicate double-taps cleanly.
+        if ACTIVE_SESSION.with_borrow(Option::is_some) {
+            finish_once(&on_done, NativeAuthSessionResult::Cancelled);
+            return;
+        }
+        match unsafe { ios_impl::root_vc_for_presentation() } {
+            ios_impl::RootPresentationTarget::Ready(_) => {}
+            ios_impl::RootPresentationTarget::Busy if retries_left > 0 => {
+                let when = dispatch2::DispatchTime::NOW.time(220_000_000);
+                let _ = dispatch2::DispatchQueue::main().after(when, move || {
+                    present_web_auth_session_with_retries(
+                        url,
+                        callback_scheme,
+                        retries_left - 1,
+                        on_done,
+                    );
+                });
+                return;
+            }
+            ios_impl::RootPresentationTarget::Busy => {
+                finish_once(&on_done, NativeAuthSessionResult::Cancelled);
+                return;
+            }
+            ios_impl::RootPresentationTarget::Unavailable => {
+                finish_once(&on_done, NativeAuthSessionResult::Unavailable);
+                return;
+            }
+        }
         let (Some(session_cls), Some(url_cls), Some(window)) = (
             AnyClass::get(c"ASWebAuthenticationSession"),
             AnyClass::get(c"NSURL"),
@@ -199,7 +252,7 @@ mod ios_auth {
         };
 
         unsafe {
-            let Some(ns_url_str) = apple_helpers::nsstring_from_str(url) else {
+            let Some(ns_url_str) = apple_helpers::nsstring_from_str(&url) else {
                 finish_once(
                     &on_done,
                     NativeAuthSessionResult::Failed("invalid NSString for auth url".into()),
@@ -215,7 +268,7 @@ mod ios_auth {
                 );
                 return;
             };
-            let Some(ns_scheme) = apple_helpers::nsstring_from_str(callback_scheme) else {
+            let Some(ns_scheme) = apple_helpers::nsstring_from_str(&callback_scheme) else {
                 finish_once(
                     &on_done,
                     NativeAuthSessionResult::Failed("invalid callback scheme".into()),

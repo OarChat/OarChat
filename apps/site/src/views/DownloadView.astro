@@ -95,8 +95,15 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               data-track-label="download-hero-primary"
             >
               <span id="dl-hero-primary-label">{defaultHeroLabel}</span>
-              <span class="btn-arrow" id="dl-hero-primary-arrow" aria-hidden="true">
-                {macosUniversalPublished ? '↓' : '→'}
+              <span
+                class="btn-arrow dl-svg-arrow-slot"
+                id="dl-hero-primary-arrow"
+                data-arrow={macosUniversalPublished ? 'down' : 'right'}
+                aria-hidden="true"
+              >
+                <svg class="dl-arrow-svg" data-arrow-icon="down" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                <svg class="dl-arrow-svg" data-arrow-icon="ext" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+                <svg class="dl-arrow-svg" data-arrow-icon="right" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
               </span>
             </a>
             <a
@@ -106,7 +113,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               class="btn"
             >
               <span>{data.allReleasesCta}</span>
-              <span class="btn-arrow" aria-hidden="true">↗</span>
+              <span class="btn-arrow dl-svg-arrow" aria-hidden="true">
+                <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+              </span>
             </a>
           </div>
           <p class="dl-hero-status-note" id="dl-hero-status-note" role="status" hidden></p>
@@ -187,7 +196,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-name">{data.macosArmLabel}</span>
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="macos-arm64" hidden></span>
-                <span class="dl-arch-arrow" data-dl-arrow="macos-arm64" aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="macos-arm64" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -201,7 +212,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-name">{data.macosIntelLabel}</span>
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="macos-x64" hidden></span>
-                <span class="dl-arch-arrow" data-dl-arrow="macos-x64" aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="macos-x64" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -215,13 +228,26 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               data-track-label="page-macos-universal"
             >
               <span data-dl-universal-label>{data.macosUniversalLink}</span>
-              <span aria-hidden="true">{RELEASE_ASSETS['macos-universal'].published ? '↓' : '↗'}</span>
+              <span
+                class="dl-arch-arrow dl-arch-arrow--down dl-svg-arrow-slot"
+                data-dl-universal-arrow
+                data-arrow={RELEASE_ASSETS['macos-universal'].published ? 'down' : 'ext'}
+                aria-hidden="true"
+              >
+                <svg class="dl-arrow-svg" data-arrow-icon="down" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                <svg class="dl-arrow-svg" data-arrow-icon="ext" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+              </span>
             </a>
           </div>
 
           <div class="dl-card-foot">
             <details class="dl-tip-details">
-              <summary>{data.macosTipSummary}</summary>
+              <summary>
+                <span>{data.macosTipSummary}</span>
+                <span class="dl-tip-chevron" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+                </span>
+              </summary>
               <p>{data.macosTipBody}</p>
             </details>
           </div>
@@ -257,7 +283,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-name">{data.windowsX64Label}</span>
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="windows-x64" hidden></span>
-                <span class="dl-arch-arrow" data-dl-arrow="windows-x64" aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="windows-x64" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -274,7 +302,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="windows-arm64" hidden></span>
                 <span class="dl-arch-status" data-dl-status="windows-arm64" hidden={RELEASE_ASSETS['windows-arm64'].published}>{data.nextReleaseLabel}</span>
-                <span class="dl-arch-arrow" data-dl-arrow="windows-arm64" hidden={!RELEASE_ASSETS['windows-arm64'].published} aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="windows-arm64" hidden={!RELEASE_ASSETS['windows-arm64'].published} aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -286,13 +316,20 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               data-track-label="page-windows-x64-portable"
             >
               <span>{data.windowsPortableLink}</span>
-              <span aria-hidden="true">↓</span>
+              <span class="dl-arch-arrow dl-arch-arrow--down" aria-hidden="true">
+                <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+              </span>
             </a>
           </div>
 
           <div class="dl-card-foot">
             <details class="dl-tip-details">
-              <summary>{data.windowsTipSummary}</summary>
+              <summary>
+                <span>{data.windowsTipSummary}</span>
+                <span class="dl-tip-chevron" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+                </span>
+              </summary>
               <p>{data.windowsTipBody}</p>
             </details>
           </div>
@@ -331,7 +368,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-name">{data.linuxX64Label}</span>
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="linux-x64" hidden></span>
-                <span class="dl-arch-arrow" data-dl-arrow="linux-x64" aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="linux-x64" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -348,14 +387,21 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="linux-arm64" hidden></span>
                 <span class="dl-arch-status" data-dl-status="linux-arm64" hidden={RELEASE_ASSETS['linux-arm64'].published}>{data.nextReleaseLabel}</span>
-                <span class="dl-arch-arrow" data-dl-arrow="linux-arm64" hidden={!RELEASE_ASSETS['linux-arm64'].published} aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="linux-arm64" hidden={!RELEASE_ASSETS['linux-arm64'].published} aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
           </div>
 
           <div class="dl-card-foot">
             <details class="dl-tip-details">
-              <summary>{data.linuxTipSummary}</summary>
+              <summary>
+                <span>{data.linuxTipSummary}</span>
+                <span class="dl-tip-chevron" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+                </span>
+              </summary>
               <p>{data.linuxTipBody}</p>
             </details>
           </div>
@@ -379,11 +425,11 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
           <div class="dl-card-bar">
             <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
               <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M5 16v-2a7 7 0 0 1 14 0v2a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z" />
-                <path d="m7.5 8.5-1.7-2.6" />
-                <path d="m16.5 8.5 1.7-2.6" />
-                <circle cx="9.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
-                <circle cx="14.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
+                <path d="M4.5 16.5A7.5 7.5 0 0 1 19.5 16.5Z" />
+                <path d="M8 9.6 5.8 6.2" />
+                <path d="M16 9.6 18.2 6.2" />
+                <circle cx="9.25" cy="13.5" r="0.95" fill="currentColor" stroke="none" />
+                <circle cx="14.75" cy="13.5" r="0.95" fill="currentColor" stroke="none" />
               </svg>
             </span>
             <div class="dl-card-bar-badges">
@@ -408,7 +454,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               <span class="dl-arch-name">{data.androidBtnLabel}</span>
               <span class="dl-arch-trailing">
                 <span class="dl-arch-ver mono" data-dl-asset-ver="android-apk" hidden></span>
-                <span class="dl-arch-arrow" data-dl-arrow="android-apk" aria-hidden="true">↓</span>
+                <span class="dl-arch-arrow dl-arch-arrow--down" data-dl-arrow="android-apk" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </span>
               </span>
             </a>
 
@@ -423,7 +471,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
                   data-track-label="page-google-play"
                 >
                   <span class="dl-arch-name">Google Play</span>
-                  <span class="dl-arch-arrow" aria-hidden="true">↗</span>
+                  <span class="dl-arch-arrow dl-arch-arrow--ext" aria-hidden="true">
+                    <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+                  </span>
                 </a>
               ) : (
                 <div class="dl-arch-row is-upcoming is-static" role="status">
@@ -451,7 +501,10 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
                 <path d="M10.5 18.5h3" />
               </svg>
             </span>
-            <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            <div class="dl-card-bar-badges">
+              <span class="dl-platform-ver mono">iOS 15+</span>
+              <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            </div>
           </div>
 
           <div class="dl-platform-copy">
@@ -471,7 +524,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
                   data-track-label="page-ios-app-store"
                 >
                   <span class="dl-arch-name">App Store</span>
-                  <span class="dl-arch-arrow" aria-hidden="true">↗</span>
+                  <span class="dl-arch-arrow dl-arch-arrow--ext" aria-hidden="true">
+                    <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+                  </span>
                 </a>
               ) : (
                 <div class="dl-arch-row is-upcoming is-static" role="status">
@@ -487,7 +542,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               data-track-web-app="download-ios-register-free"
             >
               <span class="dl-arch-name">{data.iosSecondaryCta}</span>
-              <span class="dl-arch-arrow" aria-hidden="true">→</span>
+              <span class="dl-arch-arrow dl-arch-arrow--right" aria-hidden="true">
+                <svg class="dl-arrow-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
+              </span>
             </a>
           </div>
 
@@ -534,10 +591,12 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
           </div>
           <div class="dl-server-links">
             <a href={`${localizePath('/docs/', locale)}#quickstart`} class="dl-sub-link">
-              {data.serverDocsCta} →
+              <span>{data.serverDocsCta}</span>
+              <svg class="dl-arrow-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
             </a>
             <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" class="dl-sub-link">
-              GitHub ↗
+              <span>GitHub</span>
+              <svg class="dl-arrow-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
             </a>
           </div>
         </div>
@@ -862,18 +921,23 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
         statusNote.textContent = '';
       }
 
+      function setArrowKind(el, kind) {
+        if (!el) return;
+        el.setAttribute('data-arrow', kind);
+      }
+
       if (state.platform === 'ios') {
         if (mobileStores && mobileStores.iosAppStoreLive && mobileStores.iosAppStoreUrl) {
           btn.setAttribute('href', mobileStores.iosAppStoreUrl);
           btn.setAttribute('target', '_blank');
           btn.setAttribute('rel', 'noopener noreferrer');
           lbl.textContent = labels['ios-store'];
-          if (arrow) arrow.textContent = '↗';
+          setArrowKind(arrow, 'ext');
           meta.textContent = formatCombinedVersionSummary();
         } else {
           btn.setAttribute('href', '#ios');
           lbl.textContent = labels.ios;
-          if (arrow) arrow.textContent = '→';
+          setArrowKind(arrow, 'right');
           meta.textContent = 'In review';
         }
         return;
@@ -889,7 +953,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
         btn.setAttribute('target', '_blank');
         btn.setAttribute('rel', 'noopener noreferrer');
         lbl.textContent = labels['android-play'];
-        if (arrow) arrow.textContent = '↗';
+        setArrowKind(arrow, 'ext');
         meta.textContent = getPlatformTag('android') || state.latestTag;
         return;
       }
@@ -899,7 +963,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
         var platformAnchor = '#' + state.platform;
         var platformTag = getPlatformTag(state.platform) || state.latestTag;
         btn.setAttribute('href', platformAnchor);
-        if (arrow) arrow.textContent = '→';
+        setArrowKind(arrow, 'right');
         meta.textContent = platformTag;
 
         var requestedKey = state.arch !== 'unknown' ? state.platform + '-' + state.arch : '';
@@ -929,7 +993,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
       if (!info) return;
       btn.setAttribute('href', info.url);
       lbl.textContent = labels[activeKey] || labels['macos-choose'];
-      if (arrow) arrow.textContent = '↓';
+      setArrowKind(arrow, 'down');
       meta.textContent = info.tag || getPlatformTag(state.platform) || state.latestTag;
 
       var row = document.querySelector('[data-dl-asset="' + activeKey + '"]');
@@ -1109,6 +1173,10 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
           var ulbl = document.querySelector('[data-dl-universal-label]');
           if (ulbl) {
             ulbl.textContent = 'Download Universal (Apple Silicon + Intel)';
+          }
+          var uarrow = document.querySelector('[data-dl-universal-arrow]');
+          if (uarrow) {
+            uarrow.setAttribute('data-arrow', 'down');
           }
         }
       });

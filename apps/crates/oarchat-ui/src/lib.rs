@@ -26,8 +26,9 @@ pub use chrome::{ChromeBrightness, windows_caption_buttons};
 pub use color::{TideAdaptivePalette, adaptive, to_nsh_color};
 pub use controls::{
     OarChatButtonVariant, TextSignal, oarchat_action_button, oarchat_badge, oarchat_button,
-    oarchat_filter_chip, oarchat_input, oarchat_switch, oarchat_switch_visual, oarchat_tooltip,
-    ui_card, ui_col, ui_divider, ui_eyebrow, ui_heading, ui_icon_btn, ui_pressable, ui_row, ui_txt,
+    oarchat_filter_chip, oarchat_input, oarchat_search_input, oarchat_switch,
+    oarchat_switch_visual, oarchat_textarea, oarchat_tooltip, ui_card, ui_col, ui_divider,
+    ui_eyebrow, ui_heading, ui_icon_btn, ui_pressable, ui_row, ui_txt,
 };
 pub use dialog::{
     ContextMenuAction, OarChatDialogBannerTone, OarChatDialogIconTone, oarchat_confirm_dialog,
@@ -37,7 +38,8 @@ pub use dialog::{
 };
 pub use fonts::register_oarchat_fonts;
 pub use icons::{
-    TideIcon, google_brand_mark, oarchat_brand_mark, oarchat_progress_ring, tide_icon,
+    TideIcon, google_brand_mark, oarchat_brand_mark, oarchat_dashed_ring, oarchat_loading_spinner,
+    oarchat_progress_ring, tide_icon,
 };
 #[cfg(feature = "shader")]
 pub use liquid_glass::oarchat_liquid_glass;

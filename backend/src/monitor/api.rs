@@ -1780,7 +1780,14 @@ pub async fn share_monitor_card_to_channel(
         .as_deref()
         .map(|s| truncate_clean(s, 500))
         .unwrap_or_default();
-    let mut body = normalize_body_full_with_limits_and_card(&note_text, &[], None, true, 4000, 10)?;
+    let mut body = normalize_body_full_with_limits_and_card(
+        &note_text,
+        &[],
+        None,
+        true,
+        crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+        10,
+    )?;
     attach_monitor_card(&mut body, &card);
 
     let created = crate::messages::create_message_detailed(

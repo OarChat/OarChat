@@ -162,6 +162,7 @@ fn is_web_message_cache_idb_key(key: &str) -> bool {
         || key.starts_with("ws_mentions:")
         || key.starts_with("ws_saved:")
         || key.starts_with("ws_later:")
+        || key.starts_with("issues_cache.")
         || is_clearable_summary_pref_key(key)
 }
 
@@ -262,6 +263,10 @@ pub struct PersistedLinkPreviewRecord {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_avatar_path: Option<String>,
     pub cached_at_ts: i64,
 }
 
@@ -1257,6 +1262,7 @@ cfg_items! {
                 *e = (*e).max(seq);
             }
             let _ = db.purge_workspace_notebook_cache(workspace_id);
+            let _ = db.replace_workspace_issues_cache(workspace_id, &[]);
             true
         }
 
@@ -1296,6 +1302,15 @@ cfg_items! {
                     obj.insert("analytics_card".to_string(), redacted);
                     changed = true;
                 }
+            }
+            if let Some(iss_val) = obj.get("issue_card")
+                && let Ok(card) = serde_json::from_value::<oarchat_protocol::IssueCardDto>(iss_val.clone())
+                && card.is_restricted_for_guest()
+                && !card.redacted
+                && let Ok(redacted) = serde_json::to_value(oarchat_protocol::IssueCardDto::redacted_placeholder())
+            {
+                obj.insert("issue_card".to_string(), redacted);
+                changed = true;
             }
             changed
         }
@@ -1413,6 +1428,10 @@ cfg_items! {
                     let _ = db.set_preference(&later_key, &json);
                 }
             }
+            // Unconditionally purge cached internal/Beacon/Triage issues for this workspace on
+            // Guest downgrade (even if existing rows fail to deserialize) so warm-start hydration
+            // never replays pre-downgrade Member issue data.
+            let _ = db.replace_workspace_issues_cache(workspace_id, &[]);
             scrubbed_total
         }
         #[cfg(test)]
@@ -1547,6 +1566,7 @@ cfg_items! {
                 return Err("local cache session state unavailable".to_string());
             }
             db.clear_message_cache().map_err(|e| e.to_string())?;
+            let _ = db.clear_issues_cache();
             let _ = db.set_preference(LINK_PREVIEWS_CACHE_PREF_KEY, "");
             let mut summary_keys: BTreeSet<String> = db
                 .get_preference(SUMMARY_CACHE_KEYS_PREF_KEY)
@@ -1685,6 +1705,7 @@ cfg_items! {
                         "notebook_card",
                         "analytics_card",
                         "monitor_card",
+                        "issue_card",
                         "blocks",
                     ] {
                         if let Some(val) = prev.get(key) {
@@ -1745,6 +1766,15 @@ cfg_items! {
                     changed = true;
                 }
             }
+            if let Some(iss_val) = obj.get("issue_card")
+                && let Ok(card) = serde_json::from_value::<oarchat_protocol::IssueCardDto>(iss_val.clone())
+                && card.is_restricted_for_guest()
+                && !card.redacted
+                && let Ok(redacted) = serde_json::to_value(oarchat_protocol::IssueCardDto::redacted_placeholder())
+            {
+                obj.insert("issue_card".to_string(), redacted);
+                changed = true;
+            }
             changed
         }
 
@@ -1791,6 +1821,7 @@ cfg_items! {
             notebook_notes_replace_gen: std::collections::HashMap<Uuid, u64>,
             notebook_folders_replace_gen: std::collections::HashMap<Uuid, u64>,
             notebook_clear_gen: u64,
+            issues_cache: std::collections::HashMap<Uuid, Vec<oarchat_protocol::IssueDto>>,
         }
         impl WebSessionCache {
             fn mark_live(&mut self, channel_id: Uuid, seq: u64) {
@@ -5019,6 +5050,7 @@ pub async fn clear_message_cache_async() -> Result<(), String> {
                 c.workspace_saved.clear();
                 c.workspace_later.clear();
                 c.link_previews.clear();
+                c.issues_cache.clear();
             });
             WEB_IDB_PENDING_PUTS.with(|cell| {
                 cell.borrow_mut().retain(|k, p| {
@@ -5291,6 +5323,7 @@ pub fn scrub_restricted_cards_for_guest_workspace(workspace_id: Uuid) {
                     format!("ws_mentions:{workspace_id}"),
                     format!("ws_saved:{workspace_id}"),
                     format!("ws_later:{workspace_id}"),
+                    format!("issues_cache.{workspace_id}"),
                 ] {
                     record_web_idb_deleted_key_gen(&mut map, key, drop_gen, clear_gen);
                 }
@@ -5395,6 +5428,8 @@ pub fn scrub_restricted_cards_for_guest_workspace(workspace_id: Uuid) {
                     );
                 }
             }
+            c.issues_cache.remove(&workspace_id);
+            web_idb_spawn_delete(format!("issues_cache.{workspace_id}"));
             web_idb_scrub_guest_restricted_cards(workspace_id, ch_ids, drop_gen, scrub_gen);
         }
     }
@@ -5440,6 +5475,7 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
             c.workspace_billing.remove(&workspace_id);
             c.notebook_notes.remove(&workspace_id);
             c.notebook_folders.remove(&workspace_id);
+            c.issues_cache.remove(&workspace_id);
             c.notebook_notes_loaded.remove(&workspace_id);
             c.notebook_folders_loaded.remove(&workspace_id);
             let ng = c.notebook_notes_replace_gen.entry(workspace_id).or_insert(0);
@@ -5458,6 +5494,7 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
                 format!("ws_billing:{workspace_id}"),
                 format!("nb_notes.{workspace_id}"),
                 format!("nb_folders.{workspace_id}"),
+                format!("issues_cache.{workspace_id}"),
             ] {
                 web_idb_spawn_delete(key);
             }
@@ -7741,6 +7778,14 @@ compact_items! {
                                 external_img = Some(raw_img.clone());
                             }
                         }
+                        if let Some(ref raw_av) = rec.remote_avatar_path
+                            && raw_av.starts_with('/')
+                            && !raw_av.starts_with("//")
+                        {
+                            store.link_preview_remote_avatars.with(|m| {
+                                m.insert(rec.url.clone(), raw_av.clone());
+                            });
+                        }
                         if rec.title.trim().is_empty()
                             && rec.description.trim().is_empty()
                             && external_img.is_none()
@@ -7760,6 +7805,8 @@ compact_items! {
                                 image_url: external_img,
                                 image_width: None,
                                 image_height: None,
+                                image_kind: rec.image_kind,
+                                avatar_url: None,
                             },
                             backing,
                         );
@@ -7815,6 +7862,14 @@ compact_items! {
                                 external_img = Some(raw_img.clone());
                             }
                         }
+                        if let Some(ref raw_av) = rec.remote_avatar_path
+                            && raw_av.starts_with('/')
+                            && !raw_av.starts_with("//")
+                        {
+                            store.link_preview_remote_avatars.with(|m| {
+                                m.insert(rec.url.clone(), raw_av.clone());
+                            });
+                        }
                         if rec.title.trim().is_empty()
                             && rec.description.trim().is_empty()
                             && external_img.is_none()
@@ -7834,6 +7889,8 @@ compact_items! {
                                 image_url: external_img,
                                 image_width: None,
                                 image_height: None,
+                                image_kind: rec.image_kind,
+                                avatar_url: None,
                             },
                             backing,
                         );
@@ -9519,6 +9576,176 @@ compact_items! {
             }
         }
     }
+
+    pub fn upsert_issues_cache_async(issues: Vec<oarchat_protocol::IssueDto>) {
+        if issues.is_empty() {
+            return;
+        }
+        let sgen = current_session_generation();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, _io| {
+                    let _ = db.upsert_issues_cache(&issues);
+                });
+            },
+            web => {
+                let ws_id = issues[0].workspace_id;
+                if current_session_generation() != sgen || ws_id.is_nil() {
+                    return;
+                }
+                // Serialize through in-memory `WEB_CACHE.issues_cache` so concurrent
+                // batch upserts never clobber sibling updates via racing IDB read-modify-writes.
+                let snapshot = WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    let entry = c.issues_cache.entry(ws_id).or_default();
+                    for iss in issues {
+                        if let Some(pos) = entry.iter().position(|x| x.id == iss.id) {
+                            if iss.updated_at >= entry[pos].updated_at {
+                                entry[pos] = iss;
+                            }
+                        } else {
+                            entry.insert(0, iss);
+                        }
+                    }
+                    entry.clone()
+                });
+                web_idb_spawn_put_json(format!("issues_cache.{ws_id}"), snapshot);
+            }
+        }
+    }
+
+    pub fn replace_workspace_issues_cache_async(
+        workspace_id: Uuid,
+        issues: Vec<oarchat_protocol::IssueDto>,
+    ) {
+        if workspace_id.is_nil() {
+            return;
+        }
+        let sgen = current_session_generation();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, _io| {
+                    let _ = db.replace_workspace_issues_cache(workspace_id, &issues);
+                });
+            },
+            web => {
+                if current_session_generation() == sgen {
+                    WEB_CACHE.with(|cell| {
+                        cell.borrow_mut().issues_cache.insert(workspace_id, issues.clone());
+                    });
+                    web_idb_spawn_put_json(format!("issues_cache.{workspace_id}"), issues);
+                }
+            }
+        }
+    }
+
+    pub fn delete_issue_cache_async(workspace_id: Uuid, issue_id: Uuid) {
+        if issue_id.is_nil() {
+            return;
+        }
+        let sgen = current_session_generation();
+        dual_target! {
+            native => {
+                let _ = workspace_id;
+                spawn_native_write_io(sgen, None, move |db, _io| {
+                    let _ = db.delete_cached_issue(issue_id);
+                });
+            },
+            web => {
+                if current_session_generation() != sgen || workspace_id.is_nil() {
+                    return;
+                }
+                let snapshot = WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    let entry = c.issues_cache.entry(workspace_id).or_default();
+                    entry.retain(|x| x.id != issue_id);
+                    entry.clone()
+                });
+                web_idb_spawn_put_json(format!("issues_cache.{workspace_id}"), snapshot);
+            }
+        }
+    }
+
+    pub async fn search_cached_issues_async(
+        workspace_id: Uuid,
+        user_id: Option<Uuid>,
+        api_base_url: String,
+        query: String,
+        limit: usize,
+    ) -> Vec<oarchat_protocol::IssueDto> {
+        let q = query.trim().to_string();
+        if workspace_id.is_nil() || q.is_empty() {
+            return Vec::new();
+        }
+        dual_target! {
+            native => {
+                let sgen = current_session_generation();
+                let origin = crate::state::normalize_api_origin(&api_base_url);
+                read_native_user(sgen, user_id, origin, move |db, _io| {
+                    db.search_cached_issues(workspace_id, &q, limit)
+                        .ok()
+                        .unwrap_or_default()
+                })
+                .await
+            },
+            web => {
+                let all = load_cached_issues_async(workspace_id, user_id, api_base_url).await;
+                let ql = q.to_ascii_lowercase();
+                all.into_iter()
+                    .filter(|i| {
+                        i.key.to_ascii_lowercase().contains(&ql)
+                            || i.title.to_ascii_lowercase().contains(&ql)
+                            || i.description.to_ascii_lowercase().contains(&ql)
+                            || i.labels.iter().any(|l| l.to_ascii_lowercase().contains(&ql))
+                    })
+                    .take(limit)
+                    .collect()
+            }
+        }
+    }
+
+    pub async fn load_cached_issues_async(
+        workspace_id: Uuid,
+        user_id: Option<Uuid>,
+        api_base_url: String,
+    ) -> Vec<oarchat_protocol::IssueDto> {
+        if workspace_id.is_nil() {
+            return Vec::new();
+        }
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&api_base_url);
+        dual_target! {
+            native => {
+                read_native_user(sgen, user_id, origin, move |db, _io| {
+                    db.list_cached_issues(workspace_id).ok().unwrap_or_default()
+                })
+                .await
+            },
+            web => {
+                let Some(uid) = user_id else {
+                    return Vec::new();
+                };
+                if !idb_ensure_owner(uid, &origin, false).await
+                    || current_session_generation() != sgen
+                {
+                    return Vec::new();
+                }
+                if let Some(mem) = WEB_CACHE.with(|cell| cell.borrow().issues_cache.get(&workspace_id).cloned()) {
+                    return mem;
+                }
+                let loaded: Vec<oarchat_protocol::IssueDto> = idb_get_str(&format!("issues_cache.{workspace_id}"))
+                    .await
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                if current_session_generation() == sgen {
+                    WEB_CACHE.with(|cell| {
+                        cell.borrow_mut().issues_cache.entry(workspace_id).or_insert_with(|| loaded.clone());
+                    });
+                }
+                loaded
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -10582,6 +10809,8 @@ mod tests {
                 title: "Old".into(),
                 description: String::new(),
                 remote_image_path: None,
+                image_kind: None,
+                remote_avatar_path: None,
                 cached_at_ts: now_ts - LINK_PREVIEW_DISK_TTL_SECS - 60,
             },
             now_ts,
@@ -10600,6 +10829,8 @@ mod tests {
                     remote_image_path: Some(format!(
                         "/v1/links/image?url=https%3A%2F%2Fexample.com%2F{i}.png"
                     )),
+                    image_kind: None,
+                    remote_avatar_path: None,
                     cached_at_ts: now_ts,
                 },
                 now_ts,

@@ -686,6 +686,22 @@ pub fn check_scroll_bounces_opt_out(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+pub fn check_scroll_axis_and_ergonomics_hygiene(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let roots = [
+        "apps/oarchat/src",
+        "apps/crates/oarchat-views/src",
+        "apps/crates/oarchat-ui/src",
+    ];
+    for (rel, code) in scan_prod_sources(repo_root, roots) {
+        if rel == "apps/crates/oarchat-ui/src/scroll.rs" {
+            continue;
+        }
+        violations.extend(find_scroll_axis_ergonomics_violations(&rel, &code));
+    }
+    violations
+}
+
 const SYNTHETIC_HOST_USERNAMES: &[&str] = &[
     "alice",
     "bob",
@@ -922,10 +938,42 @@ fn skip_balanced_group(code: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-fn scan_method_chain(code: &str, start: usize) -> (bool, usize) {
+#[derive(Default, Clone, Copy)]
+struct ScrollMethodFlags {
+    bounces_opt_out: bool,
+    horizontal: bool,
+    oarchat_vertical: bool,
+    oarchat_horizontal: bool,
+}
+
+impl ScrollMethodFlags {
+    fn merge(&mut self, other: Self) {
+        self.bounces_opt_out |= other.bounces_opt_out;
+        self.horizontal |= other.horizontal;
+        self.oarchat_vertical |= other.oarchat_vertical;
+        self.oarchat_horizontal |= other.oarchat_horizontal;
+    }
+
+    fn record_method(&mut self, method: &str, args_inner: &str) {
+        if (method == "bounces" && args_inner == "false") || method == "on_refresh" {
+            self.bounces_opt_out = true;
+        }
+        if method == "horizontal" && args_inner.is_empty() {
+            self.horizontal = true;
+        }
+        if method == "oarchat_vertical_scroll" {
+            self.oarchat_vertical = true;
+        }
+        if method == "oarchat_horizontal_scroll" {
+            self.oarchat_horizontal = true;
+        }
+    }
+}
+
+fn scan_method_chain_flags(code: &str, start: usize) -> (ScrollMethodFlags, usize) {
     let bytes = code.as_bytes();
     let mut i = start;
-    let mut opt_out = false;
+    let mut flags = ScrollMethodFlags::default();
     loop {
         let dot = skip_ws(bytes, i);
         if bytes.get(dot) != Some(&b'.') {
@@ -963,15 +1011,13 @@ fn scan_method_chain(code: &str, start: usize) -> (bool, usize) {
                 break;
             };
             let args_inner = code[after_method + 1..after_args - 1].trim();
-            if (method == "bounces" && args_inner == "false") || method == "on_refresh" {
-                opt_out = true;
-            }
+            flags.record_method(method, args_inner);
             i = after_args;
         } else {
             i = m_end;
         }
     }
-    (opt_out, i)
+    (flags, i)
 }
 
 /// If the expression starting at `call_idx` is directly assigned via
@@ -1023,14 +1069,13 @@ fn bound_ident_before(code: &str, call_idx: usize) -> Option<&str> {
     None
 }
 
-/// Checks if the expression spanning `expr_start..after_expr` is the receiver
-/// of a `st!(<expr>; m1, m2(...), ...)` builder macro call whose top-level
-/// items include `bounces(false)` or `on_refresh(...)`.
-fn st_macro_opts_out(code: &str, expr_start: usize, after_expr: usize) -> bool {
+/// Collects top-level `st!(<expr>; m1, m2(...), ...)` method flags for an expression.
+fn st_macro_flags(code: &str, expr_start: usize, after_expr: usize) -> ScrollMethodFlags {
+    let mut flags = ScrollMethodFlags::default();
     let bytes = code.as_bytes();
     let before = code[..expr_start].trim_end();
     if !before.ends_with('(') {
-        return false;
+        return flags;
     }
     let open_paren = before.len() - 1;
     let before_paren = before[..open_paren].trim_end();
@@ -1040,14 +1085,14 @@ fn st_macro_opts_out(code: &str, expr_start: usize, after_expr: usize) -> bool {
             .get(before_paren.len().saturating_sub(4))
             .is_some_and(|&b| is_ident_byte(b))
     {
-        return false;
+        return flags;
     }
     let semi = skip_ws(bytes, after_expr);
     if bytes.get(semi) != Some(&b';') {
-        return false;
+        return flags;
     }
     let Some(close_end) = skip_balanced_group(code, open_paren) else {
-        return false;
+        return flags;
     };
     let limit = close_end.saturating_sub(1);
     let mut k = semi + 1;
@@ -1067,10 +1112,10 @@ fn st_macro_opts_out(code: &str, expr_start: usize, after_expr: usize) -> bool {
                 break;
             };
             let args_inner = code[k + 1..after_args - 1].trim();
-            if (method == "bounces" && args_inner == "false") || method == "on_refresh" {
-                return true;
-            }
+            flags.record_method(method, args_inner);
             k = after_args;
+        } else {
+            flags.record_method(method, "");
         }
         while k < limit {
             if let Some(next) = skip_string_or_char(code, k) {
@@ -1079,7 +1124,7 @@ fn st_macro_opts_out(code: &str, expr_start: usize, after_expr: usize) -> bool {
             }
             if matches!(bytes[k], b'(' | b'{' | b'[') {
                 let Some(next) = skip_balanced_group(code, k) else {
-                    return false;
+                    return flags;
                 };
                 k = next;
                 continue;
@@ -1091,14 +1136,13 @@ fn st_macro_opts_out(code: &str, expr_start: usize, after_expr: usize) -> bool {
             k += 1;
         }
     }
-    false
+    flags
 }
 
-/// Scans subsequent statements in the same enclosing brace block for a direct
-/// method chain rooted at `<ident>.` or `st!(<ident>; ...)` that calls
-/// `.bounces(false)` or `.on_refresh(...)`. Stops when the enclosing block
-/// closes or `<ident>` is shadowed by an unrelated binding.
-fn bound_ident_opts_out_in_block(code: &str, start: usize, ident: &str) -> bool {
+/// Collects method flags across subsequent statements in the same enclosing brace
+/// block for a direct chain rooted at `<ident>.` or `st!(<ident>; ...)`.
+fn bound_ident_flags_in_block(code: &str, start: usize, ident: &str) -> ScrollMethodFlags {
+    let mut flags = ScrollMethodFlags::default();
     let bytes = code.as_bytes();
     let mut i = start;
     let mut brace_depth = 0usize;
@@ -1115,7 +1159,7 @@ fn bound_ident_opts_out_in_block(code: &str, start: usize, ident: &str) -> bool 
             }
             b'}' => {
                 if brace_depth == 0 {
-                    return false;
+                    return flags;
                 }
                 brace_depth -= 1;
                 i += 1;
@@ -1138,16 +1182,13 @@ fn bound_ident_opts_out_in_block(code: &str, start: usize, ident: &str) -> bool 
             if tok == ident && !preceded_by_dot {
                 let after = skip_ws(bytes, i);
                 if bytes.get(after) == Some(&b'.') {
-                    let (ok, end) = scan_method_chain(code, after);
-                    if ok || st_macro_opts_out(code, tok_start, end) {
-                        return true;
-                    }
+                    let (chain_f, end) = scan_method_chain_flags(code, after);
+                    flags.merge(chain_f);
+                    flags.merge(st_macro_flags(code, tok_start, end));
                     i = end;
                     continue;
                 }
-                if st_macro_opts_out(code, tok_start, i) {
-                    return true;
-                }
+                flags.merge(st_macro_flags(code, tok_start, i));
                 // Check if `let [mut] <ident> = <rhs>` or `<ident> = <rhs>` shadows `<ident>`
                 // with an unrelated expression.
                 if bytes.get(after) == Some(&b'=') && bytes.get(after + 1) != Some(&b'=') {
@@ -1166,7 +1207,7 @@ fn bound_ident_opts_out_in_block(code: &str, start: usize, ident: &str) -> bool 
                                 .is_none_or(|&b| !is_ident_byte(b))
                     });
                     if !rhs_starts_with_ident && !rhs_st_wraps_ident {
-                        return false;
+                        return flags;
                     }
                 }
             }
@@ -1174,7 +1215,20 @@ fn bound_ident_opts_out_in_block(code: &str, start: usize, ident: &str) -> bool 
         }
         i += 1;
     }
-    false
+    flags
+}
+
+fn collect_scroll_or_list_flags(
+    code: &str,
+    tok_start: usize,
+    after_call: usize,
+) -> ScrollMethodFlags {
+    let (mut flags, chain_end) = scan_method_chain_flags(code, after_call);
+    flags.merge(st_macro_flags(code, tok_start, chain_end));
+    if let Some(id) = bound_ident_before(code, tok_start) {
+        flags.merge(bound_ident_flags_in_block(code, chain_end, id));
+    }
+    flags
 }
 
 fn find_scroll_bounces_violations(rel: &str, code: &str) -> Vec<String> {
@@ -1207,12 +1261,8 @@ fn find_scroll_bounces_violations(rel: &str, code: &str) -> Vec<String> {
                 let Some(after_call) = skip_balanced_group(code, i) else {
                     continue;
                 };
-                let (direct_ok, chain_end) = scan_method_chain(code, after_call);
-                let direct_ok = direct_ok || st_macro_opts_out(code, tok_start, chain_end);
-                let bound_ok = !direct_ok
-                    && bound_ident_before(code, tok_start)
-                        .is_some_and(|id| bound_ident_opts_out_in_block(code, chain_end, id));
-                if !direct_ok && !bound_ok {
+                let flags = collect_scroll_or_list_flags(code, tok_start, after_call);
+                if !flags.bounces_opt_out {
                     let ln = code[..tok_start].bytes().filter(|&b| b == b'\n').count() + 1;
                     let kind = if tok == "scroll" {
                         "scroll()"
@@ -1221,6 +1271,59 @@ fn find_scroll_bounces_violations(rel: &str, code: &str) -> Vec<String> {
                     };
                     violations.push(format!(
                         "{rel}:{ln}: {kind} must set `.bounces(false)` (unless using pull-to-refresh `on_refresh`) so iOS UIScrollView does not rubber-band non-overflowing screens"
+                    ));
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    violations
+}
+
+fn find_scroll_axis_ergonomics_violations(rel: &str, code: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_or_char(code, i) {
+            i = next;
+            continue;
+        }
+        if is_ident_byte(bytes[i]) {
+            let tok_start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let tok = &code[tok_start..i];
+            if tok == "scroll" && bytes.get(i) == Some(&b'(') {
+                let is_method_or_fn = (tok_start > 0 && bytes[tok_start - 1] == b'.') || {
+                    let before = code[..tok_start].trim_end();
+                    before.ends_with("fn")
+                        && before
+                            .as_bytes()
+                            .get(before.len().saturating_sub(3))
+                            .is_none_or(|&b| !is_ident_byte(b))
+                };
+                if is_method_or_fn {
+                    continue;
+                }
+                let Some(after_call) = skip_balanced_group(code, i) else {
+                    continue;
+                };
+                let flags = collect_scroll_or_list_flags(code, tok_start, after_call);
+                let ln = code[..tok_start].bytes().filter(|&b| b == b'\n').count() + 1;
+                if flags.oarchat_horizontal && !flags.horizontal {
+                    violations.push(format!(
+                        "{rel}:{ln}: `scroll()` calls `.oarchat_horizontal_scroll()` without `.horizontal()` (NSH defaults to vertical scrolling and ignores horizontal pan/wheel)"
+                    ));
+                } else if flags.horizontal && !flags.oarchat_horizontal {
+                    violations.push(format!(
+                        "{rel}:{ln}: `scroll().horizontal()` must chain `.oarchat_horizontal_scroll()` so desktop wheel conversion, smooth wheel, and `scrolls_to_top(false)` stay uniform"
+                    ));
+                } else if !flags.oarchat_vertical && !flags.oarchat_horizontal {
+                    violations.push(format!(
+                        "{rel}:{ln}: `scroll()` must chain `.oarchat_vertical_scroll(...)` or `.oarchat_horizontal_scroll()` for consistent desktop wheel and iOS scrollsToTop behavior"
                     ));
                 }
             }
@@ -1683,47 +1786,108 @@ pub fn check_backend_security_and_error_hygiene(repo_root: &Path) -> Vec<String>
                 let route_path = &after_q[..end_q];
                 let tail = after_q[end_q + 1..].trim_start();
                 if let Some(arrow_rest) = tail.strip_prefix("=>") {
-                    let arrow_rest = arrow_rest.trim_start();
-                    for verb in ["get(", "post(", "put(", "patch(", "delete("] {
-                        if let Some(inner) = arrow_rest.strip_prefix(verb)
-                            && let Some(close_p) = inner.find(')')
-                        {
-                            let handler = inner[..close_p].trim();
-                            if !public_ops_routes.contains(&route_path) {
-                                let guarded_by_macro =
-                                    ["ops_ep!", "ops_auth_ep!"].iter().any(|m| {
-                                        let mut s = ops_prod.as_str();
-                                        while let Some(mp) = s.find(m) {
-                                            let body = s[mp + m.len()..].trim_start();
-                                            let body = body
-                                                .strip_prefix('{')
-                                                .or_else(|| body.strip_prefix('('))
-                                                .unwrap_or("")
-                                                .trim_start();
-                                            if body.starts_with(handler)
-                                                && body.as_bytes().get(handler.len()).is_some_and(
-                                                    |b| b.is_ascii_whitespace() || *b == b'(',
-                                                )
-                                            {
-                                                return true;
+                    // Extract the full handler chain for this route (up to the next `,`, `;`, or `}`)
+                    // so chained `.post(...)` / `.patch(...)` / `.delete(...)` handlers are audited too.
+                    let chain_end = arrow_rest.find([',', ';', '}']).unwrap_or(arrow_rest.len());
+                    let mut chain = arrow_rest[..chain_end].trim();
+                    while !chain.is_empty() {
+                        chain = chain.trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+                        let mut matched_verb = false;
+                        for verb in ["get(", "post(", "put(", "patch(", "delete("] {
+                            if let Some(inner) = chain.strip_prefix(verb)
+                                && let Some(close_p) = inner.find(')')
+                            {
+                                matched_verb = true;
+                                let handler = inner[..close_p].trim();
+                                if !public_ops_routes.contains(&route_path) {
+                                    let guarded_by_macro =
+                                        ["ops_ep!", "ops_auth_ep!"].iter().any(|m| {
+                                            let mut s = ops_prod.as_str();
+                                            while let Some(mp) = s.find(m) {
+                                                let body = s[mp + m.len()..].trim_start();
+                                                let body = body
+                                                    .strip_prefix('{')
+                                                    .or_else(|| body.strip_prefix('('))
+                                                    .unwrap_or("")
+                                                    .trim_start();
+                                                if body.starts_with(handler)
+                                                    && body
+                                                        .as_bytes()
+                                                        .get(handler.len())
+                                                        .is_some_and(|b| {
+                                                            b.is_ascii_whitespace() || *b == b'('
+                                                        })
+                                                {
+                                                    return true;
+                                                }
+                                                s = &s[mp + m.len()..];
                                             }
-                                            s = &s[mp + m.len()..];
+                                            false
+                                        });
+                                    let guarded_by_fn = !guarded_by_macro && {
+                                        let needle = format!("async fn {handler}");
+                                        ops_prod.find(&needle).is_some_and(|fp| {
+                                            let mut snippet_end = (fp + 480).min(ops_prod.len());
+                                            while snippet_end > fp
+                                                && !ops_prod.is_char_boundary(snippet_end)
+                                            {
+                                                snippet_end -= 1;
+                                            }
+                                            ops_prod[fp..snippet_end].contains("require_operator(")
+                                        })
+                                    };
+                                    if !guarded_by_macro && !guarded_by_fn {
+                                        violations.push(format!(
+                                            "backend/src/ops_web.rs: route `{route_path}` -> `{handler}` missing `require_operator` guard"
+                                        ));
+                                    }
+                                }
+                                chain = &inner[close_p + 1..];
+                                break;
+                            }
+                        }
+                        if !matched_verb {
+                            // Skip intermediate non-verb method calls such as `.layer(...)`
+                            // or `.route_layer(...)` so chained verbs after them are still audited.
+                            let ident_len = chain
+                                .bytes()
+                                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                .count();
+                            if ident_len > 0 && chain.as_bytes().get(ident_len) == Some(&b'(') {
+                                let mut depth = 0usize;
+                                let mut in_str = false;
+                                let mut escape = false;
+                                let mut end_idx = None;
+                                for (idx, b) in chain.bytes().enumerate().skip(ident_len) {
+                                    if in_str {
+                                        if escape {
+                                            escape = false;
+                                        } else if b == b'\\' {
+                                            escape = true;
+                                        } else if b == b'"' {
+                                            in_str = false;
                                         }
-                                        false
-                                    });
-                                let guarded_by_fn = !guarded_by_macro && {
-                                    let needle = format!("async fn {handler}");
-                                    ops_prod.find(&needle).is_some_and(|fp| {
-                                        let snippet_end = (fp + 480).min(ops_prod.len());
-                                        ops_prod[fp..snippet_end].contains("require_operator(")
-                                    })
-                                };
-                                if !guarded_by_macro && !guarded_by_fn {
-                                    violations.push(format!(
-                                        "backend/src/ops_web.rs: route `{route_path}` -> `{handler}` missing `require_operator` guard"
-                                    ));
+                                        continue;
+                                    }
+                                    match b {
+                                        b'"' => in_str = true,
+                                        b'(' => depth += 1,
+                                        b')' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                end_idx = Some(idx);
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(close_p) = end_idx {
+                                    chain = &chain[close_p + 1..];
+                                    continue;
                                 }
                             }
+                            break;
                         }
                     }
                 }
@@ -2332,6 +2496,39 @@ fn multi_stmt(items: Arc<Vec<usize>>) {
         assert!(multi_v[0].contains(":7:"));
         assert!(multi_v[1].contains(":10:"));
         assert!(multi_v[2].contains(":11:"));
+    }
+
+    #[test]
+    fn enforces_scroll_axis_and_ergonomics_hygiene() {
+        let violations = check_scroll_axis_and_ergonomics_hygiene(&repo_root());
+        assert!(
+            violations.is_empty(),
+            "Scroll axis & ergonomics violations:\n{}",
+            violations.join("\n")
+        );
+
+        let sample = r#"
+fn scroll_cases() {
+    let ok_v = scroll().bounces(false).oarchat_vertical_scroll(false).child(view());
+    let ok_h = scroll().horizontal().bounces(false).oarchat_horizontal_scroll().child(view());
+    let bad_missing_axis = scroll().bounces(false).oarchat_horizontal_scroll().child(view());
+    let bad_missing_ext = scroll().horizontal().bounces(false).child(view());
+    let bad_bare = scroll().bounces(false).child(view());
+}
+"#;
+        let sv = find_scroll_axis_ergonomics_violations("sample.rs", sample);
+        assert_eq!(
+            sv.len(),
+            3,
+            "expected 3 scroll axis/ergonomics violations: {sv:?}"
+        );
+        assert!(sv[0].contains(":5:") && sv[0].contains("without `.horizontal()`"));
+        assert!(
+            sv[1].contains(":6:") && sv[1].contains("must chain `.oarchat_horizontal_scroll()`")
+        );
+        assert!(
+            sv[2].contains(":7:") && sv[2].contains("must chain `.oarchat_vertical_scroll(...)`")
+        );
     }
 
     #[test]

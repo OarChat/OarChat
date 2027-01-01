@@ -532,8 +532,10 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
         FontWeight::MEDIUM
     };
 
-    let mut text_col = ui_col(1.5).flex_1().min_w(px(0.0)).child(
+    let mut text_col = ui_col(1.5).flex_1().min_w(px(0.0)).overflow_hidden().child(
         ui_txt(row.label, lbl_sz, fw, fg)
+            .w_full()
+            .min_w(px(0.0))
             .line_height(px(lbl_lh))
             .truncate(),
     );
@@ -545,6 +547,8 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
                 FontWeight::NORMAL,
                 sub_fg,
             )
+            .w_full()
+            .min_w(px(0.0))
             .line_height(px(T::scaled_line_height(16.0, p.text_scale)))
             .truncate(),
         );
@@ -757,13 +761,15 @@ pub fn oarchat_bottom_sheet_panel(
             hrow = hrow.child(badge);
         }
 
-        let mut meta = ui_col(1.5).flex_1().min_w(px(0.0)).child(
+        let mut meta = ui_col(1.5).flex_1().min_w(px(0.0)).overflow_hidden().child(
             ui_txt(
                 hdr.title,
                 T::scaled(14.5, p.text_scale),
                 FontWeight::SEMIBOLD,
                 title_fg,
             )
+            .w_full()
+            .min_w(px(0.0))
             .line_height(px(T::scaled_line_height(19.0, p.text_scale)))
             .truncate(),
         );
@@ -775,6 +781,8 @@ pub fn oarchat_bottom_sheet_panel(
                     FontWeight::NORMAL,
                     sub_fg,
                 )
+                .w_full()
+                .min_w(px(0.0))
                 .line_height(px(T::scaled_line_height(16.0, p.text_scale)))
                 .tabular_nums()
                 .truncate(),
@@ -1201,7 +1209,7 @@ impl ContextMenuSpec {
             top_slot: None,
             quick_bar: Vec::new(),
             groups: Vec::new(),
-            bounded_height: false,
+            bounded_height: true,
         }
     }
 
@@ -1529,14 +1537,18 @@ pub fn oarchat_context_menu_card(
                     .child(tide_icon(ic, 14.0, ifg)),
             );
         }
-        let mut meta = ui_col(2.0).flex_1().min_w(px(0.0)).child(
+        let mut meta = ui_col(2.0).flex_1().min_w(px(0.0)).overflow_hidden().child(
             ui_txt(hdr.title, T::SUBHEAD, FontWeight::SEMIBOLD, title_fg)
+                .w_full()
+                .min_w(px(0.0))
                 .line_height(px(T::SUBHEAD_LINE_HEIGHT_PX))
                 .truncate(),
         );
         if let Some(sub) = hdr.subtitle.filter(|s| !s.is_empty()) {
             meta = meta.child(
                 ui_txt(sub, T::MICRO, FontWeight::NORMAL, sub_fg)
+                    .w_full()
+                    .min_w(px(0.0))
                     .line_height(px(T::MICRO_LINE_HEIGHT_PX))
                     .tabular_nums()
                     .truncate(),
@@ -2151,5 +2163,60 @@ mod tests {
             .expect("click muted info mobile row");
         app.wait_for("text:rows:dd=0 dm=1 md=0 mm=1")
             .expect("disabled rows must block on_press while muted info rows still fire");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn context_menu_defaults_to_bounded_height_and_caps_tall_menus() {
+        use super::{ContextMenuGroup, ContextMenuRow, ContextMenuSpec, oarchat_context_menu_card};
+        use crate::TideIcon as I;
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        let spec = ContextMenuSpec::new("default-bounded-probe", 220.0);
+        assert!(
+            spec.bounded_height,
+            "ContextMenuSpec::new must default bounded_height = true so tall desktop menus scroll instead of clipping"
+        );
+
+        #[component]
+        fn TallMenuProbe() -> impl IntoElement {
+            let rows: Vec<ContextMenuRow> = (0..28)
+                .map(|i| {
+                    ContextMenuRow::action(
+                        format!("tall-row-{i}"),
+                        I::Hash,
+                        format!("Item {i}"),
+                        || {},
+                    )
+                })
+                .collect();
+            let spec = ContextMenuSpec::new("tall-context-menu", 220.0)
+                .group(ContextMenuGroup::unnamed(rows));
+            view()
+                .size_full()
+                .items_start()
+                .justify_start()
+                .child(oarchat_context_menu_card(spec, false, true))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<TallMenuProbe>());
+        cfg.viewport = Size::new(Points(800.0), Points(520.0));
+        let mut app = Headless::start(cfg).expect("start TallMenuProbe");
+        app.wait_for("id:tall-context-menu")
+            .expect("tall context menu mounted");
+        let bounds = app
+            .screen()
+            .layout("id:tall-context-menu")
+            .expect("query tall context menu layout")
+            .expect("tall context menu laid out")
+            .bounds;
+        assert!(
+            bounds.size.height.0 <= 520.0 && bounds.size.height.0 > 120.0,
+            "bounded tall desktop context menu must clamp within 520pt viewport height (got {})",
+            bounds.size.height.0
+        );
     }
 }

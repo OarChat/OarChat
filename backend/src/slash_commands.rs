@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const RESERVED_BUILTIN_COMMANDS: &[&str] =
-    &["meet", "status", "dnd", "me", "remind", "note", "help"];
+const RESERVED_BUILTIN_COMMANDS: &[&str] = &[
+    "meet", "status", "dnd", "me", "remind", "note", "issue", "help",
+];
 const MAX_COMMANDS_PER_WORKSPACE: i64 = 50;
 const RESPONSE_TOKEN_TTL_MINUTES: i64 = 30;
 const MAX_CALLBACK_RESPONSE_BYTES: usize = 64 * 1024;

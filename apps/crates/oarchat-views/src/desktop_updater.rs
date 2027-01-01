@@ -5251,6 +5251,7 @@ pub fn desktop_updater_sidebar_card(store: ClientStore, lpad: f32, rpad: f32) ->
                 store.right_panel.get(),
                 crate::state::RightPanel::ChannelSettings
                     | crate::state::RightPanel::ChannelNotebook
+                    | crate::state::RightPanel::ChannelIssues
             ) {
             BVar::Secondary
         } else {

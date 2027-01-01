@@ -3736,6 +3736,11 @@ ms_fns! {
         let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
         let ed_handle = crate::composer_editor::CompactEditorHandle::new();
         let can_save = computed(move || {
+            let over_limit = store.inline_edit_draft.with(|d| d.trim().chars().count())
+                > store.effective_max_message_chars();
+            if over_limit {
+                return false;
+            }
             store.inline_edit_composing.get()
                 || store.inline_edit_draft.with(|d| !d.trim().is_empty())
         });
@@ -3848,6 +3853,12 @@ ms_fns! {
                 })
                 .line_height(px(15.0)),
         );
+        let edit_counter = crate::composer::render_quiet_char_counter(
+            store,
+            "inline-edit-char-counter",
+            store.inline_edit_draft,
+            touch,
+        );
         let footer = ui_row(8.0)
             .w_full()
             .px(px(10.0))
@@ -3858,7 +3869,14 @@ ms_fns! {
             .justify_between()
             .items_center()
             .child(view().flex_1().min_w(px(0.0)).overflow_hidden().child(kbd_hint))
-            .child(ui_row(6.0).flex_shrink_0().child(cancel_btn).child(save_btn));
+            .child(
+                ui_row(6.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(edit_counter)
+                    .child(cancel_btn)
+                    .child(save_btn),
+            );
         view()
             .test_id(&format!("inline-editor-{mid}"))
             .w_full()
@@ -4122,6 +4140,28 @@ ms_fns! {
             }
         })
     };
+    pub(crate) fn render_pending_outbox_pill(s: ClientStore, mid: Uuid, inline_trailing: bool) -> View => {
+        let mut pill = ui_row(3.5)
+            .test_id(&format!("msg-pending-pill-{mid}"))
+            .flex_shrink_0()
+            .select_none()
+            .px(px(5.5))
+            .py(px(1.5))
+            .rounded(px(4.5))
+            .bg(P::amber_soft())
+            .border_1()
+            .border_color(P::amber_border())
+            .items_center()
+            .child(tide_icon(I::Clock, 10.5, P::amber_text()))
+            .child(
+                ui_txt(s.t("nshPendingOutbox"), T::MICRO, FontWeight::MEDIUM, P::amber_text())
+                    .line_height(px(14.0)),
+            );
+        if inline_trailing {
+            pill = pill.ml(px(6.0));
+        }
+        pill
+    };
     fn render_sender_meta_row(
         s: ClientStore,
         row: &MessageRowSnap,
@@ -4131,13 +4171,17 @@ ms_fns! {
         let (stable_key, sid, sname, webhook, time_str) = (row.stable_key, row.sender_id, row.sender_name.clone(), row.is_webhook, row.time_str.clone());
         let sn_m = sname.clone();
         let mstate = computed(move || {
-            let (cur_mid, pin, sav_m, pend, st_m) = slot_live.with(|r| {
+            let (cur_mid, pin, sav_m, pend_raw, st_m) = slot_live.with(|r| {
                 r.as_ref()
                     .filter(|x| x.0.stable_key == stable_key)
                     .map_or((stable_key, false, false, false, None), |x| {
                         (x.0.id, x.0.pinned, x.0.saved, x.0.pending_outbox, x.0.sender_title.clone())
                     })
             });
+            let pend = pend_raw
+                && !s
+                    .pending_outbox_grace_ids
+                    .with(|g| g.contains(&stable_key) || g.contains(&cur_mid));
             let sav = sav_m || s.saved_ids.with(|set| set.contains(&cur_mid));
             let editing_now = s.editing_message_id.get() == Some(cur_mid);
             if webhook { return (cur_mid, None, None, None, pin, sav, pend, editing_now); }
@@ -4187,7 +4231,7 @@ ms_fns! {
             if editing_now { row = row.child(render_editing_status_badge(s)); }
             if pin { row = row.child(tide_icon(I::Pin, 11.5, P::accent())); }
             if sav { row = row.child(tide_icon(I::Saved, 11.5, P::accent())); }
-            if pend { row = row.child(text(s.t("nshPendingOutbox")).text_size(px(T::MICRO)).text_color(P::amber_text())); }
+            if pend { row = row.child(render_pending_outbox_pill(s, mid, false)); }
             row
         })
     };
@@ -4200,26 +4244,26 @@ ms_fns! {
         touch: bool,
     ) -> impl IntoElement => {
         let cstate = computed(move || {
-            let (cur_mid, ed_at, pin, sav_m, pend) = slot_live.with(|r| {
+            let (cur_mid, ed_at, pin, sav_m) = slot_live.with(|r| {
                 r.as_ref()
                     .filter(|x| x.0.stable_key == stable_key)
-                    .map_or((stable_key, None, false, false, false), |x| {
-                        (x.0.id, x.0.edited_at, x.0.pinned, x.0.saved, x.0.pending_outbox)
+                    .map_or((stable_key, None, false, false), |x| {
+                        (x.0.id, x.0.edited_at, x.0.pinned, x.0.saved)
                     })
             });
             let sav = sav_m || s.saved_ids.with(|set| set.contains(&cur_mid));
             let editing_now = s.editing_message_id.get() == Some(cur_mid);
             let show_ed = under_edited.is_active() && !editing_now;
-            (cur_mid, show_ed, ed_at, pin, sav, pend, editing_now)
+            (cur_mid, show_ed, ed_at, pin, sav, editing_now)
         });
         when(
             move || {
-                let (_, show_ed, _, pin, sav, pend, editing_now) = cstate.get();
-                editing_now || show_ed || pin || sav || pend
+                let (_, show_ed, _, pin, sav, editing_now) = cstate.get();
+                editing_now || show_ed || pin || sav
             },
             move || {
                 dynamic(move || {
-                    let (mid, show_ed, ed_at, pin, sav, pend, editing_now) = cstate.get();
+                    let (mid, show_ed, ed_at, pin, sav, editing_now) = cstate.get();
                     let mut row = ui_row(6.0)
                         .test_id(&format!("msg-collapsed-status-{mid}"))
                         .w_full()
@@ -4244,17 +4288,238 @@ ms_fns! {
                     if sav {
                         row = row.child(tide_icon(I::Saved, 11.5, P::accent()));
                     }
-                    if pend {
-                        row = row.child(
-                            text(s.t("nshPendingOutbox"))
-                                .text_size(px(T::MICRO))
-                                .text_color(P::amber_text()),
-                        );
-                    }
                     row
                 })
             },
         )
+    };
+    pub(crate) fn should_fold_long_message(body: &str, touch: bool) -> bool => {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (char_thresh, line_thresh) = if touch { (1_500usize, 18usize) } else { (2_000usize, 24usize) };
+        if trimmed.chars().count() > char_thresh {
+            return true;
+        }
+        // Account for native Markdown code-block and spoiler folding so short
+        // rich-Markdown messages are never double-folded by the outer long-message fold.
+        let mut effective_lines = 0usize;
+        let mut in_fence = false;
+        let mut fence_is_spoiler = false;
+        let mut fence_lines = 0usize;
+        for line in trimmed.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("```") {
+                if !in_fence {
+                    in_fence = true;
+                    fence_is_spoiler = rest
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("spoiler");
+                    fence_lines = 0;
+                } else {
+                    effective_lines += if fence_is_spoiler { 1 } else { fence_lines.min(8) };
+                    in_fence = false;
+                    fence_is_spoiler = false;
+                    fence_lines = 0;
+                }
+                continue;
+            }
+            if in_fence {
+                if !t.is_empty() {
+                    fence_lines += 1;
+                }
+            } else if !t.is_empty() {
+                effective_lines += 1;
+            }
+        }
+        if in_fence {
+            effective_lines += if fence_is_spoiler { 1 } else { fence_lines.min(8) };
+        }
+        effective_lines > line_thresh
+    };
+    pub(crate) fn collapsed_long_message_excerpt(body: &str, touch: bool) -> String => {
+        let trimmed = body.trim();
+        let (max_lines, max_chars) = if touch { (9usize, 800usize) } else { (12usize, 1_200usize) };
+        let mut out = String::new();
+        let mut chars_used = 0usize;
+        for (idx, line) in trimmed.lines().enumerate() {
+            if idx >= max_lines {
+                break;
+            }
+            let sep = usize::from(idx > 0);
+            let line_chars = line.chars().count();
+            if chars_used + sep + line_chars > max_chars {
+                let remain = max_chars.saturating_sub(chars_used + sep);
+                if idx > 0 {
+                    out.push('\n');
+                }
+                if remain > 0 {
+                    let slice: String = line.chars().take(remain).collect();
+                    out.push_str(slice.trim_end());
+                }
+                out.push('\u{2026}');
+                break;
+            }
+            if idx > 0 {
+                out.push('\n');
+                chars_used += 1;
+            }
+            out.push_str(line);
+            chars_used += line_chars;
+        }
+        oarchat_markdown::close_unclosed_code_block_if_needed(out.trim_end())
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_seamless_long_message_body(
+        store: ClientStore,
+        stable_key: Uuid,
+        full_body: String,
+        body_size: f32,
+        body_lh: f32,
+        text_scale: f32,
+        can_toggle_tasks: bool,
+        allow_inline_select: bool,
+        hover_gate: Option<StreamHoverGate>,
+        has_no_atts: bool,
+        inline_edited_fn: Option<Rc<dyn Fn() -> View>>,
+        touch: bool,
+        mdk: (u64, u64),
+        cached_entry_present: bool,
+    ) -> View => {
+        let copy_body = full_body.clone();
+        let excerpt = collapsed_long_message_excerpt(&full_body, touch);
+        let ek = ClientStore::markdown_content_key(&excerpt);
+        if !store.parsed_markdown_cache.contains_key_untracked(&ek) {
+            schedule_markdown_parse(store, vec![(ek, excerpt.clone())]);
+        }
+        if !cached_entry_present {
+            schedule_markdown_parse(store, vec![(mdk, full_body.clone())]);
+        }
+        let char_count = full_body.trim().chars().count();
+        let line_count = full_body.trim().lines().count().max(1);
+        let chars_s = crate::state::format_grouped_usize(char_count);
+        let lines_s = crate::state::format_grouped_usize(line_count);
+        let expanded = computed(move || store.expanded_long_messages.with(|s| s.contains(&stable_key)));
+        let rm = store.reduce_motion_memo.get_untracked();
+        let toggle_btn = ui_pressable(&format!("msg-long-toggle-{stable_key}"), move || {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            store.toggle_long_message_expanded(stable_key);
+        })
+        .flex_shrink_0()
+        .min_h(px([26.0, 36.0][touch as usize]))
+        .px(px(9.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::line())
+        .hover(|st| st.bg(P::well()).border_color(P::line_strong()))
+        .flex_row()
+        .items_center()
+        .gap(px(4.5))
+        .child(
+            view()
+                .flex_shrink_0()
+                .rotate(move || deg(if expanded.get() { 180.0 } else { 0.0 }))
+                .transition_transform()
+                .duration(M::duration(M::CONTROL_MS, rm))
+                .ease_bezier(
+                    M::EASE_OUT_CUBIC[0],
+                    M::EASE_OUT_CUBIC[1],
+                    M::EASE_OUT_CUBIC[2],
+                    M::EASE_OUT_CUBIC[3],
+                )
+                .child(tide_icon(I::ChevronDown, 12.5, move || {
+                    if expanded.get() { P::ink2() } else { P::accent() }
+                })),
+        )
+        .child(
+            text(move || {
+                let _loc = store.locale.get();
+                store.tr(if expanded.get() { "msgLongCollapse" } else { "msgLongExpand" })
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || if expanded.get() { P::ink2() } else { P::accent() }),
+        );
+        let copy_btn = ui_pressable(&format!("msg-long-copy-{stable_key}"), move || {
+            let cp = copy_body.clone();
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            let write = set_clipboard_text(cp);
+            crate::live_api::spawn_app(async move {
+                if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                    store.show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
+                } else {
+                    store.show_toast(store.tr("msgLongCopiedToast"), OpsToastTone::Success);
+                }
+            });
+        })
+        .flex_shrink_0()
+        .min_h(px([26.0, 36.0][touch as usize]))
+        .px(px(8.0))
+        .rounded(px(R::SM))
+        .bg(P::transparent())
+        .hover(|st| st.bg(P::subtle()))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(tide_icon(I::Copy, 11.5, P::ink3()))
+        .child(
+            text(move || {
+                let _loc = store.locale.get();
+                store.tr("msgLongCopyAll")
+            })
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(P::ink2()),
+        );
+        let stats_lbl = text(move || {
+            let _loc = store.locale.get();
+            store.tr_args("msgLongStats", &[("chars", &chars_s), ("lines", &lines_s)])
+        })
+        .text_size(px(11.5))
+        .tabular_nums()
+        .text_color(P::ink3())
+        .truncate();
+        let action_bar = ui_row(8.0)
+            .w_full()
+            .pt(px(6.0))
+            .mt(px(2.0))
+            .border_t_1()
+            .border_color(move || if expanded.get() { P::transparent() } else { P::line() })
+            .items_center()
+            .flex_wrap()
+            .select_none()
+            .child(toggle_btn)
+            .child(stats_lbl)
+            .child(copy_btn);
+        let body_dyn = dynamic(move || {
+            let exp = expanded.get();
+            let rendered_text = if exp { full_body.clone() } else { excerpt.clone() };
+            let sfx = exp.then(|| inline_edited_fn.clone()).flatten();
+            view()
+                .key(if exp { "long-msg-expanded" } else { "long-msg-collapsed" })
+                .w_full()
+                .child(render_parsed_message_body_with_suffix(
+                    store,
+                    stable_key,
+                    rendered_text,
+                    body_size,
+                    body_lh,
+                    text_scale,
+                    can_toggle_tasks,
+                    allow_inline_select,
+                    hover_gate,
+                    has_no_atts,
+                    sfx,
+                ))
+        });
+        ui_col(2.0)
+            .test_id(&format!("msg-long-fold-{stable_key}"))
+            .w_full()
+            .child(body_dyn)
+            .child(action_bar)
     };
     fn message_row(
         store: ClientStore,
@@ -4287,14 +4552,97 @@ ms_fns! {
         };
         let allow_inline_select = !p.is_touch;
         let has_body = !msg.body.trim().is_empty();
+        let init_pending = slot_live.with_untracked(|r| {
+            r.as_ref()
+                .filter(|x| x.0.stable_key == stable_key)
+                .is_some_and(|x| x.0.pending_outbox)
+        });
+        let pending_phase: Option<Memo<u8>> = init_pending.then(|| {
+            computed(move || {
+                let (cur_mid, pend) = slot_live.with(|r| {
+                    r.as_ref()
+                        .filter(|x| x.0.stable_key == stable_key)
+                        .map_or((stable_key, false), |x| (x.0.id, x.0.pending_outbox))
+                });
+                if !pend {
+                    0u8
+                } else if store
+                    .pending_outbox_grace_ids
+                    .with(|g| g.contains(&stable_key) || g.contains(&cur_mid))
+                {
+                    1u8
+                } else {
+                    2u8
+                }
+            })
+        });
         let show_edited = msg.edited && !msg.editing_now;
         let edited_at = msg.edited_at;
         let text_scale = p.text_scale;
-        let inline_edited_fn: Option<Rc<dyn Fn() -> View>> = show_edited.then(|| {
-            Rc::new(move || {
-                render_edited_indicator(store, initial_mid, edited_at, text_scale, touch, true)
-            }) as Rc<dyn Fn() -> View>
-        });
+        let inline_pending_active = collapsed_sender && pending_phase.is_some();
+        let inline_edited_fn: Option<Rc<dyn Fn() -> View>> =
+            if show_edited || inline_pending_active {
+                Some(Rc::new(move || {
+                    let mut r = ui_row(0.0).flex_shrink_0().items_center();
+                    if show_edited {
+                        r = r.child(render_edited_indicator(
+                            store,
+                            initial_mid,
+                            edited_at,
+                            text_scale,
+                            touch,
+                            true,
+                        ));
+                    }
+                    if let Some(pp) = pending_phase
+                        && collapsed_sender
+                    {
+                        r = r.child(when(
+                            move || pp.get() == 2,
+                            move || render_pending_outbox_pill(store, cur_id(), true),
+                        ));
+                    }
+                    r
+                }) as Rc<dyn Fn() -> View>)
+            } else {
+                None
+            };
+        let needs_top_pending_bar = if let Some(pp) = pending_phase
+            && collapsed_sender
+        {
+            if !has_body {
+                Some(computed(move || pp.get() == 2))
+            } else if let Some(ref entry) = cached_entry_init {
+                let inline_ok = !should_fold_long_message(&msg.body, touch)
+                    && (entry_supports_inline_edited(entry, &msg.body, has_no_atts)
+                        || (has_no_atts
+                            && crate::link_preview::is_standalone_single_url_message(
+                                &msg.body,
+                                &entry.preview_urls,
+                            )));
+                (!inline_ok).then(|| computed(move || pp.get() == 2))
+            } else {
+                let body_tp = msg.body.clone();
+                Some(computed(move || {
+                    if pp.get() != 2 {
+                        return false;
+                    }
+                    if should_fold_long_message(&body_tp, touch) {
+                        return true;
+                    }
+                    store.parsed_markdown_cache.watch(mdk).is_some_and(|e| {
+                        !entry_supports_inline_edited(&e, &body_tp, has_no_atts)
+                            && !(has_no_atts
+                                && crate::link_preview::is_standalone_single_url_message(
+                                    &body_tp,
+                                    &e.preview_urls,
+                                ))
+                    })
+                }))
+            }
+        } else {
+            None
+        };
         let under_edited = if !show_edited {
             UnderEditedMode::None
         } else if !has_body {
@@ -4315,11 +4663,48 @@ ms_fns! {
             });
             UnderEditedMode::Reactive(ue_memo)
         };
+        let is_long_foldable = has_body && should_fold_long_message(&msg.body, touch);
         let body_inner = if !has_body {
             None
+        } else if is_long_foldable {
+            Some(render_seamless_long_message_body(
+                store,
+                stable_key,
+                msg.body.clone(),
+                bsz,
+                blh,
+                text_scale,
+                can_toggle_tasks,
+                allow_inline_select,
+                Some(hover_gate),
+                has_no_atts,
+                show_edited.then(|| {
+                    Rc::new(move || {
+                        render_edited_indicator(store, initial_mid, edited_at, text_scale, touch, true)
+                    }) as Rc<dyn Fn() -> View>
+                }),
+                touch,
+                mdk,
+                cached_entry_init.is_some(),
+            ))
         } else if let Some(ref p_urls) = p_urls_init {
             Some(if has_no_atts && crate::link_preview::is_standalone_single_url_message(&msg.body, p_urls) {
-                crate::link_preview::render_compact_message_link_pill(store, p_urls[0].clone(), touch)
+                let pill = crate::link_preview::render_compact_message_link_pill(store, p_urls[0].clone(), touch);
+                if let Some(pp) = pending_phase
+                    && collapsed_sender
+                {
+                    ui_row(6.0)
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .child(pill)
+                        .child(when(
+                            move || pp.get() == 2,
+                            move || render_pending_outbox_pill(store, cur_id(), false),
+                        ))
+                } else {
+                    pill
+                }
             } else {
                 render_parsed_message_body_with_suffix(
                     store, stable_key, msg.body.clone(), bsz, blh, text_scale,
@@ -4341,7 +4726,22 @@ ms_fns! {
             schedule_markdown_parse(store, vec![(mdk, body_c.clone())]);
             Some(view().w_full().child(dynamic(move || {
                 if let Some(url) = standalone_url.get() {
-                    crate::link_preview::render_compact_message_link_pill(store, url, touch)
+                    let pill = crate::link_preview::render_compact_message_link_pill(store, url, touch);
+                    if let Some(pp) = pending_phase
+                        && collapsed_sender
+                    {
+                        ui_row(6.0)
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .child(pill)
+                            .child(when(
+                                move || pp.get() == 2,
+                                move || render_pending_outbox_pill(store, cur_id(), false),
+                            ))
+                    } else {
+                        pill
+                    }
                 } else {
                     render_parsed_message_body_with_suffix(
                         store,
@@ -4363,6 +4763,22 @@ ms_fns! {
         let mut col = ui_col(2.0).flex_1().min_w(px(0.0));
         if !collapsed_sender {
             col = col.child(render_sender_meta_row(store, msg, slot_live, ssz));
+        } else if let Some(show_top_pend) = needs_top_pending_bar {
+            col = col.child(when(
+                move || show_top_pend.get(),
+                move || {
+                    ui_row(6.0)
+                        .w_full()
+                        .pb(px(1.0))
+                        .child(render_pending_outbox_pill(store, cur_id(), false))
+                },
+            ));
+        }
+        if let Some(pp) = pending_phase {
+            col = col
+                .transition_opacity()
+                .duration(M::duration(M::MICRO_MS, p.reduce_motion))
+                .opacity(move || if pp.get() > 0 { 0.65_f32 } else { 1.0_f32 });
         }
         if let Some(ref q) = msg.reply_to {
             col = col.child(render_quoted_message_preview(store, msg.channel_id, q, touch));
@@ -4400,6 +4816,15 @@ ms_fns! {
             touch,
         ));
         col = col.child(crate::monitor_view::render_monitor_card_el(
+            store,
+            stable_key,
+            touch,
+        ));
+        col = col.child(crate::issues_view::render_inline_issue_chips_el(
+            store,
+            &msg.body,
+        ));
+        col = col.child(crate::issues_view::render_issue_card_el(
             store,
             stable_key,
             touch,
@@ -4670,9 +5095,21 @@ ms_fns! {
                     } else {
                         hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id()))
                     };
-                    b = b
-                        .child(thread_btn)
-                        .child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())));
+                    let is_dm_ch = store
+                        .active_channel_meta_memo
+                        .get_untracked()
+                        .is_some_and(|m| m.kind == "dm");
+                    b = b.child(thread_btn);
+                    if !is_dm_ch {
+                        b = b.child(hover_icon_btn(
+                            "hover-create-issue",
+                            I::Issues,
+                            "issuesConvertAction",
+                            store,
+                            move || crate::issues_api::open_convert_message_by_id(store, cur_id()),
+                        ));
+                    }
+                    b = b.child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())));
                 }
                 b.child(hover_icon_btn("hover-more", I::MoreHoriz, "mediaMoreActions", store, move || {
                     store.dismiss_anchored_reaction_picker();
@@ -4730,10 +5167,47 @@ ms_fns! {
 
         let asz = [32.0, 20.0][compact as usize];
         let gutter: AnyElement = if collapsed_sender {
-            view().w(px(asz)).h(px(22.0)).flex_shrink_0().items_center().justify_center()
-                .child(when(move || !p.is_touch && (hov.get() || ctx_open.get()), move || {
-                    text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(11.0)).tabular_nums().text_color(P::ink4())
-                })).into_element()
+            if let Some(pp) = pending_phase {
+                let ts_hover = time_str.clone();
+                view()
+                    .w(px(asz))
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(dynamic(move || match pp.get() {
+                        1 => view()
+                            .test_id(&format!("msg-pending-gutter-dot-{}", cur_id()))
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::ink3()),
+                        2 => view()
+                            .test_id(&format!("msg-pending-gutter-clock-{}", cur_id()))
+                            .items_center()
+                            .justify_center()
+                            .child(tide_icon(I::Clock, 12.0, P::amber_text())),
+                        _ => view().child(when(
+                            move || !p.is_touch && (hov.get() || ctx_open.get()),
+                            {
+                                let tsh = ts_hover.clone();
+                                move || {
+                                    text(tsh.clone())
+                                        .test_id(&format!("collapsed-time-{}", cur_id()))
+                                        .text_size(px(11.0))
+                                        .tabular_nums()
+                                        .text_color(P::ink4())
+                                }
+                            },
+                        )),
+                    }))
+                    .into_element()
+            } else {
+                view().w(px(asz)).h(px(22.0)).flex_shrink_0().items_center().justify_center()
+                    .child(when(move || !p.is_touch && (hov.get() || ctx_open.get()), move || {
+                        text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(11.0)).tabular_nums().text_color(P::ink4())
+                    })).into_element()
+            }
         } else if msg.is_webhook {
             let emoji_opt = store.message_icon_emojis.with_untracked(|m| m.get(&stable_key).cloned());
             let av_url = slot_live.with_untracked(|r| {
@@ -5005,7 +5479,7 @@ ms_fns! {
         message_context_menu_overlay_ext(store, anchor, msg, false)
     };
     pub(crate) fn message_context_menu_overlay_ext(store: ClientStore, anchor: &ElementRef, msg: ChatMessageItem, in_thread: bool) -> Overlay => {
-        let (mid, bp, bmd, bfr) = (msg.id, msg.body.clone(), msg.body.clone(), msg.body.clone());
+        let (mid, msg_ch_id, bp, bmd, bfr) = (msg.id, msg.channel_id, msg.body.clone(), msg.body.clone(), msg.body.clone());
         let is_thread_reply = msg.parent_id.is_some();
         let (l_pin, l_sav, is_pending, can_quote, reactions_snap) = store.messages.with_untracked(|items| {
             items
@@ -5190,6 +5664,22 @@ ms_fns! {
                     close();
                 },
             ));
+            let is_dm_msg = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == msg_ch_id)
+                    .is_some_and(|c| c.is_direct())
+            });
+            if !is_dm_msg {
+                triage_rows.push(ContextMenuRow::action(
+                    "ctx-create-issue",
+                    I::Issues,
+                    store.tr("issuesConvertAction"),
+                    move || {
+                        close();
+                        crate::issues_api::open_convert_message_by_id(store, mid);
+                    },
+                ));
+            }
             if can_mod {
                 triage_rows.push(
                     ContextMenuRow::action("ctx-edit", I::Edit, store.tr("nshCtxEdit"), move || {
@@ -6037,6 +6527,7 @@ ms_fns! {
         let copied = computed(move || s.copied_code_block_ids.with(|set| set.contains(&bk_cm)));
         let expanded = computed(move || !collapsible || s.code_block_expanded_ids.with(|set| set.contains(&bk_em)));
         let (cb_code, cb_hl) = (code.clone(), lang_opt);
+        let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let body = dynamic(move || {
             let (wrap, exp) = (wrapped.get(), expanded.get());
             let visible_code: String = if exp || !collapsible {
@@ -6053,7 +6544,7 @@ ms_fns! {
             let tv = view().test_id(&format!("code-body-{mid}-{bi}")).flex_1().min_w(px(0.0)).child(
                 text_view().document(Some(Document::new(vec![Block::CodeBlock(blk)])))
                     .styles(oarchat_code_text_view_styles()).selectable(allow_select)
-                    .code_block_language_label(false).code_block_scrollbar(false),
+                    .code_block_language_label(false).code_block_scrollbar(!wrap && !tc),
             );
             if show_ln && !wrap {
                 let mut lns = String::with_capacity(lc * 4);
@@ -6069,7 +6560,6 @@ ms_fns! {
                 view().key("code-plain").w_full().child(tv)
             }
         });
-        let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let rm = s.viewport.get_untracked().reduce_motion;
         let (hh, bh, bpx) = ([30.0, 40.0][tc as usize], [22.0, 32.0][tc as usize], [7.0, 10.0][tc as usize]);
         let wrap_btn = ui_pressable(&format!("code-wrap-{mid}-{bi}"), move || {

@@ -530,9 +530,8 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
             return;
         }
         spawn_app(async move {
-            let (valid_paths, valid_sizes, overs_imgs, overs_mds) = run_cpu_task(move || {
+            let (valid_paths, overs_imgs, overs_mds) = run_cpu_task(move || {
                 let mut paths: Vec<(String, String)> = Vec::new();
-                let mut sizes: Vec<u64> = Vec::new();
                 let mut overs_i: Vec<(String, u64)> = Vec::new();
                 let mut overs_m: Vec<(String, u64)> = Vec::new();
                 for (path, mime) in decoded_uris {
@@ -565,9 +564,8 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
                         continue;
                     }
                     paths.push((path.to_string_lossy().into_owned(), mime));
-                    sizes.push(sz);
                 }
-                (paths, sizes, overs_i, overs_m)
+                (paths, overs_i, overs_m)
             })
             .await;
             if store.session_generation.get_untracked() != sgen
@@ -577,22 +575,7 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
                 return;
             }
             if !valid_paths.is_empty() {
-                let shared_channel_name = nb
-                    .find_any_note(note_id)
-                    .and_then(|n| n.channel_id)
-                    .and_then(|cid| {
-                        store.channels.with_untracked(|chs| {
-                            chs.iter().find(|c| c.id == cid).map(|c| c.name.clone())
-                        })
-                    });
-                store.overlay.set(Some(
-                    crate::state::ActiveOverlay::ConfirmNotebookLocalFileDrop {
-                        note_id,
-                        paths: valid_paths,
-                        file_sizes: valid_sizes,
-                        shared_channel_name,
-                    },
-                ));
+                execute_notebook_local_file_drop(store, note_id, valid_paths);
                 return;
             }
             let mut all_rejected: Vec<RejectedUploadFile> = overs_imgs
@@ -629,7 +612,7 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn execute_confirmed_notebook_local_file_drop(
+fn execute_notebook_local_file_drop(
     store: ClientStore,
     note_id: Uuid,
     paths: Vec<(String, String)>,
@@ -875,13 +858,18 @@ pub fn pick_and_insert_encrypted_images(store: ClientStore, note_id: Uuid) {
             return;
         }
     }
+    let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+        return;
+    };
+    nsh_core::prelude::dismiss_keyboard();
     let sgen = store.session_generation.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
     let req = nsh_core::picker::FilePickRequest::new(true, MAX_NOTEBOOK_IMAGE_BATCH as u32)
         .max_size(img_max);
-    let fut = nsh_core::prelude::pick_files(req);
+    let pick_handle = crate::media_staging::GuardedFilePick::start(req);
     spawn_app(async move {
-        let picked = fut.await;
+        let picked = pick_handle.finish().await;
+        drop(picker_guard);
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != ws_id
             || !nb.is_unlocked_untracked()

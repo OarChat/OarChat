@@ -60,6 +60,8 @@
     "support.config_updated",
     "support.session_upserted",
     "support.message_created",
+    "issue.upserted",
+    "issue.deleted",
     "pong",
     "error"
   ],
@@ -322,6 +324,45 @@
       "session_id": "55555555-5555-4555-8555-555555555555",
       "target_user_id": "11111111-1111-4111-8111-111111111111",
       "type": "support.message_created",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "issue": {
+        "activities": [],
+        "assignee_id": "11111111-1111-4111-8111-111111111111",
+        "assignee_name": "Alice",
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "channel_name": "engineering",
+        "created_at": "2026-12-06T12:00:00Z",
+        "creator_id": "11111111-1111-4111-8111-111111111111",
+        "creator_name": "Alice",
+        "description": "Ensure realtime issue events match schema",
+        "git_branch": "fix/oar-1-sync-contract-snapshot",
+        "git_branch_custom": false,
+        "id": "55555555-5555-4555-8555-555555555555",
+        "key": "OAR-1",
+        "labels": [
+          "bug"
+        ],
+        "number": 1,
+        "priority": "high",
+        "source_label": "#engineering",
+        "source_message_id": "55555555-5555-4555-8555-555555555555",
+        "source_type": "chat",
+        "status": "todo",
+        "subtasks": [],
+        "title": "Sync contract snapshot",
+        "updated_at": "2026-12-06T12:00:00Z",
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      },
+      "type": "issue.upserted",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "issue_id": "55555555-5555-4555-8555-555555555555",
+      "type": "issue.deleted",
       "workspace_id": "33333333-3333-4333-8333-333333333333"
     },
     {

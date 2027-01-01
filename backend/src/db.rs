@@ -2753,6 +2753,14 @@ async_fns! {
         => async { sqlx::query_as("SELECT name, kind FROM channels WHERE id = $1 FOR NO KEY UPDATE").bind(channel_id).fetch_optional(&mut **tx).await?.ok_or(ApiError::NotFound) };
     pub fn workspace_ids_for_user(pool: &PgPool, user_id: Uuid) -> ApiResult<Vec<Uuid>>
         => async { Ok(sc_all! { pool, "SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL", user_id }?) };
+    pub fn workspace_roles_for_user(pool: &PgPool, user_id: Uuid) -> ApiResult<HashMap<Uuid, String>>
+        => async {
+            let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT m.workspace_id, m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL")
+                .bind(user_id)
+                .fetch_all(pool)
+                .await?;
+            Ok(rows.into_iter().collect())
+        };
     pub fn channel_ids_for_user(pool: &PgPool, user_id: Uuid) -> ApiResult<Vec<Uuid>>
         => async { Ok(sc_all! { pool, sqlx::AssertSqlSafe(format!("SELECT cm.channel_id {ACTIVE_CHAN_MEMBER_FROM} WHERE cm.user_id = $1 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL")), user_id }?) };
     pub fn workspace_channel_ids_for_user(pool: &PgPool, workspace_id: Uuid, user_id: Uuid) -> ApiResult<Vec<Uuid>>

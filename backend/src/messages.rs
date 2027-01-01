@@ -1366,7 +1366,29 @@ async fn resolve_reply_to(
             "引用的消息不存在或无权访问",
         ));
     }
-    let preview = quote_preview_text(&target_body);
+    let target_has_restricted_card = target_body.get("monitor_card").is_some()
+        || target_body.get("analytics_card").is_some()
+        || target_body.get("issue_card").is_some_and(|v| {
+            serde_json::from_value::<oarchat_protocol::IssueCardDto>(v.clone())
+                .map(|card| card.is_restricted_for_guest())
+                .unwrap_or(true)
+        });
+    if target_has_restricted_card && is_guest {
+        return Err(ApiError::bad_request(
+            "reply_target_invalid",
+            "不能引用受限的内部卡片消息",
+        ));
+    }
+    let preview = if target_has_restricted_card && !new_msg_is_internal_only {
+        let mut safe_body = target_body.clone();
+        crate::models::redact_analytics_card_in_body(&mut safe_body);
+        crate::models::redact_monitor_card_in_body(&mut safe_body);
+        crate::models::redact_issue_card_in_body(&mut safe_body);
+        refresh_message_search_text(&mut safe_body);
+        quote_preview_text(&safe_body)
+    } else {
+        quote_preview_text(&target_body)
+    };
     let attachment_count = target_body
         .get("attachments")
         .and_then(Value::as_array)
@@ -3491,7 +3513,14 @@ pub async fn edit_message(
     user_id: Uuid,
     body: Value,
 ) -> ApiResult<MessageDto> {
-    edit_message_with_limit(pool, message_id, user_id, body, 4000).await
+    edit_message_with_limit(
+        pool,
+        message_id,
+        user_id,
+        body,
+        crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -4453,11 +4482,26 @@ pub async fn search_messages_filtered_with_limits(
         .collect();
     let full_phrase_pattern = format!("%{}%", escape_ilike(needle));
 
-    let searchable_expr = "COALESCE(m.body ->> 'search_text', m.body ->> 'text', '')";
-    let extra_terms_clause = "NOT EXISTS (
+    let searchable_expr = "CASE WHEN wm.role = 'guest' AND (
+            m.body ? 'monitor_card'
+            OR m.body ? 'analytics_card'
+            OR (
+                m.body ? 'issue_card'
+                AND (
+                    COALESCE((m.body -> 'issue_card' ->> 'redacted')::boolean, false)
+                    OR m.body -> 'issue_card' ->> 'channel_id' IS NULL
+                    OR m.body -> 'issue_card' ->> 'status' = 'triage'
+                    OR m.body -> 'issue_card' ->> 'source_type' = 'beacon'
+                )
+            )
+        ) THEN COALESCE(m.body ->> 'text', '')
+        ELSE COALESCE(m.body ->> 'search_text', m.body ->> 'text', '') END";
+    let extra_terms_clause = format!(
+        "NOT EXISTS (
         SELECT 1 FROM unnest($8::text[]) AS pat
-        WHERE COALESCE(m.body ->> 'search_text', m.body ->> 'text', '') NOT ILIKE pat ESCAPE '\\'
-    )";
+        WHERE ({searchable_expr}) NOT ILIKE pat ESCAPE '\\'
+    )"
+    );
 
     let rank_expr = format!(
         "(
@@ -5341,6 +5385,44 @@ pub async fn mark_all_threads_read(
     .map(|(resp, _)| resp)
 }
 
+/// Fetches a canonical, user-neutral `MessageDto` suitable for workspace/channel WebSocket
+/// broadcasts (`saved = false`, `reactions[*].mine = false`, unredacted body so per-socket
+/// projection applies Guest redaction cleanly without leaking any single user's viewer state).
+pub async fn fetch_message_for_broadcast(pool: &PgPool, message_id: Uuid) -> ApiResult<MessageDto> {
+    let sql = format!("{MESSAGE_SELECT} WHERE m.id = $1 AND m.deleted_at IS NULL");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let mut message = message_from_row(&row);
+    let reaction_rows =
+        sqlx::query("SELECT emoji, COUNT(*)::bigint AS cnt FROM reactions WHERE message_id = $1 GROUP BY emoji ORDER BY emoji ASC")
+            .bind(message_id)
+            .fetch_all(pool)
+            .await?;
+    message.reactions = reaction_rows
+        .into_iter()
+        .map(|r| ReactionDto {
+            emoji: r.get("emoji"),
+            count: r.get("cnt"),
+            mine: false,
+        })
+        .collect();
+    message.mentions = sqlx::query_scalar("SELECT user_id FROM mentions WHERE message_id = $1")
+        .bind(message_id)
+        .fetch_all(pool)
+        .await?;
+    message.pinned = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pinned_messages WHERE message_id = $1)",
+    )
+    .bind(message_id)
+    .fetch_one(pool)
+    .await?;
+    message.saved = false;
+    Ok(message)
+}
+
 pub async fn fetch_message(
     pool: &PgPool,
     message_id: Uuid,
@@ -5538,6 +5620,7 @@ async fn hydrate_messages_with_conn(
         let mut message = message_from_row(&row);
         if message.body.get("analytics_card").is_some()
             || message.body.get("monitor_card").is_some()
+            || message.body.get("issue_card").is_some()
         {
             analytics_channel_ids.insert(message.channel_id);
         }
@@ -5573,6 +5656,7 @@ async fn hydrate_messages_with_conn(
                 if guest_set.contains(&msg.channel_id) {
                     crate::models::redact_analytics_card_in_body(&mut msg.body);
                     crate::models::redact_monitor_card_in_body(&mut msg.body);
+                    crate::models::redact_issue_card_in_body(&mut msg.body);
                 }
             }
         }

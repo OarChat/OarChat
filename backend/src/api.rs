@@ -236,7 +236,7 @@ pub fn router(state: AppState) -> Router {
         "/v1/channel_categories/reorder" => put(reorder_channel_categories),
         "/v1/channel_categories/{category_id}" => put(rename_channel_category).delete(delete_channel_category),
         "/v1/channel_categories/{category_id}/channels" => put(assign_channel_category),
-        "/v1/channels/{channel_id}/messages" => get(messages).post(send_message_rest),
+        "/v1/channels/{channel_id}/messages" => get(messages).post(send_message_rest).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/channels/{channel_id}" => patch(update_channel).delete(delete_channel),
         "/v1/channels/{channel_id}/join" => post(join_channel), "/v1/channels/{channel_id}/leave" => post(leave_channel),
         "/v1/channels/{channel_id}/hide" => post(hide_direct_channel),
@@ -244,21 +244,21 @@ pub fn router(state: AppState) -> Router {
         "/v1/channels/{channel_id}/webhooks" => get(list_channel_webhooks).post(create_channel_webhook),
         "/v1/webhooks/{webhook_id}" => delete(revoke_channel_webhook),
         "/v1/webhooks/{webhook_id}/test" => post(test_channel_webhook),
-        "/hooks/{token}" => post(receive_incoming_webhook), "/v1/hooks/{token}" => post(receive_incoming_webhook),
+        "/hooks/{token}" => post(receive_incoming_webhook).layer(DefaultBodyLimit::max(512 * 1024)), "/v1/hooks/{token}" => post(receive_incoming_webhook).layer(DefaultBodyLimit::max(512 * 1024)),
         // V1.0-V1.2 Integrations & Automation: Bots, Email-to-Channel, Schedules, Card Actions, Custom Slash Commands
         "/v1/workspaces/{workspace_id}/bots" => get(list_workspace_bots).post(create_workspace_bot),
         "/v1/workspaces/{workspace_id}/bots/{bot_id}" => patch(update_workspace_bot).delete(revoke_workspace_bot),
         "/v1/workspaces/{workspace_id}/bots/{bot_id}/rotate-token" => post(rotate_workspace_bot_token),
-        "/v1/bot/messages" => post(bot_post_message),
-        "/v1/bot/messages/{message_id}" => patch(bot_patch_message).delete(bot_delete_message),
+        "/v1/bot/messages" => post(bot_post_message).layer(DefaultBodyLimit::max(512 * 1024)),
+        "/v1/bot/messages/{message_id}" => patch(bot_patch_message).delete(bot_delete_message).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/bot/files" => post(bot_upload_file).layer(DefaultBodyLimit::disable()),
         "/v1/channels/{channel_id}/email-inbox" => get(get_channel_email_inbox).put(update_channel_email_inbox),
         "/v1/channels/{channel_id}/email-inbox/rotate" => post(rotate_channel_email_inbox),
         "/v1/inbound/email/{provider}" => post(receive_inbound_email).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
-        "/v1/channels/{channel_id}/email-reply" => post(send_channel_email_reply),
+        "/v1/channels/{channel_id}/email-reply" => post(send_channel_email_reply).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/workspaces/{workspace_id}/scheduled-messages" => get(list_workspace_scheduled_messages),
-        "/v1/channels/{channel_id}/scheduled-messages" => post(create_channel_scheduled_message),
-        "/v1/scheduled-messages/{schedule_id}" => patch(update_scheduled_message).delete(delete_scheduled_message),
+        "/v1/channels/{channel_id}/scheduled-messages" => post(create_channel_scheduled_message).layer(DefaultBodyLimit::max(512 * 1024)),
+        "/v1/scheduled-messages/{schedule_id}" => patch(update_scheduled_message).delete(delete_scheduled_message).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/scheduled-messages/{schedule_id}/send-now" => post(send_scheduled_message_now),
         "/v1/messages/{message_id}/card-action" => post(invoke_message_card_action),
         "/v1/workspaces/{workspace_id}/slash-commands" => get(list_workspace_slash_commands).post(create_workspace_slash_command),
@@ -267,15 +267,15 @@ pub fn router(state: AppState) -> Router {
         "/v1/channels/{channel_id}/slash-commands/invoke" => post(invoke_channel_slash_command),
         "/v1/slash-responses/{token}" => post(receive_slash_response_callback),
         "/v1/channels/direct" => post(create_direct_channel),
-        "/v1/messages/{message_id}" => get(get_message).patch(edit_message).delete(delete_message),
+        "/v1/messages/{message_id}" => get(get_message).patch(edit_message).delete(delete_message).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/messages/{message_id}/reactions" => post(toggle_reaction),
         "/v1/messages/{message_id}/later" => post(save_later).delete(remove_later), "/v1/later" => get(later),
         "/v1/messages/{message_id}/pin" => post(pin_message).delete(unpin_message), "/v1/channels/{channel_id}/pinned" => get(pinned_messages),
         "/v1/messages/{message_id}/save" => post(save_message).delete(unsave_message), "/v1/saved" => get(saved_messages),
-        "/v1/messages/{message_id}/replies" => get(list_replies).post(send_reply),
+        "/v1/messages/{message_id}/replies" => get(list_replies).post(send_reply).layer(DefaultBodyLimit::max(512 * 1024)),
         "/v1/messages/{message_id}/follow" => put(follow_thread).delete(unfollow_thread),
         "/v1/channels/{channel_id}/read" => put(mark_read),
-        "/v1/channels/{channel_id}/draft" => put(save_draft).delete(remove_draft), "/v1/drafts" => get(list_drafts),
+        "/v1/channels/{channel_id}/draft" => put(save_draft).delete(remove_draft).layer(DefaultBodyLimit::max(512 * 1024)), "/v1/drafts" => get(list_drafts),
         "/v1/channels/{channel_id}/members" => get(channel_members),
         "/v1/channels/{channel_id}/members/{user_id}" => post(add_channel_member).delete(remove_channel_member),
         "/v1/mentions" => get(mentions), "/v1/threads" => get(threads),
@@ -382,6 +382,25 @@ pub fn router(state: AppState) -> Router {
         "/v1/monitor/incidents/{incident_id}/action" => post(crate::monitor::api::act_on_incident),
         "/v1/monitor/ingest" => post(crate::monitor::api::ingest_agent_telemetry),
         "/v1/monitor/install.sh" => get(crate::monitor::api::get_agent_install_script),
+        // OarChat Issues (Linear-style Issue Tracking, Triage, Cycles & Projects; 4-Role RBAC)
+        "/v1/workspaces/{workspace_id}/issues" => get(crate::issues::list_workspace_issues).post(crate::issues::create_issue),
+        "/v1/workspaces/{workspace_id}/issues/batch" => post(crate::issues::batch_update_issues),
+        "/v1/workspaces/{workspace_id}/issues/batch-delete" => post(crate::issues::batch_delete_issues),
+        "/v1/workspaces/{workspace_id}/issue-projects" => post(crate::issues::create_project),
+        "/v1/issue-projects/{project_id}" => patch(crate::issues::update_project).delete(crate::issues::delete_project),
+        "/v1/workspaces/{workspace_id}/issue-cycles" => post(crate::issues::create_cycle),
+        "/v1/workspaces/{workspace_id}/issue-labels" => get(crate::issues::list_labels).post(crate::issues::create_label),
+        "/v1/issue-labels/{label_id}" => patch(crate::issues::update_label).delete(crate::issues::delete_label),
+        "/v1/workspaces/{workspace_id}/issue-webhooks" => get(crate::issues::list_git_webhooks).post(crate::issues::create_git_webhook),
+        "/v1/workspaces/{workspace_id}/issue-webhooks/{webhook_id}" => delete(crate::issues::revoke_git_webhook),
+        "/v1/workspaces/{workspace_id}/issues/git-config" => get(crate::issues::get_git_branch_config).patch(crate::issues::update_git_branch_config),
+        "/v1/issues/{issue_id}" => get(crate::issues::get_issue).patch(crate::issues::update_issue).delete(crate::issues::delete_issue),
+        "/v1/issues/{issue_id}/triage" => post(crate::issues::decide_triage),
+        "/v1/issues/{issue_id}/subtasks" => post(crate::issues::create_subtask),
+        "/v1/issues/subtasks/{subtask_id}" => patch(crate::issues::update_subtask).delete(crate::issues::delete_subtask),
+        "/v1/issues/{issue_id}/comments" => post(crate::issues::create_comment),
+        "/v1/issues/{issue_id}/comments/{activity_id}" => delete(crate::issues::delete_comment),
+        "/v1/issues/git-webhook/{token}" => post(crate::issues::ingest_git_webhook),
     }
     app = app.route(
         "/v1/workspaces/{workspace_id}/support/sessions/{session_id}/attachments",
@@ -1306,6 +1325,11 @@ async fn client_config(State(state): St) -> Json<Value> {
         "link_unfurl_preview": snap.release.flag_link_unfurl_preview,
         "hybrid_search_rank": snap.release.flag_new_hybrid_search_rank,
     };
+    let messaging_limits = jmap! {
+        "max_message_chars": snap.messaging.max_message_chars,
+        "max_draft_chars": snap.messaging.max_draft_chars,
+        "max_attachments_per_msg": snap.messaging.max_attachments_per_msg,
+    };
     Json(jmap! {
         "public_registration": snap.auth.public_registration, "require_verify_for_create_ws": snap.auth.require_verify_for_create_ws,
         "demo_enabled": demo_enabled, "demo_sandbox_mode": state.demo_sandbox_mode,
@@ -1313,7 +1337,7 @@ async fn client_config(State(state): St) -> Json<Value> {
         "mail_ready": crate::email_tokens::Mailer::is_ready(&mailer),
         "min_client_protocol": snap.release.min_client_protocol, "latest_versions": latest_versions,
         "download_cdn_base": snap.release.download_cdn_base, "tos_url": snap.release.tos_url, "privacy_url": snap.release.privacy_url,
-        "features": features, "drain_mode": snap.release.drain_mode,
+        "features": features, "messaging_limits": messaging_limits, "drain_mode": snap.release.drain_mode,
         "maintenance_banner": snap.release.drain_mode.then(|| snap.release.maintenance_banner.clone()),
     })
 }
@@ -1981,7 +2005,13 @@ user_ep! { me(st, uid, headers) -> Json<Value> {
             workspaces.push(ws);
         }
     }
-    Ok(Json(json!({ "user": user, "workspaces": workspaces })))
+    let snap = st.runtime.load();
+    let messaging_limits = json!({
+        "max_message_chars": snap.messaging.max_message_chars,
+        "max_draft_chars": snap.messaging.max_draft_chars,
+        "max_attachments_per_msg": snap.messaging.max_attachments_per_msg,
+    });
+    Ok(Json(json!({ "user": user, "workspaces": workspaces, "messaging_limits": messaging_limits })))
 } }
 
 user_ep! { update_me(st, uid, headers; Json(body): Json<PatchMeRequest>) -> Json<Value> {
@@ -3690,6 +3720,12 @@ user_ep! { remove_workspace_member(st, actor_id, headers; Path((ws_id, uid)): Pa
 
 user_ep! { change_workspace_role(st, actor_id, headers; Path((ws_id, uid)): Path<(Uuid, Uuid)>, Json(body): Json<WorkspaceRoleRequest>) -> Json<Value> {
     db::set_workspace_role(&st.db, ws_id, uid, actor_id, &body.role).await?;
+    publish_event(&st, jmap! {
+        "type": "_ws_role_changed",
+        "workspace_id": ws_id,
+        "target_user_id": uid,
+        "role": body.role,
+    }).await;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "workspace.role_changed", "user", uid, json!({ "role": body.role }));
     ok_json()
 } }
@@ -4460,7 +4496,7 @@ raw_ep! { ws_handler(state, headers; resolved_ip: Option<Extension<ResolvedClien
                 .contains_key(INTERNAL_UNRESOLVED_FORWARDED_HDR)
                 .then(|| request_ip(&headers))
         });
-    let mut upgraded = ws.max_message_size(128 * 1024).max_frame_size(64 * 1024);
+    let mut upgraded = ws.max_message_size(512 * 1024).max_frame_size(512 * 1024);
     if used_subprotocol {
         upgraded = upgraded.protocols(["oarchat.v2"]);
     }
@@ -4501,22 +4537,40 @@ impl ChannelAccess {
 #[derive(Default)]
 struct WorkspaceAccess {
     workspaces: HashSet<Uuid>,
+    roles: std::collections::HashMap<Uuid, String>,
     version: u64,
 }
 
 impl WorkspaceAccess {
-    fn apply_snapshot(&mut self, next: HashSet<Uuid>, version_before: u64) -> Option<Vec<Uuid>> {
+    fn apply_role_snapshot(
+        &mut self,
+        next: std::collections::HashMap<Uuid, String>,
+        version_before: u64,
+    ) -> Option<Vec<Uuid>> {
         if self.version != version_before {
             return None;
         }
-        let removed = self.workspaces.difference(&next).copied().collect();
-        self.workspaces = next;
+        let next_ids: HashSet<Uuid> = next.keys().copied().collect();
+        let removed = self.workspaces.difference(&next_ids).copied().collect();
+        self.workspaces = next_ids;
+        self.roles = next;
         self.version = self.version.wrapping_add(1);
         Some(removed)
     }
 
+    fn set_role(&mut self, workspace_id: Uuid, role: String) {
+        self.workspaces.insert(workspace_id);
+        self.roles.insert(workspace_id, role);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn role(&self, workspace_id: Uuid) -> Option<&str> {
+        self.roles.get(&workspace_id).map(String::as_str)
+    }
+
     fn revoke(&mut self, workspace_id: Uuid) -> bool {
         let removed = self.workspaces.remove(&workspace_id);
+        self.roles.remove(&workspace_id);
         self.version = self.version.wrapping_add(1);
         removed
     }
@@ -4601,8 +4655,8 @@ fn spawn_ws_membership_monitor(
                         }
                     }
                     let ws_ver_before = workspaces.read().await.version;
-                    if let Ok(ws_ids) = db::workspace_ids_for_user(&state.db, user_id).await {
-                        let removed_ws = workspaces.write().await.apply_snapshot(ws_ids.into_iter().collect(), ws_ver_before);
+                    if let Ok(ws_roles) = db::workspace_roles_for_user(&state.db, user_id).await {
+                        let removed_ws = workspaces.write().await.apply_role_snapshot(ws_roles, ws_ver_before);
                         for wid in removed_ws.into_iter().flatten() {
                             queue_direct(&direct_tx, &stop_on_full, json!({ "type": "workspace.revoked", "workspace_id": wid, "target_user_id": user_id }).to_string());
                         }
@@ -4774,13 +4828,26 @@ async fn evaluate_ws_broadcast_event(
                     allowed.write().await.revoke(cid);
                 }
             }
+            Some("_ws_role_changed") => {
+                if let Some(wid) = event_ws_id()
+                    && let Some(role) = event.get("role").and_then(Value::as_str)
+                {
+                    workspaces.write().await.set_role(wid, role.to_string());
+                }
+                return WsBroadcastDecision::Continue;
+            }
             Some("channel.granted") => {
                 if let Some(cid) = realtime::event_channel_id(&event) {
                     match db::channel_member_workspace(&state.db, cid, user_id).await {
                         Ok(Some(wid)) => {
+                            let role_opt = db::workspace_role(&state.db, wid, user_id).await.ok().flatten();
                             let (mut g, mut wg) = (allowed.write().await, workspaces.write().await);
                             if g.channels.insert(cid) { g.version = g.version.wrapping_add(1); }
-                            if wg.workspaces.insert(wid) { wg.version = wg.version.wrapping_add(1); }
+                            if let Some(r) = role_opt {
+                                wg.set_role(wid, r);
+                            } else if wg.workspaces.insert(wid) {
+                                wg.version = wg.version.wrapping_add(1);
+                            }
                         }
                         Ok(None) => return WsBroadcastDecision::Continue,
                         Err(error) => {
@@ -4790,9 +4857,8 @@ async fn evaluate_ws_broadcast_event(
                     }
                 } else if let Some(wid) = event_ws_id() {
                     match db::workspace_role(&state.db, wid, user_id).await {
-                        Ok(Some(_)) => {
-                            let mut wg = workspaces.write().await;
-                            if wg.workspaces.insert(wid) { wg.version = wg.version.wrapping_add(1); }
+                        Ok(Some(r)) => {
+                            workspaces.write().await.set_role(wid, r);
                         }
                         Ok(None) => return WsBroadcastDecision::Continue,
                         Err(error) => {
@@ -4826,6 +4892,61 @@ async fn evaluate_ws_broadcast_event(
             }
             _ => {}
         }
+    }
+
+    let mut redact_analytics_for_guest = false;
+    let is_issue_event = matches!(ev_type, Some("issue.upserted" | "issue.deleted"));
+    if is_issue_event {
+        let Some(wid) = event_ws_id() else {
+            return WsBroadcastDecision::Continue;
+        };
+        let (in_ws, cached_role) = {
+            let wg = workspaces.read().await;
+            (
+                wg.workspaces.contains(&wid),
+                wg.role(wid).map(str::to_string),
+            )
+        };
+        if !in_ws {
+            return WsBroadcastDecision::Continue;
+        }
+        let role = match cached_role {
+            Some(r) => r,
+            None => match db::workspace_role(&state.db, wid, user_id).await {
+                Ok(Some(r)) => {
+                    workspaces.write().await.set_role(wid, r.clone());
+                    r
+                }
+                _ => "guest".to_string(),
+            },
+        };
+        let cid = realtime::event_channel_id(&event);
+        if role == "guest" {
+            let allowed_ch = match cid {
+                Some(c) => allowed.read().await.channels.contains(&c),
+                None => false,
+            };
+            let restricted_issue = event.get("issue").is_some_and(|iss| {
+                iss.get("status").and_then(Value::as_str) == Some("triage")
+                    || iss.get("source_type").and_then(Value::as_str) == Some("beacon")
+            });
+            if !allowed_ch || restricted_issue {
+                return WsBroadcastDecision::Continue;
+            }
+            redact_analytics_for_guest = true;
+        } else if role != "owner" && role != "admin" {
+            // Regular members can receive workspace-unscoped issues and public-channel issues
+            // even without joining the public channel, but private-channel issues require
+            // explicit channel membership (fail closed when `_channel_kind` is absent).
+            if let Some(c) = cid {
+                let is_public = event.get("_channel_kind").and_then(Value::as_str) == Some("public");
+                if !is_public && !allowed.read().await.channels.contains(&c) {
+                    return WsBroadcastDecision::Continue;
+                }
+            }
+        }
+    } else if target == Some(user_id) {
+        // Already handled above; fall through to delivery.
     } else if let Some(cid) = realtime::event_channel_id(&event) {
         if !allowed.read().await.channels.contains(&cid) {
             return WsBroadcastDecision::Continue;
@@ -4859,8 +4980,11 @@ async fn evaluate_ws_broadcast_event(
     let has_analytics_or_monitor_card = event
         .get("message")
         .and_then(|m| m.get("body"))
-        .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
-    let mut redact_analytics_for_guest = false;
+        .is_some_and(|b| {
+            b.get("analytics_card").is_some()
+                || b.get("monitor_card").is_some()
+                || b.get("issue_card").is_some()
+        });
     if (is_internal_only_msg || has_analytics_or_monitor_card)
         && let Some(cid) = realtime::event_channel_id(&event)
     {
@@ -4879,7 +5003,9 @@ async fn evaluate_ws_broadcast_event(
         if is_internal_only_msg && viewer_is_guest {
             return WsBroadcastDecision::Continue;
         }
-        redact_analytics_for_guest = has_analytics_or_monitor_card && viewer_is_guest;
+        if has_analytics_or_monitor_card && viewer_is_guest {
+            redact_analytics_for_guest = true;
+        }
     }
 
     WsBroadcastDecision::Send(project_event_for_ws_client_with_role(
@@ -4961,8 +5087,8 @@ async fn handle_ws_client_text(
                 return send_error(direct_tx, auth_stop_tx, err.code(), &err.message(), None);
             }
             let (ver_before, ws_ver_before) = (allowed.read().await.version, workspaces.read().await.version);
-            if let Ok(ws_ids) = db::workspace_ids_for_user(&state.db, user_id).await {
-                workspaces.write().await.apply_snapshot(ws_ids.into_iter().collect(), ws_ver_before);
+            if let Ok(ws_roles) = db::workspace_roles_for_user(&state.db, user_id).await {
+                workspaces.write().await.apply_role_snapshot(ws_roles, ws_ver_before);
             }
             match db::channel_ids_for_user(&state.db, user_id).await {
                 Ok(ids) => {
@@ -5013,11 +5139,11 @@ async fn handle_socket(
     let mut broadcast_rx = state.hub.subscribe();
     let Ok(initial_allowed_vec) = db::channel_ids_for_user(&state.db, user_id).await else { return };
     let initial_allowed: HashSet<Uuid> = initial_allowed_vec.into_iter().collect();
-    let Ok(initial_ws_vec) = db::workspace_ids_for_user(&state.db, user_id).await else { return };
-    let initial_workspaces: HashSet<Uuid> = initial_ws_vec.into_iter().collect();
+    let Ok(initial_ws_roles) = db::workspace_roles_for_user(&state.db, user_id).await else { return };
+    let initial_workspaces: HashSet<Uuid> = initial_ws_roles.keys().copied().collect();
 
     let allowed = Arc::new(RwLock::new(ChannelAccess { channels: initial_allowed.clone(), version: 0 }));
-    let send_workspaces = Arc::new(RwLock::new(WorkspaceAccess { workspaces: initial_workspaces.clone(), version: 0 }));
+    let send_workspaces = Arc::new(RwLock::new(WorkspaceAccess { workspaces: initial_workspaces.clone(), roles: initial_ws_roles, version: 0 }));
 
     if let Ok(last_seen) = presence::mark_online_state(&state, user_id, connection_id).await {
         publish_presence(&state, user_id, &initial_workspaces, "online", last_seen).await;
@@ -5367,8 +5493,9 @@ fn project_event_for_ws_client_with_role(
     supports_direct_mentions: bool,
     is_guest: bool,
 ) -> String {
-    let has_internal_meta =
-        event.get("_suppressed_user_ids").is_some() || event.get("_only_user_id").is_some();
+    let has_internal_meta = event.get("_suppressed_user_ids").is_some()
+        || event.get("_only_user_id").is_some()
+        || event.get("_channel_kind").is_some();
     let needs_legacy_mentions = !supports_direct_mentions
         && event.get("type").and_then(Value::as_str) == Some("message.created")
         && event.get("direct_mentions").is_some()
@@ -5377,12 +5504,22 @@ fn project_event_for_ws_client_with_role(
         && event
             .get("message")
             .and_then(|m| m.get("body"))
-            .is_some_and(|b| b.get("analytics_card").is_some() || b.get("monitor_card").is_some());
-    if has_internal_meta || needs_legacy_mentions || needs_guest_analytics_redaction {
+            .is_some_and(|b| {
+                b.get("analytics_card").is_some()
+                    || b.get("monitor_card").is_some()
+                    || b.get("issue_card").is_some()
+            });
+    let needs_guest_issue_scrub = is_guest && event.get("issue").is_some();
+    if has_internal_meta
+        || needs_legacy_mentions
+        || needs_guest_analytics_redaction
+        || needs_guest_issue_scrub
+    {
         let mut projected = event.clone();
         if let Some(root) = projected.as_object_mut() {
             root.remove("_suppressed_user_ids");
             root.remove("_only_user_id");
+            root.remove("_channel_kind");
         }
         if needs_legacy_mentions
             && let Some(direct) = event.get("direct_mentions")
@@ -5397,6 +5534,15 @@ fn project_event_for_ws_client_with_role(
         {
             crate::models::redact_analytics_card_in_body(body);
             crate::models::redact_monitor_card_in_body(body);
+            crate::models::redact_issue_card_in_body(body);
+        }
+        if needs_guest_issue_scrub
+            && let Some(iss) = projected.get_mut("issue").and_then(Value::as_object_mut)
+        {
+            iss.remove("project_id");
+            iss.remove("notebook_note_id");
+            iss.remove("notebook_title");
+            iss.remove("source_beacon_node_id");
         }
         return projected.to_string();
     }
@@ -5463,7 +5609,7 @@ async fn publish_message(
     }
 }
 
-async fn publish_event(state: &AppState, event: Value) {
+pub(crate) async fn publish_event(state: &AppState, event: Value) {
     if let Some(mut redis) = state.redis.clone() {
         if let Err(error) = realtime::publish(&mut redis, &event).await {
             tracing::warn!(?error, "redis publish failed; delivering to local hub");
@@ -5742,12 +5888,13 @@ raw_ep! { receive_incoming_webhook(state, headers; Path(token): Path<String>, bo
     webhooks::verify_provider_webhook_signature(&hook, &headers, &body, &state.config_crypto)?;
     enforce_rate(&state, "webhook_post", &hook.id.to_string(), snap.ratelimit.webhook_per_token_min, 60).await?;
     let payload = webhooks::parse_webhook_json_bounded(&body)?;
-    let mut content = webhooks::normalize_provider_webhook_payload_with_opts(
+    let mut content = webhooks::normalize_provider_webhook_payload_with_limit(
         &hook,
         &headers,
         &payload,
         snap.release.flag_declarative_blocks_v2,
         !state.is_deployed_env(),
+        snap.messaging.max_message_chars,
     )?;
     if let Some(cb_url) = content
         .get("card")
@@ -9551,12 +9698,16 @@ user_ep! { send_channel_email_reply(st, actor_id, headers; Path(cid): Path<Uuid>
             "外部访客不能通过频道向外部邮箱发送回复邮件",
         ));
     }
+    let snap = st.runtime.load();
+    let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
     let reply_text = body.text.trim();
-    if reply_text.is_empty() || reply_text.chars().count() > 4000 {
-        return Err(bad_req("invalid_reply_text", "回复邮件内容需在 1–4000 字符之间"));
+    if reply_text.is_empty() || reply_text.chars().count() > max_chars {
+        return Err(bad_req(
+            "invalid_reply_text",
+            format!("回复邮件内容需在 1–{max_chars} 字符之间"),
+        ));
     }
     let mapping = email_inboxes::get_email_thread_mapping(&st.db, cid, body.parent_message_id).await?;
-    let snap = st.runtime.load();
     let base = effective_app_base_raw(&st, &snap);
     let inbox = email_inboxes::get_or_init_channel_email_inbox(&st.db, mapping.workspace_id, cid, actor_id, base).await?;
     if !inbox.allow_outbound_reply {
@@ -9572,7 +9723,6 @@ user_ep! { send_channel_email_reply(st, actor_id, headers; Path(cid): Path<Uuid>
         format!("Re: {}", mapping.subject)
     };
     let full_text = format!("✉️ 回复邮件至 {}：\n{}", mapping.from_email, reply_text);
-    let max_chars = snap.messaging.max_message_chars.clamp(1, 100_000);
     if full_text.chars().count() > max_chars {
         return Err(bad_req(
             "message_too_long",
@@ -10994,6 +11144,196 @@ mod tests {
     }
 
     #[test]
+    fn project_event_scrubs_internal_issue_metadata_for_guest_ws_clients() {
+        let ev = json!({
+            "type": "issue.upserted",
+            "workspace_id": Uuid::new_v4(),
+            "channel_id": Uuid::new_v4(),
+            "issue": {
+                "id": Uuid::new_v4(),
+                "key": "OAR-142",
+                "title": "Fix reconnect race",
+                "status": "in_progress",
+                "project_id": Uuid::new_v4(),
+                "notebook_note_id": Uuid::new_v4(),
+                "notebook_title": "E2EE Secret Spec",
+                "source_beacon_node_id": "prod-eu-01"
+            }
+        });
+        let member_wire: Value =
+            serde_json::from_str(&project_event_for_ws_client_with_role(&ev, true, false)).unwrap();
+        assert_eq!(
+            member_wire["issue"]["notebook_title"],
+            json!("E2EE Secret Spec")
+        );
+
+        let guest_wire_raw = project_event_for_ws_client_with_role(&ev, true, true);
+        assert!(!guest_wire_raw.contains("E2EE Secret Spec"));
+        assert!(!guest_wire_raw.contains("prod-eu-01"));
+        let guest_wire: Value = serde_json::from_str(&guest_wire_raw).unwrap();
+        assert!(guest_wire["issue"].get("project_id").is_none());
+        assert!(guest_wire["issue"].get("notebook_note_id").is_none());
+        assert!(guest_wire["issue"].get("notebook_title").is_none());
+        assert!(guest_wire["issue"].get("source_beacon_node_id").is_none());
+        assert_eq!(guest_wire["issue"]["key"], json!("OAR-142"));
+    }
+
+    #[test]
+    fn evaluate_ws_broadcast_routes_issue_events_by_cached_role_without_sql() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "http://127.0.0.1:3000".to_string(),
+            true,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        );
+        let uid = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        let pub_ch = Uuid::new_v4();
+        let priv_ch = Uuid::new_v4();
+
+        let mk_issue_ev = |cid: Uuid, kind: &str, status: &str| {
+            json!({
+                "type": "issue.upserted",
+                "workspace_id": ws_id,
+                "channel_id": cid,
+                "_channel_kind": kind,
+                "issue": {
+                    "id": Uuid::new_v4(),
+                    "key": "OAR-9",
+                    "title": "Test",
+                    "status": status,
+                    "notebook_title": "Internal Spec"
+                }
+            })
+        };
+
+        rt.block_on(async {
+            // 1. Member NOT joined to public channel still receives public-channel issue & `_channel_kind` is stripped.
+            let empty_ch = RwLock::new(ChannelAccess::default());
+            let mut member_ws = WorkspaceAccess::default();
+            member_ws.set_role(ws_id, "member".to_string());
+            let member_ws = RwLock::new(member_ws);
+            let dec_pub = evaluate_ws_broadcast_event(
+                mk_issue_ev(pub_ch, "public", "todo"),
+                &st,
+                uid,
+                "tok",
+                "hash",
+                0,
+                None,
+                None,
+                true,
+                &empty_ch,
+                &member_ws,
+            )
+            .await;
+            match dec_pub {
+                WsBroadcastDecision::Send(raw) => {
+                    assert!(!raw.contains("_channel_kind"));
+                    assert!(raw.contains("OAR-9"));
+                }
+                _ => panic!("unjoined member must receive public channel issue.upserted"),
+            }
+
+            // 2. Member NOT joined to private channel is dropped.
+            let dec_priv_member = evaluate_ws_broadcast_event(
+                mk_issue_ev(priv_ch, "private", "todo"),
+                &st,
+                uid,
+                "tok",
+                "hash",
+                0,
+                None,
+                None,
+                true,
+                &empty_ch,
+                &member_ws,
+            )
+            .await;
+            assert!(matches!(dec_priv_member, WsBroadcastDecision::Continue));
+
+            // 3. Admin NOT joined to private channel still receives private-channel issue.
+            let mut admin_ws = WorkspaceAccess::default();
+            admin_ws.set_role(ws_id, "admin".to_string());
+            let admin_ws = RwLock::new(admin_ws);
+            let dec_priv_admin = evaluate_ws_broadcast_event(
+                mk_issue_ev(priv_ch, "private", "todo"),
+                &st,
+                uid,
+                "tok",
+                "hash",
+                0,
+                None,
+                None,
+                true,
+                &empty_ch,
+                &admin_ws,
+            )
+            .await;
+            assert!(matches!(dec_priv_admin, WsBroadcastDecision::Send(_)));
+
+            // 4. Guest in allowed channel gets scrubbed normal issue, dropped on triage.
+            let guest_ch = RwLock::new(ChannelAccess {
+                channels: HashSet::from([pub_ch]),
+                version: 1,
+            });
+            let mut guest_ws = WorkspaceAccess::default();
+            guest_ws.set_role(ws_id, "guest".to_string());
+            let guest_ws = RwLock::new(guest_ws);
+            let dec_guest_ok = evaluate_ws_broadcast_event(
+                mk_issue_ev(pub_ch, "public", "todo"),
+                &st,
+                uid,
+                "tok",
+                "hash",
+                0,
+                None,
+                None,
+                true,
+                &guest_ch,
+                &guest_ws,
+            )
+            .await;
+            match dec_guest_ok {
+                WsBroadcastDecision::Send(raw) => {
+                    assert!(!raw.contains("Internal Spec"));
+                }
+                _ => panic!("guest in channel must receive scrubbed non-triage issue"),
+            }
+            let dec_guest_triage = evaluate_ws_broadcast_event(
+                mk_issue_ev(pub_ch, "public", "triage"),
+                &st,
+                uid,
+                "tok",
+                "hash",
+                0,
+                None,
+                None,
+                true,
+                &guest_ch,
+                &guest_ws,
+            )
+            .await;
+            assert!(matches!(dec_guest_triage, WsBroadcastDecision::Continue));
+        });
+    }
+
+    #[test]
     fn web_return_origin_policy_isolates_web_app_from_api_and_cors_domains() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let pool = rt.block_on(async {
@@ -11517,6 +11857,7 @@ mod tests {
         });
         let workspaces = RwLock::new(WorkspaceAccess {
             workspaces: HashSet::new(),
+            roles: std::collections::HashMap::new(),
             version: 1,
         });
 

@@ -7,9 +7,9 @@ use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_protocol::ScheduledMessageDto;
 use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, oarchat_button, oarchat_confirm_dialog, oarchat_dialog, oarchat_input,
-    oarchat_switch, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
+    OarChatButtonVariant as V, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
+    oarchat_button, oarchat_confirm_dialog, oarchat_dialog, oarchat_input, oarchat_switch,
+    oarchat_textarea, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -254,12 +254,7 @@ pub(crate) fn overlay_scheduled_messages(store: ClientStore, p: ViewportProfile)
         col
     });
 
-    let body = scroll()
-        .bounces(false)
-        .oarchat_vertical_scroll(false)
-        .w_full()
-        .max_h(px(420.0))
-        .child(list_view);
+    let body = list_view;
 
     let new_btn = oarchat_button(
         "schedules-new-btn",
@@ -315,13 +310,15 @@ pub(crate) fn overlay_schedule_composer(
     p: ViewportProfile,
 ) -> View {
     let touch = p.is_touch;
-    let msg_input = oarchat_input(
+    let msg_input = oarchat_textarea(
         "schedule-composer-text",
         store.schedule_draft_text,
         store.t("scheduleFieldMessageHint"),
         p,
-        false,
-    );
+        76.0,
+        180.0,
+    )
+    .w_full();
     let when_input = oarchat_input(
         "schedule-composer-when",
         store.schedule_draft_when,
@@ -387,12 +384,24 @@ pub(crate) fn overlay_schedule_composer(
         .child(
             ui_col(4.0)
                 .w_full()
-                .child(ui_txt(
-                    store.t("scheduleFieldMessage"),
-                    12.0,
-                    FontWeight::SEMIBOLD,
-                    P::ink2(),
-                ))
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(ui_txt(
+                            store.t("scheduleFieldMessage"),
+                            12.0,
+                            FontWeight::SEMIBOLD,
+                            P::ink2(),
+                        ))
+                        .child(crate::composer::render_quiet_char_counter(
+                            store,
+                            "schedule-composer-char-counter",
+                            store.schedule_draft_text,
+                            touch,
+                        )),
+                )
                 .child(msg_input),
         )
         .child(
@@ -425,6 +434,15 @@ pub(crate) fn overlay_schedule_composer(
         }
         let text = store.schedule_draft_text.get_untracked().trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        let max_chars = store.effective_max_message_chars_untracked();
+        if text.chars().count() > max_chars {
+            let max_s = crate::state::format_grouped_usize(max_chars);
+            store.show_toast(
+                store.tr_args("composerOverLimitToast", &[("max", &max_s)]),
+                OpsToastTone::Warning,
+            );
             return;
         }
         let raw_when = store.schedule_draft_when.get_untracked();

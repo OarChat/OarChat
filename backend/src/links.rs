@@ -35,6 +35,7 @@ const IMAGE_ORIGIN_MAX: usize = 512;
 const IMAGE_ORIGIN_TTL: Duration = Duration::from_secs(30 * 60);
 const HTML_STOP_SCAN_STRIDE: usize = 4 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; OarChatLinkPreview/1.0; +https://oarchat.com)";
+const CARD_BOT_USER_AGENT: &str = "Twitterbot/1.0";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 macro_rules! err_if { ($($c:expr => $e:expr);+ $(;)?) => { $(if $c { return Err($e); })+ }; }
@@ -92,6 +93,10 @@ pub struct LinkPreviewDto {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme_color: Option<String>,
 }
@@ -896,6 +901,8 @@ fn build_direct_image_preview(
         title: filename.or(Some(display_host)),
         description: None,
         image_path: Some(image_path),
+        image_kind: Some("media".to_string()),
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -934,12 +941,12 @@ fn build_proxied_twitter_media_path(base_url: &reqwest::Url, raw_image: &str) ->
     ))
 }
 
-fn record_preview_image_origin(
+fn record_single_proxied_image_origin(
     cache: &LinkPreviewCache,
     page_url: &reqwest::Url,
-    preview: &LinkPreviewDto,
+    img_path: Option<&str>,
 ) {
-    let Some(img_path) = preview.image_path.as_deref() else {
+    let Some(img_path) = img_path else {
         return;
     };
     let Some(encoded_img) = img_path.strip_prefix("/v1/links/image?url=") else {
@@ -952,6 +959,107 @@ fn record_preview_image_origin(
     if let Some(origin) = origin_string(page_url) {
         cache.remember_image_origin(validated_img.into(), origin);
     }
+}
+
+fn record_preview_image_origin(
+    cache: &LinkPreviewCache,
+    page_url: &reqwest::Url,
+    preview: &LinkPreviewDto,
+) {
+    record_single_proxied_image_origin(cache, page_url, preview.image_path.as_deref());
+    record_single_proxied_image_origin(cache, page_url, preview.avatar_path.as_deref());
+}
+
+fn prefers_card_bot_ua(url: &reqwest::Url) -> bool {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    let h = h.strip_prefix("mobile.").unwrap_or(h);
+    matches!(
+        h,
+        "x.com"
+            | "twitter.com"
+            | "t.co"
+            | "youtube.com"
+            | "m.youtube.com"
+            | "reddit.com"
+            | "old.reddit.com"
+            | "m.reddit.com"
+            | "np.reddit.com"
+            | "redd.it"
+            | "instagram.com"
+            | "threads.net"
+            | "threads.com"
+            | "linkedin.com"
+            | "tiktok.com"
+            | "m.tiktok.com"
+            | "vm.tiktok.com"
+            | "vt.tiktok.com"
+            | "twitch.tv"
+            | "m.twitch.tv"
+            | "discord.com"
+            | "discord.gg"
+    )
+}
+
+fn is_x_official_host(url: &reqwest::Url) -> bool {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    let h = h.strip_prefix("mobile.").unwrap_or(h);
+    matches!(h, "x.com" | "twitter.com")
+}
+
+fn canonicalize_x_fetch_url(url: &reqwest::Url) -> reqwest::Url {
+    let mut clean = url.clone();
+    clean.set_fragment(None);
+    let segs: Vec<&str> = clean
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let is_status = extract_x_status_id(&clean).is_some();
+    let is_single_profile = segs.len() == 1
+        && !matches!(
+            segs[0].to_ascii_lowercase().as_str(),
+            "home" | "explore" | "search" | "notifications" | "messages" | "i" | "intent" | "share"
+        );
+    if is_status || is_single_profile {
+        // Strip X share tracking query parameters (e.g. `?s=46&t=...`, `?I9=...`, `?SJ=...`).
+        clean.set_query(None);
+    }
+    if is_x_official_host(&clean) {
+        let _ = clean.set_scheme("https");
+        let _ = clean.set_host(Some("x.com"));
+    }
+    clean
+}
+
+fn is_x_default_placeholder_image(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("abs.twimg.com/x-web/assets/og/default-og")
+        || lower.contains("abs.twimg.com/responsive-web/client-web/icon-")
+        || lower.contains("abs.twimg.com/favicons/")
+}
+
+fn is_x_avatar_image_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("pbs.twimg.com/profile_images/")
+        || lower.contains("abs.twimg.com/sticky/default_profile_images/")
+}
+
+fn is_x_banner_image_url(raw: &str) -> bool {
+    raw.trim()
+        .to_ascii_lowercase()
+        .contains("pbs.twimg.com/profile_banners/")
+}
+
+fn is_blocked_security_wall_host(url: &reqwest::Url) -> bool {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    matches!(
+        host.as_str(),
+        "sec.douban.com"
+            | "visitor.passport.weibo.cn"
+            | "passport.weibo.com"
+            | "challenges.cloudflare.com"
+    )
 }
 
 fn is_youtube_watch_or_short(url: &reqwest::Url) -> bool {
@@ -1272,6 +1380,27 @@ fn rewrite_arxiv_pdf_url(url: &reqwest::Url) -> Option<reqwest::Url> {
     reqwest::Url::parse(&format!("https://arxiv.org/abs/{id}")).ok()
 }
 
+fn rewrite_netease_music_hash_url(url: &reqwest::Url) -> Option<reqwest::Url> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    if host != "music.163.com" {
+        return None;
+    }
+    let frag = url.fragment()?.trim_start_matches('/');
+    let allowed = [
+        "song?",
+        "album?",
+        "playlist?",
+        "artist?",
+        "dj?",
+        "program?",
+        "mv?",
+    ];
+    if !allowed.iter().any(|p| frag.starts_with(p)) {
+        return None;
+    }
+    reqwest::Url::parse(&format!("https://music.163.com/{frag}")).ok()
+}
+
 fn is_reddit_post_url(url: &reqwest::Url) -> bool {
     let host = normalize_host(url.host_str().unwrap_or_default());
     let h = host.strip_prefix("www.").unwrap_or(&host);
@@ -1387,6 +1516,146 @@ fn is_soundcloud_track_url(url: &reqwest::Url) -> bool {
     )
 }
 
+fn is_tiktok_video_url(url: &reqwest::Url) -> bool {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    let h = h.strip_prefix("m.").unwrap_or(h);
+    if h != "tiktok.com" {
+        return false;
+    }
+    let segs: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    segs.windows(2).any(|w| {
+        (w[0].eq_ignore_ascii_case("video") || w[0].eq_ignore_ascii_case("photo"))
+            && !w[1].is_empty()
+            && w[1].len() <= 32
+            && w[1].chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlueskyTarget {
+    Post { actor: String, rkey: String },
+    Profile { actor: String },
+}
+
+fn extract_bluesky_target(url: &reqwest::Url) -> Option<BlueskyTarget> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    if h != "bsky.app" {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 || segs[0] != "profile" {
+        return None;
+    }
+    let actor = segs[1];
+    if actor.is_empty()
+        || actor.len() > 128
+        || !actor
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return None;
+    }
+    if segs.len() >= 4 && segs[2] == "post" {
+        let rkey = segs[3];
+        if !rkey.is_empty()
+            && rkey.len() <= 64
+            && rkey
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Some(BlueskyTarget::Post {
+                actor: actor.to_string(),
+                rkey: rkey.to_string(),
+            });
+        }
+    } else if segs.len() == 2 {
+        return Some(BlueskyTarget::Profile {
+            actor: actor.to_string(),
+        });
+    }
+    None
+}
+
+fn extract_hackernews_item_id(url: &reqwest::Url) -> Option<String> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    if host != "news.ycombinator.com" || url.path() != "/item" {
+        return None;
+    }
+    let id = url
+        .query_pairs()
+        .find_map(|(k, v)| (k == "id").then(|| v.into_owned()))?;
+    if id.is_empty() || id.len() > 16 || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(id)
+}
+
+fn extract_apple_app_store_id(url: &reqwest::Url) -> Option<(Option<String>, String)> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    if h != "apps.apple.com" && h != "itunes.apple.com" {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if !segs.iter().any(|s| s.eq_ignore_ascii_case("app")) {
+        return None;
+    }
+    let country = segs
+        .first()
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_lowercase());
+    let app_id = segs.iter().rev().find_map(|s| {
+        let rest = s.strip_prefix("id").or_else(|| s.strip_prefix("ID"))?;
+        (!rest.is_empty() && rest.len() <= 16 && rest.chars().all(|c| c.is_ascii_digit()))
+            .then(|| rest.to_string())
+    })?;
+    Some((country, app_id))
+}
+
+fn extract_pypi_package(url: &reqwest::Url) -> Option<String> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    if h != "pypi.org" {
+        return None;
+    }
+    let mut segs = url.path_segments()?.filter(|s| !s.is_empty());
+    if segs.next()? != "project" {
+        return None;
+    }
+    let name = segs.next()?;
+    if name.is_empty()
+        || name.len() > 100
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn extract_v2ex_topic_id(url: &reqwest::Url) -> Option<String> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    if h != "v2ex.com" {
+        return None;
+    }
+    let mut segs = url.path_segments()?.filter(|s| !s.is_empty());
+    if segs.next()? != "t" {
+        return None;
+    }
+    let id = segs.next()?;
+    if id.is_empty() || id.len() > 16 || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(id.to_string())
+}
+
 async fn fetch_youtube_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDto> {
     let endpoint = format!(
         "https://www.youtube.com/oembed?url={}&format=json",
@@ -1424,6 +1693,154 @@ async fn fetch_x_fxtwitter(target_url: &reqwest::Url, tweet_id: &str) -> Option<
             .await
             .ok()?;
     parse_x_fxtwitter_json(target_url, &bytes)
+}
+
+async fn fetch_x_official_html(target_url: &reqwest::Url) -> Result<Option<LinkPreviewDto>, u16> {
+    let fetch_url = canonicalize_x_fetch_url(target_url);
+    let validated = match validate_target_url_for_fetch(fetch_url.as_str()) {
+        Ok(u) => u,
+        Err(_) => return Ok(None),
+    };
+    let Ok(_permit) = tokio::time::timeout(
+        SEMAPHORE_ACQUIRE_TIMEOUT,
+        shared_unfurl_fetch_semaphore().clone().acquire_owned(),
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    let html_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+    match fetch_bounded_with_client(
+        shared_link_preview_client(),
+        validated,
+        html_accept,
+        MAX_HTML_BYTES,
+        FetchMode::HtmlUnfurl,
+        None,
+        Some(CARD_BOT_USER_AGENT),
+        validate_target_url_for_fetch,
+    )
+    .await
+    {
+        Ok((final_url, content_type, bytes)) => {
+            if !is_html_like_content_type(&content_type) {
+                return Ok(None);
+            }
+            let html = decode_html_bytes(&bytes, &content_type);
+            let mut parsed = parse_html_metadata(&final_url, &html);
+            if let Some(ref mut p) = parsed {
+                p.url = target_url.as_str().to_string();
+            }
+            Ok(parsed)
+        }
+        Err(FetchFailure::HttpStatus(code @ (404 | 410))) => Err(code),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn fetch_tiktok_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDto> {
+    let endpoint = format!(
+        "https://www.tiktok.com/oembed?url={}",
+        percent_encode_query(target_url.as_str())
+    );
+    let (_, _, bytes) =
+        safe_get_bounded(&endpoint, "application/json", MAX_OEMBED_BYTES, false, None)
+            .await
+            .ok()?;
+    parse_oembed_json(target_url, &bytes, Some("tiktok"), Some("TikTok"))
+}
+
+async fn fetch_bluesky_preview(
+    target_url: &reqwest::Url,
+    target: &BlueskyTarget,
+) -> Option<LinkPreviewDto> {
+    match target {
+        BlueskyTarget::Profile { actor } => {
+            let endpoint = format!(
+                "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={}",
+                percent_encode_query(actor)
+            );
+            let (_, _, bytes) =
+                safe_get_bounded(&endpoint, "application/json", MAX_OEMBED_BYTES, false, None)
+                    .await
+                    .ok()?;
+            parse_bluesky_profile_json(target_url, &bytes)
+        }
+        BlueskyTarget::Post { actor, rkey } => {
+            let at_uri = format!("at://{actor}/app.bsky.feed.post/{rkey}");
+            let endpoint = format!(
+                "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri={}&depth=0&parentHeight=0",
+                percent_encode_query(&at_uri)
+            );
+            let (_, _, bytes) = safe_get_bounded(
+                &endpoint,
+                "application/json",
+                MAX_OEMBED_BYTES * 2,
+                false,
+                None,
+            )
+            .await
+            .ok()?;
+            parse_bluesky_post_json(target_url, &bytes)
+        }
+    }
+}
+
+async fn fetch_hackernews_item(target_url: &reqwest::Url, item_id: &str) -> Option<LinkPreviewDto> {
+    let endpoint = format!("https://hacker-news.firebaseio.com/v0/item/{item_id}.json");
+    let (_, _, bytes) =
+        safe_get_bounded(&endpoint, "application/json", MAX_OEMBED_BYTES, false, None)
+            .await
+            .ok()?;
+    parse_hackernews_json(target_url, &bytes)
+}
+
+async fn fetch_apple_app_store_meta(
+    target_url: &reqwest::Url,
+    country: Option<&str>,
+    app_id: &str,
+) -> Option<LinkPreviewDto> {
+    let endpoint = match country {
+        Some(cc) => format!("https://itunes.apple.com/lookup?id={app_id}&country={cc}"),
+        None => format!("https://itunes.apple.com/lookup?id={app_id}"),
+    };
+    let (_, _, bytes) = safe_get_bounded(
+        &endpoint,
+        "application/json",
+        MAX_OEMBED_BYTES * 2,
+        false,
+        None,
+    )
+    .await
+    .ok()?;
+    parse_apple_app_store_json(target_url, &bytes)
+}
+
+async fn fetch_pypi_package_meta(
+    target_url: &reqwest::Url,
+    pkg_name: &str,
+) -> Option<LinkPreviewDto> {
+    let endpoint = format!(
+        "https://pypi.org/pypi/{}/json",
+        percent_encode_query(pkg_name)
+    );
+    let (_, _, bytes) =
+        safe_get_bounded(&endpoint, "application/json", MAX_HTML_BYTES, false, None)
+            .await
+            .ok()?;
+    parse_pypi_json(target_url, &bytes)
+}
+
+async fn fetch_v2ex_topic_fallback(
+    target_url: &reqwest::Url,
+    topic_id: &str,
+) -> Option<LinkPreviewDto> {
+    let endpoint = format!("https://www.v2ex.com/api/topics/show.json?id={topic_id}");
+    let (_, _, bytes) =
+        safe_get_bounded(&endpoint, "application/json", MAX_OEMBED_BYTES, false, None)
+            .await
+            .ok()?;
+    parse_v2ex_topic_json(target_url, &bytes)
 }
 
 async fn fetch_x_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDto> {
@@ -1569,7 +1986,7 @@ async fn fetch_crates_io_meta(
     crate_name: &str,
 ) -> Option<LinkPreviewDto> {
     let endpoint = format!(
-        "https://crates.io/api/v1/crates/{}",
+        "https://crates.io/api/v1/crates/{}?include=",
         percent_encode_query(crate_name)
     );
     let (_, _, bytes) =
@@ -1684,6 +2101,8 @@ fn parse_wikipedia_summary_json(
         title: Some(title),
         description,
         image_path,
+        image_kind: None,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1729,6 +2148,8 @@ fn parse_github_repo_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Lin
         title: Some(full_name),
         description,
         image_path,
+        image_kind: Some("media".to_string()),
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1782,6 +2203,7 @@ fn parse_oembed_json(
     let provider = provider_override
         .unwrap_or_else(|| detect_provider(&raw_host))
         .to_string();
+    let image_kind = image_path.as_ref().map(|_| "media".to_string());
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host: display_host,
@@ -1790,6 +2212,8 @@ fn parse_oembed_json(
         title,
         description,
         image_path,
+        image_kind,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1829,6 +2253,8 @@ fn parse_reddit_oembed_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<L
         title: Some(title),
         description,
         image_path: None,
+        image_kind: None,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1900,6 +2326,7 @@ fn parse_reddit_post_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Lin
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
         });
     let image_path = img_candidate.and_then(|u| build_proxied_image_path(target_url, u));
+    let image_kind = image_path.as_ref().map(|_| "media".to_string());
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host: "reddit.com".to_string(),
@@ -1908,6 +2335,8 @@ fn parse_reddit_post_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Lin
         title: Some(title),
         description,
         image_path,
+        image_kind,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1959,6 +2388,8 @@ fn parse_stackexchange_json(
         title: Some(title),
         description,
         image_path: None,
+        image_kind: None,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -1992,6 +2423,8 @@ fn parse_npm_registry_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Li
         title: Some(title),
         description,
         image_path: None,
+        image_kind: None,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -2020,6 +2453,7 @@ fn parse_crates_io_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkP
         .filter(|s| !s.is_empty());
     let og_img = format!("https://static.crates.io/og-images/{name}.png");
     let image_path = build_proxied_image_path(target_url, &og_img);
+    let image_kind = image_path.as_ref().map(|_| "media".to_string());
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host: "crates.io".to_string(),
@@ -2028,6 +2462,8 @@ fn parse_crates_io_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkP
         title: Some(title),
         description,
         image_path,
+        image_kind,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -2113,6 +2549,18 @@ fn parse_x_syndication_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<L
         (None, true) => None,
     };
     let description = (!cleaned_text.is_empty()).then(|| clamp_chars(&cleaned_text, 280));
+    let avatar_path = json
+        .get("user")
+        .and_then(|u| u.get("profile_image_url_https"))
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_twitter_media_path(target_url, u));
+    let (final_img, final_kind, final_av) = match image_path {
+        Some(img) => (Some(img), Some("media".to_string()), avatar_path),
+        None => match avatar_path {
+            Some(av) => (Some(av), Some("avatar".to_string()), None),
+            None => (None, None, None),
+        },
+    };
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host: "x.com".to_string(),
@@ -2120,7 +2568,9 @@ fn parse_x_syndication_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<L
         site_name: Some("X".to_string()),
         title,
         description,
-        image_path,
+        image_path: final_img,
+        image_kind: final_kind,
+        avatar_path: final_av,
         theme_color: None,
     })
 }
@@ -2240,6 +2690,12 @@ fn parse_x_fxtwitter_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Lin
     } else {
         display_host.to_string()
     };
+    let avatar_path = tweet
+        .get("author")
+        .and_then(|a| a.get("avatar_url"))
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_twitter_media_path(target_url, u));
+    let image_kind = image_path.as_ref().map(|_| "media".to_string());
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host,
@@ -2248,6 +2704,8 @@ fn parse_x_fxtwitter_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Lin
         title,
         description,
         image_path,
+        image_kind,
+        avatar_path,
         theme_color: None,
     })
 }
@@ -2275,6 +2733,8 @@ fn parse_x_oembed_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPr
         title: Some(title),
         description: Some(tweet_text),
         image_path: None,
+        image_kind: None,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -2319,6 +2779,7 @@ fn parse_bilibili_api_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Li
             }
         })
         .and_then(|img| build_proxied_image_path(target_url, &img));
+    let image_kind = image_path.as_ref().map(|_| "media".to_string());
     Some(LinkPreviewDto {
         url: target_url.as_str().to_string(),
         host: "bilibili.com".to_string(),
@@ -2327,6 +2788,353 @@ fn parse_bilibili_api_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<Li
         title: Some(title),
         description,
         image_path,
+        image_kind,
+        avatar_path: None,
+        theme_color: None,
+    })
+}
+
+fn parse_bluesky_profile_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let handle = json
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty())?;
+    let display_name = json
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let title = match display_name {
+        Some(name) if !name.eq_ignore_ascii_case(&handle) => format!("{name} (@{handle})"),
+        _ => format!("@{handle}"),
+    };
+    let description = json
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 280))
+        .filter(|s| !s.is_empty());
+    let banner = json
+        .get("banner")
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    let avatar = json
+        .get("avatar")
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    let (image_path, image_kind, avatar_path) = match (banner, avatar) {
+        (Some(b), av) => (Some(b), Some("banner".to_string()), av),
+        (None, Some(av)) => (Some(av), Some("avatar".to_string()), None),
+        (None, None) => (None, None, None),
+    };
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "bsky.app".to_string(),
+        provider: "bluesky".to_string(),
+        site_name: Some("Bluesky".to_string()),
+        title: Some(title),
+        description,
+        image_path,
+        image_kind,
+        avatar_path,
+        theme_color: None,
+    })
+}
+
+fn extract_bluesky_embed_image(embed: &serde_json::Value) -> Option<&str> {
+    if let Some(u) = embed
+        .get("images")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|im| im.get("fullsize").or_else(|| im.get("thumb")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(u) = embed
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(u) = embed
+        .get("external")
+        .and_then(|e| e.get("thumb"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(media) = embed.get("media") {
+        return extract_bluesky_embed_image(media);
+    }
+    None
+}
+
+fn parse_bluesky_post_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let post = json.get("thread")?.get("post")?;
+    let author = post.get("author")?;
+    let handle = author
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let display_name = author
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let text = post
+        .get("record")
+        .and_then(|r| r.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 280))
+        .filter(|s| !s.is_empty());
+    let media_img = post
+        .get("embed")
+        .and_then(extract_bluesky_embed_image)
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    let avatar = author
+        .get("avatar")
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    if text.is_none() && media_img.is_none() {
+        return None;
+    }
+    let author_label = match (display_name, handle) {
+        (Some(n), Some(h)) if !n.eq_ignore_ascii_case(&h) => Some(format!("{n} (@{h})")),
+        (Some(n), _) => Some(n),
+        (None, Some(h)) => Some(format!("@{h}")),
+        (None, None) => None,
+    };
+    let (image_path, image_kind, avatar_path) = match (media_img, avatar) {
+        (Some(m), av) => (Some(m), Some("media".to_string()), av),
+        (None, Some(av)) => (Some(av), Some("avatar".to_string()), None),
+        (None, None) => (None, None, None),
+    };
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "bsky.app".to_string(),
+        provider: "bluesky".to_string(),
+        site_name: Some("Bluesky".to_string()),
+        title: author_label.or_else(|| text.clone()),
+        description: text,
+        image_path,
+        image_kind,
+        avatar_path,
+        theme_color: None,
+    })
+}
+
+fn parse_hackernews_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if json.is_null()
+        || json.get("deleted").and_then(|v| v.as_bool()) == Some(true)
+        || json.get("dead").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let raw_title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 160))
+        .filter(|s| !s.is_empty());
+    let raw_text = json
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(&strip_html_tags(s), 240))
+        .filter(|s| !s.is_empty());
+    let title = raw_title.or_else(|| raw_text.clone())?;
+    let mut parts = Vec::new();
+    if let Some(score) = json.get("score").and_then(|v| v.as_i64()) {
+        parts.push(format!("▲ {score}"));
+    }
+    if let Some(descendants) = json.get("descendants").and_then(|v| v.as_u64()) {
+        parts.push(format!("{descendants} comments"));
+    }
+    if let Some(by) = json
+        .get("by")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 48))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("by {by}"));
+    }
+    if let Some(ext_url) = json.get("url").and_then(|v| v.as_str())
+        && let Ok(parsed_ext) = reqwest::Url::parse(ext_url)
+        && let Some(h) = parsed_ext.host_str()
+    {
+        let clean_h = normalize_host(h);
+        let disp = clean_h.strip_prefix("www.").unwrap_or(&clean_h);
+        if !disp.is_empty() {
+            parts.push(disp.to_string());
+        }
+    }
+    let description = (!parts.is_empty()).then(|| clamp_chars(&parts.join(" · "), 240));
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "news.ycombinator.com".to_string(),
+        provider: "hackernews".to_string(),
+        site_name: Some("Hacker News".to_string()),
+        title: Some(title),
+        description,
+        image_path: None,
+        image_kind: None,
+        avatar_path: None,
+        theme_color: None,
+    })
+}
+
+fn parse_apple_app_store_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let item = json.get("results")?.as_array()?.first()?;
+    let name = item
+        .get("trackName")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 140))
+        .filter(|s| !s.is_empty())?;
+    let seller = item
+        .get("sellerName")
+        .or_else(|| item.get("artistName"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 64))
+        .filter(|s| !s.is_empty());
+    let genre = item
+        .get("primaryGenreName")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 40))
+        .filter(|s| !s.is_empty());
+    let rating = item
+        .get("averageUserRating")
+        .and_then(|v| v.as_f64())
+        .filter(|&r| r > 0.0)
+        .map(|r| format!("★ {r:.1}"));
+    let raw_desc = item
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 180))
+        .filter(|s| !s.is_empty());
+    let mut parts = Vec::new();
+    if let Some(s) = seller {
+        parts.push(s);
+    }
+    if let Some(g) = genre {
+        parts.push(g);
+    }
+    if let Some(r) = rating {
+        parts.push(r);
+    }
+    if let Some(d) = raw_desc {
+        parts.push(d);
+    }
+    let description = (!parts.is_empty()).then(|| clamp_chars(&parts.join(" · "), 260));
+    let icon = item
+        .get("artworkUrl512")
+        .or_else(|| item.get("artworkUrl100"))
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    let image_kind = icon.as_ref().map(|_| "icon".to_string());
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "apps.apple.com".to_string(),
+        provider: "apple".to_string(),
+        site_name: Some("App Store".to_string()),
+        title: Some(name),
+        description,
+        image_path: icon,
+        image_kind,
+        avatar_path: None,
+        theme_color: None,
+    })
+}
+
+fn parse_pypi_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let info = json.get("info")?;
+    let name = info
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 100))
+        .filter(|s| !s.is_empty())?;
+    let version = info
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 32))
+        .filter(|s| !s.is_empty());
+    let title = match version {
+        Some(v) => format!("{name} v{v}"),
+        None => name,
+    };
+    let description = info
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 260))
+        .filter(|s| !s.is_empty());
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "pypi.org".to_string(),
+        provider: "pypi".to_string(),
+        site_name: Some("PyPI".to_string()),
+        title: Some(title),
+        description,
+        image_path: None,
+        image_kind: None,
+        avatar_path: None,
+        theme_color: None,
+    })
+}
+
+fn parse_v2ex_topic_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let item = json.as_array()?.first()?;
+    let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 160))
+        .filter(|s| !s.is_empty())?;
+    let node = item
+        .get("node")
+        .and_then(|n| n.get("title"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 40))
+        .filter(|s| !s.is_empty());
+    let replies = item.get("replies").and_then(|v| v.as_u64());
+    let content = item
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 200))
+        .filter(|s| !s.is_empty());
+    let mut parts = Vec::new();
+    if let Some(n) = node {
+        parts.push(n);
+    }
+    if let Some(r) = replies {
+        parts.push(format!("{r} 条回复"));
+    }
+    if let Some(c) = content {
+        parts.push(c);
+    }
+    let description = (!parts.is_empty()).then(|| clamp_chars(&parts.join(" · "), 260));
+    let avatar = item
+        .get("member")
+        .and_then(|m| m.get("avatar_large").or_else(|| m.get("avatar_normal")))
+        .and_then(|v| v.as_str())
+        .and_then(|u| build_proxied_image_path(target_url, u));
+    let image_kind = avatar.as_ref().map(|_| "avatar".to_string());
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "v2ex.com".to_string(),
+        provider: "v2ex".to_string(),
+        site_name: Some("V2EX".to_string()),
+        title: Some(title),
+        description,
+        image_path: avatar,
+        image_kind,
+        avatar_path: None,
         theme_color: None,
     })
 }
@@ -2358,6 +3166,10 @@ fn extract_first_p_text(html: &str) -> Option<String> {
 }
 
 fn merge_preview_enrichment(base: LinkPreviewDto, extra: LinkPreviewDto) -> LinkPreviewDto {
+    let (image_path, image_kind) = match base.image_path {
+        Some(img) => (Some(img), base.image_kind.or(extra.image_kind)),
+        None => (extra.image_path, extra.image_kind),
+    };
     LinkPreviewDto {
         url: base.url,
         host: base.host,
@@ -2369,7 +3181,9 @@ fn merge_preview_enrichment(base: LinkPreviewDto, extra: LinkPreviewDto) -> Link
         site_name: base.site_name.or(extra.site_name),
         title: base.title.or(extra.title),
         description: base.description.or(extra.description),
-        image_path: base.image_path.or(extra.image_path),
+        image_path,
+        image_kind,
+        avatar_path: base.avatar_path.or(extra.avatar_path),
         theme_color: base.theme_color.or(extra.theme_color),
     }
 }
@@ -2422,36 +3236,105 @@ async fn parse_fetched_html_with_oembed(
     (enriched, None)
 }
 
+async fn try_structured_provider_unfurl(
+    cache: &LinkPreviewCache,
+    validated: &reqwest::Url,
+) -> Option<LinkPreviewDto> {
+    if is_youtube_watch_or_short(validated)
+        && let Some(preview) = fetch_youtube_oembed(validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if is_vimeo_video_url(validated)
+        && let Some(preview) = fetch_vimeo_oembed(validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if is_spotify_share_url(validated)
+        && let Some(preview) = fetch_spotify_oembed(validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if is_soundcloud_track_url(validated)
+        && let Some(preview) = fetch_soundcloud_oembed(validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if is_tiktok_video_url(validated)
+        && let Some(preview) = fetch_tiktok_oembed(validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if let Some(bsky_target) = extract_bluesky_target(validated)
+        && let Some(preview) = fetch_bluesky_preview(validated, &bsky_target).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if let Some(hn_id) = extract_hackernews_item_id(validated)
+        && let Some(preview) = fetch_hackernews_item(validated, &hn_id).await
+    {
+        return Some(preview);
+    }
+    if let Some((country, app_id)) = extract_apple_app_store_id(validated)
+        && let Some(preview) =
+            fetch_apple_app_store_meta(validated, country.as_deref(), &app_id).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if let Some((site, qid, site_name)) = extract_stackexchange_question(validated)
+        && let Some(preview) = fetch_stackexchange_question(validated, &site, &qid, site_name).await
+    {
+        return Some(preview);
+    }
+    if let Some(pkg) = extract_npm_package(validated)
+        && let Some(preview) = fetch_npm_package_meta(validated, &pkg).await
+    {
+        return Some(preview);
+    }
+    if let Some(pkg) = extract_pypi_package(validated)
+        && let Some(preview) = fetch_pypi_package_meta(validated, &pkg).await
+    {
+        return Some(preview);
+    }
+    if let Some(crate_name) = extract_crates_io_name(validated)
+        && let Some(preview) = fetch_crates_io_meta(validated, &crate_name).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if let Some((lang, wiki_title)) = extract_wikipedia_article(validated)
+        && let Some(preview) = fetch_wikipedia_summary(validated, &lang, &wiki_title).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    if let Some(vid) = extract_bilibili_video_id(validated)
+        && let Some(preview) = fetch_bilibili_video_meta(&vid, validated).await
+    {
+        record_preview_image_origin(cache, validated, &preview);
+        return Some(preview);
+    }
+    None
+}
+
 async fn unfurl_url_uncached(
     cache: &LinkPreviewCache,
     validated: &reqwest::Url,
 ) -> ApiResult<Option<LinkPreviewDto>> {
     // 1. Official public oEmbed / metadata APIs for major platforms whose raw
     // HTML is JS-rendered, sparse, or gated by consent/WAF interstitials.
-    if is_youtube_watch_or_short(validated)
-        && let Some(preview) = fetch_youtube_oembed(validated).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
+    if let Some(preview) = try_structured_provider_unfurl(cache, validated).await {
         return Ok(Some(preview));
     }
-    if is_vimeo_video_url(validated)
-        && let Some(preview) = fetch_vimeo_oembed(validated).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
-    if is_spotify_share_url(validated)
-        && let Some(preview) = fetch_spotify_oembed(validated).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
-    if is_soundcloud_track_url(validated)
-        && let Some(preview) = fetch_soundcloud_oembed(validated).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
+
+    let mut reddit_fallback = None;
     if is_reddit_post_url(validated) {
         let reddit_json = fetch_reddit_post_json(validated).await;
         let preview = match reddit_json {
@@ -2462,41 +3345,32 @@ async fn unfurl_url_uncached(
             },
             None => fetch_reddit_oembed(validated).await,
         };
-        if let Some(preview) = preview {
-            record_preview_image_origin(cache, validated, &preview);
-            return Ok(Some(preview));
+        if let Some(p) = preview {
+            if p.image_path.is_some() {
+                record_preview_image_origin(cache, validated, &p);
+                return Ok(Some(p));
+            }
+            // Keep oEmbed/JSON text as fallback, but allow official card-bot HTML pass
+            // below to enrich missing post image if available.
+            reddit_fallback = Some(p);
         }
     }
-    if let Some((site, qid, site_name)) = extract_stackexchange_question(validated)
-        && let Some(preview) = fetch_stackexchange_question(validated, &site, &qid, site_name).await
-    {
-        return Ok(Some(preview));
-    }
-    if let Some(pkg) = extract_npm_package(validated)
-        && let Some(preview) = fetch_npm_package_meta(validated, &pkg).await
-    {
-        return Ok(Some(preview));
-    }
-    if let Some(crate_name) = extract_crates_io_name(validated)
-        && let Some(preview) = fetch_crates_io_meta(validated, &crate_name).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
-    if let Some((lang, wiki_title)) = extract_wikipedia_article(validated)
-        && let Some(preview) = fetch_wikipedia_summary(validated, &lang, &wiki_title).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
-    if let Some(vid) = extract_bilibili_video_id(validated)
-        && let Some(preview) = fetch_bilibili_video_meta(&vid, validated).await
-    {
-        record_preview_image_origin(cache, validated, &preview);
-        return Ok(Some(preview));
-    }
+
     let mut x_oembed_preview = None;
     if let Some(tweet_id) = extract_x_status_id(validated) {
+        // 1a. Official x.com / twitter.com SSR Open Graph & Twitter Cards (returns
+        //     full tweet media photos/video posters or author avatar without any third-party proxy).
+        if is_x_official_host(validated) {
+            match fetch_x_official_html(validated).await {
+                Ok(Some(preview)) => {
+                    record_preview_image_origin(cache, validated, &preview);
+                    return Ok(Some(preview));
+                }
+                Err(404 | 410) => return Ok(None),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        // 1b. Syndication (and explicit fxtwitter/vxtwitter/fixupx/fixvx hosts).
         let synd = fetch_x_syndication(validated, &tweet_id).await;
         let rich_x = if should_query_fxtwitter(validated, synd.as_ref()) {
             match synd {
@@ -2517,9 +3391,19 @@ async fn unfurl_url_uncached(
             return Ok(Some(preview));
         }
         x_oembed_preview = fetch_x_oembed(validated).await;
+    } else if is_x_official_host(validated) {
+        // Official X profiles (e.g. `https://x.com/OpenBot_`), X Articles, Lists, Communities.
+        return match fetch_x_official_html(validated).await {
+            Ok(Some(preview)) => {
+                record_preview_image_origin(cache, validated, &preview);
+                Ok(Some(preview))
+            }
+            Ok(None) | Err(_) => Ok(None),
+        };
     }
 
-    let html_target = rewrite_arxiv_pdf_url(validated);
+    let html_target =
+        rewrite_arxiv_pdf_url(validated).or_else(|| rewrite_netease_music_hash_url(validated));
     let fetch_url = html_target.as_ref().unwrap_or(validated);
     let html_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
@@ -2528,6 +3412,10 @@ async fn unfurl_url_uncached(
         Err(err) => {
             if let Some(x_preview) = x_oembed_preview {
                 return Ok(Some(x_preview));
+            }
+            if let Some(r_preview) = reddit_fallback {
+                record_preview_image_origin(cache, validated, &r_preview);
+                return Ok(Some(r_preview));
             }
             return Err(err);
         }
@@ -2544,11 +3432,28 @@ async fn unfurl_url_uncached(
         record_preview_image_origin(cache, validated, &gh_preview);
         preview = Some(gh_preview);
     }
+    if preview.is_none()
+        && let Some(v2ex_id) = extract_v2ex_topic_id(validated)
+        && let Some(v2ex_preview) = fetch_v2ex_topic_fallback(validated, &v2ex_id).await
+    {
+        record_preview_image_origin(cache, validated, &v2ex_preview);
+        preview = Some(v2ex_preview);
+    }
 
     if let Some(x_preview) = x_oembed_preview {
         preview = match preview {
             Some(html_preview) => Some(merge_preview_enrichment(x_preview, html_preview)),
             None => Some(x_preview),
+        };
+    }
+    if let Some(r_preview) = reddit_fallback {
+        preview = match preview {
+            Some(html_preview) => {
+                let merged = merge_preview_enrichment(r_preview, html_preview);
+                record_preview_image_origin(cache, validated, &merged);
+                Some(merged)
+            }
+            None => Some(r_preview),
         };
     }
 
@@ -2558,8 +3463,10 @@ async fn unfurl_url_uncached(
 async fn safe_get_html_preview_bounded(
     url: &str,
     html_accept: &str,
+    ua_override: Option<&str>,
 ) -> ApiResult<Option<(reqwest::Url, String, Vec<u8>)>> {
-    match safe_get_bounded(url, html_accept, MAX_HTML_BYTES, true, None).await {
+    match safe_get_bounded_with_ua(url, html_accept, MAX_HTML_BYTES, true, None, ua_override).await
+    {
         Ok(v) => Ok(Some(v)),
         Err(err @ ApiError::ServiceUnavailable { .. }) => Err(err),
         Err(err) if err.code() == "unfurl_timeout" => Err(ApiError::service_unavailable(
@@ -2576,19 +3483,38 @@ async fn fetch_and_parse_html_preview(
     fetch_url: &reqwest::Url,
     html_accept: &str,
 ) -> ApiResult<Option<LinkPreviewDto>> {
+    let ua_override = prefers_card_bot_ua(fetch_url).then_some(CARD_BOT_USER_AGENT);
     let Some((final_url, content_type, bytes)) =
-        safe_get_html_preview_bounded(fetch_url.as_str(), html_accept).await?
+        safe_get_html_preview_bounded(fetch_url.as_str(), html_accept, ua_override).await?
     else {
         return Ok(None);
     };
+
+    if is_blocked_security_wall_host(&final_url) {
+        return Ok(None);
+    }
 
     if let Some(img_preview) = build_direct_image_preview(&final_url, &content_type) {
         record_preview_image_origin(cache, &final_url, &img_preview);
         return Ok(Some(img_preview));
     }
 
-    // Shortened Bilibili links (e.g. b23.tv) land on bilibili.com/video/BV... or av...
-    if let Some(vid) = extract_bilibili_video_id(&final_url)
+    // Shortened links (`b23.tv`, `t.co`, `vm.tiktok.com`, `redd.it`, `youtu.be`, etc.)
+    // re-dispatch to official structured APIs or X official SSR after following redirects.
+    if final_url.as_str() != fetch_url.as_str() {
+        if let Some(mut structured) = try_structured_provider_unfurl(cache, &final_url).await {
+            structured.url = fetch_url.as_str().to_string();
+            return Ok(Some(structured));
+        }
+        if is_x_official_host(&final_url)
+            && !is_x_official_host(fetch_url)
+            && let Ok(Some(mut x_prev)) = fetch_x_official_html(&final_url).await
+        {
+            x_prev.url = fetch_url.as_str().to_string();
+            record_preview_image_origin(cache, &final_url, &x_prev);
+            return Ok(Some(x_prev));
+        }
+    } else if let Some(vid) = extract_bilibili_video_id(&final_url)
         && let Some(bili_preview) = fetch_bilibili_video_meta(&vid, &final_url).await
     {
         record_preview_image_origin(cache, &final_url, &bili_preview);
@@ -2605,21 +3531,41 @@ async fn fetch_and_parse_html_preview(
         record_preview_image_origin(cache, &final_url, &p);
         return Ok(Some(p));
     }
-    if let Some(refresh_url) = refresh_target
-        && let Some((ref_final, ref_ct, ref_bytes)) =
-            safe_get_html_preview_bounded(refresh_url.as_str(), html_accept).await?
+    if refresh_target.is_none()
+        && ua_override.is_none()
+        && detect_provider(final_url.host_str().unwrap_or_default()) == "wechat"
+        && let Some((wx_final, wx_ct, wx_bytes)) =
+            safe_get_html_preview_bounded(fetch_url.as_str(), html_accept, Some(BROWSER_USER_AGENT))
+                .await?
+        && is_html_like_content_type(&wx_ct)
     {
-        if let Some(img_preview) = build_direct_image_preview(&ref_final, &ref_ct) {
-            record_preview_image_origin(cache, &ref_final, &img_preview);
-            return Ok(Some(img_preview));
-        }
-        if !is_html_like_content_type(&ref_ct) {
-            return Ok(None);
-        }
-        let (ref_parsed, _) = parse_fetched_html_with_oembed(&ref_final, &ref_ct, &ref_bytes).await;
-        if let Some(p) = ref_parsed {
-            record_preview_image_origin(cache, &ref_final, &p);
+        let (wx_parsed, _) = parse_fetched_html_with_oembed(&wx_final, &wx_ct, &wx_bytes).await;
+        if let Some(p) = wx_parsed {
+            record_preview_image_origin(cache, &wx_final, &p);
             return Ok(Some(p));
+        }
+    }
+    if let Some(refresh_url) = refresh_target {
+        let ref_ua = prefers_card_bot_ua(&refresh_url).then_some(CARD_BOT_USER_AGENT);
+        if let Some((ref_final, ref_ct, ref_bytes)) =
+            safe_get_html_preview_bounded(refresh_url.as_str(), html_accept, ref_ua).await?
+        {
+            if is_blocked_security_wall_host(&ref_final) {
+                return Ok(None);
+            }
+            if let Some(img_preview) = build_direct_image_preview(&ref_final, &ref_ct) {
+                record_preview_image_origin(cache, &ref_final, &img_preview);
+                return Ok(Some(img_preview));
+            }
+            if !is_html_like_content_type(&ref_ct) {
+                return Ok(None);
+            }
+            let (ref_parsed, _) =
+                parse_fetched_html_with_oembed(&ref_final, &ref_ct, &ref_bytes).await;
+            if let Some(p) = ref_parsed {
+                record_preview_image_origin(cache, &ref_final, &p);
+                return Ok(Some(p));
+            }
         }
     }
     Ok(None)
@@ -2734,6 +3680,24 @@ async fn fetch_preview_image_bytes(
         validate_hop,
     )
     .await;
+    // Hotlink-protected CDNs commonly return 403 when `Referer` is omitted.
+    // When we have a verified page origin (`referer = Some(r)`), retry ONCE with
+    // that Referer + browser UA and stop immediately (never fall through to a 4x loop).
+    if let Err(FetchFailure::HttpStatus(403)) = fetched
+        && let Some(r) = referer
+    {
+        return fetch_bounded_with_client(
+            client,
+            validated.clone(),
+            img_accept,
+            max_b,
+            FetchMode::PreviewImage,
+            Some(r),
+            Some(BROWSER_USER_AGENT),
+            validate_hop,
+        )
+        .await;
+    }
     if let Err(ref err) = fetched
         && err.is_retryable_image_error()
         && let Some(r) = referer
@@ -2960,7 +3924,12 @@ pub fn detect_provider(host: &str) -> &'static str {
         "figma"
     } else if h == "linear.app" || h.ends_with(".linear.app") {
         "linear"
-    } else if h == "notion.so" || h == "notion.site" || h.ends_with(".notion.site") {
+    } else if h == "notion.so"
+        || h == "notion.site"
+        || h == "notion.com"
+        || h.ends_with(".notion.site")
+        || h.ends_with(".notion.com")
+    {
         "notion"
     } else if h == "youtube.com" || h == "youtu.be" || h.ends_with(".youtube.com") {
         "youtube"
@@ -3054,6 +4023,34 @@ pub fn detect_provider(host: &str) -> &'static str {
         "douban"
     } else if h == "wikipedia.org" || h.ends_with(".wikipedia.org") {
         "wikipedia"
+    } else if h == "bsky.app" || h.ends_with(".bsky.app") {
+        "bluesky"
+    } else if h == "news.ycombinator.com" {
+        "hackernews"
+    } else if h == "threads.net"
+        || h == "threads.com"
+        || h.ends_with(".threads.net")
+        || h.ends_with(".threads.com")
+    {
+        "threads"
+    } else if h == "instagram.com" || h.ends_with(".instagram.com") {
+        "instagram"
+    } else if h == "pypi.org" || h.ends_with(".pypi.org") {
+        "pypi"
+    } else if h == "store.steampowered.com" || h == "steamcommunity.com" {
+        "steam"
+    } else if h == "linkedin.com" || h.ends_with(".linkedin.com") {
+        "linkedin"
+    } else if h == "substack.com" || h.ends_with(".substack.com") {
+        "substack"
+    } else if h == "medium.com" || h.ends_with(".medium.com") {
+        "medium"
+    } else if h == "twitch.tv" || h.ends_with(".twitch.tv") {
+        "twitch"
+    } else if h == "discord.com" || h == "discord.gg" || h.ends_with(".discord.com") {
+        "discord"
+    } else if h == "music.163.com" || h == "y.music.163.com" {
+        "netease_music"
     } else {
         "web"
     }
@@ -3061,6 +4058,8 @@ pub fn detect_provider(host: &str) -> &'static str {
 
 #[derive(Default)]
 struct ExtractedMeta {
+    og_type: Option<String>,
+    tw_card: Option<String>,
     og_title: Option<String>,
     tw_title: Option<String>,
     item_title: Option<String>,
@@ -3096,6 +4095,12 @@ fn scan_meta_and_link_tags(html: &str, out: &mut ExtractedMeta) {
             .map(|v| v.trim().to_ascii_lowercase())
         {
             match key.as_str() {
+                "og:type" if out.og_type.is_none() => {
+                    out.og_type = Some(cleaned.to_ascii_lowercase());
+                }
+                "twitter:card" if out.tw_card.is_none() => {
+                    out.tw_card = Some(cleaned.to_ascii_lowercase());
+                }
                 "og:title" if out.og_title.is_none() => out.og_title = Some(cleaned.clone()),
                 "twitter:title" if out.tw_title.is_none() => out.tw_title = Some(cleaned.clone()),
                 "title" | "dc.title" | "citation_title" if out.meta_title.is_none() => {
@@ -3527,6 +4532,7 @@ fn is_interstitial_title(title: &str) -> bool {
             | "pardon our interruption"
             | "403 forbidden"
             | "404 not found"
+            | "找不到页面"
             | "redirecting..."
             | "redirecting"
             | "redirect"
@@ -3544,7 +4550,65 @@ fn is_interstitial_title(title: &str) -> bool {
             | "security check"
             | "checking your browser"
             | "please wait..."
+            | "x"
             | "x / ?"
+            | "twitter"
+            | "log in / x"
+            | "x. it’s what’s happening / x"
+            | "x. it's what's happening / x"
+            | "post not found - x | 404 error"
+            | "reddit"
+            | "reddit - dive into anything"
+            | "豆瓣"
+            | "微博-随时随地发现新鲜事"
+            | "知乎 - 有问题，就会有答案"
+            | "instagram"
+            | "threads"
+            | "tiktok - make your day"
+    )
+}
+
+fn classify_non_x_image_kind(
+    raw_img: &str,
+    og_type: Option<&str>,
+    tw_card: Option<&str>,
+    provider: &str,
+) -> Option<String> {
+    let lower = raw_img.trim().to_ascii_lowercase();
+    if lower.contains("cdn.v2ex.com/avatar/")
+        || lower.contains("-profile_image-")
+        || lower.contains("yt3.googleusercontent.com/ytc/")
+        || ((provider == "threads" || provider == "instagram")
+            && (lower.contains("_s150x150_")
+                || lower.contains("_s320x320_")
+                || lower.contains("_s640x640_")))
+    {
+        return Some("avatar".to_string());
+    }
+    if lower.contains("company-logo_") || lower.contains(":100:100.") {
+        return Some("icon".to_string());
+    }
+    if tw_card == Some("summary_large_image") {
+        return Some("media".to_string());
+    }
+    if og_type == Some("profile") {
+        return Some("avatar".to_string());
+    }
+    None
+}
+
+fn is_hard_error_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "post not found - x | 404 error"
+            | "404 not found"
+            | "403 forbidden"
+            | "just a moment..."
+            | "just a moment"
+            | "attention required! | cloudflare"
+            | "sina visitor system"
+            | "找不到页面"
     )
 }
 
@@ -3694,32 +4758,111 @@ pub fn parse_html_metadata(final_url: &reqwest::Url, html: &str) -> Option<LinkP
         .filter(|s| !s.is_empty())
         .map(|s| clamp_chars(&s, 64));
 
-    // Try image candidates in priority order so an `.svg` / `.ico` or invalid
-    // `og:image` cleanly falls through to a valid raster `twitter:image` / JSON-LD image
-    // / first real content `<img>` / `apple-touch-icon`.
-    let image_path = [
-        meta.og_image.as_deref(),
-        meta.tw_image.as_deref(),
-        meta.item_image.as_deref(),
-        ld.image.as_deref(),
-        meta.link_image.as_deref(),
-        wechat_fallback.image.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|img| build_proxied_image_path(final_url, img))
-    .or_else(|| extract_first_content_image(final_url, &markup))
-    .or_else(|| {
-        meta.apple_touch_icon
+    // Select primary image + semantic image_kind (+ optional avatar_path).
+    let (image_path, image_kind, avatar_path) = if provider == "x" {
+        let og_img = meta
+            .og_image
+            .as_deref()
+            .filter(|u| !is_x_default_placeholder_image(u));
+        let tw_img = meta
+            .tw_image
+            .as_deref()
+            .filter(|u| !is_x_default_placeholder_image(u));
+        let is_profile = meta.og_type.as_deref() == Some("profile");
+        let is_large_card = meta.tw_card.as_deref() == Some("summary_large_image");
+        if is_profile {
+            let banner_raw = [tw_img, og_img]
+                .into_iter()
+                .flatten()
+                .find(|u| is_x_banner_image_url(u) || (is_large_card && !is_x_avatar_image_url(u)));
+            let avatar_raw = [og_img, tw_img]
+                .into_iter()
+                .flatten()
+                .find(|u| is_x_avatar_image_url(u));
+            match (
+                banner_raw.and_then(|u| build_proxied_image_path(final_url, u)),
+                avatar_raw.and_then(|u| build_proxied_image_path(final_url, u)),
+            ) {
+                (Some(banner), av) => (Some(banner), Some("banner".to_string()), av),
+                (None, Some(av)) => (Some(av), Some("avatar".to_string()), None),
+                (None, None) => {
+                    let fallback = [og_img, tw_img]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|u| build_proxied_image_path(final_url, u));
+                    let kind = fallback.as_ref().map(|_| "avatar".to_string());
+                    (fallback, kind, None)
+                }
+            }
+        } else {
+            let media_raw = [og_img, tw_img]
+                .into_iter()
+                .flatten()
+                .find(|u| !is_x_avatar_image_url(u) && !is_x_banner_image_url(u));
+            let avatar_raw = [og_img, tw_img]
+                .into_iter()
+                .flatten()
+                .find(|u| is_x_avatar_image_url(u));
+            match (
+                media_raw.and_then(|u| build_proxied_image_path(final_url, u)),
+                avatar_raw.and_then(|u| build_proxied_image_path(final_url, u)),
+            ) {
+                (Some(media), av) => (Some(media), Some("media".to_string()), av),
+                (None, Some(av)) => (Some(av), Some("avatar".to_string()), None),
+                (None, None) => (None, None, None),
+            }
+        }
+    } else {
+        // Try image candidates in priority order so an `.svg` / `.ico` or invalid
+        // `og:image` cleanly falls through to a valid raster `twitter:image` / JSON-LD image
+        // / first real content `<img>` / `apple-touch-icon`.
+        let picked_meta = [
+            meta.og_image.as_deref(),
+            meta.tw_image.as_deref(),
+            meta.item_image.as_deref(),
+            ld.image.as_deref(),
+            meta.link_image.as_deref(),
+            wechat_fallback.image.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| build_proxied_image_path(final_url, raw).map(|p| (raw, p)));
+        let (img, kind) = if let Some((raw, p)) = picked_meta {
+            let k = classify_non_x_image_kind(
+                raw,
+                meta.og_type.as_deref(),
+                meta.tw_card.as_deref(),
+                provider,
+            );
+            (Some(p), k)
+        } else if let Some(content_img) = extract_first_content_image(final_url, &markup) {
+            (Some(content_img), None)
+        } else if let Some(icon) = meta
+            .apple_touch_icon
             .as_deref()
             .and_then(|img| build_proxied_image_path(final_url, img))
-    });
+        {
+            (Some(icon), Some("icon".to_string()))
+        } else {
+            (None, None)
+        };
+        (img, kind, None)
+    };
 
     if title.is_none() && description.is_none() && image_path.is_none() {
         return None;
     }
+    if title.is_none()
+        && description.is_none()
+        && matches!(image_kind.as_deref(), Some("icon" | "avatar"))
+    {
+        return None;
+    }
+    if title.as_deref().is_some_and(is_hard_error_title) {
+        return None;
+    }
     if description.is_none()
-        && image_path.is_none()
+        && (image_path.is_none() || matches!(image_kind.as_deref(), Some("icon" | "avatar")))
         && title.as_deref().is_some_and(is_interstitial_title)
     {
         return None;
@@ -3733,6 +4876,8 @@ pub fn parse_html_metadata(final_url: &reqwest::Url, html: &str) -> Option<LinkP
         title,
         description,
         image_path,
+        image_kind,
+        avatar_path,
         theme_color: meta.theme_color,
     })
 }
@@ -4437,6 +5582,8 @@ mod tests {
             title: Some("Coalesced Title".to_string()),
             description: None,
             image_path: None,
+            image_kind: None,
+            avatar_path: None,
             theme_color: None,
         };
         leader2.complete(Some(expected.clone()));
@@ -5009,6 +6156,8 @@ mod tests {
             title: Some("jack on X: \"just setting up my twttr\"".to_string()),
             description: Some("just setting up my twttr".to_string()),
             image_path: None,
+            image_kind: None,
+            avatar_path: None,
             theme_color: None,
         };
         let rich_synd = LinkPreviewDto {
@@ -5427,7 +6576,7 @@ mod tests {
             .unwrap();
 
         // 1. Non-retryable 4xx statuses bail out after exactly 1 request (no 4x loop).
-        for code in [400u16, 401, 403, 404, 410, 415, 422] {
+        for code in [400u16, 401, 404, 410, 415, 422] {
             hits.store(0, Ordering::SeqCst);
             let url = reqwest::Url::parse(&format!("http://{addr}/status/{code}")).unwrap();
             let err = fetch_preview_image_bytes(
@@ -5442,6 +6591,35 @@ mod tests {
             assert_eq!(err, FetchFailure::HttpStatus(code));
             assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP {code} must not retry");
         }
+        // 403 without Referer bails out in 1 request; 403 WITH a verified page Referer retries ONCE.
+        hits.store(0, Ordering::SeqCst);
+        let url_403 = reqwest::Url::parse(&format!("http://{addr}/status/403")).unwrap();
+        let err_no_ref =
+            fetch_preview_image_bytes(&client, &url_403, None, 1024, allow_loopback_for_test)
+                .await
+                .unwrap_err();
+        assert_eq!(err_no_ref, FetchFailure::HttpStatus(403));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "HTTP 403 without Referer must not retry"
+        );
+        hits.store(0, Ordering::SeqCst);
+        let err_with_ref = fetch_preview_image_bytes(
+            &client,
+            &url_403,
+            Some("https://example.com/"),
+            1024,
+            allow_loopback_for_test,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_with_ref, FetchFailure::HttpStatus(403));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "HTTP 403 with verified Referer must retry exactly once"
+        );
 
         // 2. SSRF redirect block bails out after exactly 1 request.
         hits.store(0, Ordering::SeqCst);
@@ -5641,40 +6819,787 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn parses_x_ssr_profiles_tweets_and_modern_platform_apis() {
+        // 1. X profile with banner + avatar (`https://x.com/OpenBot_`)
+        let ob_url = reqwest::Url::parse("https://x.com/OpenBot_").unwrap();
+        let ob_html = r#"<html><head>
+            <meta property="og:type" content="profile"/>
+            <meta property="og:site_name" content="X (formerly Twitter)"/>
+            <meta property="og:title" content="OpenBot (@OpenBot_) on X"/>
+            <meta property="og:description" content="One workspace for your team and AI coworkers."/>
+            <meta name="twitter:card" content="summary_large_image"/>
+            <meta name="twitter:image" content="https://pbs.twimg.com/profile_banners/1934944907241656320/1798730794"/>
+            <meta property="og:image" content="https://pbs.twimg.com/profile_images/2138649722977964033/tJBM2U8x_400x400.png"/>
+        </head><body></body></html>"#;
+        let ob = parse_html_metadata(&ob_url, ob_html).expect("OpenBot_ profile");
+        assert_eq!(ob.provider, "x");
+        assert_eq!(ob.image_kind.as_deref(), Some("banner"));
+        assert!(
+            ob.image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("profile_banners")),
+            "expected banner in image_path, got {:?}",
+            ob.image_path
+        );
+        assert!(
+            ob.avatar_path
+                .as_deref()
+                .is_some_and(|p| p.contains("profile_images")),
+            "expected avatar in avatar_path, got {:?}",
+            ob.avatar_path
+        );
+
+        // 2. X photo tweet -> image_kind = "media"
+        let photo_url =
+            reqwest::Url::parse("https://x.com/TheEllenShow/status/440322224407314432").unwrap();
+        let photo_html = r#"<html><head>
+            <meta property="og:type" content="article"/>
+            <meta property="og:title" content="The Ellen Show (@TheEllenShow) on X"/>
+            <meta property="og:description" content="Best photo ever."/>
+            <meta property="og:image" content="https://pbs.twimg.com/media/BhxWutnCEAAtEQ6?format=webp&amp;name=large"/>
+            <meta name="twitter:card" content="summary_large_image"/>
+        </head><body></body></html>"#;
+        let photo = parse_html_metadata(&photo_url, photo_html).expect("photo tweet");
+        assert_eq!(photo.image_kind.as_deref(), Some("media"));
+        assert!(
+            photo
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("pbs.twimg.com"))
+        );
+
+        // 3. X text-only tweet with author 400x400 avatar -> image_kind = "avatar"
+        let txt_url =
+            reqwest::Url::parse("https://x.com/ShenHuang/status/2138398262608757211").unwrap();
+        let txt_html = r#"<html><head>
+            <meta property="og:type" content="article"/>
+            <meta property="og:title" content="Shen Huang (@ShenHuang) on X"/>
+            <meta property="og:description" content="很多独立开发者以为网站套了 Cloudflare 就安全了。"/>
+            <meta property="og:image" content="https://pbs.twimg.com/profile_images/2060885514283364352/tfCBZeGU_400x400.jpg"/>
+            <meta name="twitter:card" content="summary"/>
+        </head><body></body></html>"#;
+        let txt = parse_html_metadata(&txt_url, txt_html).expect("text tweet");
+        assert_eq!(txt.image_kind.as_deref(), Some("avatar"));
+
+        // 4. X blank shell `<title>X</title>` and 404 error page with default-og must return None
+        assert!(
+            parse_html_metadata(
+                &ob_url,
+                "<html><head><title>X</title></head><body></body></html>"
+            )
+            .is_none()
+        );
+        let not_found_html = r#"<html><head>
+            <meta property="og:title" content="Post Not Found - X | 404 Error"/>
+            <meta property="og:description" content="The post could not be found."/>
+            <meta property="og:image" content="https://abs.twimg.com/x-web/assets/og/default-og.a2e144f0cf66.jpg"/>
+        </head><body></body></html>"#;
+        assert!(parse_html_metadata(&txt_url, not_found_html).is_none());
+
+        // 5. X tracking query stripping canonicalizer
+        let noisy_x = reqwest::Url::parse(
+            "https://x.com/ShenHuang/status/2138398262608757211?I9=sF9P9CX&s=46",
+        )
+        .unwrap();
+        assert_eq!(
+            canonicalize_x_fetch_url(&noisy_x).as_str(),
+            "https://x.com/ShenHuang/status/2138398262608757211"
+        );
+        let noisy_prof = reqwest::Url::parse("https://mobile.twitter.com/OpenBot_?t=abc").unwrap();
+        assert_eq!(
+            canonicalize_x_fetch_url(&noisy_prof).as_str(),
+            "https://x.com/OpenBot_"
+        );
+
+        // 6. Bluesky, Hacker News, Apple App Store, PyPI, TikTok, V2EX extractors & parsers
+        let bsky_post_u =
+            reqwest::Url::parse("https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l").unwrap();
+        assert_eq!(
+            extract_bluesky_target(&bsky_post_u),
+            Some(BlueskyTarget::Post {
+                actor: "bsky.app".into(),
+                rkey: "3l6oveex3ii2l".into()
+            })
+        );
+        let bsky_prof_u = reqwest::Url::parse("https://bsky.app/profile/bsky.app").unwrap();
+        let bsky_prof = parse_bluesky_profile_json(
+            &bsky_prof_u,
+            br#"{"handle":"bsky.app","displayName":"Bluesky","description":"official","banner":"https://cdn.bsky.app/banner.jpg","avatar":"https://cdn.bsky.app/av.jpg"}"#,
+        )
+        .expect("bsky profile");
+        assert_eq!(bsky_prof.provider, "bluesky");
+        assert_eq!(bsky_prof.image_kind.as_deref(), Some("banner"));
+        assert!(bsky_prof.avatar_path.is_some());
+
+        let hn_u = reqwest::Url::parse("https://news.ycombinator.com/item?id=8863").unwrap();
+        assert_eq!(extract_hackernews_item_id(&hn_u).as_deref(), Some("8863"));
+        let hn = parse_hackernews_json(
+            &hn_u,
+            br#"{"id":8863,"by":"dhouston","score":111,"descendants":71,"title":"My YC app: Dropbox","url":"http://www.getdropbox.com/u/2/screencast.html"}"#,
+        )
+        .expect("hn item");
+        assert_eq!(hn.provider, "hackernews");
+        assert!(
+            hn.description
+                .as_deref()
+                .is_some_and(|d| d.contains("▲ 111") && d.contains("71 comments"))
+        );
+
+        let app_u = reqwest::Url::parse("https://apps.apple.com/us/app/slack/id618783545").unwrap();
+        assert_eq!(
+            extract_apple_app_store_id(&app_u),
+            Some((Some("us".into()), "618783545".into()))
+        );
+        let app = parse_apple_app_store_json(
+            &app_u,
+            br#"{"resultCount":1,"results":[{"trackName":"Slack","sellerName":"Slack Technologies","primaryGenreName":"Business","averageUserRating":4.7,"description":"Team chat","artworkUrl512":"https://is1-ssl.mzstatic.com/icon.jpg"}]}"#,
+        )
+        .expect("app store");
+        assert_eq!(app.provider, "apple");
+        assert_eq!(app.image_kind.as_deref(), Some("icon"));
+
+        let pypi_u = reqwest::Url::parse("https://pypi.org/project/requests/").unwrap();
+        assert_eq!(extract_pypi_package(&pypi_u).as_deref(), Some("requests"));
+        let pypi = parse_pypi_json(
+            &pypi_u,
+            br#"{"info":{"name":"requests","version":"2.32.3","summary":"Python HTTP for Humans."}}"#,
+        )
+        .expect("pypi");
+        assert_eq!(pypi.title.as_deref(), Some("requests v2.32.3"));
+        assert_eq!(pypi.provider, "pypi");
+
+        let tt_u =
+            reqwest::Url::parse("https://www.tiktok.com/@scout2015/video/6718335390845095173")
+                .unwrap();
+        assert!(is_tiktok_video_url(&tt_u));
+        assert!(prefers_card_bot_ua(&tt_u));
+        assert!(prefers_card_bot_ua(
+            &reqwest::Url::parse("https://www.twitch.tv/shroud").unwrap()
+        ));
+        assert!(prefers_card_bot_ua(
+            &reqwest::Url::parse("https://discord.com/invite/rust-lang").unwrap()
+        ));
+        assert_eq!(
+            rewrite_netease_music_hash_url(
+                &reqwest::Url::parse("https://music.163.com/#/song?id=186016").unwrap()
+            )
+            .map(|u| u.to_string())
+            .as_deref(),
+            Some("https://music.163.com/song?id=186016")
+        );
+        assert_eq!(
+            classify_non_x_image_kind(
+                "https://media.licdn.com/dms/image/v2/company-logo_200_200/logo",
+                None,
+                None,
+                "linkedin"
+            )
+            .as_deref(),
+            Some("icon")
+        );
+        assert_eq!(
+            classify_non_x_image_kind(
+                "https://scontent.cdninstagram.com/v/pic.jpg?stp=dst-jpg_s640x640_tt6",
+                None,
+                None,
+                "threads"
+            )
+            .as_deref(),
+            Some("avatar")
+        );
+        assert!(is_blocked_security_wall_host(
+            &reqwest::Url::parse("https://sec.douban.com/c?r=1").unwrap()
+        ));
+        assert!(is_blocked_security_wall_host(
+            &reqwest::Url::parse("https://visitor.passport.weibo.cn/visitor").unwrap()
+        ));
+
+        // Empty or interstitial verification shells that only have `<link rel="apple-touch-icon">`
+        // must NEVER produce a titleless icon-only card.
+        let wx_u = reqwest::Url::parse("https://mp.weixin.qq.com/s/test").unwrap();
+        assert!(
+            parse_html_metadata(
+                &wx_u,
+                r#"<html><head><title></title><link rel="apple-touch-icon" href="https://res.wx.qq.com/icon.png"/></head><body></body></html>"#,
+            )
+            .is_none()
+        );
+        assert!(
+            parse_html_metadata(
+                &wx_u,
+                r#"<html><head><title>环境异常</title><link rel="apple-touch-icon" href="https://res.wx.qq.com/icon.png"/></head><body></body></html>"#,
+            )
+            .is_none()
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn live_unfurl_smoke_major_sites() {
-        let cache = LinkPreviewCache::default();
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        for url in [
-            "https://mp.weixin.qq.com/s/s_ECnncx8eUo5XnfRcZwOg",
-            "https://www.bilibili.com/video/BV1GJ411x7h7",
-            "https://youtu.be/dQw4w9WgXcQ",
-            "https://x.com/jack/status/20",
-            "https://github.com/rust-lang/rust",
-            "https://juejin.cn/",
-            "https://www.163.com/",
-        ] {
-            let preview = unfurl_url(&cache, url).await.unwrap();
-            eprintln!("LIVE UNFURL {url} => {preview:#?}");
-            let p = preview.unwrap_or_else(|| panic!("expected preview for {url}"));
+        // Test-only client without SsrfSafeDnsResolver so live smoke works on dev machines
+        // whose local TUN/fake-IP DNS resolves public hosts to RFC 2544 (198.18.0.0/15).
+        // Every URL still passes production `validate_target_url` and exercises production
+        // `fetch_bounded_with_client`, `HtmlStopScanner`, `parse_html_metadata`, all structured
+        // JSON parsers, `fetch_preview_image_bytes`, and `generate_bounded_webp_thumbnail`.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(FETCH_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("live test client");
+        let html_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+        async fn live_unfurl_with_client(
+            client: &reqwest::Client,
+            raw_url: &str,
+            html_accept: &str,
+        ) -> Option<LinkPreviewDto> {
+            let validated = validate_target_url(raw_url).expect("valid public URL");
+            let get_json = |endpoint: String, referer: Option<&'static str>| async move {
+                let u = validate_target_url_for_fetch(&endpoint).ok()?;
+                let (_, _, bytes) = fetch_bounded_with_client(
+                    client,
+                    u,
+                    "application/json",
+                    MAX_OEMBED_BYTES * 2,
+                    FetchMode::StructuredApi,
+                    referer,
+                    None,
+                    validate_target_url_for_fetch,
+                )
+                .await
+                .ok()?;
+                Some(bytes)
+            };
+
+            if is_youtube_watch_or_short(&validated) {
+                let ep = format!(
+                    "https://www.youtube.com/oembed?url={}&format=json",
+                    percent_encode_query(validated.as_str())
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) =
+                        parse_oembed_json(&validated, &b, Some("youtube"), Some("YouTube"))
+                {
+                    return Some(p);
+                }
+            }
+            if is_vimeo_video_url(&validated) {
+                let ep = format!(
+                    "https://vimeo.com/api/oembed.json?url={}",
+                    percent_encode_query(validated.as_str())
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_oembed_json(&validated, &b, Some("vimeo"), Some("Vimeo"))
+                {
+                    return Some(p);
+                }
+            }
+            if is_spotify_share_url(&validated) {
+                let ep = format!(
+                    "https://open.spotify.com/oembed?url={}",
+                    percent_encode_query(validated.as_str())
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) =
+                        parse_oembed_json(&validated, &b, Some("spotify"), Some("Spotify"))
+                {
+                    return Some(p);
+                }
+            }
+            if is_soundcloud_track_url(&validated) {
+                let ep = format!(
+                    "https://soundcloud.com/oembed?format=json&url={}",
+                    percent_encode_query(validated.as_str())
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) =
+                        parse_oembed_json(&validated, &b, Some("soundcloud"), Some("SoundCloud"))
+                {
+                    return Some(p);
+                }
+            }
+            if is_tiktok_video_url(&validated) {
+                let ep = format!(
+                    "https://www.tiktok.com/oembed?url={}",
+                    percent_encode_query(validated.as_str())
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) =
+                        parse_oembed_json(&validated, &b, Some("tiktok"), Some("TikTok"))
+                {
+                    return Some(p);
+                }
+            }
+            if let Some(bsky) = extract_bluesky_target(&validated) {
+                match bsky {
+                    BlueskyTarget::Profile { actor } => {
+                        let ep = format!(
+                            "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={}",
+                            percent_encode_query(&actor)
+                        );
+                        if let Some(b) = get_json(ep, None).await
+                            && let Some(p) = parse_bluesky_profile_json(&validated, &b)
+                        {
+                            return Some(p);
+                        }
+                    }
+                    BlueskyTarget::Post { actor, rkey } => {
+                        let at_uri = format!("at://{actor}/app.bsky.feed.post/{rkey}");
+                        let ep = format!(
+                            "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri={}&depth=0&parentHeight=0",
+                            percent_encode_query(&at_uri)
+                        );
+                        if let Some(b) = get_json(ep, None).await
+                            && let Some(p) = parse_bluesky_post_json(&validated, &b)
+                        {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            if let Some(hn_id) = extract_hackernews_item_id(&validated) {
+                let ep = format!("https://hacker-news.firebaseio.com/v0/item/{hn_id}.json");
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_hackernews_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some((cc, app_id)) = extract_apple_app_store_id(&validated) {
+                let ep = match cc {
+                    Some(c) => format!("https://itunes.apple.com/lookup?id={app_id}&country={c}"),
+                    None => format!("https://itunes.apple.com/lookup?id={app_id}"),
+                };
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_apple_app_store_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some((site, qid, site_name)) = extract_stackexchange_question(&validated) {
+                let ep = format!(
+                    "https://api.stackexchange.com/2.3/questions/{qid}?site={}",
+                    percent_encode_query(&site)
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_stackexchange_json(&validated, &b, site_name)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some(pkg) = extract_npm_package(&validated) {
+                let enc = if pkg.starts_with('@') {
+                    percent_encode_query(&pkg)
+                } else {
+                    pkg
+                };
+                let ep = format!("https://registry.npmjs.org/{enc}/latest");
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_npm_registry_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some(pkg) = extract_pypi_package(&validated) {
+                let ep = format!("https://pypi.org/pypi/{}/json", percent_encode_query(&pkg));
+                if let Ok(u) = validate_target_url_for_fetch(&ep)
+                    && let Ok((_, _, b)) = fetch_bounded_with_client(
+                        client,
+                        u,
+                        "application/json",
+                        MAX_HTML_BYTES,
+                        FetchMode::StructuredApi,
+                        None,
+                        None,
+                        validate_target_url_for_fetch,
+                    )
+                    .await
+                    && let Some(p) = parse_pypi_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some(cn) = extract_crates_io_name(&validated) {
+                let ep = format!(
+                    "https://crates.io/api/v1/crates/{}?include=",
+                    percent_encode_query(&cn)
+                );
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_crates_io_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some((lang, wt)) = extract_wikipedia_article(&validated) {
+                let ep = format!("https://{lang}.wikipedia.org/api/rest_v1/page/summary/{wt}");
+                if let Some(b) = get_json(ep, None).await
+                    && let Some(p) = parse_wikipedia_summary_json(&validated, &lang, &b)
+                {
+                    return Some(p);
+                }
+            }
+            if let Some(vid) = extract_bilibili_video_id(&validated) {
+                let ep = match vid {
+                    BilibiliVideoId::Bvid(bv) => format!(
+                        "https://api.bilibili.com/x/web-interface/view?bvid={}",
+                        percent_encode_query(&bv)
+                    ),
+                    BilibiliVideoId::Aid(aid) => {
+                        format!("https://api.bilibili.com/x/web-interface/view?aid={aid}")
+                    }
+                };
+                if let Some(b) = get_json(ep, Some("https://www.bilibili.com/")).await
+                    && let Some(p) = parse_bilibili_api_json(&validated, &b)
+                {
+                    return Some(p);
+                }
+            }
+
+            let fetch_u = if is_x_official_host(&validated) {
+                canonicalize_x_fetch_url(&validated)
+            } else {
+                rewrite_arxiv_pdf_url(&validated)
+                    .or_else(|| rewrite_netease_music_hash_url(&validated))
+                    .unwrap_or_else(|| validated.clone())
+            };
+            let ua = prefers_card_bot_ua(&fetch_u).then_some(CARD_BOT_USER_AGENT);
+            let Ok((final_url, ct, bytes)) = fetch_bounded_with_client(
+                client,
+                fetch_u.clone(),
+                html_accept,
+                MAX_HTML_BYTES,
+                FetchMode::HtmlUnfurl,
+                None,
+                ua,
+                validate_target_url_for_fetch,
+            )
+            .await
+            else {
+                if let Some(v2ex_id) = extract_v2ex_topic_id(&validated) {
+                    let ep = format!("https://www.v2ex.com/api/topics/show.json?id={v2ex_id}");
+                    if let Some(b) = get_json(ep, None).await
+                        && let Some(p) = parse_v2ex_topic_json(&validated, &b)
+                    {
+                        return Some(p);
+                    }
+                }
+                return None;
+            };
+            if is_blocked_security_wall_host(&final_url) {
+                return None;
+            }
+            if final_url.as_str() != fetch_u.as_str()
+                && let Some(vid) = extract_bilibili_video_id(&final_url)
+            {
+                let ep = match vid {
+                    BilibiliVideoId::Bvid(bv) => format!(
+                        "https://api.bilibili.com/x/web-interface/view?bvid={}",
+                        percent_encode_query(&bv)
+                    ),
+                    BilibiliVideoId::Aid(aid) => {
+                        format!("https://api.bilibili.com/x/web-interface/view?aid={aid}")
+                    }
+                };
+                if let Some(b) = get_json(ep, Some("https://www.bilibili.com/")).await
+                    && let Some(mut p) = parse_bilibili_api_json(&final_url, &b)
+                {
+                    p.url = validated.as_str().to_string();
+                    return Some(p);
+                }
+            }
+            if !is_html_like_content_type(&ct) {
+                return None;
+            }
+            let html = decode_html_bytes(&bytes, &ct);
+            let mut parsed = parse_html_metadata(&final_url, &html);
+            if parsed.is_none()
+                && ua.is_none()
+                && detect_provider(final_url.host_str().unwrap_or_default()) == "wechat"
+                && let Ok((wx_final, wx_ct, wx_bytes)) = fetch_bounded_with_client(
+                    client,
+                    fetch_u.clone(),
+                    html_accept,
+                    MAX_HTML_BYTES,
+                    FetchMode::HtmlUnfurl,
+                    None,
+                    Some(BROWSER_USER_AGENT),
+                    validate_target_url_for_fetch,
+                )
+                .await
+                && is_html_like_content_type(&wx_ct)
+            {
+                let wx_html = decode_html_bytes(&wx_bytes, &wx_ct);
+                parsed = parse_html_metadata(&wx_final, &wx_html);
+            }
+            if parsed.is_none()
+                && let Some(v2ex_id) = extract_v2ex_topic_id(&validated)
+            {
+                let ep = format!("https://www.v2ex.com/api/topics/show.json?id={v2ex_id}");
+                if let Some(b) = get_json(ep, None).await {
+                    parsed = parse_v2ex_topic_json(&validated, &b);
+                }
+            }
+            if let Some(ref mut p) = parsed {
+                p.url = validated.as_str().to_string();
+            }
+            parsed
+        }
+
+        // 1. Core real URLs across 30+ major global & Chinese platforms (46 live URLs!)
+        let cases: &[(&str, bool, Option<&str>)] = &[
+            // X / Twitter: profile with banner, profile without banner, photo tweet, user's 3 real tweets with tracking params
+            ("https://x.com/OpenBot_", true, Some("banner")),
+            ("https://x.com/dotey", true, Some("avatar")),
+            (
+                "https://x.com/TheEllenShow/status/440322224407314432",
+                true,
+                Some("media"),
+            ),
+            (
+                "https://x.com/ShenHuang/status/2138398262608757211?I9=sF9P9CX",
+                true,
+                Some("avatar"),
+            ),
+            (
+                "https://x.com/dotey/status/2138373951344853121?SJ=N3Uw0jEOiRY",
+                true,
+                Some("avatar"),
+            ),
+            (
+                "https://x.com/meathill1/status/2138203448910967200?P7=0EjcSg4",
+                true,
+                Some("avatar"),
+            ),
+            ("https://x.com/jack/status/20", true, None),
+            // YouTube video & YouTube channel
+            ("https://youtu.be/dQw4w9WgXcQ", true, Some("media")),
+            ("https://www.youtube.com/@OpenAI", true, None),
+            // Bilibili video & b23.tv shortlink
+            (
+                "https://www.bilibili.com/video/BV1GJ411x7h7",
+                true,
+                Some("media"),
+            ),
+            ("https://b23.tv/BV1GJ411x7h7", true, Some("media")),
+            // WeChat article
+            (
+                "https://mp.weixin.qq.com/s/s_ECnncx8eUo5XnfRcZwOg",
+                true,
+                None,
+            ),
+            // GitHub repo, issue, gist & GitLab
+            ("https://github.com/rust-lang/rust", true, None),
+            ("https://github.com/rust-lang/rust/issues/1", true, None),
+            (
+                "https://gist.github.com/octocat/6cad326836d38bd3a7ae",
+                true,
+                None,
+            ),
+            ("https://gitlab.com/gitlab-org/gitlab", true, None),
+            // Social: Bluesky post & profile, TikTok x2, Threads, Instagram, Reddit, LinkedIn, Twitch, Discord
+            (
+                "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l",
+                true,
+                None,
+            ),
+            ("https://bsky.app/profile/bsky.app", true, None),
+            (
+                "https://www.tiktok.com/@scout2015/video/6718335390845095173",
+                true,
+                Some("media"),
+            ),
+            (
+                "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+                true,
+                Some("media"),
+            ),
+            ("https://www.threads.net/@zuck", true, Some("avatar")),
+            ("https://www.instagram.com/instagram/", true, Some("avatar")),
+            ("https://www.reddit.com/r/rust/comments/100000/", true, None),
+            (
+                "https://www.linkedin.com/company/openai/",
+                true,
+                Some("icon"),
+            ),
+            ("https://www.twitch.tv/shroud", true, Some("avatar")),
+            ("https://discord.com/invite/rust-lang", true, None),
+            // Dev & Knowledge: HN, StackOverflow, npm, PyPI, crates.io, ArXiv abs+pdf, HuggingFace, Wikipedia, V2EX
+            ("https://news.ycombinator.com/item?id=8863", false, None),
+            ("https://stackoverflow.com/questions/11227809", false, None),
+            ("https://www.npmjs.com/package/react", false, None),
+            ("https://pypi.org/project/requests/", false, None),
+            ("https://crates.io/crates/serde", true, Some("media")),
+            ("https://arxiv.org/abs/1706.03762", false, None),
+            ("https://arxiv.org/pdf/1706.03762.pdf", false, None),
+            ("https://huggingface.co/deepseek-ai/DeepSeek-R1", true, None),
+            ("https://zh.wikipedia.org/wiki/Rust", false, None),
+            ("https://www.v2ex.com/t/1", true, Some("avatar")),
+            // Apps, Music, Video, Gaming, Productivity & Shortlinks
+            (
+                "https://apps.apple.com/us/app/slack/id618783545",
+                true,
+                Some("icon"),
+            ),
+            (
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+                true,
+                Some("media"),
+            ),
+            (
+                "https://soundcloud.com/forss/flickermood",
+                true,
+                Some("media"),
+            ),
+            ("https://music.163.com/#/song?id=186016", true, None),
+            ("https://vimeo.com/76979871", true, Some("media")),
+            (
+                "https://store.steampowered.com/app/1091500/Cyberpunk_2077/",
+                true,
+                None,
+            ),
+            ("https://linear.app/", true, None),
+            ("https://www.notion.so/", true, None),
+            ("https://www.yuque.com/", true, None),
+            ("https://t.co/dJGr6LgzPA", true, None),
+        ];
+
+        let mut img_proxy_checked = 0usize;
+        for &(url, require_img, expect_kind) in cases {
+            let p = live_unfurl_with_client(&client, url, html_accept)
+                .await
+                .unwrap_or_else(|| panic!("expected Some(preview) for {url}"));
+            eprintln!(
+                "LIVE OK  {url}\n   provider={} site={:?} title={:?} img_kind={:?} img={} av={}",
+                p.provider,
+                p.site_name,
+                p.title,
+                p.image_kind,
+                p.image_path.is_some(),
+                p.avatar_path.is_some(),
+            );
             assert!(
                 p.title.as_deref().is_some_and(|t| !t.is_empty()),
                 "expected non-empty title for {url}"
             );
-            if url.contains("mp.weixin.qq.com")
+            if url.contains("crates.io/crates/serde") {
+                assert!(
+                    p.title.as_deref().is_some_and(|t| t.starts_with("serde v")),
+                    "expected structured crates.io title, got {:?}",
+                    p.title
+                );
+            }
+            if url.contains("pypi.org/project/requests") {
+                assert!(
+                    p.title
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("requests v")),
+                    "expected structured PyPI title, got {:?}",
+                    p.title
+                );
+            }
+            if url.contains("notion.so") {
+                assert_eq!(
+                    p.provider, "notion",
+                    "expected notion provider after notion.com redirect"
+                );
+            }
+            if require_img {
+                assert!(
+                    p.image_path.is_some(),
+                    "expected image_path for {url}, got {p:#?}"
+                );
+            }
+            if let Some(kind) = expect_kind {
+                assert_eq!(
+                    p.image_kind.as_deref(),
+                    Some(kind),
+                    "expected image_kind={kind:?} for {url}, got {:?}",
+                    p.image_kind
+                );
+            }
+            // Verify real proxied image download & WebP transcode across 10+ major CDNs!
+            if (url.contains("x.com/OpenBot_")
+                || url.contains("TheEllenShow")
+                || url.contains("ShenHuang")
+                || url.contains("mp.weixin.qq.com")
+                || url.contains("apps.apple.com")
+                || url.contains("bilibili.com")
+                || url.contains("bsky.app/profile/bsky.app/post")
+                || url.contains("tiktok.com/@tiktok")
+                || url.contains("reddit.com/r/rust")
+                || url.contains("music.163.com"))
                 && let Some(img_path) = p.image_path.as_deref()
             {
-                let img_url = img_path
+                let encoded = img_path
                     .strip_prefix("/v1/links/image?url=")
                     .expect("proxied image path");
-                let decoded_url = reqwest::Url::parse(&url_decode_percent(img_url)).unwrap();
-                let webp = fetch_preview_image(&cache, &sem, decoded_url.as_str())
-                    .await
-                    .expect("wechat cover image proxy");
-                assert!(webp.len() > 1000, "expected valid WebP cover image");
-                eprintln!("LIVE WECHAT IMAGE PROXY => {} bytes WebP", webp.len());
+                let decoded_url = reqwest::Url::parse(&url_decode_percent(encoded)).unwrap();
+                let (_, _, raw_bytes) = fetch_preview_image_bytes(
+                    &client,
+                    &decoded_url,
+                    origin_string(&reqwest::Url::parse(url).unwrap()).as_deref(),
+                    MAX_IMAGE_BYTES,
+                    validate_target_url_for_fetch,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("image proxy failed for {url} -> {decoded_url}: {e:?}"));
+                let (webp, _) = generate_bounded_webp_thumbnail(
+                    &raw_bytes,
+                    crate::files::DEFAULT_THUMBNAIL_MAX_DIM,
+                )
+                .unwrap_or_else(|| panic!("WebP decode failed for {url} -> {decoded_url}"));
+                assert!(
+                    webp.len() > 200,
+                    "expected non-trivial WebP for {url}, got {} bytes",
+                    webp.len()
+                );
+                img_proxy_checked += 1;
+                eprintln!("   IMG PROXY + WEBP OK => {} bytes", webp.len());
             }
+            if url.contains("x.com/OpenBot_")
+                && let Some(av_path) = p.avatar_path.as_deref()
+            {
+                let encoded = av_path
+                    .strip_prefix("/v1/links/image?url=")
+                    .expect("proxied avatar path");
+                let decoded_url = reqwest::Url::parse(&url_decode_percent(encoded)).unwrap();
+                let (_, _, raw_bytes) = fetch_preview_image_bytes(
+                    &client,
+                    &decoded_url,
+                    Some("https://x.com/"),
+                    MAX_IMAGE_BYTES,
+                    validate_target_url_for_fetch,
+                )
+                .await
+                .expect("OpenBot_ avatar proxy");
+                let (webp, _) = generate_bounded_webp_thumbnail(
+                    &raw_bytes,
+                    crate::files::DEFAULT_THUMBNAIL_MAX_DIM,
+                )
+                .expect("OpenBot_ avatar WebP decode");
+                assert!(webp.len() > 200, "expected valid OpenBot_ avatar WebP");
+                eprintln!("   AVATAR PROXY + WEBP OK => {} bytes", webp.len());
+            }
+        }
+        assert!(
+            img_proxy_checked >= 10,
+            "expected >=10 live image proxy checks, got {img_proxy_checked}"
+        );
+
+        // 2. Negative checks: deleted X post & Douban security wall must NOT produce broken/garbage cards
+        for bad_url in [
+            "https://x.com/SpaceX/status/1768273558405194127",
+            "https://movie.douban.com/subject/1292052/",
+        ] {
+            let res = live_unfurl_with_client(&client, bad_url, html_accept).await;
+            eprintln!("LIVE NEG {bad_url} => {res:#?}");
+            assert!(
+                res.is_none(),
+                "expected None (no garbage card) for {bad_url}, got {res:#?}"
+            );
         }
     }
 }

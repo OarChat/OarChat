@@ -717,12 +717,17 @@ pub fn pick_and_upload_support_attachment(store: ClientStore) {
     let Some(session_id) = sup.active_session_id.get_untracked() else {
         return;
     };
+    let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+        return;
+    };
+    nsh_core::prelude::dismiss_keyboard();
     let sgen = current_session_generation();
     let req = nsh_core::picker::FilePickRequest::new(false, remaining.min(4) as u32)
         .max_size(MAX_SUPPORT_ATTACHMENT_BYTES);
-    let fut = nsh_core::prelude::pick_files(req);
+    let pick_handle = crate::media_staging::GuardedFilePick::start(req);
     spawn_app(async move {
-        let picked = fut.await;
+        let picked = pick_handle.finish().await;
+        drop(picker_guard);
         if !is_still_current(store, sgen, ws_id)
             || sup.active_session_id.get_untracked() != Some(session_id)
         {
