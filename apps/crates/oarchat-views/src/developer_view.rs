@@ -18,8 +18,8 @@ use oarchat_theme::{TideFontFamilies as F, TidePalette, TideRadius as R, TideTyp
 use oarchat_ui::{
     OarChatButtonVariant as V, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
     ViewportProfile, enter_right_drawer, fade_backdrop, oarchat_button, oarchat_confirm_dialog,
-    oarchat_dialog, oarchat_input, oarchat_switch, oarchat_tooltip, tide_icon, to_nsh_color,
-    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    oarchat_dialog, oarchat_input, oarchat_switch, oarchat_textarea, oarchat_tooltip, tide_icon,
+    to_nsh_color, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -1530,7 +1530,10 @@ fn render_code_block(code: String) -> View {
     view().w_full().child(
         scroll()
             .w_full()
+            .horizontal()
             .bounces(false)
+            .oarchat_horizontal_scroll()
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
             .bg(P::code_surface())
             .child(
                 view().p(px(12.0)).child(
@@ -3215,13 +3218,15 @@ pub(crate) fn overlay_create_bot(store: ClientStore, p: ViewportProfile) -> View
         p,
         false,
     );
-    let desc_inp = oarchat_input(
+    let desc_inp = oarchat_textarea(
         "create-bot-desc-input",
         store.bot_form_desc,
         store.t("devBotDescLabel"),
         p,
-        false,
-    );
+        64.0,
+        140.0,
+    )
+    .w_full();
 
     let scope_chips = {
         let mut row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
@@ -3262,51 +3267,44 @@ pub(crate) fn overlay_create_bot(store: ClientStore, p: ViewportProfile) -> View
         row
     };
 
-    let body = scroll()
-        .bounces(false)
-        .oarchat_vertical_scroll(false)
+    let body = ui_col(12.0)
         .w_full()
-        .max_h(px([480.0, 520.0][touch as usize]))
+        .child(form_error_banner(store.bot_form_error))
+        .child(render_bot_avatar_picker(store, p))
         .child(
-            ui_col(12.0)
+            ui_col(4.0)
                 .w_full()
-                .child(form_error_banner(store.bot_form_error))
-                .child(render_bot_avatar_picker(store, p))
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotNameLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(name_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotDescLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(desc_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotScopesLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(scope_chips),
-                )
-                .child(render_bot_channel_picker(store, touch, "bot-channel-chip")),
-        );
+                .child(ui_txt(
+                    store.t("devBotNameLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(name_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devBotDescLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(desc_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devBotScopesLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(scope_chips),
+        )
+        .child(render_bot_channel_picker(store, touch, "bot-channel-chip"));
 
     let submit_btn = dynamic(move || {
         let busy = store.bot_form_busy.get() || store.bot_form_avatar_uploading.get();
@@ -3526,13 +3524,15 @@ pub(crate) fn overlay_edit_bot(store: ClientStore, bot_id: Uuid, p: ViewportProf
         p,
         false,
     );
-    let desc_inp = oarchat_input(
+    let desc_inp = oarchat_textarea(
         "edit-bot-desc-input",
         store.bot_form_desc,
         store.t("devBotDescLabel"),
         p,
-        false,
-    );
+        64.0,
+        140.0,
+    )
+    .w_full();
     let enabled_row = ui_row(10.0)
         .w_full()
         .min_h(px([36.0, 44.0][touch as usize]))
@@ -3592,56 +3592,49 @@ pub(crate) fn overlay_edit_bot(store: ClientStore, bot_id: Uuid, p: ViewportProf
         row
     };
 
-    let body = scroll()
-        .bounces(false)
-        .oarchat_vertical_scroll(false)
+    let body = ui_col(12.0)
         .w_full()
-        .max_h(px([480.0, 520.0][touch as usize]))
+        .child(form_error_banner(store.bot_form_error))
+        .child(render_bot_avatar_picker(store, p))
         .child(
-            ui_col(12.0)
+            ui_col(4.0)
                 .w_full()
-                .child(form_error_banner(store.bot_form_error))
-                .child(render_bot_avatar_picker(store, p))
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotNameLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(name_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotDescLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(desc_inp),
-                )
-                .child(enabled_row)
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devBotScopesLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(scope_chips),
-                )
-                .child(render_bot_channel_picker(
-                    store,
-                    touch,
-                    "edit-bot-channel-chip",
-                )),
-        );
+                .child(ui_txt(
+                    store.t("devBotNameLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(name_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devBotDescLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(desc_inp),
+        )
+        .child(enabled_row)
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devBotScopesLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(scope_chips),
+        )
+        .child(render_bot_channel_picker(
+            store,
+            touch,
+            "edit-bot-channel-chip",
+        ));
 
     let submit_btn = dynamic(move || {
         let busy = store.bot_form_busy.get() || store.bot_form_avatar_uploading.get();
@@ -3721,13 +3714,15 @@ pub(crate) fn overlay_create_slash_command(store: ClientStore, p: ViewportProfil
         p,
         false,
     );
-    let desc_inp = oarchat_input(
+    let desc_inp = oarchat_textarea(
         "create-slash-desc-input",
         store.slash_form_desc,
         store.t("devSlashDescHint"),
         p,
-        false,
-    );
+        64.0,
+        140.0,
+    )
+    .w_full();
     let hint_inp = oarchat_input(
         "create-slash-hint-input",
         store.slash_form_hint,
@@ -3763,61 +3758,54 @@ pub(crate) fn overlay_create_slash_command(store: ClientStore, p: ViewportProfil
             move |_| {},
         ));
 
-    let body = scroll()
-        .bounces(false)
-        .oarchat_vertical_scroll(false)
+    let body = ui_col(10.0)
         .w_full()
-        .max_h(px(420.0))
+        .child(form_error_banner(store.slash_form_error))
         .child(
-            ui_col(10.0)
+            ui_col(4.0)
                 .w_full()
-                .child(form_error_banner(store.slash_form_error))
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashCommandLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(cmd_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashDescLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(desc_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashUsageHintLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(hint_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashUrlLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(url_inp),
-                )
-                .child(eph_row),
-        );
+                .child(ui_txt(
+                    store.t("devSlashCommandLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(cmd_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devSlashDescLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(desc_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devSlashUsageHintLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(hint_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devSlashUrlLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(url_inp),
+        )
+        .child(eph_row);
 
     let submit_btn = dynamic(move || {
         let busy = store.slash_form_busy.get();
@@ -3888,13 +3876,15 @@ pub(crate) fn overlay_edit_slash_command(
 ) -> View {
     let touch = p.is_touch;
     let cmd_name = store.slash_form_cmd.get_untracked();
-    let desc_inp = oarchat_input(
+    let desc_inp = oarchat_textarea(
         "edit-slash-desc-input",
         store.slash_form_desc,
         store.t("devSlashDescHint"),
         p,
-        false,
-    );
+        64.0,
+        140.0,
+    )
+    .w_full();
     let hint_inp = oarchat_input(
         "edit-slash-hint-input",
         store.slash_form_hint,
@@ -3947,51 +3937,44 @@ pub(crate) fn overlay_edit_slash_command(
             store.slash_form_enabled,
             move |_| {},
         ));
-    let body = scroll()
-        .bounces(false)
-        .oarchat_vertical_scroll(false)
+    let body = ui_col(10.0)
         .w_full()
-        .max_h(px(420.0))
+        .child(form_error_banner(store.slash_form_error))
         .child(
-            ui_col(10.0)
+            ui_col(4.0)
                 .w_full()
-                .child(form_error_banner(store.slash_form_error))
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashDescLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(desc_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashUsageHintLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(hint_inp),
-                )
-                .child(
-                    ui_col(4.0)
-                        .w_full()
-                        .child(ui_txt(
-                            store.t("devSlashUrlLabel"),
-                            12.0,
-                            FontWeight::SEMIBOLD,
-                            P::ink2(),
-                        ))
-                        .child(url_inp),
-                )
-                .child(eph_row)
-                .child(enabled_row),
-        );
+                .child(ui_txt(
+                    store.t("devSlashDescLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(desc_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devSlashUsageHintLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(hint_inp),
+        )
+        .child(
+            ui_col(4.0)
+                .w_full()
+                .child(ui_txt(
+                    store.t("devSlashUrlLabel"),
+                    12.0,
+                    FontWeight::SEMIBOLD,
+                    P::ink2(),
+                ))
+                .child(url_inp),
+        )
+        .child(eph_row)
+        .child(enabled_row);
 
     let submit_btn = dynamic(move || {
         let busy = store.slash_form_busy.get();

@@ -1007,6 +1007,11 @@ pub(crate) fn overlay_pinned_action_sheet(store: ClientStore, message_id: Uuid) 
                 .with_untracked(|list| list.iter().find(|m| m.id == message_id).cloned())
         });
     let Some(msg) = msg_opt else {
+        if store.overlay.get_untracked()
+            == Some(crate::state::ActiveOverlay::PinnedActionSheet(message_id))
+        {
+            store.overlay.set(None);
+        }
         return view();
     };
     let cid = msg.channel_id;
@@ -1431,6 +1436,8 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
         .test_id("right-inspector-panel")
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_col()
         .bg(move || {
             if store.viewport_flags_memo.get().is_compact_shell {

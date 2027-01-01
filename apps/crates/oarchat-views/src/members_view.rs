@@ -281,7 +281,14 @@ fn anchored_popup(
             .shadow_lg()
             .flex_col()
             .on_press(|_: &()| {})
-            .child(body),
+            .child(
+                scroll()
+                    .w_full()
+                    .max_h(px(320.0))
+                    .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .child(body),
+            ),
         skip_enter,
     );
     overlay()

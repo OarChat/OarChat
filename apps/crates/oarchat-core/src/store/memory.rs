@@ -1,6 +1,6 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
 use oarchat_protocol::{
-    ChannelDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
+    ChannelDto, IssueDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -22,6 +22,7 @@ struct State {
     notebook_vaults: HashMap<Uuid, NotebookVaultDto>,
     notebook_notes: HashMap<Uuid, NotebookNoteDto>,
     notebook_folders: HashMap<Uuid, NotebookFolderDto>,
+    issues: HashMap<Uuid, IssueDto>,
 }
 
 impl State {
@@ -187,6 +188,32 @@ impl LocalStore for MemoryLocalStore {
             s.notebook_folders.clear();
             Ok(())
         };
+        fn upsert_issues_cache(&self, issues: &[IssueDto]) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            for iss in issues { s.issues.insert(iss.id, iss.clone()); }
+            Ok(())
+        };
+        fn list_cached_issues(&self, ws: Uuid) -> CoreResult<Vec<IssueDto>> => {
+            let mut out: Vec<_> = self.r()?.issues.values().filter(|i| i.workspace_id == ws).cloned().collect();
+            out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            Ok(out)
+        };
+        fn search_cached_issues(&self, ws: Uuid, query: &str, limit: usize) -> CoreResult<Vec<IssueDto>> => {
+            let lc = query.trim().to_ascii_lowercase();
+            let mut out: Vec<_> = self.r()?.issues.values()
+                .filter(|i| i.workspace_id == ws && (lc.is_empty()
+                    || i.key.to_ascii_lowercase().contains(&lc)
+                    || i.title.to_ascii_lowercase().contains(&lc)
+                    || i.description.to_ascii_lowercase().contains(&lc)
+                    || i.labels.iter().any(|l| l.to_ascii_lowercase().contains(&lc))))
+                .cloned()
+                .collect();
+            out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            out.truncate(limit);
+            Ok(out)
+        };
+        fn delete_cached_issue(&self, id: Uuid) -> CoreResult<()> => { self.w()?.issues.remove(&id); Ok(()) };
+        fn clear_issues_cache(&self) -> CoreResult<()> => { self.w()?.issues.clear(); Ok(()) };
         fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>> => { let mut v: Vec<_> = self.r()?.outbox.values().cloned().collect(); v.sort_by_key(|o| o.created_at); Ok(v) };
     }
 

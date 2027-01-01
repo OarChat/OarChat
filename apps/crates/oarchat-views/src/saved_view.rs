@@ -699,6 +699,8 @@ pub fn saved_pane_view(store: ClientStore) -> View {
         .test_id("saved-pane-root")
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_col()
         .bg(P::surface())
         .child(hdr)

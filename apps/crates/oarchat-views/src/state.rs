@@ -53,6 +53,7 @@ pub_consts! {
     MAX_UNFURL_QUEUE: usize = 128;
     MAX_THUMBHASH_QUEUE: usize = 256;
     MAX_ATTACHMENTS_PER_MSG: usize = 10;
+    DEFAULT_MAX_MESSAGE_CHARS: usize = 40_000;
     MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
     MAX_SERVER_CONFIGURED_UPLOAD_BYTES: u64 = 2048 * 1024 * 1024;
     MAX_AVATAR_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
@@ -71,6 +72,8 @@ pub enum ConnectionUiState {
     ConnectingQuiet,
     /// Still connecting after the quiet grace window elapsed (low-noise "Connecting" cue).
     ConnectingVisible,
+    /// WebSocket reconnected and catch-up sync is still running after a short quiet threshold.
+    SyncingVisible,
     /// Confirmed offline (OS reports `NetworkKind::None`, repeated failures, or disconnected idle).
     Offline,
 }
@@ -82,6 +85,291 @@ pub fn current_os_network() -> nsh_core::platform::Network {
     } else {
         nsh_core::platform::Network::default()
     }
+}
+
+pub fn format_grouped_usize(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Detects whether `text` ends inside an unclosed CommonMark fenced code block.
+/// Returns `Some((fence_char, fence_len, opening_line))` (e.g., `('`', 3, "```rust")`).
+fn active_markdown_fence(text: &str) -> Option<(char, usize, String)> {
+    let mut open: Option<(char, usize, String)> = None;
+    for line in text.lines() {
+        let trimmed_lead = line.trim_start_matches(' ');
+        let lead_spaces = line.len().saturating_sub(trimmed_lead.len());
+        if lead_spaces > 3 {
+            continue;
+        }
+        let first = trimmed_lead.chars().next();
+        if !matches!(first, Some('`' | '~')) {
+            continue;
+        }
+        let ch = first.unwrap();
+        let run_len = trimmed_lead.chars().take_while(|&c| c == ch).count();
+        if run_len < 3 {
+            continue;
+        }
+        let after = &trimmed_lead[run_len..];
+        if let Some((open_ch, open_len, _)) = &open {
+            if ch == *open_ch && run_len >= *open_len && after.trim().is_empty() {
+                open = None;
+            }
+        } else {
+            // Backtick info strings cannot contain backticks per CommonMark.
+            if ch == '`' && after.contains('`') {
+                continue;
+            }
+            let open_line = format!(
+                "{}{}",
+                std::iter::repeat_n(ch, run_len).collect::<String>(),
+                after.trim_end()
+            );
+            open = Some((ch, run_len, open_line));
+        }
+    }
+    open
+}
+
+fn is_closing_fence_line(line: &str, open_ch: char, open_len: usize) -> bool {
+    let trimmed_lead = line.trim_start_matches(' ');
+    let lead_spaces = line.len().saturating_sub(trimmed_lead.len());
+    if lead_spaces > 3 {
+        return false;
+    }
+    let run_len = trimmed_lead.chars().take_while(|&c| c == open_ch).count();
+    run_len >= open_len && trimmed_lead[run_len..].trim().is_empty()
+}
+
+/// Splits an oversized message into sequential chunks `<= max_chars` (by Unicode scalar count),
+/// preferring paragraph (`\n\n`), line (`\n`), and whitespace boundaries before falling back to
+/// exact char boundaries. Preserves Markdown fenced code blocks across chunk boundaries by
+/// closing an open fence at the end of chunk N and reopening the exact ` ```lang ` header on
+/// chunk N+1. Never panics on CJK/emoji UTF-8 input.
+pub fn split_long_message_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= limit {
+        return vec![trimmed.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    let mut carry_fence: Option<(char, usize, String)> = None;
+
+    while !rest.is_empty() {
+        // If we are carrying an open fence and the remaining text immediately begins with its
+        // closing fence line, consume that closing line instead of emitting an empty code block.
+        if let Some((fch, flen, _)) = carry_fence {
+            let first_line = rest.lines().next().unwrap_or("");
+            if is_closing_fence_line(first_line, fch, flen) {
+                rest = rest[first_line.len()..].trim_start_matches(['\r', '\n']);
+                carry_fence = None;
+                continue;
+            }
+        }
+
+        let prefix = carry_fence
+            .as_ref()
+            .map(|(_, _, open_line)| format!("{open_line}\n"))
+            .unwrap_or_default();
+        let prefix_chars = prefix.chars().count();
+        let body_limit = limit.saturating_sub(prefix_chars).max(1);
+
+        if rest.chars().count() <= body_limit {
+            let tail = rest.trim_end();
+            if !tail.is_empty() {
+                let mut combined = format!("{prefix}{tail}");
+                if let Some((fch, flen, _)) = active_markdown_fence(&combined) {
+                    let close = format!("\n{}", std::iter::repeat_n(fch, flen).collect::<String>());
+                    if combined.chars().count() + close.chars().count() <= limit {
+                        combined.push_str(&close);
+                    }
+                }
+                out.push(combined);
+            }
+            break;
+        }
+
+        // Only reserve room for a closing fence (`\n``` `) when inside a carried fence or when
+        // the current window actually opens a fenced code block, so plain-text/CJK splits use
+        // the full `limit` budget cleanly.
+        let full_end_byte = rest
+            .char_indices()
+            .nth(body_limit)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let full_win = &rest[..full_end_byte];
+        let needs_fence_reserve =
+            carry_fence.is_some() || full_win.contains("```") || full_win.contains("~~~");
+        let reserve_close = if needs_fence_reserve {
+            carry_fence.as_ref().map_or(4, |(_, flen, _)| flen + 1)
+        } else {
+            0
+        };
+        let eff_body_limit = if reserve_close > 0 && body_limit > reserve_close + 8 {
+            body_limit - reserve_close
+        } else {
+            body_limit
+        };
+        let min_split_chars = (eff_body_limit * 2 / 5).max(1);
+        let min_ws_chars = (eff_body_limit / 2).max(1);
+
+        let end_byte = rest
+            .char_indices()
+            .nth(eff_body_limit)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let win = &rest[..end_byte];
+        let mut chosen: Option<(usize, usize)> = None;
+
+        if let Some(pos) = win.rfind("\n\n")
+            && win[..pos].chars().count() >= min_split_chars
+        {
+            chosen = Some((pos, pos + 2));
+        }
+        if chosen.is_none()
+            && let Some(pos) = win.rfind('\n')
+            && win[..pos].chars().count() >= min_split_chars
+        {
+            chosen = Some((pos, pos + 1));
+        }
+        if chosen.is_none()
+            && let Some((pos, ch)) = win.char_indices().rev().find(|(_, c)| c.is_whitespace())
+            && win[..pos].chars().count() >= min_ws_chars
+        {
+            chosen = Some((pos, pos + ch.len_utf8()));
+        }
+
+        let (cut_end, next_start) = chosen.unwrap_or((end_byte, end_byte));
+        let piece = rest[..cut_end].trim_end();
+        let mut chunk_str = if prefix.is_empty() {
+            piece.to_string()
+        } else {
+            format!("{prefix}{piece}")
+        };
+        let open_after = active_markdown_fence(&chunk_str);
+        if let Some((fch, flen, ref _open_line)) = open_after {
+            let close = format!("\n{}", std::iter::repeat_n(fch, flen).collect::<String>());
+            chunk_str.push_str(&close);
+        }
+        if !piece.is_empty() {
+            out.push(chunk_str);
+        }
+        carry_fence = open_after;
+
+        let advance = next_start.max(1);
+        rest = rest[advance..].trim_start_matches(['\r', '\n']);
+        if chosen.is_some() && !rest.is_empty() && piece.is_empty() {
+            // Safeguard against leading separator strips
+            rest = rest.trim_start();
+        }
+    }
+    out
+}
+
+/// Suggests a semantic filename and MIME type when converting a long draft/paste into a snippet file.
+pub fn suggest_long_message_snippet_file(text: &str) -> (String, String) {
+    let t = text.trim();
+    if ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+        && serde_json::from_str::<serde_json::Value>(t).is_ok()
+    {
+        return ("payload.json".to_string(), "application/json".to_string());
+    }
+    if t.contains("diff --git ") || (t.contains("--- ") && t.contains("+++ ") && t.contains("@@ "))
+    {
+        return ("changes.diff".to_string(), "text/x-diff".to_string());
+    }
+    let log_hits = t
+        .lines()
+        .take(30)
+        .filter(|line| {
+            let l = line.trim();
+            l.contains("[ERROR]")
+                || l.contains("[WARN]")
+                || l.contains("[INFO]")
+                || l.starts_with("ERROR ")
+                || l.starts_with("WARN ")
+                || l.starts_with("Traceback (most recent call last):")
+                || l.starts_with("stack backtrace:")
+                || (l.len() > 20
+                    && l.as_bytes().get(4) == Some(&b'-')
+                    && l.as_bytes().get(7) == Some(&b'-')
+                    && (l.as_bytes().get(10) == Some(&b'T') || l.as_bytes().get(10) == Some(&b' ')))
+        })
+        .count();
+    if log_hits >= 2
+        || t.contains("Traceback (most recent call last):")
+        || t.contains("stack backtrace:")
+    {
+        return ("output.log".to_string(), "text/plain".to_string());
+    }
+    let suggested = oarchat_markdown::suggest_code_filename(t);
+    let lower = suggested.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "snippet.txt" | "code.txt" | "paste.txt") {
+        let mime = if lower.ends_with(".json") {
+            "application/json"
+        } else if lower.ends_with(".md") {
+            "text/markdown"
+        } else if lower.ends_with(".diff") || lower.ends_with(".patch") {
+            "text/x-diff"
+        } else {
+            "text/plain"
+        };
+        return (suggested, mime.to_string());
+    }
+    let md_hits = t
+        .lines()
+        .take(30)
+        .filter(|line| {
+            let s = line.trim_start();
+            s.starts_with("# ")
+                || s.starts_with("## ")
+                || s.starts_with("### ")
+                || s.starts_with("- [ ] ")
+                || s.starts_with("- [x] ")
+                || s.starts_with("| ---")
+                || s.starts_with("```")
+        })
+        .count();
+    if md_hits >= 2 {
+        return ("notes.md".to_string(), "text/markdown".to_string());
+    }
+    ("message-snippet.txt".to_string(), "text/plain".to_string())
+}
+
+/// Extracts a bounded multi-line snippet head (`<= max_lines` lines) and total line count
+/// for the Discord/Slack-style inline snippet preview card in the chat stream.
+pub fn extract_snippet_preview_lines(raw: &str, max_lines: usize) -> (String, usize) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let total_lines = lines.len();
+    let take_n = max_lines.max(1);
+    let mut out_lines: Vec<String> = Vec::with_capacity(take_n.min(total_lines));
+    for line in lines.into_iter().take(take_n) {
+        if line.chars().count() > 160 {
+            let truncated: String = line.chars().take(159).collect();
+            out_lines.push(format!("{truncated}\u{2026}"));
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) && out_lines.len() > 1 {
+        out_lines.pop();
+    }
+    (out_lines.join("\n"), total_lines)
 }
 
 pub(crate) const CONNECTION_GRACE_MS: u64 = 2_500;
@@ -273,15 +561,16 @@ define_types! {
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
         RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support, Analytics, Apps }
-        WorkspaceAppId { Pulse, Beacon }
-        WorkspaceAppCategory { All, Growth, Ops }
+        WorkspaceAppId { Issues, Pulse, Beacon }
+        WorkspaceAppCategory { All, Workflow, Growth, Ops }
+        AppsViewMode { Grid, List }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
         WorkspaceOverviewSubView { Sso, Scim, WhiteLabel }
         FilesViewMode { List, Grid }
         FilesSortOrder { Newest, Oldest, Largest, NameAsc }
-        RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook }
+        RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook, ChannelIssues }
         MembersFilter { All, Online, Admins }
         SearchCategory { All, Messages, Channels, Members }
         SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, LiveSupport, Developer, DataExport, AuditLogs }
@@ -406,18 +695,6 @@ define_types! {
             FilesChannelPickerSheet,
             FilesSortPickerSheet,
             LinkActionSheet { url: String, collapse_key: Option<String>, collapsed: bool },
-            ConfirmLocalFileUpload {
-                scope: ComposerScope,
-                channel_id: Uuid,
-                paths: Vec<(String, String)>,
-                file_sizes: Vec<u64>,
-            },
-            ConfirmNotebookLocalFileDrop {
-                note_id: Uuid,
-                paths: Vec<(String, String)>,
-                file_sizes: Vec<u64>,
-                shared_channel_name: Option<String>,
-            },
             UploadQuotaBlocked(Box<UploadQuotaBlockState>),
             DesktopUpdateDialog,
             NotebookSecurity,
@@ -657,6 +934,8 @@ define_types! {
             image_url: Option<String>,
             image_width: Option<u32>,
             image_height: Option<u32>,
+            image_kind: Option<String>,
+            avatar_url: Option<String>,
         }
         OAuthProviderItem { id: String, label: String, authorize_url: String }
         DeviceSessionItem { id: String, device_name: String, platform: String, ip: String, last_used_at: Option<DateTime<Utc>>, current: bool }
@@ -770,14 +1049,20 @@ pub struct WorkspaceAppDescriptor {
     pub category: WorkspaceAppCategory,
     pub icon: oarchat_ui::TideIcon,
     pub restricted_from_guests: bool,
+    /// Whether this app owns secondary navigation that takes over the Desktop
+    /// borderless `P::canvas()` sidebar slot (Scheme A). Dashboard / full-width
+    /// apps (`Pulse`, `Beacon`) set this to `false` so they open at 100% width.
+    pub has_canvas_sidebar: bool,
 }
 
 impl WorkspaceAppCategory {
-    pub const ALL: &'static [WorkspaceAppCategory] = &[Self::All, Self::Growth, Self::Ops];
+    pub const ALL: &'static [WorkspaceAppCategory] =
+        &[Self::All, Self::Workflow, Self::Growth, Self::Ops];
 
     pub const fn slug(self) -> &'static str {
         match self {
             Self::All => "all",
+            Self::Workflow => "workflow",
             Self::Growth => "growth",
             Self::Ops => "ops",
         }
@@ -786,6 +1071,7 @@ impl WorkspaceAppCategory {
     pub const fn label_key(self) -> &'static str {
         match self {
             Self::All => "appsCategoryAll",
+            Self::Workflow => "appsCategoryWorkflow",
             Self::Growth => "appsCategoryGrowth",
             Self::Ops => "appsCategoryOps",
         }
@@ -795,7 +1081,7 @@ impl WorkspaceAppCategory {
 impl WorkspaceAppId {
     /// Ordered registry of workspace apps. Adding a future app only requires adding a variant,
     /// registering its descriptor here, and matching it in `apps_view` — keeping the Left Rail clean.
-    pub const ALL: &'static [WorkspaceAppId] = &[Self::Pulse, Self::Beacon];
+    pub const ALL: &'static [WorkspaceAppId] = &[Self::Issues, Self::Pulse, Self::Beacon];
 
     pub const fn slug(self) -> &'static str {
         self.descriptor().slug
@@ -803,6 +1089,17 @@ impl WorkspaceAppId {
 
     pub const fn descriptor(self) -> WorkspaceAppDescriptor {
         match self {
+            Self::Issues => WorkspaceAppDescriptor {
+                id: Self::Issues,
+                slug: "issues",
+                title_key: "appsIssuesTitle",
+                subtitle_key: "appsIssuesSubtitle",
+                description_key: "appsIssuesDescription",
+                category: WorkspaceAppCategory::Workflow,
+                icon: oarchat_ui::TideIcon::Issues,
+                restricted_from_guests: true,
+                has_canvas_sidebar: true,
+            },
             Self::Pulse => WorkspaceAppDescriptor {
                 id: Self::Pulse,
                 slug: "pulse",
@@ -812,6 +1109,7 @@ impl WorkspaceAppId {
                 category: WorkspaceAppCategory::Growth,
                 icon: oarchat_ui::TideIcon::TrendingUp,
                 restricted_from_guests: true,
+                has_canvas_sidebar: false,
             },
             Self::Beacon => WorkspaceAppDescriptor {
                 id: Self::Beacon,
@@ -822,6 +1120,7 @@ impl WorkspaceAppId {
                 category: WorkspaceAppCategory::Ops,
                 icon: oarchat_ui::TideIcon::Server,
                 restricted_from_guests: true,
+                has_canvas_sidebar: false,
             },
         }
     }
@@ -1584,6 +1883,8 @@ compact_items! {
         analytics: crate::analytics_state::AnalyticsClientState,
         monitor_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>>,
         monitor: crate::monitor_state::MonitorClientState,
+        issue_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::IssueCardDto>>,
+        issues: crate::issues_state::IssuesClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
@@ -1597,6 +1898,7 @@ compact_items! {
         has_any_email_metas_memo: Memo<bool>,
         has_any_analytics_cards_memo: Memo<bool>,
         has_any_monitor_cards_memo: Memo<bool>,
+        has_any_issue_cards_memo: Memo<bool>,
     }
 }
 
@@ -1823,11 +2125,24 @@ macro_rules! define_client_store {
     };
 }
 
+/// RAII single-flight guard held while an OS-native sheet/picker (`PHPickerViewController`,
+/// `UIDocumentPickerViewController`, camera) is presenting or open so double-taps or
+/// cross-picker triggers cannot collide on iOS `_UISheetPresentationController`.
+pub struct NativePickerGuard {
+    in_flight: Signal<bool>,
+}
+
+impl Drop for NativePickerGuard {
+    fn drop(&mut self) {
+        let _ = self.in_flight.try_set(false);
+    }
+}
+
 define_client_store! {
     (c: StoreInit)
     sig_def {
         access_token: Option<String>, refresh_token: Option<String>, ws_connected: bool, ws_connecting: bool, ws_generation: u64,
-        session_restoring: bool, session_restore_backoff_pending: bool, connection_grace_active: bool, ws_consecutive_failures: u32,
+        session_restoring: bool, session_restore_backoff_pending: bool, connection_grace_active: bool, ws_syncing_visible: bool, ws_consecutive_failures: u32,
         auth_loading: bool, quiet_hours: QuietHours, notification_permission_denied: bool, desktop_attention_seq: u64,
         demo_enabled: bool, demo_sandbox_mode: bool, demo_reset_interval_hours: u64,
         local_demo_active: bool,
@@ -1923,6 +2238,9 @@ define_client_store! {
         avatar_crop_busy: bool, avatar_crop_error: Option<String>,
         avatar_picker_selected_id: String, avatar_picker_busy: bool, avatar_picker_error: Option<String>,
         file_preview_content: Option<(Uuid, String)>,
+        file_preview_parsed: Option<(Uuid, std::sync::Arc<crate::file_preview::ParsedFilePreview>)>,
+        file_preview_error: Option<(Uuid, crate::file_preview::FilePreviewDecodeError)>,
+        file_preview_loading_id: Option<Uuid>,
         file_preview_truncated: bool,
         file_preview_request_seq: u64,
         web_share_ready_bytes: Option<(Uuid, Vec<u8>)>,
@@ -1932,6 +2250,9 @@ define_client_store! {
         code_block_wrap_ids: HashSet<String>, copied_code_block_ids: HashSet<String>,
         code_block_expanded_ids: HashSet<String>, details_expanded_ids: HashSet<String>,
         revealed_spoiler_ids: HashSet<String>, composer_large_paste: Option<String>,
+        composer_expanded: bool, composer_auto_convert_undo: Option<(Uuid, String)>,
+        expanded_long_messages: HashSet<Uuid>, inline_snippet_previews: HashMap<Uuid, String>,
+        pending_outbox_grace_ids: HashSet<Uuid>,
         markdown_source_mode: bool,
         collapsed_link_previews: HashSet<String>, pending_oauth_pkce: Option<(String, String, String)>,
         current_avatar_preset: Option<String>, current_avatar_preset_file_id: Option<Uuid>, members_query: String, command_palette_open: bool,
@@ -2008,8 +2329,7 @@ define_client_store! {
         desktop_update_last_checked_at: Option<DateTime<Utc>>,
         session_restore_retry_actions_visible: bool,
         media_staging: Option<crate::media_staging::MediaStagingState>,
-        stashed_media_staging: Option<crate::media_staging::MediaStagingState>,
-        media_staging_caption: String,
+        stashed_media_staging: Vec<crate::media_staging::MediaStagingState>,
         pending_media_auto_send: Option<crate::media_staging::PendingMediaAutoSend>,
         internal_only_msg_ids: HashSet<Uuid>,
         message_icon_emojis: HashMap<Uuid, String>,
@@ -2085,6 +2405,7 @@ define_client_store! {
         pub session_restore_inflight: (u64, bool),
         pub session_restore_retry_attempt: u32,
         pub connection_grace_gen: u64,
+        pub ws_syncing_gen: u64,
         pub ws_last_rx_ms: i64,
         pub ws_probe_gen: u64,
         pub session_token_origin: Option<String>,
@@ -2134,7 +2455,9 @@ define_client_store! {
         pub thumbhash_queue: VecDeque<(Uuid, String, u64, u64, u64)>, pub thumbhash_drain_scheduled: bool,
         pub unfurl_active_count: usize, pub unfurl_queue: VecDeque<(String, u64, u64, u64)>,
         pub link_preview_remote_images: HashMap<String, String>,
+        pub link_preview_remote_avatars: HashMap<String, String>,
         pub unfurl_image_inflight: HashSet<String>,
+        pub unfurl_avatar_inflight: HashSet<String>,
         pub unfurl_image_active_count: usize,
         pub unfurl_image_queue: VecDeque<(String, String, LinkPreviewItem, u64, u64, u64)>,
         pub emoji_memory_records: Vec<EmojiMemoryRecord>,
@@ -2198,6 +2521,10 @@ define_client_store! {
         pub custom_shortcuts: Signal<CustomShortcuts> = signal(load_persisted_custom_shortcuts()),
         pub online_user_ids: Signal<HashSet<Uuid>> = c.online_user_ids_sig,
         pub qr_svg_cache: Stored<ByteBoundedLru<String, SharedString>> = stored(ByteBoundedLru::new(8, 256 * 1024)),
+        pub max_message_chars: Signal<usize> = signal(DEFAULT_MAX_MESSAGE_CHARS),
+        pub max_draft_chars: Signal<usize> = signal(DEFAULT_MAX_MESSAGE_CHARS),
+        pub inline_snippet_inflight: Stored<HashSet<Uuid>> = stored(HashSet::new()),
+        pub local_snippet_bodies: Stored<HashMap<Uuid, String>> = stored(HashMap::new()),
         pub active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>> = c.active_channel_messages_memo,
         pub member_index_memo: Memo<Arc<MemberIndex>> = c.member_index_memo,
         pub mention_names_memo: Memo<Arc<MentionNameIndex>> = c.mention_names_memo,
@@ -2223,6 +2550,9 @@ define_client_store! {
         pub monitor_cards: Signal<HashMap<Uuid, oarchat_protocol::MonitorCardDto>> = c.monitor_cards_sig,
         pub has_any_monitor_cards_memo: Memo<bool> = c.has_any_monitor_cards_memo,
         pub monitor: crate::monitor_state::MonitorClientState = c.monitor,
+        pub issue_cards: Signal<HashMap<Uuid, oarchat_protocol::IssueCardDto>> = c.issue_cards_sig,
+        pub has_any_issue_cards_memo: Memo<bool> = c.has_any_issue_cards_memo,
+        pub issues: crate::issues_state::IssuesClientState = c.issues,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -2232,12 +2562,19 @@ define_client_store! {
         pub files_sort: Signal<FilesSortOrder> = signal(FilesSortOrder::Newest),
         pub files_view_mode: Signal<FilesViewMode> = signal(FilesViewMode::List),
         pub mobile_chat_open: Signal<bool> = signal(c.initial_mobile_chat),
+        pub native_picker_in_flight: Signal<bool> = signal(false),
         pub right_panel: Signal<RightPanel> = signal(RightPanel::None),
         pub sidebar_collapsed_desktop: Signal<bool> = signal(false),
         pub home_views_folded: Signal<bool> = signal(false),
         pub active_workspace_app: Signal<Option<WorkspaceAppId>> = signal(None),
         pub pinned_rail_apps: Signal<Vec<WorkspaceAppId>> = signal(Vec::new()),
         pub apps_sidebar_collapsed: Signal<bool> = signal(false),
+        pub apps_switcher_menu_open: Signal<bool> = signal(false),
+        pub apps_rail_popover_open: Signal<bool> = signal(false),
+        pub apps_pin_cap_notice: Signal<bool> = signal(false),
+        pub apps_view_mode: Signal<AppsViewMode> = signal(AppsViewMode::Grid),
+        pub apps_mobile_search_open: Signal<bool> = signal(false),
+        pub apps_mobile_sheet_app: Signal<Option<WorkspaceAppId>> = signal(None),
         pub apps_search_query: Signal<String> = signal(String::new()),
         pub apps_category_filter: Signal<WorkspaceAppCategory> = signal(WorkspaceAppCategory::All),
         pub sidebar_auto_tucked: Signal<bool> = signal(false),
@@ -2518,6 +2855,52 @@ impl_store_inlines! {
         self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
         self.connection_grace_active.set(false);
     }
+    // Arms a delayed (`600ms`) reconnect-sync indicator so fast catch-ups never flicker,
+    // while slow catch-ups surface a calm `"Syncing…"` cue (with a 12s auto-clear ceiling).
+    pub fn begin_reconnect_sync_indicator(self) -> u64 {
+        if !self.live_mode.get_untracked() || !self.ws_connected.get_untracked() {
+            return 0;
+        }
+        let next_gen = self.ws_syncing_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            if *g == 0 {
+                *g = 1;
+            }
+            *g
+        });
+        self.ws_syncing_visible.set(false);
+        crate::live_api::spawn_app(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_millis(600)).await;
+            let still_active = self
+                .ws_syncing_gen
+                .try_with(|g| *g == next_gen)
+                .unwrap_or(false);
+            if !still_active || !self.ws_connected.get_untracked() {
+                return;
+            }
+            self.ws_syncing_visible.set(true);
+            nsh_core::prelude::timer(std::time::Duration::from_millis(12_000)).await;
+            let still_same = self
+                .ws_syncing_gen
+                .try_with(|g| *g == next_gen)
+                .unwrap_or(false);
+            if still_same {
+                self.ws_syncing_visible.set(false);
+            }
+        });
+        next_gen
+    }
+    pub fn end_reconnect_sync_indicator(self, sync_gen: u64) {
+        let should_clear = sync_gen == 0
+            || self
+                .ws_syncing_gen
+                .try_with(|g| *g == sync_gen)
+                .unwrap_or(false);
+        if should_clear {
+            self.ws_syncing_gen.with(|g| *g = g.wrapping_add(1));
+            self.ws_syncing_visible.set(false);
+        }
+    }
     pub fn connection_ui_state(self) -> ConnectionUiState {
         if !self.live_mode.get() {
             return ConnectionUiState::Online;
@@ -2528,7 +2911,11 @@ impl_store_inlines! {
             return ConnectionUiState::Offline;
         }
         if self.ws_connected.get() {
-            return ConnectionUiState::Online;
+            return if self.ws_syncing_visible.get() {
+                ConnectionUiState::SyncingVisible
+            } else {
+                ConnectionUiState::Online
+            };
         }
         let connecting = self.ws_connecting.get()
             || self.session_restoring.get()
@@ -2547,7 +2934,9 @@ impl_store_inlines! {
     pub fn is_connection_online(self) -> bool {
         matches!(
             self.connection_ui_state(),
-            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet
+            ConnectionUiState::Online
+                | ConnectionUiState::ConnectingQuiet
+                | ConnectionUiState::SyncingVisible
         )
     }
     pub(crate) fn toast_restoring_or_offline(self) {
@@ -2854,6 +3243,60 @@ impl_store_inlines! {
     pub fn toggle_details_expanded(self, key: String) { Self::toggle_bounded_set(self.details_expanded_ids, key); }
     pub fn toggle_spoiler_revealed(self, key: String) { Self::toggle_bounded_set(self.revealed_spoiler_ids, key); }
     pub fn toggle_link_preview_collapsed(self, key: String) { Self::toggle_bounded_set(self.collapsed_link_previews, key); }
+    pub fn toggle_long_message_expanded(self, msg_id: Uuid) {
+        self.expanded_long_messages.update(|set| {
+            if !set.remove(&msg_id) {
+                if set.len() >= MAX_EPHEMERAL_UI_SET {
+                    set.clear();
+                }
+                set.insert(msg_id);
+            }
+        });
+    }
+    pub fn effective_max_message_chars(self) -> usize {
+        self.max_message_chars.get().clamp(200, 100_000)
+    }
+    pub fn effective_max_message_chars_untracked(self) -> usize {
+        self.max_message_chars.get_untracked().clamp(200, 100_000)
+    }
+    pub fn effective_max_draft_chars_untracked(self) -> usize {
+        self.max_draft_chars.get_untracked().clamp(200, 100_000)
+    }
+    pub fn apply_messaging_limits(self, limits: &oarchat_protocol::models::ClientMessagingLimitsDto) {
+        let msg_max = limits.max_message_chars.clamp(200, 100_000);
+        let draft_max = limits.max_draft_chars.clamp(200, 100_000);
+        batch(|| {
+            if self.max_message_chars.get_untracked() != msg_max {
+                self.max_message_chars.set(msg_max);
+            }
+            if self.max_draft_chars.get_untracked() != draft_max {
+                self.max_draft_chars.set(draft_max);
+            }
+        });
+    }
+    pub fn cache_inline_snippet_preview(self, file_id: Uuid, raw: &str) {
+        let (preview, _) = extract_snippet_preview_lines(raw, 5);
+        if preview.trim().is_empty() {
+            return;
+        }
+        self.inline_snippet_previews.update(|m| {
+            if m.len() >= 128 && !m.contains_key(&file_id) {
+                m.clear();
+            }
+            m.insert(file_id, preview);
+        });
+    }
+    pub fn cache_local_snippet_body(self, file_id: Uuid, raw: String) {
+        if raw.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        self.local_snippet_bodies.with(|m| {
+            if m.len() >= 16 && !m.contains_key(&file_id) {
+                m.clear();
+            }
+            m.insert(file_id, raw);
+        });
+    }
     pub fn insert_resolved_file_url_with_bytes(self, file_id: Uuid, variant: MediaVariant, url: SharedString, backing_bytes: usize) { let est = backing_bytes.max(url.len()).max(64); self.resolved_file_urls.insert_with_evict((file_id, variant), url, est, |old| revoke_blob_url_if_needed(old.as_str())); }
     pub fn insert_resolved_file_url(self, file_id: Uuid, variant: MediaVariant, url: SharedString) { let est = url.len().max(64); self.insert_resolved_file_url_with_bytes(file_id, variant, url, est); }
     pub fn insert_resolved_avatar_url_with_bytes(self, file_id: Uuid, url: SharedString, backing_bytes: usize) { let est = backing_bytes.max(url.len()).max(64); self.resolved_avatar_urls.insert_with_evict(file_id, url, est, |old| revoke_blob_url_if_needed(old.as_str())); }
@@ -4874,6 +5317,19 @@ impl_store_inlines! {
         }
     }
 
+    // Acquires a single-flight RAII guard while a native OS sheet/picker (`PHPicker`,
+    // `UIDocumentPicker`, camera) is presenting or open, preventing double-tap or
+    // cross-picker collisions that can corrupt iOS `_UISheetPresentationController`.
+    pub fn try_acquire_native_picker_guard(self) -> Option<NativePickerGuard> {
+        if self.native_picker_in_flight.get_untracked() {
+            return None;
+        }
+        self.native_picker_in_flight.set(true);
+        Some(NativePickerGuard {
+            in_flight: self.native_picker_in_flight,
+        })
+    }
+
     // Pops the active mobile `NavStack` screen cleanly.
     // On iOS compact shell, delegates to native `UINavigationController::popViewControllerAnimated`
     // so the leaving screen's subviews stay intact during the slide animation and NSH's
@@ -5218,6 +5674,7 @@ impl_store_inlines! {
                 4
             };
             self.demo_reset_interval_hours.set(hrs);
+            self.apply_messaging_limits(&cfg.messaging_limits);
         });
     }
     pub fn clear_local_cache_in_memory(self) {
@@ -5263,6 +5720,9 @@ impl_store_inlines! {
                 if let Some(ref img) = p.image_url {
                     revoke_blob_url_if_needed(img);
                 }
+                if let Some(ref av) = p.avatar_url {
+                    revoke_blob_url_if_needed(av);
+                }
             });
             self.unfurl_inflight.set(HashSet::new());
             self.unfurl_negative_cache.with(TtlKeySet::clear);
@@ -5270,9 +5730,14 @@ impl_store_inlines! {
             self.unfurl_active_count.replace(0);
             self.unfurl_queue.with(VecDeque::clear);
             self.link_preview_remote_images.with(HashMap::clear);
+            self.link_preview_remote_avatars.with(HashMap::clear);
             self.unfurl_image_inflight.with(HashSet::clear);
+            self.unfurl_avatar_inflight.with(HashSet::clear);
             self.unfurl_image_active_count.replace(0);
             self.unfurl_image_queue.with(VecDeque::clear);
+            self.inline_snippet_previews.set(HashMap::new());
+            self.inline_snippet_inflight.with(HashSet::clear);
+            self.local_snippet_bodies.with(HashMap::clear);
             self.collapsed_link_previews.set(HashSet::new());
             self.qr_svg_cache.with(ByteBoundedLru::clear);
             self.recent_channel_lru.with(VecDeque::clear);
@@ -5350,10 +5815,11 @@ impl_store_inlines! {
     pub fn open_create_channel(self, category_id: Option<Uuid>) { batch(|| { set_defaults!(self.new_channel_name, self.new_channel_topic, self.new_channel_private, self.new_channel_member_ids, self.new_channel_member_query); self.new_channel_category_id.set(category_id); self.overlay.set(Some(ActiveOverlay::CreateChannel)); }); }
     pub fn open_channel_settings(self, channel_id: Uuid) { if !channel_id.is_nil() { if self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).is_some_and(|c| c.kind == "dm")) { self.set_right_panel_adaptive(RightPanel::ChannelSettings); } else { self.overlay.set(Some(ActiveOverlay::ChannelSettings(channel_id))); } } }
     pub(crate) fn clear_active_workspace_view_state(self) { let own = self.current_user_avatar_url.with_untracked(|u| parse_avatar_file_id(u.as_deref())); batch(|| self.reset_workspace_data_and_caches(own)); }
-    pub fn open_command_palette(self) { batch(|| { set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open); self.reset_command_palette(true); }); }
+    pub fn open_command_palette(self) { batch(|| { set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open, self.apps_switcher_menu_open, self.apps_rail_popover_open); self.apps_mobile_sheet_app.set(None); self.reset_command_palette(true); }); }
     pub fn open_command_palette_in_channel(self, channel_id: Uuid) {
         batch(|| {
-            set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open);
+            set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open, self.apps_switcher_menu_open, self.apps_rail_popover_open);
+            self.apps_mobile_sheet_app.set(None);
             self.reset_command_palette(true);
             if !channel_id.is_nil() {
                 self.command_channel_filter.set(Some(channel_id));
@@ -5524,6 +5990,15 @@ impl_store_inlines! {
             let raw = self.inline_edit_draft.get_untracked();
             let next = oarchat_markdown::close_unclosed_code_block_if_needed(raw.trim());
             if next.is_empty() {
+                return;
+            }
+            let max_chars = self.effective_max_message_chars_untracked();
+            if next.chars().count() > max_chars {
+                let max_s = format_grouped_usize(max_chars);
+                self.show_toast(
+                    self.tr_args("composerOverLimitToast", &[("max", &max_s)]),
+                    OpsToastTone::Warning,
+                );
                 return;
             }
             let orig_raw = self.find_message_body_untracked(mid)
@@ -6450,6 +6925,8 @@ compact_items! {
             let analytics = crate::analytics_state::AnalyticsClientState::new();
             let monitor_cards_sig = signal(HashMap::new());
             let monitor = crate::monitor_state::MonitorClientState::new();
+            let issue_cards_sig = signal(HashMap::new());
+            let issues = crate::issues_state::IssuesClientState::new();
             let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
             let notebook = crate::notebook_state::NotebookClientState::new(
                 live_mode,
@@ -6704,6 +7181,7 @@ compact_items! {
             let has_any_email_metas_memo = computed(move || email_metas_sig.with(|m| !m.is_empty()));
             let has_any_analytics_cards_memo = computed(move || analytics_cards_sig.with(|m| !m.is_empty()));
             let has_any_monitor_cards_memo = computed(move || monitor_cards_sig.with(|m| !m.is_empty()));
+            let has_any_issue_cards_memo = computed(move || issue_cards_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
@@ -6714,12 +7192,12 @@ compact_items! {
                 channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
                 notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook, analytics_cards_sig, analytics,
-                monitor_cards_sig, monitor,
+                monitor_cards_sig, monitor, issue_cards_sig, issues,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
                 viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
                 has_any_structured_cards_memo, has_any_email_metas_memo, has_any_analytics_cards_memo,
-                has_any_monitor_cards_memo,
+                has_any_monitor_cards_memo, has_any_issue_cards_memo,
             });
             store
                 .notebook
@@ -6978,7 +7456,7 @@ compact_items! {
                         .media_staging
                         .with_untracked(|opt| opt.as_ref().is_some_and(|st| st.sending));
                     if !busy {
-                        crate::media_staging::dismiss_media_staging_and_cleanup(self);
+                        crate::media_staging::close_media_staging_preview(self);
                     }
                 }
                 ActiveOverlay::EmojiPicker => {
@@ -7059,9 +7537,7 @@ compact_items! {
                         self.close_overlay();
                     }
                 }
-                ActiveOverlay::ConfirmLocalFileUpload { .. }
-                | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
-                | ActiveOverlay::UploadQuotaBlocked(_) => {
+                ActiveOverlay::UploadQuotaBlocked(_) => {
                     self.close_overlay();
                 }
                 ActiveOverlay::DesktopUpdateDialog => {
@@ -7364,6 +7840,15 @@ compact_items! {
                 if self.file_preview_content.with_untracked(Option::is_some) {
                     self.file_preview_content.set(None);
                 }
+                if self.file_preview_parsed.with_untracked(Option::is_some) {
+                    self.file_preview_parsed.set(None);
+                }
+                if self.file_preview_error.with_untracked(Option::is_some) {
+                    self.file_preview_error.set(None);
+                }
+                if self.file_preview_loading_id.with_untracked(Option::is_some) {
+                    self.file_preview_loading_id.set(None);
+                }
                 if self.file_preview_truncated.get_untracked() {
                     self.file_preview_truncated.set(false);
                 }
@@ -7393,7 +7878,6 @@ compact_items! {
                     | ActiveOverlay::ConfirmDestroyNotebookNote(_)
                     | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
                     | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
-                    | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
                     | ActiveOverlay::ConfirmResetNotebookVault
             )
         }
@@ -7421,8 +7905,26 @@ compact_items! {
         }
         pub fn insert_link_preview_with_bytes(self, preview: LinkPreviewItem, backing_bytes: usize) {
             let key = preview.url.clone();
-            let est = preview.url.len() + preview.title.len() + preview.description.len() + preview.image_url.as_ref().map_or(0, |u| u.len().max(backing_bytes)) + 256;
-            self.link_previews.insert_with_evict(key, Arc::new(preview), est, |old| { if let Some(ref img) = old.image_url { revoke_blob_url_if_needed(img); } });
+            let new_img = preview.image_url.clone();
+            let new_av = preview.avatar_url.clone();
+            let est = preview.url.len()
+                + preview.title.len()
+                + preview.description.len()
+                + preview.image_url.as_ref().map_or(0, |u| u.len().max(backing_bytes))
+                + preview.avatar_url.as_ref().map_or(0, |u| u.len().max(backing_bytes))
+                + 256;
+            self.link_previews.insert_with_evict(key, Arc::new(preview), est, |old| {
+                if let Some(ref img) = old.image_url
+                    && new_img.as_deref() != Some(img.as_str())
+                {
+                    revoke_blob_url_if_needed(img);
+                }
+                if let Some(ref av) = old.avatar_url
+                    && new_av.as_deref() != Some(av.as_str())
+                {
+                    revoke_blob_url_if_needed(av);
+                }
+            });
         }
         /// Evicts cached messages for all non-active channels from RAM (preserving pending
         /// outbox messages and the active thread's root channel) so switching back after a
@@ -7524,6 +8026,16 @@ compact_items! {
                 .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
             {
                 self.monitor_cards.update(|m| {
+                    for k in keys {
+                        m.remove(k);
+                    }
+                });
+            }
+            if self
+                .issue_cards
+                .with_untracked(|m| keys.iter().any(|k| m.contains_key(k)))
+            {
+                self.issue_cards.update(|m| {
                     for k in keys {
                         m.remove(k);
                     }
@@ -7811,7 +8323,8 @@ compact_items! {
         fn reset_composer_ephemeral_preserving_attachments(self) {
             set_defaults!(
                 self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_composing,
-                self.composer_large_paste, self.editing_message_id, self.editing_original_body, self.stashed_pre_edit_draft,
+                self.composer_large_paste, self.composer_expanded, self.composer_auto_convert_undo,
+                self.editing_message_id, self.editing_original_body, self.stashed_pre_edit_draft,
                 self.inline_editing_message_id, self.inline_edit_draft, self.inline_edit_original_body, self.inline_edit_composing, self.inline_edit_in_thread,
                 self.highlighted_message_id, self.scroll_to_message_request, self.jump_context_loading,
             );
@@ -7846,6 +8359,8 @@ compact_items! {
             self.known_workspace_file_hashes.with(HashSet::clear);
             self.known_workspace_file_sizes.with(HashSet::clear);
             self.instant_reused_file_ids.set(HashSet::new());
+            self.inline_snippet_inflight.with(HashSet::clear);
+            self.local_snippet_bodies.with(HashMap::clear);
             self.export_poll_gen.set(self.export_poll_gen.get_untracked().wrapping_add(1));
             self.import_poll_gen.set(self.import_poll_gen.get_untracked().wrapping_add(1));
             self.import_wizard_upload_seq.set(self.import_wizard_upload_seq.get_untracked().wrapping_add(1));
@@ -7881,8 +8396,10 @@ compact_items! {
                 self.audit_exporting, self.audit_system_only, self.audit_expanded_ids,
                 self.audit_raw_json_ids, self.channel_categories, self.sidebar_drop_target, self.channel_directory,
                 self.collapsed_link_previews, self.code_block_wrap_ids, self.copied_code_block_ids,
+                self.pending_outbox_grace_ids,
                 self.code_block_expanded_ids, self.details_expanded_ids, self.revealed_spoiler_ids,
-                self.composer_large_paste,
+                self.composer_large_paste, self.composer_expanded, self.composer_auto_convert_undo,
+                self.expanded_long_messages, self.inline_snippet_previews,
                 self.unfurl_inflight, self.workspace_menu_open, self.user_menu_source, self.thread_unread_counts, self.pending_oauth_pkce,
                 self.reply_targets, self.channel_scroll_anchors,
                 self.export_jobs, self.export_consent, self.siem_tokens, self.import_jobs, self.import_preview,
@@ -7901,7 +8418,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards, self.monitor_cards,
+                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards, self.monitor_cards, self.issue_cards,
                 self.structured_cards, self.email_metas, self.internal_only_msg_ids, self.message_icon_emojis,
                 self.ephemeral_messages, self.card_action_inflight, self.email_reply_open_msg, self.email_reply_draft,
                 self.email_reply_busy, self.channel_integrations_tab, self.channel_email_inboxes,
@@ -7924,8 +8441,13 @@ compact_items! {
                 self.apps_search_query,
             );
             self.apps_category_filter.set(WorkspaceAppCategory::All);
+            self.apps_rail_popover_open.set(false);
+            self.apps_pin_cap_notice.set(false);
+            self.apps_mobile_search_open.set(false);
+            self.apps_mobile_sheet_app.set(None);
             self.analytics.reset();
             self.monitor.reset();
+            self.issues.reset();
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
             self.audit_time_filter.set("all".to_string());
@@ -7969,7 +8491,14 @@ compact_items! {
             self.thumbhash_queue.with(VecDeque::clear);
             self.thumbhash_drain_scheduled.replace(false);
             self.parsed_markdown_cache.clear();
-            self.link_previews.clear_with(|p| { if let Some(ref img) = p.image_url { revoke_blob_url_if_needed(img); } });
+            self.link_previews.clear_with(|p| {
+                if let Some(ref img) = p.image_url {
+                    revoke_blob_url_if_needed(img);
+                }
+                if let Some(ref av) = p.avatar_url {
+                    revoke_blob_url_if_needed(av);
+                }
+            });
             self.unfurl_negative_cache.with(TtlKeySet::clear);
             self.unfurl_image_backoff.with(TtlKeySet::clear);
             self.pending_hide_direct_channels.with(HashSet::clear);
@@ -7982,9 +8511,14 @@ compact_items! {
             self.unfurl_active_count.replace(0);
             self.unfurl_queue.with(VecDeque::clear);
             self.link_preview_remote_images.with(HashMap::clear);
+            self.link_preview_remote_avatars.with(HashMap::clear);
             self.unfurl_image_inflight.with(HashSet::clear);
+            self.unfurl_avatar_inflight.with(HashSet::clear);
             self.unfurl_image_active_count.replace(0);
             self.unfurl_image_queue.with(VecDeque::clear);
+            self.inline_snippet_previews.set(HashMap::new());
+            self.inline_snippet_inflight.with(HashSet::clear);
+            self.local_snippet_bodies.with(HashMap::clear);
             self.qr_svg_cache.with(ByteBoundedLru::clear);
             self.recent_channel_lru.with(VecDeque::clear);
             self.channel_notify_sync.with(HashMap::clear);
@@ -8324,6 +8858,12 @@ compact_items! {
                 self.apps_search_query.set(String::new());
                 self.apps_category_filter.set(WorkspaceAppCategory::All);
                 self.apps_sidebar_collapsed.set(false);
+                self.apps_switcher_menu_open.set(false);
+                self.apps_rail_popover_open.set(false);
+                self.apps_pin_cap_notice.set(false);
+                self.apps_view_mode.set(AppsViewMode::Grid);
+                self.apps_mobile_search_open.set(false);
+                self.apps_mobile_sheet_app.set(None);
                 self.home_views_folded.set(false);
                 self.reset_workspace_data_and_caches_inner(None, touch_disk_caches);
                 let keep_auth_overlay = preserve_deep_link_auth
@@ -8369,8 +8909,11 @@ compact_items! {
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
-                set_defaults!(self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_consecutive_failures);
+                self.max_message_chars.set(DEFAULT_MAX_MESSAGE_CHARS);
+                self.max_draft_chars.set(DEFAULT_MAX_MESSAGE_CHARS);
+                set_defaults!(self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_syncing_visible, self.ws_consecutive_failures);
                 self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_syncing_gen.with(|g| *g = g.wrapping_add(1));
                 self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified.set(!self.live_mode.get_untracked());
                 self.ws_generation.set(self.ws_generation.get_untracked().wrapping_add(1));
@@ -8553,8 +9096,9 @@ compact_items! {
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
-                set_defaults!(self.access_token, self.refresh_token, self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_consecutive_failures);
+                set_defaults!(self.access_token, self.refresh_token, self.current_user_id, self.ws_connected, self.ws_connecting, self.session_restoring, self.session_restore_backoff_pending, self.connection_grace_active, self.ws_syncing_visible, self.ws_consecutive_failures);
                 self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_syncing_gen.with(|g| *g = g.wrapping_add(1));
                 self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified.set(!self.live_mode.get_untracked());
                 self.ws_generation.set(self.ws_generation.get_untracked().wrapping_add(1));
@@ -8638,6 +9182,7 @@ compact_items! {
                     self.session_restoring,
                     self.session_restore_backoff_pending,
                     self.connection_grace_active,
+                    self.ws_syncing_visible,
                     self.ws_consecutive_failures,
                     self.auth_loading,
                     self.auth_status_banner,
@@ -8724,6 +9269,7 @@ compact_items! {
                     self.session_restoring,
                     self.session_restore_backoff_pending,
                     self.connection_grace_active,
+                    self.ws_syncing_visible,
                     self.ws_consecutive_failures,
                     self.auth_loading,
                     self.auth_status_banner,
@@ -8857,6 +9403,8 @@ compact_items! {
                 self.session_restore_backoff_pending.set(false);
                 self.connection_grace_active.set(false);
                 self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_syncing_visible.set(false);
+                self.ws_syncing_gen.with(|g| *g = g.wrapping_add(1));
                 self.ws_consecutive_failures.set(0);
                 self.session_restore_retry_attempt.replace(0);
                 self.session_token_origin.replace(None);
@@ -8904,9 +9452,11 @@ compact_items! {
                     self.session_restoring,
                     self.session_restore_backoff_pending,
                     self.connection_grace_active,
+                    self.ws_syncing_visible,
                     self.ws_consecutive_failures
                 );
                 self.connection_grace_gen.with(|g| *g = g.wrapping_add(1));
+                self.ws_syncing_gen.with(|g| *g = g.wrapping_add(1));
                 self.ws_probe_gen.with(|g| *g = g.wrapping_add(1));
                 self.session_identity_verified
                     .set(!self.live_mode.get_untracked());
@@ -9374,6 +9924,57 @@ compact_items! {
                 && (ws_id.is_nil()
                     || self.workspace_revoke_seq.with(|m| m.get(&ws_id).copied().unwrap_or(0) <= req_seq))
         }
+        pub(crate) fn begin_pending_outbox_grace(self, stable_key: Uuid) {
+            if stable_key.is_nil() {
+                return;
+            }
+            self.pending_outbox_grace_ids.update(|s| {
+                s.insert(stable_key);
+            });
+            spawn_delayed(800, move || {
+                self.end_pending_outbox_grace(stable_key);
+            });
+        }
+        pub(crate) fn end_pending_outbox_grace(self, stable_key: Uuid) {
+            if stable_key.is_nil() {
+                return;
+            }
+            if self.pending_outbox_grace_ids.with_untracked(|s| s.contains(&stable_key)) {
+                self.pending_outbox_grace_ids.update(|s| {
+                    s.remove(&stable_key);
+                });
+            }
+        }
+        pub(crate) fn monotonic_optimistic_now(self, channel_id: Uuid) -> DateTime<Utc> {
+            let now = Utc::now();
+            let (max_pending, max_confirmed) = self.messages.with_untracked(|all| {
+                let mut mp: Option<DateTime<Utc>> = None;
+                let mut mc: Option<DateTime<Utc>> = None;
+                for m in all.iter().filter(|m| m.channel_id == channel_id) {
+                    if m.pending_outbox {
+                        mp = Some(mp.map_or(m.created_at, |p| p.max(m.created_at)));
+                    } else {
+                        mc = Some(mc.map_or(m.created_at, |p| p.max(m.created_at)));
+                    }
+                }
+                (mp, mc)
+            });
+            let mut floor = now;
+            // Absorb minor client-behind-server clock skew (<= 10m) so newly sent messages never
+            // render with an earlier timestamp or date divider than the confirmed row above them.
+            if let Some(prev_c) = max_confirmed
+                && prev_c >= floor
+                && (prev_c - floor) <= chrono::Duration::minutes(10)
+            {
+                floor = prev_c + chrono::Duration::milliseconds(1);
+            }
+            if let Some(prev_p) = max_pending
+                && floor <= prev_p
+            {
+                floor = prev_p + chrono::Duration::milliseconds(1);
+            }
+            floor
+        }
         pub(crate) fn reconcile_confirmed_message(
             self,
             client_msg_id: Uuid,
@@ -9457,6 +10058,8 @@ compact_items! {
                 prev != &candidate
             });
             let server_id = confirmed.id;
+            self.end_pending_outbox_grace(client_msg_id);
+            self.end_pending_outbox_grace(server_id);
             if !needs_change {
                 self.remap_optimistic_message_refs(client_msg_id, server_id);
                 return;
@@ -9519,6 +10122,10 @@ compact_items! {
         pub(crate) fn upsert_pending_outbox_message(self, msg: ChatMessageItem) {
             let mid = msg.id;
             let ck = msg.client_key;
+            self.end_pending_outbox_grace(mid);
+            if let Some(c) = ck {
+                self.end_pending_outbox_grace(c);
+            }
             self.messages.update(|all| {
                 all.retain(|m| {
                     m.id != mid && ck.is_none_or(|c| m.id != c && m.client_key != Some(c))
@@ -9780,6 +10387,29 @@ compact_items! {
                         crate::monitor_api::hydrate_monitor(self, true);
                     }
                 }
+            }
+            if found_ch
+                && store_msg_meta
+                && let Some(iss_val) = message.body.get("issue_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::IssueCardDto>(iss_val.clone())
+            {
+                let effective = if self.is_workspace_guest_untracked()
+                    && card.is_restricted_for_guest()
+                {
+                    oarchat_protocol::IssueCardDto::redacted_placeholder()
+                } else {
+                    card
+                };
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.issue_cards.update(|m| {
+                    m.insert(mkey, effective.clone());
+                    m.insert(mid, effective.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, effective);
+                    }
+                });
             }
             if store_msg_meta
                 && let Some(em_val) = message.body.get("email_meta")
@@ -10224,6 +10854,27 @@ compact_items! {
                         }
                     }
                 });
+                let parsed_issue = message.body.get("issue_card").and_then(|iss_val| {
+                    serde_json::from_value::<oarchat_protocol::IssueCardDto>(iss_val.clone()).ok()
+                });
+                self.issue_cards.update(|m| {
+                    if let Some(card) = parsed_issue {
+                        let effective = if is_guest && card.is_restricted_for_guest() {
+                            oarchat_protocol::IssueCardDto::redacted_placeholder()
+                        } else {
+                            card
+                        };
+                        m.insert(updated.id, effective.clone());
+                        if let Some(ck) = updated.client_key {
+                            m.insert(ck, effective);
+                        }
+                    } else {
+                        m.remove(&updated.id);
+                        if let Some(ck) = updated.client_key {
+                            m.remove(&ck);
+                        }
+                    }
+                });
             }
             let parsed_em = message.body.get("email_meta").and_then(|v| {
                 serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(v.clone()).ok()
@@ -10585,6 +11236,8 @@ compact_items! {
                 }
                 WsServerEvent::MessageAck { client_msg_id, message_id, seq, .. } => {
                     crate::local_cache::remove_outbox_entry(client_msg_id);
+                    self.end_pending_outbox_grace(client_msg_id);
+                    self.end_pending_outbox_grace(message_id);
                     let mut acked_root_channel: Option<Uuid> = None;
                     if self.messages.with_untracked(|all| {
                         all.iter().any(|m| {
@@ -10905,6 +11558,7 @@ compact_items! {
                         self.clear_active_workspace_view_state();
                         self.analytics.reset();
                         self.monitor.reset();
+                        self.issues.reset();
                         if let Some(first) = next_first {
                             self.active_workspace_id.set(first.id);
                             self.rename_workspace_input.set(first.name);
@@ -10944,6 +11598,17 @@ compact_items! {
                                     }
                                 } else {
                                     crate::monitor_api::hydrate_monitor(self, true);
+                                }
+                            } else if rv_now == RailView::Apps
+                                && active_app_now == Some(WorkspaceAppId::Issues)
+                            {
+                                if self.is_workspace_guest_untracked() {
+                                    self.active_workspace_app.set(None);
+                                    if !self.has_visible_workspace_apps_untracked() {
+                                        self.rail_view.set(RailView::Home);
+                                    }
+                                } else {
+                                    crate::issues_api::hydrate_issues(self, true);
                                 }
                             } else if rv_now == RailView::Apps
                                 && !self.has_visible_workspace_apps_untracked()
@@ -11064,6 +11729,20 @@ compact_items! {
                         session_id,
                         *message,
                     );
+                }
+                WsServerEvent::IssueUpserted {
+                    workspace_id,
+                    issue,
+                    ..
+                } => {
+                    crate::issues_api::handle_ws_issue_upserted(self, workspace_id, *issue);
+                }
+                WsServerEvent::IssueDeleted {
+                    workspace_id,
+                    issue_id,
+                    ..
+                } => {
+                    crate::issues_api::handle_ws_issue_deleted(self, workspace_id, issue_id);
                 }
                 WsServerEvent::Error { code, message, .. } => self.show_toast(api_error_text(locale, &code, Some(&message)), OpsToastTone::Error),
                 WsServerEvent::SessionRevoked { target_user_id, reason, .. } => {
@@ -11872,6 +12551,15 @@ compact_items! {
             }
             let raw = self.composer_draft.get();
             let body = oarchat_markdown::close_unclosed_code_block_if_needed(raw.trim());
+            let max_chars = self.effective_max_message_chars_untracked();
+            if body.chars().count() > max_chars {
+                let max_s = format_grouped_usize(max_chars);
+                self.show_toast(
+                    self.tr_args("composerOverLimitToast", &[("max", &max_s)]),
+                    OpsToastTone::Warning,
+                );
+                return false;
+            }
             if let Some(edit_id) = self.editing_message_id.get_untracked() {
                 if body.is_empty() { return false; }
                 let orig_raw = self.find_message_body_untracked(edit_id)
@@ -11932,7 +12620,10 @@ compact_items! {
             let att_reqs: Vec<AttachmentRequest> = attachments.iter().map(|a| AttachmentRequest {
                 file_id: a.id, name: a.name.clone(), mime: a.mime.clone(), size: a.size_bytes as i64,
             }).collect();
-            let (now, is_live) = (Utc::now(), self.is_live_connected_untracked());
+            let (now, is_live) = (self.monotonic_optimistic_now(ch_id), self.is_live_connected_untracked());
+            if is_live {
+                self.begin_pending_outbox_grace(optimistic_id);
+            }
             let mut msg = ChatMessageItem {
                 client_key: Some(optimistic_id),
                 sender_title: self.normalized_user_title_untracked(),
@@ -11996,7 +12687,7 @@ compact_items! {
                         }
                     });
                 }
-                set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste, self.composer_mention_manual_open, self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_multi_select, self.mention_picker_selected_ids);
+                set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste, self.composer_expanded, self.composer_auto_convert_undo, self.composer_mention_manual_open, self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_multi_select, self.mention_picker_selected_ids);
                 self.unread_below_count.set(0);
                 self.first_unread_message_id.set(None);
                 self.pending_unread_read_seq.set(None);
@@ -12054,10 +12745,260 @@ compact_items! {
             self.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
             true
         }
+        pub fn try_send_composer_split(self) -> usize {
+            if self.editing_message_id.get_untracked().is_some() {
+                return 0;
+            }
+            if self.has_active_uploads_untracked(ComposerScope::Main) {
+                self.show_uploading_wait_toast();
+                return 0;
+            }
+            if self.is_live_restoring_untracked() {
+                self.toast_restoring_or_offline();
+                return 0;
+            }
+            let has_stashed =
+                crate::media_staging::stashed_media_count_untracked(self, ComposerScope::Main) > 0;
+            if has_stashed {
+                if self.live_mode.get_untracked() && !self.is_live_connected_untracked() {
+                    self.show_toast(self.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+                    return 0;
+                }
+                if crate::media_staging::try_commit_stashed_media_for_scope(self, ComposerScope::Main)
+                {
+                    return 0;
+                }
+            }
+            let ch_id = self.active_channel_id.get_untracked();
+            if ch_id.is_nil() {
+                return 0;
+            }
+            let raw = self.composer_draft.get_untracked();
+            let max_chars = self.effective_max_message_chars_untracked();
+            let chunk_budget = max_chars.saturating_sub(8).max(1);
+            let chunks = split_long_message_chunks(raw.trim(), chunk_budget);
+            if chunks.is_empty() {
+                return 0;
+            }
+            if chunks.len() == 1 {
+                return usize::from(self.try_send_composer(true));
+            }
+            let attachments = self.pending_attachments.get_untracked();
+            let reply_quote = self.reply_targets.with_untracked(|m| m.get(&ch_id).cloned());
+            let had_reply_target = reply_quote.is_some();
+            let had_draft = self.known_nonempty_draft_channels.with(|s| s.remove(&ch_id));
+            self.draft_dirty.replace(false);
+            let scrolled_up = self.show_scroll_to_bottom.get_untracked()
+                || self.unread_below_count.get_untracked() > 0
+                || self.first_unread_message_id.get_untracked().is_some()
+                || self.scroll_to_message_request.get_untracked().is_some()
+                || self.channel_scroll_anchors.with_untracked(|m| m.contains_key(&ch_id));
+            let prev_ch_preview = self.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == ch_id)
+                    .map(|ch| (ch.last_message_at, ch.last_message_preview.clone()))
+            });
+            let (base_now, is_live) = (self.monotonic_optimistic_now(ch_id), self.is_live_connected_untracked());
+            let total = chunks.len();
+            type ChunkDispatchJob = (
+                Uuid,
+                String,
+                Vec<AttachmentRequest>,
+                Vec<Uuid>,
+                Option<Uuid>,
+                DateTime<Utc>,
+            );
+            let mut dispatch_jobs: Vec<ChunkDispatchJob> = Vec::with_capacity(total);
+            let mut optimistic_msgs: Vec<ChatMessageItem> = Vec::with_capacity(total);
+            let mut all_att_reqs: Vec<AttachmentRequest> = Vec::new();
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let body = oarchat_markdown::close_unclosed_code_block_if_needed(chunk.trim());
+                if body.is_empty() {
+                    continue;
+                }
+                let ts = base_now + chrono::Duration::milliseconds(idx as i64);
+                let optimistic_id = Uuid::new_v4();
+                if is_live {
+                    self.begin_pending_outbox_grace(optimistic_id);
+                }
+                let mut mention_ids = Vec::new();
+                self.append_body_mention_ids(&body, &mut mention_ids);
+                let chunk_reply = if idx == 0 { reply_quote.clone() } else { None };
+                let reply_to_id = chunk_reply.as_ref().map(|q| q.message_id);
+                let chunk_atts = if idx + 1 == total { attachments.clone() } else { Vec::new() };
+                let att_reqs: Vec<AttachmentRequest> = chunk_atts
+                    .iter()
+                    .map(|a| AttachmentRequest {
+                        file_id: a.id,
+                        name: a.name.clone(),
+                        mime: a.mime.clone(),
+                        size: a.size_bytes as i64,
+                    })
+                    .collect();
+                all_att_reqs.extend(att_reqs.iter().cloned());
+                let msg = ChatMessageItem {
+                    client_key: Some(optimistic_id),
+                    sender_title: self.normalized_user_title_untracked(),
+                    sender_avatar_url: self.current_user_avatar_url.get_untracked(),
+                    reply_to: chunk_reply,
+                    pending_outbox: is_live,
+                    attachments: chunk_atts,
+                    ..ChatMessageItem::new_base(
+                        optimistic_id,
+                        ch_id,
+                        self.current_user_id.get_untracked(),
+                        self.current_user_name.get_untracked(),
+                        body.clone(),
+                        ts,
+                        self.format_date_group(ts),
+                    )
+                };
+                optimistic_msgs.push(msg);
+                dispatch_jobs.push((optimistic_id, body, att_reqs, mention_ids, reply_to_id, ts));
+            }
+            if optimistic_msgs.is_empty() {
+                return 0;
+            }
+            let sent_count = optimistic_msgs.len();
+            let last_preview_info = optimistic_msgs.last().map(|m| {
+                (
+                    m.created_at,
+                    m.sender_id,
+                    m.sender_name.clone(),
+                    m.body.clone(),
+                    Self::channel_attachment_kind(&m.attachments),
+                    m.attachments.len() as u32,
+                )
+            });
+            self.release_upload_item_previews(ComposerScope::Main, true);
+            batch(|| {
+                if had_reply_target {
+                    self.reply_targets.update(|m| {
+                        m.remove(&ch_id);
+                    });
+                }
+                let mut last_seq = 0i64;
+                self.messages.update(|all| {
+                    for mut m in optimistic_msgs {
+                        if !m.pending_outbox {
+                            m.seq = next_local_channel_seq(all, ch_id);
+                        }
+                        last_seq = m.seq;
+                        insert_message_sorted(all, m);
+                    }
+                });
+                if let Some((last_ts, sid, sname, stext, sak, sac)) = last_preview_info {
+                    update_vec_item(self.channels, |c| c.id == ch_id, |ch| {
+                        if last_seq > ch.last_seq {
+                            ch.last_seq = last_seq;
+                        }
+                        ch.last_message_at = Some(last_ts);
+                        ch.last_message_preview = Some(ChannelLastMessagePreviewItem {
+                            seq: last_seq.max(ch.last_seq),
+                            sender_id: sid,
+                            sender_name: sname.clone(),
+                            text: stext.clone(),
+                            attachment_kind: sak.clone(),
+                            attachment_count: sac,
+                        });
+                    });
+                    self.sync_channel_draft_preview(ch_id, "", last_ts);
+                }
+                if !all_att_reqs.is_empty() && !self.instant_reused_file_ids.with_untracked(HashSet::is_empty) {
+                    self.instant_reused_file_ids.update(|s| {
+                        for req in &all_att_reqs {
+                            s.remove(&req.file_id);
+                        }
+                    });
+                }
+                set_defaults!(
+                    self.composer_draft, self.composer_mentions, self.composer_selection,
+                    self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open,
+                    self.composer_drag_hover, self.pending_attachments, self.upload_items,
+                    self.composer_large_paste, self.composer_expanded, self.composer_auto_convert_undo,
+                    self.composer_mention_manual_open, self.mention_picker_query,
+                    self.mention_picker_online_only, self.mention_picker_multi_select,
+                    self.mention_picker_selected_ids
+                );
+                self.unread_below_count.set(0);
+                self.first_unread_message_id.set(None);
+                self.pending_unread_read_seq.set(None);
+                self.show_scroll_to_bottom.set(false);
+                self.scroll_to_message_request.set(None);
+                self.jump_context_loading.set(None);
+                self.invalidate_jump_context_requests();
+                let had_gap = self.channel_has_newer_gap.get_untracked() == Some(ch_id);
+                if had_gap {
+                    self.channel_has_newer_gap.set(None);
+                }
+                self.channel_scroll_anchors.update(|m| {
+                    m.remove(&ch_id);
+                });
+                self.channel_send_seq.set(self.channel_send_seq.get_untracked().wrapping_add(1));
+                self.scroll_to_bottom_animate.set(scrolled_up);
+                self.scroll_to_bottom_seq.set(self.scroll_to_bottom_seq.get_untracked().wrapping_add(1));
+                crate::live_api_ext::mark_channel_read_live(self, ch_id);
+                if had_gap && is_live {
+                    live_api::fetch_channel_messages(self, ch_id, None);
+                }
+            });
+            if had_draft && !self.local_demo_active.get_untracked() {
+                crate::local_cache::persist_local_draft(ch_id, String::new(), Vec::new());
+            }
+            if is_live {
+                if had_draft {
+                    crate::live_api_ext::save_live_draft(self, ch_id, String::new(), Vec::new());
+                }
+                for (i, (opt_id, body, att_reqs, mention_ids, reply_to_id, ts)) in
+                    dispatch_jobs.into_iter().enumerate()
+                {
+                    crate::local_cache::enqueue_outbox_entry(
+                        self.current_user_id.get_untracked(),
+                        opt_id,
+                        ch_id,
+                        None,
+                        body.clone(),
+                        att_reqs.clone(),
+                        mention_ids.clone(),
+                        reply_to_id,
+                    );
+                    live_api::send_live_message_with_prev_preview(
+                        self,
+                        ch_id,
+                        opt_id,
+                        body,
+                        att_reqs,
+                        mention_ids,
+                        reply_to_id,
+                        if i == 0 {
+                            prev_ch_preview.clone().map(|(at, pv)| (ts, at, pv))
+                        } else {
+                            None
+                        },
+                    );
+                }
+            }
+            self.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+            let cnt_s = sent_count.to_string();
+            self.show_toast(
+                self.tr_args("composerSplitSentToast", &[("count", &cnt_s)]),
+                OpsToastTone::Success,
+            );
+            sent_count
+        }
         pub fn send_thread_reply(self) -> bool {
             let Some(root_id) = self.active_thread_root_id.get() else { return false };
             let raw = self.thread_reply_draft.get();
             let body = oarchat_markdown::close_unclosed_code_block_if_needed(raw.trim());
+            let max_chars = self.effective_max_message_chars_untracked();
+            if body.chars().count() > max_chars {
+                let max_s = format_grouped_usize(max_chars);
+                self.show_toast(
+                    self.tr_args("composerOverLimitToast", &[("max", &max_s)]),
+                    OpsToastTone::Warning,
+                );
+                return false;
+            }
             if let Some(edit_id) = self.thread_editing_message_id.get_untracked() {
                 if body.is_empty() { return false; }
                 let orig_raw = self.find_message_body_untracked(edit_id)
@@ -12132,7 +13073,10 @@ compact_items! {
                     "file".to_string()
                 }
             });
-            let (optimistic_id, now, is_live) = (Uuid::new_v4(), Utc::now(), self.is_live_connected_untracked());
+            let (optimistic_id, now, is_live) = (Uuid::new_v4(), self.monotonic_optimistic_now(ch_id), self.is_live_connected_untracked());
+            if is_live {
+                self.begin_pending_outbox_grace(optimistic_id);
+            }
             let mut reply = ChatMessageItem {
                 client_key: Some(optimistic_id),
                 parent_id: Some(root_id),
@@ -12474,6 +13418,9 @@ compact_items! {
             ))) {
                 self.close_overlay();
                 if self.file_preview_content.with_untracked(Option::is_some) { self.file_preview_content.set(None); }
+                if self.file_preview_parsed.with_untracked(Option::is_some) { self.file_preview_parsed.set(None); }
+                if self.file_preview_error.with_untracked(Option::is_some) { self.file_preview_error.set(None); }
+                if self.file_preview_loading_id.with_untracked(Option::is_some) { self.file_preview_loading_id.set(None); }
             }
         }
         fn close_channel_scoped_overlay(
@@ -12495,7 +13442,6 @@ compact_items! {
                     | ActiveOverlay::ConfirmClearDmHistory { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmDeleteChannel { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmClearComposerAttachments { channel_id: cid, .. }
-                    | ActiveOverlay::ConfirmLocalFileUpload { channel_id: cid, .. }
                     | ActiveOverlay::ScheduleComposer { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmRotateEmailInbox { channel_id: cid },
                 ) => target_channel_id.map_or(active_channel_closing, |tid| *cid == tid),
@@ -12615,7 +13561,6 @@ compact_items! {
                     | ActiveOverlay::ConfirmDestroyNotebookNote(_)
                     | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
                     | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
-                    | ActiveOverlay::ConfirmNotebookLocalFileDrop { .. }
                     | ActiveOverlay::ConfirmResetNotebookVault
                     | ActiveOverlay::CameraPermissionDenied { .. }
                     | ActiveOverlay::CreateBot
@@ -12676,7 +13621,7 @@ compact_items! {
                     self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_for_thread,
                     self.mention_picker_multi_select, self.mention_picker_selected_ids,
                     self.composer_mention_manual_open, self.thread_mention_manual_open,
-                    self.file_preview_content, self.channel_webhooks,
+                    self.file_preview_content, self.file_preview_parsed, self.file_preview_error, self.file_preview_loading_id, self.channel_webhooks,
                 );
                 self.reset_composer_ephemeral();
                 self.close_channel_scoped_overlay(target_channel_id, &HashSet::new(), &HashSet::new(), true);
@@ -12865,6 +13810,24 @@ compact_items! {
                         .with_untracked(|p| p.as_ref().is_some_and(|(fid, _)| removed_file_ids.contains(fid)))
                     {
                         self.file_preview_content.set(None);
+                    }
+                    if self
+                        .file_preview_parsed
+                        .with_untracked(|p| p.as_ref().is_some_and(|(fid, _)| removed_file_ids.contains(fid)))
+                    {
+                        self.file_preview_parsed.set(None);
+                    }
+                    if self
+                        .file_preview_error
+                        .with_untracked(|p| p.as_ref().is_some_and(|(fid, _)| removed_file_ids.contains(fid)))
+                    {
+                        self.file_preview_error.set(None);
+                    }
+                    if self
+                        .file_preview_loading_id
+                        .with_untracked(|p| p.is_some_and(|fid| removed_file_ids.contains(&fid)))
+                    {
+                        self.file_preview_loading_id.set(None);
                     }
                 }
                 if !removed_ids.is_empty() {
@@ -13606,6 +14569,7 @@ compact_items! {
                 self.monitor.dismiss_popovers();
                 self.analytics.close_modal();
                 self.analytics.dismiss_popovers();
+                self.issues.reset_mobile_nav();
                 self.apps_search_query.set(String::new());
                 self.apps_category_filter.set(WorkspaceAppCategory::All);
                 self.active_workspace_app.set(None);
@@ -14054,7 +15018,6 @@ compact_items! {
             if desc.restricted_from_guests && self.is_workspace_guest_untracked() {
                 return;
             }
-            let app_name = self.tr(desc.title_key);
             let mut outcome = 0u8; // 0=removed, 1=added, 2=limit
             self.pinned_rail_apps.update(|pinned| {
                 if let Some(pos) = pinned.iter().position(|id| *id == app) {
@@ -14067,22 +15030,19 @@ compact_items! {
                     outcome = 1;
                 }
             });
-            match outcome {
-                0 => self.show_toast(
-                    self.tr_args("appsUnpinnedToast", &[("name", &app_name)]),
-                    OpsToastTone::Info,
-                ),
-                1 => self.show_toast(
-                    self.tr_args("appsPinnedToast", &[("name", &app_name)]),
-                    OpsToastTone::Success,
-                ),
-                _ => self.show_toast(
+            // Quiet Precision UI: auto-saving pin/unpin toggles reflect immediately on the
+            // Left Rail & card pin icon without noisy toast spam; only surface limit feedback.
+            if outcome == 2 {
+                self.apps_pin_cap_notice.set(true);
+                self.show_toast(
                     self.tr_args(
                         "appsPinLimitToast",
                         &[("max", &MAX_PINNED_RAIL_APPS.to_string())],
                     ),
                     OpsToastTone::Warning,
-                ),
+                );
+            } else {
+                self.apps_pin_cap_notice.set(false);
             }
         }
         pub fn bump_bot_form_avatar_upload_seq(self) -> u64 {
@@ -14158,17 +15118,114 @@ compact_items! {
                 && !self.is_workspace_guest_untracked()
                 && self.analytics.has_open_popover_untracked()
         }
-        /// Dismisses transient Beacon/Pulse modals and popovers across non-Rail navigation
-        /// and route dismissal, optionally resetting Beacon's Level-4 `mobile_node_open`.
+        /// Whether an Issues modal/dialog/sheet or popover is currently mounted.
+        pub fn has_mounted_issues_modal(self) -> bool {
+            !self.settings_open.get()
+                && !self.command_palette_open.get()
+                && self.issues.has_open_modal_or_popover()
+        }
+        /// Untracked equivalent of [`Self::has_mounted_issues_modal`] for event/back handlers.
+        pub fn has_mounted_issues_modal_untracked(self) -> bool {
+            !self.settings_open.get_untracked()
+                && !self.command_palette_open.get_untracked()
+                && self.issues.has_open_modal_or_popover_untracked()
+        }
+        /// Whether the currently active workspace app owns a Desktop `P::canvas()`
+        /// navigation sidebar (Scheme A: Issues takes over the canvas sidebar slot;
+        /// Pulse, Beacon, and All Apps Hub run full-width with zero left sidebar).
+        pub fn active_workspace_app_has_canvas_sidebar(self) -> bool {
+            self.active_workspace_app
+                .get()
+                .is_some_and(|a| a.descriptor().has_canvas_sidebar)
+        }
+        /// Untracked equivalent of [`Self::active_workspace_app_has_canvas_sidebar`].
+        pub fn active_workspace_app_has_canvas_sidebar_untracked(self) -> bool {
+            self.active_workspace_app
+                .get_untracked()
+                .is_some_and(|a| a.descriptor().has_canvas_sidebar)
+        }
+        /// Whether Issues Triage auto-tucks the low-frequency left canvas sidebar into
+        /// a slide-over drawer (`< 1080pt`, unless explicitly pinned in `960..1079pt`)
+        /// so standard desktop windows (`>= 1080pt`, including `1120pt`/`1200pt`/`1280pt`/`1360pt`)
+        /// preserve a persistent 3-column layout (Sidebar + Queue + Editorial Detail) while
+        /// narrow split windows automatically tuck into 2-column focus mode.
+        pub fn issues_triage_sidebar_uses_drawer(self) -> bool {
+            let vf = self.viewport_flags_memo.get();
+            if vf.sidebar_as_drawer {
+                return true;
+            }
+            if self.issues.active_nav.get() == crate::issues_state::IssuesNavSection::Triage
+                && !self.is_workspace_guest()
+            {
+                let w = self.viewport.get().width;
+                if w < 960.0 {
+                    return true;
+                }
+                if w < 1080.0 && !self.issues.triage_sidebar_pinned.get() {
+                    return true;
+                }
+            }
+            false
+        }
+        /// Untracked equivalent of [`Self::issues_triage_sidebar_uses_drawer`].
+        pub fn issues_triage_sidebar_uses_drawer_untracked(self) -> bool {
+            let vf = self.viewport_flags_memo.get_untracked();
+            if vf.sidebar_as_drawer {
+                return true;
+            }
+            if self.issues.active_nav.get_untracked()
+                == crate::issues_state::IssuesNavSection::Triage
+                && !self.is_workspace_guest_untracked()
+            {
+                let w = self.viewport.get_untracked().width;
+                if w < 960.0 {
+                    return true;
+                }
+                if w < 1080.0 && !self.issues.triage_sidebar_pinned.get_untracked() {
+                    return true;
+                }
+            }
+            false
+        }
+        /// Whether the active workspace app's canvas sidebar currently mounts as the
+        /// slide-over drawer overlay (`pad-sidebar-drawer`) rather than docking inline.
+        pub fn apps_sidebar_uses_drawer(self) -> bool {
+            if self.viewport_flags_memo.get().sidebar_as_drawer {
+                return true;
+            }
+            self.rail_view.get() == RailView::Apps
+                && self.active_workspace_app.get() == Some(WorkspaceAppId::Issues)
+                && self.issues_triage_sidebar_uses_drawer()
+        }
+        /// Untracked equivalent of [`Self::apps_sidebar_uses_drawer`].
+        pub fn apps_sidebar_uses_drawer_untracked(self) -> bool {
+            if self.viewport_flags_memo.get_untracked().sidebar_as_drawer {
+                return true;
+            }
+            self.rail_view.get_untracked() == RailView::Apps
+                && self.active_workspace_app.get_untracked() == Some(WorkspaceAppId::Issues)
+                && self.issues_triage_sidebar_uses_drawer_untracked()
+        }
+        /// Dismisses transient Beacon/Pulse/Issues modals and popovers across non-Rail navigation
+        /// and route dismissal, optionally resetting Level-4 mobile sub-routes.
         pub fn dismiss_workspace_app_transient_overlays(self, reset_mobile_node: bool) {
             batch(|| {
                 if reset_mobile_node {
                     self.monitor.mobile_node_open.set(false);
+                    self.issues.mobile_detail_open.set(false);
+                    self.issues.mobile_channel_issues_id.set(None);
                 }
+                self.apps_switcher_menu_open.set(false);
+                self.apps_rail_popover_open.set(false);
+                self.apps_mobile_sheet_app.set(None);
                 self.monitor.close_modal();
                 self.monitor.dismiss_popovers();
                 self.analytics.close_modal();
                 self.analytics.dismiss_popovers();
+                self.issues.close_modal();
+                self.issues.dismiss_popovers();
+                self.issues.triage_editing_title.set(false);
+                self.issues.triage_editing_desc.set(false);
             });
         }
         pub fn open_apps_hub(self) {
@@ -14189,6 +15246,11 @@ compact_items! {
                 self.active_workspace_app.set(None);
                 self.rail_view.set(RailView::Apps);
             });
+            if !self.is_workspace_guest_untracked() {
+                crate::issues_api::hydrate_issues(self, false);
+                crate::analytics_api::hydrate_analytics(self, false);
+                crate::monitor_api::hydrate_monitor(self, false);
+            }
         }
         pub fn open_workspace_app(self, app: WorkspaceAppId) {
             if app.descriptor().restricted_from_guests && self.is_workspace_guest_untracked() {
@@ -14201,6 +15263,11 @@ compact_items! {
                 self.support.dismiss_all_popovers();
                 self.support.mobile_chat_open.set(false);
                 self.monitor.mobile_node_open.set(false);
+                self.issues.mobile_channel_issues_id.set(None);
+                self.mobile_chat_open.set(false);
+                self.apps_switcher_menu_open.set(false);
+                self.apps_rail_popover_open.set(false);
+                self.apps_mobile_sheet_app.set(None);
                 if self.rail_view.get_untracked() != RailView::Apps
                     || self.active_workspace_app.get_untracked() != Some(app)
                 {
@@ -14212,8 +15279,14 @@ compact_items! {
                 self.hovered_message_id.set(None);
                 self.active_workspace_app.set(Some(app));
                 self.rail_view.set(RailView::Apps);
+                if app == WorkspaceAppId::Issues
+                    && self.right_panel.get_untracked() == RightPanel::ChannelIssues
+                {
+                    self.set_right_panel_adaptive(RightPanel::None);
+                }
             });
             match app {
+                WorkspaceAppId::Issues => crate::issues_api::hydrate_issues(self, false),
                 WorkspaceAppId::Pulse => crate::analytics_api::hydrate_analytics(self, false),
                 WorkspaceAppId::Beacon => {
                     crate::monitor_api::hydrate_monitor(self, false);
@@ -14222,19 +15295,97 @@ compact_items! {
             }
         }
 
-        /// Scrubs in-memory and locally cached `monitor_card` / `analytics_card` telemetry for
-        /// `workspace_id` and clears active Beacon / Pulse memory state when downgraded to Guest.
-        /// In-memory `monitor_cards` / `analytics_cards` belong strictly to the active workspace,
-        /// so scrubbing a background guest workspace only scrubs its persisted `local_cache` rows.
+        /// Opens a channel-scoped Issue detail for an external Guest without exposing the
+        /// restricted global Workspace Apps hub (Triage / Projects / Pulse / Beacon).
+        pub fn open_guest_channel_issue(self, channel_id: Uuid, issue_id: Uuid) {
+            if channel_id.is_nil() {
+                return;
+            }
+            let in_invited_channel = self
+                .channels
+                .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id && !c.is_direct()));
+            if !in_invited_channel {
+                return;
+            }
+            let is_compact = self.viewport_flags_memo.get_untracked().is_compact_shell;
+            crate::issues_api::hydrate_issues(self, false);
+            if is_compact {
+                self.select_channel(channel_id);
+                batch(|| {
+                    self.dismiss_workspace_app_transient_overlays(true);
+                    self.right_panel.set(RightPanel::None);
+                    self.active_workspace_app.set(None);
+                    self.rail_view.set(RailView::Home);
+                    self.mobile_chat_open.set(true);
+                    self.issues.mobile_channel_issues_id.set(Some(channel_id));
+                    self.issues.select_issue(issue_id, false);
+                    self.issues.mobile_detail_open.set(true);
+                });
+            } else {
+                batch(|| {
+                    self.close_pad_sidebar_drawer();
+                    self.workspace_menu_open.set(false);
+                    self.user_menu_source.set(0);
+                    self.support.dismiss_all_popovers();
+                    self.support.mobile_chat_open.set(false);
+                    self.monitor.mobile_node_open.set(false);
+                    self.issues.mobile_channel_issues_id.set(None);
+                    self.mobile_chat_open.set(false);
+                    self.apps_switcher_menu_open.set(false);
+                    self.apps_rail_popover_open.set(false);
+                    self.apps_mobile_sheet_app.set(None);
+                    self.context_menu_message_id.set(None);
+                    self.image_context_menu_key.set(None);
+                    self.hover_menu_open.set(false);
+                    self.hovered_message_id.set(None);
+                    self.issues
+                        .active_nav
+                        .set(crate::issues_state::IssuesNavSection::Channel(channel_id));
+                    self.active_workspace_app.set(Some(WorkspaceAppId::Issues));
+                    self.rail_view.set(RailView::Apps);
+                    if self.right_panel.get_untracked() == RightPanel::ChannelIssues {
+                        self.set_right_panel_adaptive(RightPanel::None);
+                    }
+                    self.issues.select_issue(issue_id, true);
+                });
+            }
+        }
+
+        /// Scrubs in-memory and locally cached `monitor_card` / `analytics_card` / restricted `issue_card`
+        /// telemetry for `workspace_id` and clears active Beacon / Pulse / global Issues memory state
+        /// when downgraded to Guest.
         pub fn scrub_restricted_cards_for_guest_downgrade(self, workspace_id: Uuid) {
             if workspace_id.is_nil() {
                 return;
             }
             let is_active_ws = self.active_workspace_id.get_untracked() == workspace_id;
             if is_active_ws {
+                let allowed_chs: HashSet<Uuid> = self
+                    .channels
+                    .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+                let was_in_allowed_channel_issue = self.active_workspace_app.get_untracked()
+                    == Some(WorkspaceAppId::Issues)
+                    && matches!(
+                        self.issues.active_nav.get_untracked(),
+                        crate::issues_state::IssuesNavSection::Channel(cid)
+                            if allowed_chs.contains(&cid)
+                    );
                 batch(|| {
                     self.monitor.clear_for_guest_downgrade();
                     self.analytics.clear_for_guest_downgrade();
+                    self.issues
+                        .clear_for_guest_downgrade_with_channels(Some(&allowed_chs));
+                    if self.rail_view.get_untracked() == RailView::Apps
+                        && !was_in_allowed_channel_issue
+                    {
+                        self.active_workspace_app.set(None);
+                        self.apps_switcher_menu_open.set(false);
+                        self.apps_rail_popover_open.set(false);
+                        self.rail_view.set(RailView::Home);
+                    }
+                    if self.live_mode.get_untracked() {
+                        self.issues.hydrated_workspace_id.set(None);
+                    }
                     if self.has_any_monitor_cards_memo.get_untracked() {
                         self.monitor_cards.update(|m| {
                             for card in m.values_mut() {
@@ -14255,6 +15406,16 @@ compact_items! {
                             }
                         });
                     }
+                    if self.has_any_issue_cards_memo.get_untracked() {
+                        self.issue_cards.update(|m| {
+                            for card in m.values_mut() {
+                                if card.is_restricted_for_guest() && !card.redacted {
+                                    *card =
+                                        oarchat_protocol::IssueCardDto::redacted_placeholder();
+                                }
+                            }
+                        });
+                    }
                 });
             }
             crate::local_cache::scrub_restricted_cards_for_guest_workspace(workspace_id);
@@ -14265,6 +15426,28 @@ compact_items! {
             {
                 if app == WorkspaceAppId::Beacon && self.monitor.mobile_node_open.get_untracked() {
                     self.dismiss_workspace_app_transient_overlays(true);
+                    return true;
+                }
+                if app == WorkspaceAppId::Issues && self.issues.mobile_detail_open.get_untracked() {
+                    self.issues.mobile_detail_open.set(false);
+                    self.issues.close_modal();
+                    self.issues.dismiss_popovers();
+                    return true;
+                }
+                if app == WorkspaceAppId::Issues
+                    && self.issues.mobile_project_id.get_untracked().is_some()
+                {
+                    self.issues.mobile_project_id.set(None);
+                    self.issues.close_modal();
+                    self.issues.dismiss_popovers();
+                    return true;
+                }
+                if app == WorkspaceAppId::Issues
+                    && self.issues.mobile_channel_filter.get_untracked().is_some()
+                {
+                    self.issues.mobile_channel_filter.set(None);
+                    self.issues.close_modal();
+                    self.issues.dismiss_popovers();
                     return true;
                 }
                 batch(|| {
@@ -14650,6 +15833,15 @@ compact_items! {
                     self.overlay.set(None);
                     if self.file_preview_content.with_untracked(|c| c.as_ref().is_some_and(|(id, _)| *id == file_id)) {
                         self.file_preview_content.set(None);
+                    }
+                    if self.file_preview_parsed.with_untracked(|c| c.as_ref().is_some_and(|(id, _)| *id == file_id)) {
+                        self.file_preview_parsed.set(None);
+                    }
+                    if self.file_preview_error.with_untracked(|c| c.as_ref().is_some_and(|(id, _)| *id == file_id)) {
+                        self.file_preview_error.set(None);
+                    }
+                    if self.file_preview_loading_id.with_untracked(|c| *c == Some(file_id)) {
+                        self.file_preview_loading_id.set(None);
                     }
                 }
             });
@@ -17624,6 +18816,27 @@ mod tests {
         store.active_workspace_app.set(Some(WorkspaceAppId::Pulse));
         assert!(!store.has_mounted_pulse_modal());
         assert!(!store.has_mounted_pulse_modal_untracked());
+
+        // Single-flight native picker guard blocks concurrent double-taps and releases on drop.
+        assert!(!store.native_picker_in_flight.get_untracked());
+        let first_guard = store
+            .try_acquire_native_picker_guard()
+            .expect("first native picker acquisition must succeed");
+        assert!(store.native_picker_in_flight.get_untracked());
+        assert!(
+            store.try_acquire_native_picker_guard().is_none(),
+            "concurrent second picker trigger while active must be rejected"
+        );
+        drop(first_guard);
+        assert!(
+            !store.native_picker_in_flight.get_untracked(),
+            "dropping NativePickerGuard must immediately release in-flight flag"
+        );
+        let second_guard = store
+            .try_acquire_native_picker_guard()
+            .expect("subsequent picker acquisition after dismissal must succeed");
+        drop(second_guard);
+        assert!(!store.native_picker_in_flight.get_untracked());
 
         view().child(text("non-rail-nav-mounted-modal-ok"))
     }

@@ -4850,7 +4850,16 @@ pub fn render_ops_drawer(state: OpsConsoleState) -> View {
                 .shadow_lg()
                 .flex_col()
                 .child(hdr)
-                .child(scroll().flex_1().bounces(false).p(px(18.0)).child(body));
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .bounces(false)
+                        .smooth_wheel(true)
+                        .wheel_line_height(px(28.0))
+                        .p(px(18.0))
+                        .child(body),
+                );
 
             view()
                 .size_full()

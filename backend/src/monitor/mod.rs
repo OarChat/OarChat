@@ -755,7 +755,14 @@ pub(crate) async fn post_system_monitor_card_to_channel(
         return Ok(());
     }
 
-    let mut body = normalize_body_full_with_limits_and_card("", &[], None, true, 4000, 10)?;
+    let mut body = normalize_body_full_with_limits_and_card(
+        "",
+        &[],
+        None,
+        true,
+        crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+        10,
+    )?;
     attach_monitor_card(&mut body, card);
     body["sender_name"] = Value::String(BEACON_SYSTEM_SENDER_NAME.to_string());
     body["icon_emoji"] = Value::String(BEACON_SYSTEM_ICON_EMOJI.to_string());

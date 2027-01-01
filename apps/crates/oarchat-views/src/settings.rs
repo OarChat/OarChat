@@ -150,7 +150,14 @@ fn anchored_menu(
     let m = m.w(px(w)).p(px(5.0)).rounded(px(rad));
     let m = m.bg(P::menu_surface()).border_1().shadow_lg();
     let m = m.border_color(P::menu_border()).flex_col();
-    let m = m.on_press(|_: &()| {}).child(body);
+    let m = m.on_press(|_: &()| {}).child(
+        scroll()
+            .w_full()
+            .max_h(px(320.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(false)
+            .child(body),
+    );
     let ov = overlay().anchor(anchor).placement(Placement::Bottom);
     let ov = ov.align(align).offset(Points(4.0)).margin(Points(8.0));
     let ov = ov.on_press_outside(move |_: &Point<Points>| close());
@@ -2009,24 +2016,25 @@ fn appearance_section(store: ClientStore) -> View {
                 P::selection_card_bg()
             } else {
                 P::subtle()
-            })
-            .border_color(if sel {
-                P::selection_border()
-            } else {
-                P::line()
-            })
-            .hover(move |s| {
-                s.bg(if sel {
-                    P::selection_card_bg()
-                } else {
-                    P::paper2()
-                })
             });
             let pill_btn = if sel {
                 pill_btn.border_2()
             } else {
                 pill_btn.border_1()
             };
+            let pill_btn = pill_btn
+                .border_color(if sel {
+                    P::selection_border()
+                } else {
+                    P::line()
+                })
+                .hover(move |s| {
+                    s.bg(if sel {
+                        P::selection_card_bg()
+                    } else {
+                        P::paper2()
+                    })
+                });
             let pill = center_v(pill_btn).child(ui_txt(
                 lbl,
                 if touch { 13.0 } else { 12.0 },

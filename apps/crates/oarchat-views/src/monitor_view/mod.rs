@@ -13,6 +13,7 @@
 pub mod charts;
 pub mod dialogs;
 
+use crate::apps_view::{apps_header_pin_button, build_apps_switcher};
 use crate::monitor_api;
 use crate::monitor_state::{
     MonitorFleetViewMode, MonitorGroupFilter, MonitorModal, MonitorNodeSubTab, MonitorSection,
@@ -453,6 +454,8 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
             .test_id("beacon-monitor-pane")
             .relative()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .flex_col()
             .bg(if vf.is_compact_shell {
                 P::canvas()
@@ -475,7 +478,13 @@ pub fn monitor_pane_view(store: ClientStore) -> View {
         dialogs::render_monitor_modal(store)
     });
 
-    view().relative().size_full().child(root).child(modal_layer)
+    view()
+        .relative()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(root)
+        .child(modal_layer)
 }
 
 /// Dedicated Level-4 Native Mobile Single-Node Detail Screen (`MobileRoute::BeaconNode`).
@@ -724,6 +733,8 @@ fn render_header(
     let min_h = vp.control_height();
 
     let mut left_row = ui_row(8.0).items_center().flex_1().min_w(px(0.0));
+    let mut switcher_menu_host: Option<View> = None;
+    let show_desktop_app_switcher = !vf.is_compact_shell && in_apps_shell;
     if vf.is_compact_shell {
         left_row = left_row.child(
             ui_pressable("beacon-mobile-back", move || {
@@ -740,36 +751,15 @@ fn render_header(
             .justify_center()
             .child(tide_icon(I::ArrowLeft, 20.0, P::ink())),
         );
-    } else if in_apps_shell && vf.sidebar_as_drawer {
-        left_row = left_row.child(
-            ui_pressable("beacon-back-to-hub", move || {
-                store.active_workspace_app.set(None);
-            })
-            .min_w(px(min_h))
-            .min_h(px(min_h))
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(P::line())
-            .items_center()
-            .justify_center()
-            .tooltip(oarchat_tooltip(store.t("appsAllApps")))
-            .child(tide_icon(I::ArrowLeft, 15.0, P::ink2())),
-        );
-    } else if in_apps_shell && store.apps_sidebar_collapsed.get() {
-        left_row = left_row.child(
-            ui_pressable("beacon-reopen-sidebar", move || {
-                store.apps_sidebar_collapsed.set(false);
-            })
-            .min_w(px(min_h))
-            .min_h(px(min_h))
-            .rounded(px(R::SM))
-            .border_1()
-            .border_color(P::line())
-            .items_center()
-            .justify_center()
-            .tooltip(oarchat_tooltip(store.t("appsExpandSidebar")))
-            .child(tide_icon(I::PanelLeft, 15.0, P::ink2())),
-        );
+    } else if show_desktop_app_switcher {
+        let (switcher_btn, menu_host) =
+            build_apps_switcher(store, WorkspaceAppId::Beacon, false, vp);
+        let pin_btn = apps_header_pin_button(store, WorkspaceAppId::Beacon, false, vp);
+        switcher_menu_host = Some(menu_host);
+        left_row = left_row.child(switcher_btn).child(pin_btn);
+        if mon.section.get() == MonitorSection::NodeDetail {
+            left_row = left_row.child(ui_txt("/", T::SUBHEAD, FontWeight::NORMAL, P::ink4()));
+        }
     }
 
     if !vf.is_compact_shell && mon.section.get() == MonitorSection::NodeDetail {
@@ -829,30 +819,32 @@ fn render_header(
             )
             .child(status_pill(store, cur_st));
     } else {
-        left_row = left_row
-            .child(
-                view()
-                    .flex_shrink_0()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(R::SM))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line())
-                    .items_center()
-                    .justify_center()
-                    .child(tide_icon(I::Server, 15.0, P::accent())),
-            )
-            .child(
-                ui_txt(
-                    store.tr("beaconTitle"),
-                    T::TITLE,
-                    FontWeight::SEMIBOLD,
-                    P::ink(),
+        if !show_desktop_app_switcher {
+            left_row = left_row
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(R::SM))
+                        .bg(P::subtle())
+                        .border_1()
+                        .border_color(P::line())
+                        .items_center()
+                        .justify_center()
+                        .child(tide_icon(I::Server, 15.0, P::accent())),
                 )
-                .letter_spacing(px(T::TRACKING_TITLE_PX))
-                .truncate(),
-            );
+                .child(
+                    ui_txt(
+                        store.tr("beaconTitle"),
+                        T::TITLE,
+                        FontWeight::SEMIBOLD,
+                        P::ink(),
+                    )
+                    .letter_spacing(px(T::TRACKING_TITLE_PX))
+                    .truncate(),
+                );
+        }
         if !is_compact {
             let status_summary_pill = dynamic(move || {
                 mon.overview.with(|ov| {
@@ -1081,7 +1073,16 @@ fn render_header(
     if !vf.is_compact_shell {
         hdr = hdr.flex_wrap();
     }
-    hdr
+    if let Some(menu_host) = switcher_menu_host {
+        view()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(hdr)
+            .child(menu_host)
+    } else {
+        hdr
+    }
 }
 
 fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bool) -> AnyElement {
@@ -1137,6 +1138,7 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                                 .items_center()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .child(status_dot(&n.status))
                                 .child(
                                     ui_txt(
@@ -1145,6 +1147,8 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                                         FontWeight::MEDIUM,
                                         P::ink(),
                                     )
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .truncate(),
                                 ),
                         )
@@ -1168,7 +1172,7 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                 .w_full()
                 .max_h(px(300.0))
                 .bounces(false)
-                .oarchat_vertical_scroll(true)
+                .oarchat_vertical_scroll(false)
                 .child(col);
             let host_card = view()
                 .test_id("beacon-host-popover")
@@ -1323,6 +1327,12 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
                 );
         }
 
+        let more_scroll = scroll()
+            .w_full()
+            .max_h(px(320.0))
+            .bounces(false)
+            .oarchat_vertical_scroll(false)
+            .child(menu);
         let more_card = view()
             .test_id("beacon-more-popover")
             .absolute()
@@ -1336,7 +1346,7 @@ fn render_desktop_popovers(store: ClientStore, vp: ViewportProfile, is_admin: bo
             .border_color(P::line_strong())
             .shadow_lg()
             .on_press(|_: &()| {})
-            .child(menu);
+            .child(more_scroll);
         view().absolute().inset_0().child(backdrop).child(more_card)
     })
 }
@@ -1515,12 +1525,7 @@ fn render_section_tabs(store: ClientStore, vp: ViewportProfile, is_compact: bool
             .child(row)
         };
 
-    let mut row = ui_row(4.0)
-        .w_full()
-        .px(px(if is_compact { 14.0 } else { 24.0 }))
-        .bg(P::surface())
-        .border_b_1()
-        .border_color(P::line())
+    let tabs_strip = ui_row(4.0)
         .items_center()
         .child(tab_btn(
             "beacon-tab-fleet",
@@ -1543,6 +1548,22 @@ fn render_section_tabs(store: ClientStore, vp: ViewportProfile, is_compact: bool
             Some((inc_cnt.to_string(), inc_cnt > 0)),
             MonitorSection::Alerts,
         ));
+    let tabs_scroll = scroll()
+        .flex_1()
+        .min_w(px(0.0))
+        .horizontal()
+        .bounces(false)
+        .oarchat_horizontal_scroll()
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+        .child(tabs_strip);
+    let mut row = ui_row(8.0)
+        .w_full()
+        .px(px(if is_compact { 14.0 } else { 24.0 }))
+        .bg(P::surface())
+        .border_b_1()
+        .border_color(P::line())
+        .items_center()
+        .child(tabs_scroll);
     if !is_compact {
         let sync_label = mon.overview.with(|ov| {
             ov.as_ref().map(|o| {
@@ -1556,12 +1577,7 @@ fn render_section_tabs(store: ClientStore, vp: ViewportProfile, is_compact: bool
             })
         });
         if let Some(lbl) = sync_label {
-            row = row.child(view().flex_1()).child(ui_txt(
-                lbl,
-                T::MICRO,
-                FontWeight::NORMAL,
-                P::ink3(),
-            ));
+            row = row.child(ui_txt(lbl, T::MICRO, FontWeight::NORMAL, P::ink3()).flex_shrink_0());
         }
     }
     row
@@ -2116,8 +2132,10 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
                 .child(
                     scroll()
                         .w_full()
+                        .horizontal()
                         .bounces(false)
                         .oarchat_horizontal_scroll()
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                         .child(chip_strip),
                 ),
         );
@@ -2333,11 +2351,13 @@ fn render_fleet_section(store: ClientStore, vp: ViewportProfile, is_compact: boo
         };
 
         if is_compact || vm == MonitorFleetViewMode::Cards {
-            let sidebar_visible = !store.apps_sidebar_collapsed.get() && !vf.sidebar_as_drawer;
+            let sidebar_visible = store.active_workspace_app_has_canvas_sidebar()
+                && !store.apps_sidebar_collapsed.get()
+                && !vf.sidebar_as_drawer;
             let chrome_w = if vf.is_compact_shell {
                 0.0
             } else if sidebar_visible {
-                if cur_vp.width < 900.0 { 300.0 } else { 316.0 }
+                if cur_vp.width < 900.0 { 296.0 } else { 308.0 }
             } else {
                 88.0
             };
@@ -2411,12 +2431,18 @@ fn render_host_card(
             ui_col(2.0)
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(
                     ui_row(7.0)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .items_center()
                         .child(status_dot(&n.status))
                         .child(
                             ui_txt(n.name.clone(), T::SUBHEAD, FontWeight::SEMIBOLD, P::ink())
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .truncate(),
                         ),
                 )
@@ -2424,6 +2450,8 @@ fn render_host_card(
                     view().into_element()
                 } else {
                     ui_txt(hw_meta, T::MICRO, FontWeight::NORMAL, P::ink3())
+                        .w_full()
+                        .min_w(px(0.0))
                         .truncate()
                         .into_element()
                 }),
@@ -2592,10 +2620,13 @@ fn render_host_card(
     let foot = ui_row(8.0)
         .w_full()
         .pt(px(2.0))
+        .overflow_hidden()
         .items_center()
         .justify_between()
         .child(
             ui_txt(foot_left, T::MICRO, FontWeight::NORMAL, P::ink3())
+                .flex_1()
+                .min_w(px(0.0))
                 .tabular_nums()
                 .truncate(),
         )
@@ -2716,7 +2747,11 @@ fn render_host_table(store: ClientStore, nodes: Vec<MonitorNodeSummaryDto>) -> V
         );
 
     let total_rows = nodes.len();
-    let mut tbl = ui_col(0.0).w_full().min_w(px(740.0)).child(header);
+    let mut tbl = ui_col(0.0)
+        .test_id("beacon-fleet-table-inner")
+        .w_full()
+        .min_w(px(740.0))
+        .child(header);
 
     for (idx, n) in nodes.into_iter().enumerate() {
         let off = n.status == "offline";
@@ -2860,9 +2895,12 @@ fn render_host_table(store: ClientStore, nodes: Vec<MonitorNodeSummaryDto>) -> V
         .overflow_hidden()
         .child(
             scroll()
+                .test_id("beacon-fleet-table-scroll")
                 .w_full()
+                .horizontal()
                 .bounces(false)
                 .oarchat_horizontal_scroll()
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                 .child(tbl),
         )
 }
@@ -3734,8 +3772,10 @@ fn render_node_detail_body(
     let sub_row = if is_compact {
         scroll()
             .w_full()
+            .horizontal()
             .bounces(false)
             .oarchat_horizontal_scroll()
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
             .child(sub_chips)
             .into_element()
     } else {
@@ -4902,8 +4942,10 @@ fn render_node_docker_subtab(
             .child(
                 scroll()
                     .w_full()
+                    .horizontal()
                     .bounces(false)
                     .oarchat_horizontal_scroll()
+                    .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .child(tbl),
             ),
     )
@@ -5226,8 +5268,10 @@ fn render_node_procs_subtab(
             .child(
                 scroll()
                     .w_full()
+                    .horizontal()
                     .bounces(false)
                     .oarchat_horizontal_scroll()
+                    .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .child(tbl),
             ),
     )
@@ -5670,6 +5714,10 @@ fn render_alerts_section(
             let iid_mute = inc.id.clone();
             let iid_res = inc.id.clone();
             let nid = inc.node_id.clone();
+            let nid_iss = inc.node_id.clone();
+            let nname_iss = inc.node_name.clone();
+            let title_iss = inc.title.clone();
+            let detail_iss = inc.detail.clone();
             let is_acked = inc.status == "acked";
             let is_muted = inc.status == "muted";
             let stripe_col = if is_acked || is_muted {
@@ -5753,6 +5801,21 @@ fn render_alerts_section(
                     vp,
                     move || {
                         monitor_api::act_on_incident(store, iid_res.clone(), "resolve");
+                    },
+                ))
+                .child(oarchat_button(
+                    &format!("beacon-inc-issue-{}", inc.id),
+                    store.tr("issuesEscalateToIssue"),
+                    V::Ghost,
+                    vp,
+                    move || {
+                        crate::issues_api::open_escalate_from_beacon(
+                            store,
+                            nid_iss.clone(),
+                            nname_iss.clone(),
+                            title_iss.clone(),
+                            detail_iss.clone(),
+                        );
                     },
                 ));
 
@@ -6241,8 +6304,10 @@ fn render_alerts_section(
             .child(
                 scroll()
                     .w_full()
+                    .horizontal()
                     .bounces(false)
                     .oarchat_horizontal_scroll()
+                    .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                     .child(tbl),
             )
     };
@@ -8927,6 +8992,74 @@ mod tests {
         assert!(
             !etexts.iter().any(|t| t.contains("负载偏高")),
             "English viewer must not show raw Chinese badge: {etexts:?}"
+        );
+    }
+
+    #[test]
+    fn beacon_wide_fleet_table_actually_scrolls_horizontally_on_narrow_viewport() {
+        #[component]
+        fn BeaconNarrowFleetProbe() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_en"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 780.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(700.0);
+            let ws = store.active_workspace_id.get_untracked();
+            store.monitor.seed_demo_data(ws);
+            store.monitor.section.set(MonitorSection::Fleet);
+            store
+                .monitor
+                .fleet_view_mode
+                .set(MonitorFleetViewMode::Table);
+            view()
+                .w(px(640.0))
+                .h(px(700.0))
+                .child(monitor_pane_view(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BeaconNarrowFleetProbe>());
+        cfg.viewport = Size::new(Points(640.0), Points(700.0));
+        let mut app = Headless::start(cfg).expect("start BeaconNarrowFleetProbe");
+        app.wait_for("id:beacon-fleet-table-scroll")
+            .expect("beacon fleet horizontal scroll container mounted");
+        let sc_bounds = app
+            .screen()
+            .layout("id:beacon-fleet-table-scroll")
+            .expect("query beacon fleet scroll layout")
+            .expect("beacon fleet scroll laid out")
+            .bounds;
+        assert!(
+            sc_bounds.size.width.0 <= 640.5 && sc_bounds.size.width.0 >= 400.0,
+            "nested horizontal table scroll inside vertical page scroll must stay bounded to 640px island width (got {:?})",
+            sc_bounds
+        );
+        let tbl_x_before = app
+            .screen()
+            .layout("id:beacon-fleet-table-inner")
+            .expect("query inner fleet table before scroll")
+            .expect("inner fleet table laid out")
+            .bounds
+            .origin
+            .x
+            .0;
+        app.scroll("id:beacon-fleet-table-scroll", Points(180.0))
+            .expect("dispatch horizontal scroll on Beacon fleet table");
+        let tbl_x_after = app
+            .screen()
+            .layout("id:beacon-fleet-table-inner")
+            .expect("query inner fleet table after scroll")
+            .expect("inner fleet table still laid out")
+            .bounds
+            .origin
+            .x
+            .0;
+        assert!(
+            tbl_x_after < tbl_x_before - 60.0,
+            "Beacon 740pt fleet table must actually scroll horizontally inside 640px island (before={tbl_x_before}, after={tbl_x_after})"
         );
     }
 }

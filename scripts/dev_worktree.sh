@@ -46,11 +46,15 @@ is_pid_running() {
 
 port_in_use() {
   local port="$1"
-  lsof -iTCP:"$port" -sTCP:LISTEN -P -n >/dev/null 2>&1
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"$port" -sTCP:LISTEN -P -n >/dev/null 2>&1
+  else
+    ss -tlnH "sport = :$port" 2>/dev/null | grep -q .
+  fi
 }
 
-DEV_PROC_RE='(^|/)(oarchat-server|nsh-app-oarchat-rust-macos)([[:space:]]|$)|(^|[[:space:]]|/)(nsh[[:space:]]+run[[:space:]]+apps/oarchat|cargo[[:space:]]+run[[:space:]]+-p[[:space:]]+oarchat-server)([[:space:]]|$)'
-DEV_BIN_RE='(^|/)(oarchat-server|nsh-app-oarchat-rust-macos)([[:space:]]|$)'
+DEV_PROC_RE='(^|/)(oarchat-server|nsh-app-oarchat-(nshm|rust)-(macos|linux|desktop)(-host)?)([[:space:]]|$)|(^|[[:space:]]|/)(nsh[[:space:]]+run[[:space:]]+apps/oarchat|cargo[[:space:]]+run[[:space:]]+-p[[:space:]]+oarchat-server)([[:space:]]|$)'
+DEV_BIN_RE='(^|/)(oarchat-server|nsh-app-oarchat-(nshm|rust)-(macos|linux|desktop)(-host)?)([[:space:]]|$)'
 
 pid_belongs_to_worktree() {
   local pid="$1"
@@ -63,8 +67,12 @@ pid_belongs_to_worktree() {
   if [[ "$cmd" == "$ROOT_DIR/"* ]]; then
     return 0
   fi
-  local cwd
-  cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+  local cwd=""
+  if [[ -L "/proc/$pid/cwd" ]]; then
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+  elif command -v lsof >/dev/null 2>&1; then
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+  fi
   if [[ "$cwd" == "$ROOT_DIR" || "$cwd" == "$ROOT_DIR/"* ]]; then
     return 0
   fi
@@ -270,12 +278,24 @@ start_worktree() {
   ) </dev/null >"$BACKEND_LOG" 2>&1 &
   echo $! >"$BACKEND_PID_FILE"
 
-  echo "Starting latest macOS client for $WORKTREE_NAME -> http://127.0.0.1:$PORT..."
+  local client_target="${CLIENT_TARGET:-$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/^darwin$/macos/')}"
+  local xdg_data_home="$STATE_DIR/xdg-data"
+  local xdg_cache_home="$STATE_DIR/xdg-cache"
+  local pilot_runner_dir="$STATE_DIR/pilot-runner"
+  mkdir -p "$xdg_data_home" "$xdg_cache_home" "$pilot_runner_dir"
+
+  echo "Starting latest $client_target client for $WORKTREE_NAME -> http://127.0.0.1:$PORT..."
+  echo "  Isolated client data: $xdg_data_home"
+  echo "  Isolated pilot runner: $pilot_runner_dir"
   (
     cd "$ROOT_DIR"
     exec nohup env \
       OARCHAT_API_BASE_URL="http://127.0.0.1:$PORT" \
-      nsh run apps/oarchat --target macos
+      OARCHAT_DATA_DIR="$xdg_data_home" \
+      XDG_DATA_HOME="$xdg_data_home" \
+      XDG_CACHE_HOME="$xdg_cache_home" \
+      OARCHAT_RUNNER_CONFIG_DIR="$pilot_runner_dir" \
+      nsh run apps/oarchat --target "$client_target"
   ) </dev/null >"$CLIENT_LOG" 2>&1 &
   echo $! >"$CLIENT_PID_FILE"
 

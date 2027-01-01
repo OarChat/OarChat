@@ -55,10 +55,17 @@ pub trait OarChatScrollExt: Scrollable {
     }
 
     /// Configures a horizontal scroll strip (chip rails, attachment trays,
-    /// wide code/math/table blocks) so it never steals iOS status-bar
-    /// `scrollsToTop` from the surrounding vertical feed.
+    /// Kanban boards, wide code/math/table blocks) with smooth desktop mouse-wheel
+    /// gliding (NSH automatically maps vertical mouse wheels onto horizontal scroll
+    /// views), calibrated 28pt wheel line step, and `scrollsToTop = false` so it
+    /// never steals iOS status-bar tap-to-top from the surrounding vertical feed.
+    ///
+    /// Callers MUST also chain `.horizontal()` on the `scroll()` builder (enforced
+    /// statically by `oarchat-design-guard`).
     fn oarchat_horizontal_scroll(self) -> Self {
-        self.scrolls_to_top(false)
+        self.smooth_wheel(true)
+            .wheel_line_height(px(K_DESKTOP_WHEEL_LINE_HEIGHT))
+            .scrolls_to_top(false)
     }
 }
 

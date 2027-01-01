@@ -1457,13 +1457,20 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
 // ============================================================================
 
 fn pick_custom_avatar_photo(s: ClientStore) {
+    let Some(picker_guard) = s.try_acquire_native_picker_guard() else {
+        return;
+    };
+    dismiss_keyboard();
     let sgen = crate::local_cache::current_session_generation();
     let me_id = s.current_user_id.get_untracked();
-    let mut pick_req = nsh_core::picker::PickRequest::default();
-    pick_req.max_dimension = Some(nsh_core::prelude::DevicePixels(2048));
-    let pick_fut = pick_images(pick_req);
+    let pick_handle = crate::media_staging::GuardedSingleImagePick::start(
+        s,
+        2048,
+        crate::state::MAX_AVATAR_SOURCE_BYTES,
+    );
     live_api::spawn_app(async move {
-        let picked = pick_fut.await;
+        let picked = pick_handle.finish().await;
+        drop(picker_guard);
         let is_still_open = || {
             crate::local_cache::current_session_generation() == sgen
                 && s.current_user_id.get_untracked() == me_id
@@ -1472,25 +1479,24 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         if !is_still_open() {
             return;
         }
-        let Some(img) = picked.into_iter().next() else {
-            return;
-        };
         let err_sig = if s.avatar_crop_preview_uri.with_untracked(Option::is_some) {
             s.avatar_crop_error
         } else {
             s.avatar_picker_error
         };
-        if img.status == nsh_core::picker::PickedStatus::TooLarge {
-            let lim = crate::billing_view::format_upload_limit_label(
-                crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
-            );
-            err_sig.set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
-            return;
-        }
-        if img.status != nsh_core::picker::PickedStatus::Read {
-            return;
-        }
-        let raw = img.data.bytes().to_vec();
+        let (img_name, img_mime, raw) = match picked {
+            crate::media_staging::GuardedSingleImageOutcome::Cancelled => return,
+            crate::media_staging::GuardedSingleImageOutcome::TooLarge => {
+                let lim = crate::billing_view::format_upload_limit_label(
+                    crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
+                );
+                err_sig.set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
+                return;
+            }
+            crate::media_staging::GuardedSingleImageOutcome::Picked { name, mime, bytes } => {
+                (name, mime, bytes)
+            }
+        };
         if raw.len() as u64 > crate::state::MAX_AVATAR_SOURCE_BYTES {
             let lim = crate::billing_view::format_upload_limit_label(
                 crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
@@ -1500,7 +1506,7 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (raw, puri, dims) = {
-            let m = img.mime.clone();
+            let m = img_mime.clone();
             blocking(move || {
                 let d = media::probe_image_dimensions(&raw).map(|(w, h)| (w as u32, h as u32));
                 let u = media::bytes_to_data_uri(&m, &raw);
@@ -1511,8 +1517,8 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         };
         #[cfg(target_arch = "wasm32")]
         let (puri, dims) = (
-            live_api::bytes_to_blob_object_url(&img.mime, &raw)
-                .unwrap_or_else(|| media::bytes_to_data_uri(&img.mime, &raw)),
+            live_api::bytes_to_blob_object_url(&img_mime, &raw)
+                .unwrap_or_else(|| media::bytes_to_data_uri(&img_mime, &raw)),
             media::probe_image_dimensions(&raw).map(|(w, h)| (w as u32, h as u32)),
         );
         if !is_still_open() {
@@ -1521,7 +1527,7 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         }
         batch(|| {
             s.set_avatar_crop_preview_uri((!puri.is_empty()).then(|| SharedString::from(puri)));
-            s.avatar_crop_bytes.set(Some((img.name, img.mime, raw)));
+            s.avatar_crop_bytes.set(Some((img_name, img_mime, raw)));
             s.avatar_crop_dims.set(dims);
             s.avatar_crop_zoom.set(1.0);
             s.avatar_crop_pan_x.set(0.0);
@@ -2003,7 +2009,7 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
     let pinch_start_zoom: Stored<f32> = stored(1.0);
     let pinch_consumed_touch: Stored<bool> = stored(false);
     let pan_prev: Stored<Option<(f32, f32)>> = stored(None);
-    let drag_anchor: Stored<Option<(f32, f32)>> = stored(None);
+    let crop_dragging = signal(false);
 
     let apply_crop_pan = move |dx: f32, dy: f32| {
         if s.avatar_crop_busy.get_untracked() || (dx.abs() <= 0.01 && dy.abs() <= 0.01) {
@@ -2042,7 +2048,13 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
         .w(px(frame_sz))
         .h(px(frame_sz))
         .overflow_hidden()
-        .cursor(Cursor::Grab)
+        .cursor(move || {
+            if crop_dragging.get() {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            }
+        })
         .pinch_value(&pinch_ratio)
         .on_pinch_start(move |_: &GestureEvent| {
             if s.avatar_crop_busy.get_untracked() {
@@ -2051,7 +2063,7 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
             pinching.replace(true);
             pinch_start_zoom.replace(s.avatar_crop_zoom.get_untracked());
             pan_prev.replace(None);
-            drag_anchor.replace(None);
+            crop_dragging.set(false);
         })
         .on_pinch_end(move |ev: &GestureEvent| {
             let was_pinching = pinching.replace(false);
@@ -2098,58 +2110,53 @@ fn render_avatar_crop_dialog(s: ClientStore, p: ViewportProfile, puri: SharedStr
                 .bind_scale(&live_pinch_scale)
                 .child(img),
         );
-    if p.is_touch {
-        viewport_box = viewport_box
-            .claim_touches(nsh_core::element::TouchClaim::on_pan(
-                nsh_core::PanActivation::default(),
-            ))
-            .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
-                if pinching.get() || ev.gesture.active_touches >= 2 {
-                    pinch_consumed_touch.replace(true);
-                    pan_prev.replace(None);
-                    return;
-                }
-                if pinch_consumed_touch.get() {
-                    return;
-                }
-                let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
-                let (dx, dy) = match pan_prev.with(|prev| *prev) {
-                    Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
-                    None => cur_delta,
-                };
-                pan_prev.replace(Some(cur_delta));
-                apply_crop_pan(dx, dy);
-            })
-            .on_responder_release(move |_: &nsh_core::element::ResponderEvent| {
-                pinch_consumed_touch.replace(false);
-                pan_prev.replace(None);
-            })
-            .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
-                pinch_consumed_touch.replace(false);
-                pan_prev.replace(None);
-            });
+    let pan_activation = if p.is_touch {
+        nsh_core::PanActivation::default()
     } else {
-        viewport_box = viewport_box
-            .on_press_down(move |ev: &PressEvent| {
-                if !s.avatar_crop_busy.get_untracked() {
-                    drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
+        nsh_core::PanActivation::default()
+            .active_offset_x(px(3.0))
+            .active_offset_y(px(3.0))
+    };
+    viewport_box = viewport_box
+        .claim_touches(nsh_core::element::TouchClaim::on_pan(pan_activation).ask(
+            move |req: &nsh_core::element::ClaimRequest| {
+                if !s.avatar_crop_busy.get_untracked() && !pinching.get() {
+                    req.claim();
                 }
-            })
-            .on_mouse_move(move |ev: &MouseEvent| {
-                if ev.pressed_button.is_none() {
-                    drag_anchor.replace(None);
-                    return;
-                }
-                if let Some((lx, ly)) = drag_anchor.with(|a| *a) {
-                    let (dx, dy) = (ev.page_position.x.0 - lx, ev.page_position.y.0 - ly);
-                    drag_anchor.replace(Some((ev.page_position.x.0, ev.page_position.y.0)));
-                    apply_crop_pan(dx, dy);
-                }
-            })
-            .on_mouse_up(move |_: &MouseEvent| {
-                drag_anchor.replace(None);
-            });
-    }
+            },
+        ))
+        .on_responder_grant(move |_: &nsh_core::element::ResponderEvent| {
+            crop_dragging.set(true);
+            pan_prev.replace(None);
+        })
+        .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+            if pinching.get() || ev.gesture.active_touches >= 2 {
+                pinch_consumed_touch.replace(true);
+                crop_dragging.set(false);
+                pan_prev.replace(None);
+                return;
+            }
+            if pinch_consumed_touch.get() {
+                return;
+            }
+            let cur_delta = (ev.gesture.delta.x.0, ev.gesture.delta.y.0);
+            let (dx, dy) = match pan_prev.with(|prev| *prev) {
+                Some((px_d, py_d)) => (cur_delta.0 - px_d, cur_delta.1 - py_d),
+                None => cur_delta,
+            };
+            pan_prev.replace(Some(cur_delta));
+            apply_crop_pan(dx, dy);
+        })
+        .on_responder_release(move |_: &nsh_core::element::ResponderEvent| {
+            pinch_consumed_touch.replace(false);
+            crop_dragging.set(false);
+            pan_prev.replace(None);
+        })
+        .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+            pinch_consumed_touch.replace(false);
+            crop_dragging.set(false);
+            pan_prev.replace(None);
+        });
     #[cfg(any(
         target_os = "windows",
         all(target_os = "linux", not(target_env = "ohos"))

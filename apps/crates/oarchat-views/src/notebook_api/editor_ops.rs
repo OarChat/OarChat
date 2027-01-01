@@ -985,13 +985,18 @@ pub fn pick_and_import_markdown_file(store: ClientStore) {
             return;
         }
     }
+    let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+        return;
+    };
+    nsh_core::prelude::dismiss_keyboard();
     let sgen = store.session_generation.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
     let req =
         nsh_core::picker::FilePickRequest::new(false, 1).max_size(MAX_NOTEBOOK_MD_IMPORT_BYTES);
-    let fut = nsh_core::prelude::pick_files(req);
+    let pick_handle = crate::media_staging::GuardedFilePick::start(req);
     spawn_app(async move {
-        let picked = fut.await;
+        let picked = pick_handle.finish().await;
+        drop(picker_guard);
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != ws_id
             || !nb.is_unlocked_untracked()

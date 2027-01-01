@@ -621,6 +621,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                         .bounces(false)
                         .oarchat_horizontal_scroll()
                         .scrollbar(ScrollbarSetting::Hidden)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                         .child(strip),
                 )
         } else {

@@ -1,6 +1,6 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
 use oarchat_protocol::{
-    ChannelDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
+    ChannelDto, IssueDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
 };
 use rusqlite::{
     CachedStatement, Connection, OptionalExtension, Params, Transaction, TransactionBehavior,
@@ -75,6 +75,11 @@ sql_consts!(
     S_SEED_DR: "INSERT OR IGNORE INTO drafts(channel_id,payload_json) VALUES(?1,?2)";
     S_UP_PREF: "INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
     S_UPG_NOTEBOOK: "CREATE TABLE IF NOT EXISTS notebook_vault_cache(user_id TEXT PRIMARY KEY,payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notebook_notes_cache(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,updated_at TEXT NOT NULL,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_notebook_notes_ws_updated ON notebook_notes_cache(workspace_id,updated_at DESC); CREATE TABLE IF NOT EXISTS notebook_folders_cache(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_notebook_folders_ws ON notebook_folders_cache(workspace_id,sort_order ASC);";
+    S_UPG_ISSUES: "CREATE TABLE IF NOT EXISTS issues_cache(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,issue_key TEXT NOT NULL,updated_at TEXT NOT NULL,search_text TEXT NOT NULL,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_issues_cache_ws_updated ON issues_cache(workspace_id,updated_at DESC); CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(search_text);";
+    S_UP_ISSUE: "INSERT INTO issues_cache(id,workspace_id,issue_key,updated_at,search_text,payload_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,issue_key=excluded.issue_key,updated_at=excluded.updated_at,search_text=excluded.search_text,payload_json=excluded.payload_json RETURNING rowid";
+    S_LS_ISSUES: "SELECT payload_json FROM issues_cache WHERE workspace_id=?1 ORDER BY updated_at DESC";
+    S_SRCH_ISSUES: "SELECT i.payload_json FROM issues_fts JOIN issues_cache i ON i.rowid=issues_fts.rowid WHERE i.workspace_id=?1 AND issues_fts MATCH ?2 ORDER BY i.updated_at DESC LIMIT ?3";
+    S_CLEAR_ISSUES: "DELETE FROM issues_cache; DELETE FROM issues_fts; INSERT INTO issues_fts(issues_fts) VALUES('rebuild');";
     S_UP_NB_VAULT: "INSERT INTO notebook_vault_cache(user_id,payload_json) VALUES(?1,?2) ON CONFLICT(user_id) DO UPDATE SET payload_json=excluded.payload_json";
     S_UP_NB_NOTE: "INSERT INTO notebook_notes_cache(id,workspace_id,updated_at,payload_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json";
     S_LS_NB_NOTES: "SELECT payload_json FROM notebook_notes_cache WHERE workspace_id=?1 ORDER BY updated_at DESC";
@@ -82,7 +87,7 @@ sql_consts!(
     S_LS_NB_FOLDERS: "SELECT payload_json FROM notebook_folders_cache WHERE workspace_id=?1 ORDER BY sort_order ASC";
     S_CLEAR_NB: "DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
     S_CLEAR_MSG_CACHE: "DELETE FROM messages; DELETE FROM messages_fts; INSERT INTO messages_fts(messages_fts) VALUES('rebuild');";
-    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; INSERT INTO messages_fts(messages_fts) VALUES('rebuild'); DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts; DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
+    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; INSERT INTO messages_fts(messages_fts) VALUES('rebuild'); DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts; DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache; DELETE FROM issues_cache; DELETE FROM issues_fts; INSERT INTO issues_fts(issues_fts) VALUES('rebuild');";
 );
 
 pub struct SqliteLocalStore {
@@ -143,7 +148,7 @@ impl SqliteLocalStore {
         let ver = c
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .map_err(se)?;
-        if ver >= 7 {
+        if ver >= 8 {
             return Ok(Self {
                 conn: Mutex::new(c),
                 pending_fts_evictions: AtomicUsize::new(0),
@@ -156,7 +161,7 @@ impl SqliteLocalStore {
             let locked_ver = tx
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .map_err(se)?;
-            if locked_ver < 7 {
+            if locked_ver < 8 {
                 tx.execute_batch(S_SCHEMA).map_err(se)?;
                 if !has_col(&tx, "channels", "sort_index")? {
                     tx.execute_batch(S_UPG_CH_SORT).map_err(se)?;
@@ -172,7 +177,8 @@ impl SqliteLocalStore {
                 tx.execute_batch(S_UPG_TOMBSTONES).map_err(se)?;
                 tx.execute_batch(S_IDX_MSG_EXTRA).map_err(se)?;
                 tx.execute_batch(S_UPG_NOTEBOOK).map_err(se)?;
-                tx.execute_batch("PRAGMA user_version = 7;").map_err(se)?;
+                tx.execute_batch(S_UPG_ISSUES).map_err(se)?;
+                tx.execute_batch("PRAGMA user_version = 8;").map_err(se)?;
             }
             tx.commit().map_err(se)?;
         }
@@ -480,6 +486,104 @@ impl LocalStore for SqliteLocalStore {
             Ok(())
         });
         fn clear_notebook_cache(&self) -> CoreResult<()> => self.with_tx(|tx| tx.execute_batch(S_CLEAR_NB).map_err(se));
+        fn upsert_issues_cache(&self, issues: &[IssueDto]) -> CoreResult<()> => self.with_tx(|tx| {
+            for iss in issues {
+                let id_s = iss.id.to_string();
+                let search = format!(
+                    "{} {} {} {} {} {}",
+                    iss.key,
+                    iss.title,
+                    iss.description,
+                    iss.source_label.as_deref().unwrap_or(""),
+                    iss.source_quote.as_deref().unwrap_or(""),
+                    iss.labels.join(" ")
+                );
+                if let Some(old_rowid) = prep(tx, "SELECT rowid FROM issues_cache WHERE id=?1")?.query_row(params![&id_s], |r| r.get::<_, i64>(0)).optional().map_err(se)? {
+                    prep(tx, "DELETE FROM issues_fts WHERE rowid=?1")?.execute(params![old_rowid]).map_err(se)?;
+                }
+                let rowid: i64 = prep(tx, S_UP_ISSUE)?.query_row(
+                    params![&id_s, iss.workspace_id.to_string(), &iss.key, iss.updated_at.to_rfc3339(), &search, to_json(iss)?],
+                    |r| r.get(0),
+                ).map_err(se)?;
+                prep(tx, "INSERT INTO issues_fts(rowid,search_text) VALUES(?1,?2)")?.execute(params![rowid, &search]).map_err(se)?;
+            }
+            Ok(())
+        });
+        fn list_cached_issues(&self, ws: Uuid) -> CoreResult<Vec<IssueDto>> => self.q_json(S_LS_ISSUES, params![ws.to_string()]);
+        fn search_cached_issues(&self, ws: Uuid, query: &str, limit: usize) -> CoreResult<Vec<IssueDto>> => {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                let mut all = self.list_cached_issues(ws)?;
+                all.truncate(limit);
+                return Ok(all);
+            }
+            let fts_q: String = trimmed
+                .split_whitespace()
+                .map(|w| format!("\"{}\"*", w.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            match self.q_json(S_SRCH_ISSUES, params![ws.to_string(), fts_q, usize_to_i64(limit)]) {
+                Ok(v) if !v.is_empty() => Ok(v),
+                _ => {
+                    let lc = trimmed.to_ascii_lowercase();
+                    let mut out: Vec<IssueDto> = self.list_cached_issues(ws)?
+                        .into_iter()
+                        .filter(|i| {
+                            i.key.to_ascii_lowercase().contains(&lc)
+                                || i.title.to_ascii_lowercase().contains(&lc)
+                                || i.description.to_ascii_lowercase().contains(&lc)
+                                || i.source_label
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(&lc))
+                                || i.source_quote
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(&lc))
+                                || i.labels.iter().any(|l| l.to_ascii_lowercase().contains(&lc))
+                        })
+                        .collect();
+                    out.truncate(limit);
+                    Ok(out)
+                }
+            }
+        };
+        fn delete_cached_issue(&self, id: Uuid) -> CoreResult<()> => self.with_tx(|tx| {
+            let id_s = id.to_string();
+            if let Some(old_rowid) = prep(tx, "SELECT rowid FROM issues_cache WHERE id=?1")?.query_row(params![&id_s], |r| r.get::<_, i64>(0)).optional().map_err(se)? {
+                prep(tx, "DELETE FROM issues_fts WHERE rowid=?1")?.execute(params![old_rowid]).map_err(se)?;
+                prep(tx, "DELETE FROM issues_cache WHERE rowid=?1")?.execute(params![old_rowid]).map_err(se)?;
+            }
+            Ok(())
+        });
+        fn replace_workspace_issues_cache(&self, ws: Uuid, issues: &[IssueDto]) -> CoreResult<()> => self.with_tx(|tx| {
+            let ws_s = ws.to_string();
+            let old_rows: Vec<i64> = {
+                let mut st = prep(tx, "SELECT rowid FROM issues_cache WHERE workspace_id=?1")?;
+                let rows = st.query_map(params![&ws_s], |r| r.get(0)).map_err(se)?;
+                rows.collect::<Result<_, _>>().map_err(se)?
+            };
+            for rid in old_rows {
+                prep(tx, "DELETE FROM issues_fts WHERE rowid=?1")?.execute(params![rid]).map_err(se)?;
+            }
+            prep(tx, "DELETE FROM issues_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            for iss in issues {
+                let search = format!(
+                    "{} {} {} {} {} {}",
+                    iss.key,
+                    iss.title,
+                    iss.description,
+                    iss.source_label.as_deref().unwrap_or(""),
+                    iss.source_quote.as_deref().unwrap_or(""),
+                    iss.labels.join(" ")
+                );
+                let rowid: i64 = prep(tx, S_UP_ISSUE)?.query_row(
+                    params![iss.id.to_string(), &ws_s, &iss.key, iss.updated_at.to_rfc3339(), &search, to_json(iss)?],
+                    |r| r.get(0),
+                ).map_err(se)?;
+                prep(tx, "INSERT INTO issues_fts(rowid,search_text) VALUES(?1,?2)")?.execute(params![rowid, &search]).map_err(se)?;
+            }
+            Ok(())
+        });
+        fn clear_issues_cache(&self) -> CoreResult<()> => self.with_tx(|tx| tx.execute_batch(S_CLEAR_ISSUES).map_err(se));
         fn search_local_messages(&self, ws: Option<Uuid>, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
             let t = q.trim();
             if t.is_empty() || lim == 0 {
@@ -788,7 +892,7 @@ impl LocalStore for SqliteLocalStore {
         let user_mig_prefix = format!("{}.%", crate::LEGACY_MIGRATION_PREF_KEY);
         let has: i64 = prep(
             &c,
-            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache) OR EXISTS(SELECT 1 FROM preferences WHERE key NOT IN (?1, ?2) AND key NOT LIKE ?3 AND value != ''))",
+            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache) OR EXISTS(SELECT 1 FROM issues_cache) OR EXISTS(SELECT 1 FROM preferences WHERE key NOT IN (?1, ?2) AND key NOT LIKE ?3 AND value != ''))",
         )?
         .query_row(
             params![
@@ -1690,16 +1794,18 @@ mod tests {
                 .unwrap();
         }
 
-        let store = SqliteLocalStore::open(&db_path).expect("retry v5->v7 migration");
+        let store = SqliteLocalStore::open(&db_path).expect("retry v5->v8 migration");
         {
             let conn = store.lock().unwrap();
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 7);
+            assert_eq!(ver, 8);
             assert!(!has_col(&conn, "messages_fts", "message_id").unwrap());
             assert!(has_col(&conn, "notebook_notes_cache", "payload_json").unwrap());
             assert!(has_col(&conn, "notebook_folders_cache", "sort_order").unwrap());
+            assert!(has_col(&conn, "issues_cache", "payload_json").unwrap());
+            assert!(has_col(&conn, "issues_fts", "search_text").unwrap());
         }
         let hits = store
             .search_local_messages(None, "migrated_fts_needle", 10)
@@ -2348,5 +2454,64 @@ mod tests {
         let after_reset = store.load_notebook_vault(uid).unwrap().unwrap();
         assert_eq!(after_reset.key_fingerprint, "FP-2");
         assert_eq!(after_reset.vault_version, 1);
+    }
+
+    #[test]
+    fn issues_cache_and_fts5_search_roundtrip_and_clear() {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let ws = Uuid::new_v4();
+        let now = Utc::now();
+        let iss = IssueDto {
+            id: Uuid::new_v4(),
+            workspace_id: ws,
+            number: 142,
+            key: "OAR-142".into(),
+            title: "Fix SQLite WAL reconnect race".into(),
+            description: "Ensure inflight_epoch optimistic lock prevents duplicate send".into(),
+            status: "in_progress".into(),
+            priority: "urgent".into(),
+            assignee_id: None,
+            assignee_name: Some("Alex Chen".into()),
+            creator_id: None,
+            creator_name: "Elena Vance".into(),
+            channel_id: None,
+            channel_name: Some("engineering".into()),
+            project_id: None,
+            cycle_id: None,
+            cycle_name: Some("Cycle 12".into()),
+            labels: vec!["Rust".into(), "Sync".into()],
+            source_type: Some("chat".into()),
+            source_label: None,
+            source_quote: None,
+            source_message_id: None,
+            source_beacon_node_id: None,
+            source_support_session_id: None,
+            notebook_note_id: None,
+            notebook_title: None,
+            git_branch: "fix/oar-142-wal".into(),
+            git_branch_custom: false,
+            pr_ref: Some("PR #418".into()),
+            card_message_id: None,
+            snoozed_until: None,
+            subtasks: vec![],
+            activities: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .upsert_issues_cache(std::slice::from_ref(&iss))
+            .unwrap();
+        assert_eq!(store.list_cached_issues(ws).unwrap().len(), 1);
+        let hits = store.search_cached_issues(ws, "WAL", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "OAR-142");
+        store.delete_cached_issue(iss.id).unwrap();
+        assert!(store.list_cached_issues(ws).unwrap().is_empty());
+        assert!(
+            store
+                .search_cached_issues(ws, "WAL", 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

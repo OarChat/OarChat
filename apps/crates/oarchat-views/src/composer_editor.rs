@@ -153,6 +153,8 @@ pub struct ComposerPluginBridge {
     pub emoji_open: AtomicBool,
     pub has_edit_or_quote: AtomicBool,
     pub allow_quick_edit_up: AtomicBool,
+    pub is_editing: AtomicBool,
+    pub max_message_chars: std::sync::atomic::AtomicUsize,
     pub mention_index: Mutex<Arc<crate::state::MentionNameIndex>>,
 }
 
@@ -166,6 +168,10 @@ impl ComposerPluginBridge {
             emoji_open: AtomicBool::new(false),
             has_edit_or_quote: AtomicBool::new(false),
             allow_quick_edit_up: AtomicBool::new(false),
+            is_editing: AtomicBool::new(false),
+            max_message_chars: std::sync::atomic::AtomicUsize::new(
+                crate::state::DEFAULT_MAX_MESSAGE_CHARS,
+            ),
             mention_index: Mutex::new(Arc::new(crate::state::MentionNameIndex::default())),
         }
     }
@@ -276,6 +282,14 @@ impl PluginSpec for OarChatComposerPlugin {
                     }
                 }
             }
+        }
+        let max_chars = self.bridge.max_message_chars.load(Ordering::Relaxed);
+        if !self.bridge.is_editing.load(Ordering::Relaxed) && text.chars().count() > max_chars {
+            let _ = emit_plugin_event(
+                self.editor_id,
+                ComposerPluginEvent::LargePasteDetected(text.to_string()),
+            );
+            return Some(Slice::new(Fragment::empty(), 0, 0));
         }
         if oarchat_markdown::should_suggest_code_attachment(text) {
             let _ = emit_plugin_event(
@@ -675,7 +689,8 @@ ce_fns! {
                 | ComposerBlockKind::Dnd
                 | ComposerBlockKind::Me
                 | ComposerBlockKind::Remind
-                | ComposerBlockKind::Note => {
+                | ComposerBlockKind::Note
+                | ComposerBlockKind::Issue => {
                     let prefix = match kind {
                         ComposerBlockKind::Meet => "/meet ",
                         ComposerBlockKind::Status => "/status ",
@@ -683,6 +698,7 @@ ce_fns! {
                         ComposerBlockKind::Me => "/me ",
                         ComposerBlockKind::Remind => "/remind 10m ",
                         ComposerBlockKind::Note => "/note ",
+                        ComposerBlockKind::Issue => "/issue ",
                         _ => "",
                     };
                     let mut tr = self.session.state().tr();
@@ -1416,8 +1432,11 @@ ce_fns! {
                 bs.enter_to_send.store(store.enter_to_send.get(), Ordering::Relaxed);
                 bs.slash_menu_open.store(slash_menu_open.get(), Ordering::Relaxed);
                 bs.emoji_open.store(store.composer_emoji_open.get(), Ordering::Relaxed);
-                let has_edit_or_quote = store.editing_message_id.get().is_some()
+                let is_editing = store.editing_message_id.get().is_some();
+                let has_edit_or_quote = is_editing
                     || store.active_reply_target().is_some();
+                bs.is_editing.store(is_editing, Ordering::Relaxed);
+                bs.max_message_chars.store(store.effective_max_message_chars(), Ordering::Relaxed);
                 bs.has_edit_or_quote.store(has_edit_or_quote, Ordering::Relaxed);
                 bs.allow_quick_edit_up.store(
                     !has_edit_or_quote
@@ -1505,7 +1524,25 @@ ce_fns! {
                 ("heading".to_string(), store.tr("slashCommandHeading")),
                 ("codeBlock".to_string(), store.tr("slashCommandCode")),
             ]));
-            let ed = rich_editor().test_id("composer-input").w_full().min_h(px([44.0, 34.0][c])).max_h(px([220.0, 148.0][c]))
+            let ed = rich_editor()
+                .test_id("composer-input")
+                .w_full()
+                .min_h(move || {
+                    if !is_compact && store.composer_expanded.get() {
+                        px(190.0)
+                    } else {
+                        px([44.0, 34.0][c])
+                    }
+                })
+                .max_h(move || {
+                    if !is_compact && store.composer_expanded.get() {
+                        let wh = window().height.0;
+                        let h = if wh > 0.0 { (wh * 0.44).clamp(240.0, 420.0) } else { 320.0 };
+                        px(h)
+                    } else {
+                        px([220.0, 148.0][c])
+                    }
+                })
                 .editor(Some(sess)).placeholder(ph_fn).placeholders(blk_ph).include_children(true)
                 .paste_max_size(move || store.effective_max_upload_bytes())
                 .styles(build_composer_rich_styles(body_size, body_lh, is_compact))

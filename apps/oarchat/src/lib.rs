@@ -1765,9 +1765,15 @@ fn handle_shortcut_toggle_sidebar(s: ClientStore) {
         let next = !s.notebook.focus_mode.get_untracked();
         s.notebook.focus_mode.set(next);
     } else if s.rail_view.get_untracked() == RailView::Apps {
-        if !s.viewport_flags_memo.get_untracked().sidebar_as_drawer {
-            let next = !s.apps_sidebar_collapsed.get_untracked();
-            s.apps_sidebar_collapsed.set(next);
+        if s.active_workspace_app_has_canvas_sidebar_untracked() {
+            s.apps_switcher_menu_open.set(false);
+            if s.apps_sidebar_uses_drawer_untracked() {
+                let next = !s.pad_sidebar_drawer_open.get_untracked();
+                s.pad_sidebar_drawer_open.set(next);
+            } else {
+                let next = !s.apps_sidebar_collapsed.get_untracked();
+                s.apps_sidebar_collapsed.set(next);
+            }
         }
     } else {
         s.toggle_channel_sidebar();
@@ -1823,6 +1829,14 @@ fn handle_global_escape(store: ClientStore) {
             || store.inline_edit_composing.get()
             || store.thread_composing.get() => {},
         store.composer_popup_open.get() => {},
+        store.composer_expanded.get() => {
+            store.mark_escape_consumed();
+            store.composer_expanded.set(false);
+        },
+        store.composer_schedule_menu_open.get() => {
+            store.mark_escape_consumed();
+            store.composer_schedule_menu_open.set(false);
+        },
         store.composer_plus_menu_open.get() => store.composer_plus_menu_open.set(false),
         store.composer_emoji_open.get() => store.composer_emoji_open.set(false),
         store.thread_emoji_open.get() => {
@@ -1870,6 +1884,18 @@ fn handle_global_escape(store: ClientStore) {
             );
         },
         store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
+        store.apps_switcher_menu_open.get() => {
+            store.mark_escape_consumed();
+            store.apps_switcher_menu_open.set(false);
+        },
+        store.apps_rail_popover_open.get() => {
+            store.mark_escape_consumed();
+            store.apps_rail_popover_open.set(false);
+        },
+        store.apps_mobile_sheet_app.with_untracked(Option::is_some) => {
+            store.mark_escape_consumed();
+            store.apps_mobile_sheet_app.set(None);
+        },
         store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
         store.has_mounted_beacon_modal_untracked() => {
             store.mark_escape_consumed();
@@ -1882,6 +1908,14 @@ fn handle_global_escape(store: ClientStore) {
         store.has_mounted_pulse_popover_untracked() => {
             store.mark_escape_consumed();
             store.analytics.dismiss_popovers();
+        },
+        store.has_mounted_issues_modal_untracked() => {
+            store.mark_escape_consumed();
+            if store.issues.popover.with_untracked(|p| *p != oarchat_views::IssuesPopover::None) {
+                store.issues.dismiss_popovers();
+            } else {
+                store.issues.close_modal();
+            }
         },
         store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
@@ -1922,6 +1956,18 @@ fn handle_global_escape(store: ClientStore) {
             store.support.dismiss_all_popovers();
             store.support.mobile_chat_open.set(false);
         },
+        store.rail_view.get() == RailView::Apps
+            && store.active_workspace_app.get() == Some(oarchat_views::WorkspaceAppId::Issues)
+            && !store.issues.checked_ids.with_untracked(|s| s.is_empty()) =>
+        {
+            store.issues.checked_ids.set(std::collections::HashSet::new());
+        },
+        store.rail_view.get() == RailView::Apps
+            && store.active_workspace_app.get() == Some(oarchat_views::WorkspaceAppId::Issues)
+            && store.issues.inspector_open.get() =>
+        {
+            store.issues.inspector_open.set(false);
+        },
         store.right_panel.get() != RightPanel::None => {
             store.notebook.panel_editing.set(false);
             store.right_panel.set(RightPanel::None);
@@ -1959,6 +2005,14 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.close_pad_sidebar_drawer();
         return true;
     }
+    if store.composer_expanded.get_untracked() {
+        store.composer_expanded.set(false);
+        return true;
+    }
+    if store.composer_schedule_menu_open.get_untracked() {
+        store.composer_schedule_menu_open.set(false);
+        return true;
+    }
     if store.composer_plus_menu_open.get_untracked() {
         store.composer_plus_menu_open.set(false);
         return true;
@@ -1978,6 +2032,18 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
     }
     if store.workspace_menu_open.get_untracked() {
         store.workspace_menu_open.set(false);
+        return true;
+    }
+    if store.apps_switcher_menu_open.get_untracked() {
+        store.apps_switcher_menu_open.set(false);
+        return true;
+    }
+    if store.apps_rail_popover_open.get_untracked() {
+        store.apps_rail_popover_open.set(false);
+        return true;
+    }
+    if store.apps_mobile_sheet_app.with_untracked(Option::is_some) {
+        store.apps_mobile_sheet_app.set(None);
         return true;
     }
     if store.channel_notify_menu_open.get_untracked() {
@@ -2017,6 +2083,18 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.analytics.dismiss_popovers();
         return true;
     }
+    if store.has_mounted_issues_modal_untracked() {
+        if store
+            .issues
+            .popover
+            .with_untracked(|p| *p != oarchat_views::IssuesPopover::None)
+        {
+            store.issues.dismiss_popovers();
+        } else {
+            store.issues.close_modal();
+        }
+        return true;
+    }
     if !compact_shell
         && store.settings_open.get_untracked()
         && store.settings_section.get_untracked() == oarchat_views::SettingsSection::Developer
@@ -2046,6 +2124,9 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
     let vp_w = store.viewport.get().width;
     store.overlay.with(Option::is_some)
         || store.workspace_menu_open.get()
+        || store.apps_switcher_menu_open.get()
+        || store.apps_rail_popover_open.get()
+        || store.apps_mobile_sheet_app.with(Option::is_some)
         || store.pad_sidebar_drawer_open.get()
         || store.channel_notify_menu_open.get()
         || store.image_context_menu_key.with(Option::is_some)
@@ -2054,12 +2135,15 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
         || store.command_palette_filter_menu_open.get() != 0
         || store.composer_plus_menu_open.get()
         || store.composer_emoji_open.get()
+        || store.composer_schedule_menu_open.get()
+        || store.composer_expanded.get()
         || store.thread_emoji_open.get()
         || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
         || store.notebook.has_open_popover_or_menu()
         || store.has_mounted_beacon_modal()
         || store.has_mounted_pulse_modal()
         || store.has_mounted_pulse_popover()
+        || store.has_mounted_issues_modal()
         || (!is_compact
             && store.settings_open.get()
             && store.settings_section.get() == oarchat_views::SettingsSection::Developer
@@ -2079,7 +2163,18 @@ fn has_modal_back_trap_for_shell(store: ClientStore, is_compact: bool) -> bool {
 fn handle_aux_back_button(store: ClientStore) {
     first_if!(
         store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
+        store.composer_expanded.get_untracked() => store.composer_expanded.set(false),
+        store.composer_schedule_menu_open.get_untracked() => store.composer_schedule_menu_open.set(false),
         store.command_palette_open.get_untracked() => store.close_command_palette(),
+        store.apps_switcher_menu_open.get_untracked() => {
+            store.apps_switcher_menu_open.set(false);
+        },
+        store.apps_rail_popover_open.get_untracked() => {
+            store.apps_rail_popover_open.set(false);
+        },
+        store.apps_mobile_sheet_app.with_untracked(Option::is_some) => {
+            store.apps_mobile_sheet_app.set(None);
+        },
         store.has_mounted_beacon_modal_untracked() => {
             store.monitor.close_modal();
         },
@@ -2088,6 +2183,33 @@ fn handle_aux_back_button(store: ClientStore) {
         },
         store.has_mounted_pulse_popover_untracked() => {
             store.analytics.dismiss_popovers();
+        },
+        store.has_mounted_issues_modal_untracked() => {
+            if store.issues.popover.with_untracked(|p| *p != oarchat_views::IssuesPopover::None) {
+                store.issues.dismiss_popovers();
+            } else {
+                store.issues.close_modal();
+            }
+        },
+        !store.settings_open.get_untracked()
+            && store.rail_view.get_untracked() == RailView::Apps
+            && store.active_workspace_app.get_untracked()
+                == Some(oarchat_views::WorkspaceAppId::Issues)
+            && store.issues.active_nav.get_untracked() == oarchat_views::IssuesNavSection::Triage
+            && (store.issues.triage_editing_title.get_untracked()
+                || store.issues.triage_editing_desc.get_untracked()) =>
+        {
+            store.issues.triage_editing_title.set(false);
+            store.issues.triage_editing_desc.set(false);
+        },
+        !store.settings_open.get_untracked()
+            && store.rail_view.get_untracked() == RailView::Apps
+            && store.active_workspace_app.get_untracked()
+                == Some(oarchat_views::WorkspaceAppId::Issues)
+            && store.issues.active_nav.get_untracked() == oarchat_views::IssuesNavSection::Triage
+            && store.issues.triage_narrow_detail_open.get_untracked() =>
+        {
+            store.issues.triage_narrow_detail_open.set(false);
         },
         store.settings_open.get_untracked()
             && store.settings_section.get_untracked() == oarchat_views::SettingsSection::LiveSupport
@@ -2585,7 +2707,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     bind_global_shortcuts(store);
     let prev_active =
         stored(nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let is_live_runtime = scenario.is_none();
     effect(move || {
         let is_active = nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active;
@@ -2595,6 +2717,10 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             prev
         });
         if is_active && !was_active {
+            #[cfg(target_os = "ios")]
+            if is_live_runtime {
+                oarchat_nshm::recover_orphaned_ios_presentation_if_needed();
+            }
             oarchat_views::local_cache::flush_pending_credential_save_if_needed();
             if store.auth_stage.get_untracked() == AuthStage::Authenticated
                 && store.desktop_notifications_enabled.get_untracked()
@@ -2716,7 +2842,8 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 s.set(v)
             }
         };
-        if !vf.sidebar_as_drawer && store.pad_sidebar_drawer_open.get_untracked() {
+        let drawer_allowed = vf.sidebar_as_drawer || store.apps_sidebar_uses_drawer();
+        if !drawer_allowed && store.pad_sidebar_drawer_open.get_untracked() {
             store.close_pad_sidebar_drawer();
         }
         if !was_compact
@@ -2822,7 +2949,9 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     st!(view(); test_id("oarchat-root"), relative, size_full, on_aux_click(on_back), child(main_surface),
         child(modal_back_handler),
         child(when(move || !compact_shell.get() && store.command_palette_open.get(), move || command_palette_overlay(store))),
-        child(active_overlay_layer(store)), child(when(move || trailing_controls.get(), render_cap)),
+        child(active_overlay_layer(store)),
+        child(oarchat_views::render_issues_overlays(store)),
+        child(when(move || trailing_controls.get(), render_cap)),
         child(when(move || store.toast.get().is_some(), move || render_oarchat_toast_overlay(store))))
 }
 
@@ -10417,8 +10546,8 @@ mod tests {
             m_vid.size.height.0
         );
         assert!(
-            m_chip.size.height.0 <= 77.0 && m_rm.size.width.0 >= 44.0 && m_rm.size.height.0 >= 44.0,
-            "mobile chip must keep tight <=77pt height while maintaining >=44x44pt dismiss hit area: chip={m_chip:?}, rm={m_rm:?}"
+            m_chip.size.height.0 <= 80.5 && m_rm.size.width.0 >= 44.0 && m_rm.size.height.0 >= 44.0,
+            "mobile chip must keep tight <=80.5pt height (68pt tile + 12pt corner badge overhang) while maintaining >=44x44pt dismiss hit area: chip={m_chip:?}, rm={m_rm:?}"
         );
 
         mapp.press("id:composer-add-more-att")
@@ -13604,24 +13733,25 @@ mod tests {
             "Pulse must not be pinned to Left Rail by default"
         );
 
-        // Open Apps Hub from Left Rail.
+        // Open Apps Hub from Left Rail (Scheme A: Hub opens full-width with ZERO outer sidebar!).
         dapp.press("id:rail-nav-apps").expect("open Apps Hub");
-        dapp.wait_for("id:apps-desktop-sidebar")
-            .expect("Apps canvas sidebar mounted");
         dapp.wait_for("id:apps-hub-page")
             .expect("Apps Directory Hub mounted inside floating island");
+        assert!(
+            dapp.screen()
+                .layout("id:apps-desktop-sidebar")
+                .unwrap()
+                .is_none(),
+            "All Apps Hub must open full-width without a redundant left Apps directory sidebar"
+        );
         dapp.wait_for("id:apps-hub-card-pulse")
             .expect("Pulse app card visible in Apps Hub");
         dapp.wait_for("id:apps-hub-card-beacon")
             .expect("Beacon app card visible in Apps Hub");
+        dapp.wait_for("id:apps-hub-card-issues")
+            .expect("Issues app card visible in Apps Hub");
 
-        let sb_b = dapp
-            .screen()
-            .layout("id:apps-desktop-sidebar")
-            .unwrap()
-            .expect("apps sidebar bounds")
-            .bounds;
-        let isl_b = dapp
+        let hub_isl_b = dapp
             .screen()
             .layout("id:desktop-floating-island")
             .unwrap()
@@ -13634,11 +13764,11 @@ mod tests {
             .expect("rail bounds")
             .bounds;
         assert!(
-            sb_b.origin.x.0 + sb_b.size.width.0 <= isl_b.origin.x.0 + 0.5,
-            "Apps sidebar must sit on canvas to the left of desktop-floating-island (sb={sb_b:?}, isl={isl_b:?})"
+            hub_isl_b.size.width.0 > 1200.0,
+            "Full-width Apps Hub island on 1280pt viewport must span > 1200pt (got {hub_isl_b:?})"
         );
 
-        // Equal-height responsive 2-column grid + aligned bottom actions across cards.
+        // Equal-height responsive 3-column grid across full-width Hub + aligned bottom actions.
         let pulse_card_b = dapp
             .screen()
             .layout("id:apps-hub-card-pulse")
@@ -13650,6 +13780,12 @@ mod tests {
             .layout("id:apps-hub-card-beacon")
             .unwrap()
             .expect("beacon card bounds")
+            .bounds;
+        let issues_card_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-issues")
+            .unwrap()
+            .expect("issues card bounds")
             .bounds;
         let pulse_pin_b = dapp
             .screen()
@@ -13669,28 +13805,40 @@ mod tests {
             .unwrap()
             .expect("beacon open btn bounds")
             .bounds;
+        let issues_open_b = dapp
+            .screen()
+            .layout("id:apps-card-open-issues")
+            .unwrap()
+            .expect("issues open btn bounds")
+            .bounds;
         assert!(
-            (pulse_card_b.origin.y.0 - beacon_card_b.origin.y.0).abs() <= 0.5,
-            "Pulse and Beacon cards must share row top baseline (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+            (pulse_card_b.origin.y.0 - beacon_card_b.origin.y.0).abs() <= 0.5
+                && (pulse_card_b.origin.y.0 - issues_card_b.origin.y.0).abs() <= 0.5,
+            "Pulse, Beacon, and Issues cards must share row top baseline on 1280pt full-width Hub"
         );
         assert!(
-            (pulse_card_b.size.height.0 - beacon_card_b.size.height.0).abs() <= 0.5,
-            "Cards in the same row must stretch to equal height (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+            (pulse_card_b.size.height.0 - beacon_card_b.size.height.0).abs() <= 0.5
+                && (pulse_card_b.size.height.0 - issues_card_b.size.height.0).abs() <= 0.5,
+            "Cards in the same row must stretch to equal height"
         );
         assert!(
-            (pulse_card_b.size.width.0 - beacon_card_b.size.width.0).abs() <= 1.0,
-            "2-column cards must share equal responsive width (pulse={pulse_card_b:?}, beacon={beacon_card_b:?})"
+            (pulse_card_b.size.width.0 - beacon_card_b.size.width.0).abs() <= 1.0
+                && (pulse_card_b.size.width.0 - issues_card_b.size.width.0).abs() <= 1.0,
+            "3-column cards must share equal responsive width"
+        );
+        let left_margin = issues_card_b.origin.x.0 - hub_isl_b.origin.x.0;
+        let right_margin = (hub_isl_b.origin.x.0 + hub_isl_b.size.width.0)
+            - (beacon_card_b.origin.x.0 + beacon_card_b.size.width.0);
+        let row_span =
+            (beacon_card_b.origin.x.0 + beacon_card_b.size.width.0) - issues_card_b.origin.x.0;
+        assert!(
+            (left_margin - right_margin).abs() <= 2.5 && row_span <= 1061.0,
+            "3-column cards must sit symmetrically centered inside the 1060pt editorial container (left={left_margin}, right={right_margin}, span={row_span}, issues={issues_card_b:?}, beacon={beacon_card_b:?}, isl={hub_isl_b:?})"
         );
         assert!(
-            ((beacon_card_b.origin.x.0 + beacon_card_b.size.width.0)
-                - (isl_b.origin.x.0 + isl_b.size.width.0 - 24.0))
-                .abs()
-                <= 2.5,
-            "Trailing card must align flush with toolbar right edge (beacon={beacon_card_b:?}, isl={isl_b:?})"
-        );
-        assert!(
-            (pulse_open_b.origin.y.0 - beacon_open_b.origin.y.0).abs() <= 0.5,
-            "Card footer Open buttons must align horizontally across the row (pulse={pulse_open_b:?}, beacon={beacon_open_b:?})"
+            (pulse_open_b.origin.y.0 - beacon_open_b.origin.y.0).abs() <= 0.5
+                && (pulse_open_b.origin.y.0 - issues_open_b.origin.y.0).abs() <= 0.5,
+            "Card footer Open buttons must align horizontally across the row"
         );
         assert!(
             (pulse_pin_b.size.height.0 - pulse_open_b.size.height.0).abs() <= 0.5,
@@ -13715,40 +13863,30 @@ mod tests {
             "pinned Pulse icon must sit inside desktop-workspace-rail (pin={pin_b:?}, rail={rail_b:?})"
         );
 
-        // Open Pulse from Apps Hub card.
+        // Open Pulse from Apps Hub card -> opens full-width (NO left Apps sidebar!) with inline App Switcher + Pin.
         dapp.press("id:apps-card-open-pulse")
             .expect("open Pulse from Hub");
         dapp.wait_for("id:pulse-analytics-pane")
             .expect("Pulse Analytics mounted inside Apps island");
-
-        // Collapse Apps sidebar -> expands Floating Island and shows reopen button in Pulse header.
-        dapp.press("id:apps-sidebar-collapse-btn")
-            .expect("collapse Apps sidebar");
-        dapp.wait_for("id:apps-reopen-sidebar-btn")
-            .expect("reopen Apps sidebar button exposed in Pulse header");
         assert!(
             dapp.screen()
                 .layout("id:apps-desktop-sidebar")
                 .unwrap()
                 .is_none(),
-            "Apps sidebar must be hidden while collapsed"
+            "Pulse must open full-width without any left sidebar under Scheme A"
         );
-        let wide_isl_b = dapp
+        let pulse_isl_b = dapp
             .screen()
             .layout("id:desktop-floating-island")
             .unwrap()
-            .expect("expanded island bounds")
+            .expect("Pulse floating island bounds")
             .bounds;
         assert!(
-            wide_isl_b.size.width.0 > isl_b.size.width.0 + 180.0,
-            "collapsing Apps sidebar must expand Floating Island width (before={isl_b:?}, after={wide_isl_b:?})"
+            pulse_isl_b.size.width.0 > 1200.0,
+            "Pulse full-width island on 1280pt viewport must span > 1200pt (got {pulse_isl_b:?})"
         );
 
-        // Reopen Apps sidebar & unpin Pulse via header pin toggle.
-        dapp.press("id:apps-reopen-sidebar-btn")
-            .expect("reopen Apps sidebar");
-        dapp.wait_for("id:apps-desktop-sidebar")
-            .expect("Apps sidebar restored");
+        // Unpin Pulse via unified header pin button.
         dapp.press("id:apps-header-pin-btn")
             .expect("unpin Pulse from header");
         assert!(
@@ -13759,11 +13897,251 @@ mod tests {
             "unpinning Pulse must remove rail-pinned-app-pulse"
         );
 
-        // Clicking All Apps in sidebar returns to Apps Directory Hub.
-        dapp.press("id:apps-sidebar-all")
-            .expect("return to All Apps");
+        // Open anchored App Switcher in Pulse header -> zero trigger jitter -> switch to Issues!
+        let sw_before = dapp
+            .screen()
+            .layout("id:apps-switcher-btn")
+            .unwrap()
+            .expect("Pulse apps-switcher-btn before")
+            .bounds;
+        let pin_hdr_b = dapp
+            .screen()
+            .layout("id:apps-header-pin-btn")
+            .unwrap()
+            .expect("Pulse apps-header-pin-btn bounds")
+            .bounds;
+        assert!(
+            (sw_before.size.height.0 - 32.0).abs() <= 0.5
+                && (pin_hdr_b.size.height.0 - 32.0).abs() <= 0.5,
+            "Pulse header switcher and pin button must align at desktop control_height=32pt (sw={sw_before:?}, pin={pin_hdr_b:?})"
+        );
+        dapp.press("id:apps-switcher-btn")
+            .expect("open Pulse App Switcher");
+        dapp.wait_for("id:apps-switcher-menu")
+            .expect("anchored App Switcher context menu mounted");
+        let sw_after = dapp
+            .screen()
+            .layout("id:apps-switcher-btn")
+            .unwrap()
+            .expect("Pulse apps-switcher-btn after")
+            .bounds;
+        assert!(
+            (sw_before.origin.x.0 - sw_after.origin.x.0).abs() < 0.01
+                && (sw_before.size.width.0 - sw_after.size.width.0).abs() < 0.01
+                && (sw_before.size.height.0 - sw_after.size.height.0).abs() < 0.01,
+            "Opening App Switcher must NOT shrink or shift trigger pill (before={sw_before:?}, after={sw_after:?})"
+        );
+        dapp.press("id:apps-switcher-item-issues")
+            .expect("switch from Pulse to Issues via App Switcher");
+        dapp.wait_for("id:issues-pane-root")
+            .expect("Issues workspace mounted");
+        dapp.wait_for("id:apps-desktop-sidebar")
+            .expect("Issues canvas sidebar mounted directly on canvas beside rail");
+
+        let sb_b = dapp
+            .screen()
+            .layout("id:apps-desktop-sidebar")
+            .unwrap()
+            .expect("Issues canvas sidebar bounds")
+            .bounds;
+        let iss_isl_b = dapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("Issues floating island bounds")
+            .bounds;
+        let iss_title_b = dapp
+            .screen()
+            .layout("id:issues-header-title")
+            .unwrap()
+            .expect("Issues header title bounds")
+            .bounds;
+        assert!(
+            sb_b.origin.x.0 + sb_b.size.width.0 <= iss_isl_b.origin.x.0 + 0.5,
+            "Issues sidebar must sit on canvas to the left of desktop-floating-island (sb={sb_b:?}, isl={iss_isl_b:?})"
+        );
+        assert!(
+            iss_isl_b.size.width.0 > 980.0,
+            "Issues single-sidebar layout on 1280pt viewport must leave > 980pt for main island (got {iss_isl_b:?})"
+        );
+        assert!(
+            ((iss_title_b.origin.x.0 - iss_isl_b.origin.x.0) - 19.0).abs() <= 1.5,
+            "Issues header title must align flush at 18pt padding (+1pt island border) with ZERO phantom 8pt gap (title={iss_title_b:?}, isl={iss_isl_b:?})"
+        );
+
+        // Open sidebar App Switcher, then collapse sidebar -> menu must dismiss cleanly (no teleport!).
+        dapp.press("id:apps-switcher-btn")
+            .expect("open Issues sidebar App Switcher");
+        dapp.wait_for("id:apps-switcher-menu")
+            .expect("Issues sidebar App Switcher menu open");
+        dapp.press("id:apps-sidebar-collapse-btn")
+            .expect("collapse Issues sidebar while switcher menu open");
+        dapp.wait_for("id:apps-reopen-sidebar-btn")
+            .expect("reopen Issues sidebar button exposed in header");
+        dapp.wait_for("id:apps-switcher-btn")
+            .expect("inline App Switcher exposed in collapsed Issues header");
+        assert!(
+            dapp.screen()
+                .layout("id:apps-switcher-menu")
+                .unwrap()
+                .is_none(),
+            "Collapsing sidebar must dismiss open App Switcher menu instead of teleporting it to header"
+        );
+        assert!(
+            dapp.screen()
+                .layout("id:apps-desktop-sidebar")
+                .unwrap()
+                .is_none(),
+            "Issues sidebar must be hidden while collapsed"
+        );
+        let wide_iss_isl_b = dapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("expanded Issues island bounds")
+            .bounds;
+        assert!(
+            wide_iss_isl_b.size.width.0 > iss_isl_b.size.width.0 + 180.0,
+            "collapsing Issues sidebar must expand Floating Island width (before={iss_isl_b:?}, after={wide_iss_isl_b:?})"
+        );
+
+        // Click inline App Switcher while collapsed -> zero jitter + opens menu cleanly!
+        let col_sw_before = dapp
+            .screen()
+            .layout("id:apps-switcher-btn")
+            .unwrap()
+            .expect("collapsed Issues apps-switcher-btn before")
+            .bounds;
+        dapp.press("id:apps-switcher-btn")
+            .expect("open collapsed Issues inline App Switcher");
+        dapp.wait_for("id:apps-switcher-menu")
+            .expect("inline App Switcher menu mounted while collapsed");
+        let col_sw_after = dapp
+            .screen()
+            .layout("id:apps-switcher-btn")
+            .unwrap()
+            .expect("collapsed Issues apps-switcher-btn after")
+            .bounds;
+        assert!(
+            (col_sw_before.origin.x.0 - col_sw_after.origin.x.0).abs() < 0.01
+                && (col_sw_before.size.width.0 - col_sw_after.size.width.0).abs() < 0.01
+                && (col_sw_before.size.height.0 - col_sw_after.size.height.0).abs() < 0.01,
+            "Opening collapsed inline App Switcher must NOT jitter trigger pill (before={col_sw_before:?}, after={col_sw_after:?})"
+        );
+
+        // Reopen Issues canvas sidebar (also dismisses inline switcher menu).
+        dapp.press("id:apps-reopen-sidebar-btn")
+            .expect("reopen Issues sidebar");
+        dapp.wait_for("id:apps-desktop-sidebar")
+            .expect("Issues sidebar restored");
+        assert!(
+            dapp.screen()
+                .layout("id:apps-switcher-menu")
+                .unwrap()
+                .is_none(),
+            "Reopening sidebar must dismiss open inline App Switcher menu"
+        );
+
+        // Switch from Issues -> Beacon via sidebar App Switcher -> Beacon opens full-width!
+        dapp.press("id:apps-switcher-btn")
+            .expect("open Issues sidebar App Switcher");
+        dapp.wait_for("id:apps-switcher-menu")
+            .expect("Issues sidebar App Switcher menu mounted");
+        dapp.press("id:apps-switcher-item-beacon")
+            .expect("switch to Beacon via App Switcher");
+        dapp.wait_for("id:beacon-monitor-pane")
+            .expect("Beacon Monitor mounted");
+        assert!(
+            dapp.screen()
+                .layout("id:apps-desktop-sidebar")
+                .unwrap()
+                .is_none(),
+            "Beacon must open full-width without any left sidebar under Scheme A"
+        );
+
+        // Return to All Apps Directory Hub via Beacon header App Switcher.
+        dapp.press("id:apps-switcher-btn")
+            .expect("open Beacon App Switcher");
+        dapp.wait_for("id:apps-switcher-all")
+            .expect("All Apps entry visible in App Switcher");
+        dapp.press("id:apps-switcher-all")
+            .expect("return to All Apps Hub");
         dapp.wait_for("id:apps-hub-page")
             .expect("Apps Directory Hub restored");
+
+        // 1b. Pad Portrait (768x1024, sidebar_as_drawer=true): Issues opens full-width and
+        //     tapping `apps-reopen-sidebar-btn` slides open `pad-sidebar-drawer` cleanly.
+        #[component]
+        fn PadIssuesDrawerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 768.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(1024.0);
+            store.set_right_panel_adaptive(RightPanel::ChannelIssues);
+            store.open_workspace_app(oarchat_views::WorkspaceAppId::Issues);
+            assert_eq!(
+                store.right_panel.get_untracked(),
+                RightPanel::None,
+                "Opening Issues app must close redundant ChannelIssues right drawer"
+            );
+            store.apps_switcher_menu_open.set(true);
+            handle_global_escape(store);
+            assert!(
+                !store.apps_switcher_menu_open.get_untracked(),
+                "Global Escape must dismiss apps_switcher_menu_open"
+            );
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut pcfg = EngineConfig::new(windowed_root::<PadIssuesDrawerFixture>());
+        pcfg.viewport = Size::new(Points(768.0), Points(1024.0));
+        let mut papp = Headless::start(pcfg).expect("start PadIssuesDrawerFixture");
+        papp.wait_for("id:issues-pane-root")
+            .expect("Pad Issues mounted");
+        assert!(
+            papp.screen()
+                .layout("id:pad-sidebar-drawer")
+                .unwrap()
+                .is_none(),
+            "Pad Issues drawer must start closed"
+        );
+        papp.press("id:apps-reopen-sidebar-btn")
+            .expect("open Pad Issues slide-over drawer");
+        papp.wait_for("id:pad-sidebar-drawer")
+            .expect("Pad Issues slide-over drawer mounted");
+        let drawer_b = papp
+            .screen()
+            .layout("id:pad-sidebar-drawer")
+            .unwrap()
+            .expect("pad drawer bounds")
+            .bounds;
+        let drawer_sb_b = papp
+            .screen()
+            .layout("id:apps-desktop-sidebar")
+            .unwrap()
+            .expect("drawer issues sidebar bounds")
+            .bounds;
+        assert!(
+            (drawer_sb_b.size.width.0 - drawer_b.size.width.0).abs() <= 2.0,
+            "Issues drawer sidebar must fill pad-sidebar-drawer width cleanly (sb={drawer_sb_b:?}, drawer={drawer_b:?})"
+        );
+        papp.press("id:apps-sidebar-collapse-btn")
+            .expect("close Pad Issues drawer");
+        assert!(
+            papp.screen()
+                .layout("id:pad-sidebar-drawer")
+                .unwrap()
+                .is_none(),
+            "Pad Issues drawer must close when collapse button pressed"
+        );
 
         // 2. Guest isolation: external Guest sees neither `rail-nav-apps` nor Pulse.
         #[component]
@@ -13900,6 +14278,298 @@ mod tests {
     }
 
     #[test]
+    fn apps_center_redesign_desktop_and_mobile_ergonomics() {
+        use crate::shells::mobile_hub::has_blocking_modal_or_sheet;
+        use oarchat_views::{AnalyticsSection, IssuesNavSection, LocalePreference, MonitorSection};
+
+        // 1. Desktop 980pt window: 3 apps stay on ONE balanced 3-column row (no 2+1 orphan!),
+        //    rail manager popover opens without trigger jitter, Grid <-> List toggles cleanly,
+        //    and quick-jump sub-view chips land directly on the target section.
+        #[component]
+        fn DesktopApps980Fixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 980.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(760.0);
+            store.open_apps_hub();
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .pointer_events(PointerEvents::None)
+                        .child(text(move || {
+                            format!(
+                                "nav:{:?}|pulse:{:?}|mon:{:?}|popover:{}",
+                                store.issues.active_nav.get(),
+                                store.analytics.section.get(),
+                                store.monitor.section.get(),
+                                store.apps_rail_popover_open.get()
+                            )
+                        })),
+                )
+        }
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopApps980Fixture>());
+        dcfg.viewport = Size::new(Points(980.0), Points(760.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopApps980Fixture");
+        dapp.wait_for("id:apps-hub-card-issues")
+            .expect("Issues card rendered");
+        dapp.wait_for("id:apps-hub-card-pulse")
+            .expect("Pulse card rendered");
+        dapp.wait_for("id:apps-hub-card-beacon")
+            .expect("Beacon card rendered");
+
+        let iss_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-issues")
+            .unwrap()
+            .expect("issues bounds")
+            .bounds;
+        let pul_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-pulse")
+            .unwrap()
+            .expect("pulse bounds")
+            .bounds;
+        let bea_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-beacon")
+            .unwrap()
+            .expect("beacon bounds")
+            .bounds;
+        assert!(
+            (iss_b.origin.y.0 - pul_b.origin.y.0).abs() <= 0.5
+                && (iss_b.origin.y.0 - bea_b.origin.y.0).abs() <= 0.5
+                && (iss_b.size.height.0 - bea_b.size.height.0).abs() <= 0.5,
+            "At 980pt desktop width all 3 cards must align on one equal-height 3-column row (no 2+1 orphan): iss={iss_b:?}, pul={pul_b:?}, bea={bea_b:?}"
+        );
+
+        // Rail manager popover opens with zero trigger jitter.
+        let mgr_before = dapp
+            .screen()
+            .layout("id:apps-rail-manager-btn")
+            .unwrap()
+            .expect("rail manager btn before")
+            .bounds;
+        dapp.press("id:apps-rail-manager-btn")
+            .expect("open rail manager popover");
+        dapp.wait_for("id:apps-rail-manager-menu")
+            .expect("rail manager menu mounted");
+        let mgr_after = dapp
+            .screen()
+            .layout("id:apps-rail-manager-btn")
+            .unwrap()
+            .expect("rail manager btn after")
+            .bounds;
+        assert!(
+            (mgr_before.origin.x.0 - mgr_after.origin.x.0).abs() < 0.01
+                && (mgr_before.size.width.0 - mgr_after.size.width.0).abs() < 0.01,
+            "Opening rail manager popover must not jitter trigger button"
+        );
+        dapp.press("id:apps-rail-mgr-item-beacon")
+            .expect("pin Beacon via rail manager popover");
+        dapp.wait_for("id:rail-pinned-app-beacon")
+            .expect("Beacon pinned onto Left Rail");
+        dapp.press("id:apps-rail-manager-btn")
+            .expect("close rail manager popover");
+
+        // Grid <-> List mode toggles cleanly.
+        dapp.press("id:apps-view-list")
+            .expect("switch Apps Hub to List view");
+        let list_iss_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-issues")
+            .unwrap()
+            .expect("issues list row bounds")
+            .bounds;
+        let list_pul_b = dapp
+            .screen()
+            .layout("id:apps-hub-card-pulse")
+            .unwrap()
+            .expect("pulse list row bounds")
+            .bounds;
+        assert!(
+            list_pul_b.origin.y.0 > list_iss_b.origin.y.0 + 20.0,
+            "List view must stack apps vertically (iss={list_iss_b:?}, pul={list_pul_b:?})"
+        );
+        dapp.press("id:apps-view-grid")
+            .expect("switch Apps Hub back to Grid view");
+
+        // Quick-jump chip on Issues card opens Issues directly in Triage!
+        dapp.press("id:apps-card-qlink-issues-0")
+            .expect("quick-jump to Issues Triage");
+        dapp.wait_for("id:issues-pane-root")
+            .expect("Issues workspace opened");
+        let status_txt: String = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .find(|t| t.starts_with("nav:"))
+            .unwrap_or_default();
+        assert!(
+            status_txt.contains(&format!("nav:{:?}", IssuesNavSection::Triage)),
+            "Quick-jump chip must open Issues directly on Triage (got {status_txt})"
+        );
+
+        // Return to Hub -> quick-jump to Beacon Alerts & Pulse Quality.
+        dapp.press("id:rail-nav-apps").expect("return to Apps Hub");
+        dapp.wait_for("id:apps-card-qlink-beacon-0")
+            .expect("Beacon quick-jump chip ready");
+        dapp.press("id:apps-card-qlink-beacon-0")
+            .expect("quick-jump to Beacon Alerts");
+        dapp.wait_for("id:beacon-monitor-pane")
+            .expect("Beacon workspace opened");
+        let mon_txt: String = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .find(|t| t.starts_with("nav:"))
+            .unwrap_or_default();
+        assert!(
+            mon_txt.contains(&format!("mon:{:?}", MonitorSection::Alerts)),
+            "Quick-jump chip must open Beacon directly on Alerts (got {mon_txt})"
+        );
+
+        dapp.press("id:rail-nav-apps").expect("return to Apps Hub");
+        dapp.wait_for("id:apps-card-qlink-pulse-1")
+            .expect("Pulse Quality quick-jump chip ready");
+        dapp.press("id:apps-card-qlink-pulse-1")
+            .expect("quick-jump to Pulse Traffic Quality");
+        dapp.wait_for("id:pulse-analytics-pane")
+            .expect("Pulse workspace opened");
+        let pul_txt: String = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .find(|t| t.starts_with("nav:"))
+            .unwrap_or_default();
+        assert!(
+            pul_txt.contains(&format!("pulse:{:?}", AnalyticsSection::Quality)),
+            "Quick-jump chip must open Pulse directly on Quality (got {pul_txt})"
+        );
+
+        // 2. Mobile (320x640 @ 130% English): collapsible search, >=44pt quick-links & more button,
+        //    and Quiet Precision Bottom Sheet blocks swipe-back and dismisses cleanly.
+        #[component]
+        fn MobileAppsRedesign320Fixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.set_locale_preference(LocalePreference::En);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(640.0);
+            store.open_apps_hub();
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .pointer_events(PointerEvents::None)
+                        .child(text(move || {
+                            format!(
+                                "blocked:{}|sheet:{:?}",
+                                has_blocking_modal_or_sheet(store),
+                                store.apps_mobile_sheet_app.get()
+                            )
+                        })),
+                )
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileAppsRedesign320Fixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileAppsRedesign320Fixture");
+        mapp.wait_for("id:mobile-app-row-issues")
+            .expect("Mobile Issues card mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-apps-search-input")
+                .unwrap()
+                .is_none(),
+            "Mobile search input must stay collapsed by default when <= 5 apps are visible"
+        );
+
+        // Toggle collapsible mobile search on & off.
+        mapp.press("id:apps-mobile-search-toggle")
+            .expect("expand collapsible mobile search");
+        mapp.wait_for("id:mobile-apps-search-input")
+            .expect("collapsible mobile search input visible");
+        mapp.press("id:apps-mobile-search-cancel")
+            .expect("collapse mobile search");
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-apps-search-input")
+                .unwrap()
+                .is_none(),
+            "Canceling mobile search must collapse search bar"
+        );
+
+        // Touch target >= 44pt & zero horizontal overflow at 320px @ 130%.
+        for tid in [
+            "id:mobile-app-row-issues",
+            "id:mobile-app-qlink-issues-0",
+            "id:mobile-app-more-issues",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {tid}"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 && b.origin.x.0 + b.size.width.0 <= 320.5,
+                "{tid} must have >= 44pt height and fit within 320px (got {b:?})"
+            );
+        }
+
+        // Open Quiet Precision mobile Bottom Sheet -> blocks swipe-back -> closes cleanly.
+        mapp.press("id:mobile-app-more-issues")
+            .expect("open Issues mobile bottom sheet");
+        mapp.wait_for("id:apps-mobile-action-sheet")
+            .expect("apps-mobile-action-sheet mounted");
+        let sheet_state: String = mapp
+            .screen()
+            .texts()
+            .into_iter()
+            .map(ToString::to_string)
+            .find(|t| t.starts_with("blocked:"))
+            .unwrap_or_default();
+        assert!(
+            sheet_state.contains("blocked:true"),
+            "Open mobile app sheet must block swipe-back (got {sheet_state})"
+        );
+        mapp.press("id:apps-mobile-sheet-close")
+            .expect("close mobile bottom sheet");
+        assert!(
+            mapp.screen()
+                .layout("id:apps-mobile-action-sheet")
+                .unwrap()
+                .is_none(),
+            "Closing mobile app sheet must unmount overlay"
+        );
+    }
+
+    #[test]
     fn workspace_app_modals_gate_back_trap_swipe_guard_and_mobile_apps_dismiss_cleanup() {
         use crate::shells::mobile_hub::has_blocking_modal_or_sheet;
         use oarchat_views::{AnalyticsModal, MonitorModal, WorkspaceAppId};
@@ -13996,6 +14666,47 @@ mod tests {
             handle_aux_back_button(store);
             assert!(!store.analytics.realtime_popover_open.get_untracked());
             assert_eq!(store.rail_view.get_untracked(), RailView::Apps);
+
+            // 3c. Composer expanded overlay & schedule menu trap Back / swipe-back / Aux Back.
+            store.rail_view.set(RailView::Home);
+            store.active_workspace_app.set(None);
+            store.composer_expanded.set(true);
+            assert!(has_blocking_modal_or_sheet(store));
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(handle_modal_back_press(store, true));
+            assert!(!store.composer_expanded.get_untracked());
+            assert!(!has_blocking_modal_or_sheet(store));
+
+            store.composer_expanded.set(true);
+            handle_aux_back_button(store);
+            assert!(!store.composer_expanded.get_untracked());
+
+            store.composer_schedule_menu_open.set(true);
+            assert!(has_blocking_modal_or_sheet(store));
+            assert!(has_modal_back_trap_for_shell(store, false));
+            assert!(has_modal_back_trap_for_shell(store, true));
+            assert!(handle_modal_back_press(store, true));
+            assert!(!store.composer_schedule_menu_open.get_untracked());
+            assert!(!has_blocking_modal_or_sheet(store));
+
+            store.composer_schedule_menu_open.set(true);
+            handle_aux_back_button(store);
+            assert!(!store.composer_schedule_menu_open.get_untracked());
+
+            // 3d. Switching tabs / popping apps clears Issues modal + popover so swipe-back never traps.
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store
+                .issues
+                .modal
+                .set(oarchat_views::IssuesModal::CreateIssue);
+            assert!(has_blocking_modal_or_sheet(store));
+            store.dismiss_workspace_app_transient_overlays(true);
+            assert!(!has_blocking_modal_or_sheet(store));
+            assert_eq!(
+                store.issues.modal.get_untracked(),
+                oarchat_views::IssuesModal::None
+            );
 
             // 4. Compact-shell Developer Docs Aux Back requires mobile_settings_detail_open.
             store.viewport.set(oarchat_ui::ViewportProfile {
@@ -14225,5 +14936,430 @@ mod tests {
             .expect(
                 "MobileRoute::AppsDetail::on_dismiss must clear Pulse & Beacon popovers and app",
             );
+    }
+
+    #[test]
+    fn desktop_triage_and_issues_zero_clipping_in_real_island_shell() {
+        use oarchat_views::{IssuesNavSection, WorkspaceAppId};
+
+        // 0. Real desktop_island_shell at 1440px ZhCn:
+        //    - Strictly 3 columns (Sidebar + Queue + Spacious Detail), ZERO 4th docked column, ZERO Git Branch card
+        //    - 720pt editorial canvas horizontally centered inside ~868pt Detail Pane
+        #[component]
+        fn Shell1440TriageFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1440.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(860.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::Triage);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg1440 = EngineConfig::new(windowed_root::<Shell1440TriageFixture>());
+        cfg1440.viewport = Size::new(Points(1440.0), Points(860.0));
+        let mut app1440 = Headless::start(cfg1440).expect("start Shell1440TriageFixture");
+        app1440
+            .wait_for("id:apps-desktop-sidebar")
+            .expect("1440px real shell mounts Column 1 sidebar");
+        app1440
+            .wait_for("id:issues-triage-queue-pane")
+            .expect("1440px real shell mounts Column 2 queue");
+        app1440
+            .wait_for("id:issues-triage-props-flow")
+            .expect("1440px real shell mounts Inline Triage Properties Bar inside Column 3");
+        assert!(
+            app1440
+                .screen()
+                .layout("id:issues-triage-props-docked")
+                .unwrap()
+                .is_none(),
+            "1440px real shell must NEVER mount a cramped 4th docked property column"
+        );
+        assert!(
+            app1440
+                .screen()
+                .layout("id:issues-git-branch-card")
+                .unwrap()
+                .is_none(),
+            "1440px real shell Triage must NOT mount premature Git Branch card"
+        );
+        let det1440 = app1440
+            .screen()
+            .layout("id:issues-triage-detail-pane")
+            .unwrap()
+            .expect("1440 detail pane laid out")
+            .bounds;
+        let flow1440 = app1440
+            .screen()
+            .layout("id:issues-triage-props-flow")
+            .unwrap()
+            .expect("1440 inline props flow laid out")
+            .bounds;
+        let l_gap = flow1440.origin.x.0 - det1440.origin.x.0;
+        let r_gap = (det1440.origin.x.0 + det1440.size.width.0)
+            - (flow1440.origin.x.0 + flow1440.size.width.0);
+        assert!(
+            det1440.size.width.0 >= 840.0
+                && det1440.origin.x.0 + det1440.size.width.0 <= 1440.5
+                && (l_gap - r_gap).abs() <= 2.0
+                && l_gap >= 40.0,
+            "1440px real shell Detail Pane must be >=840pt with centered 720pt editorial canvas (det={det1440:?}, flow={flow1440:?}, l={l_gap}, r={r_gap})"
+        );
+
+        // 1. Real desktop_island_shell at 1200px ZhCn (standard/scaled default desktop window):
+        //    - Left Nav Sidebar STAYS DOCKED BY DEFAULT (`>= 1080pt`) in clean 3-column layout
+        //    - Queue (256pt) + Editorial Detail (672pt) fit side-by-side with ALL 5 Decision Bar buttons on one row
+        //    - Zero 4th docked column (`issues-triage-props-docked` never mounts)
+        #[component]
+        fn Shell1200TriageFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1200.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(820.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::Triage);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg1200 = EngineConfig::new(windowed_root::<Shell1200TriageFixture>());
+        cfg1200.viewport = Size::new(Points(1200.0), Points(820.0));
+        let mut app1200 = Headless::start(cfg1200).expect("start Shell1200TriageFixture");
+        app1200
+            .wait_for("id:apps-desktop-sidebar")
+            .expect("1200px Triage must keep Left Nav Sidebar docked by default (>= 1080pt)");
+        app1200
+            .wait_for("id:issues-triage-props-flow")
+            .expect("1200px real shell must mount Inline Triage Properties Bar");
+        app1200
+            .wait_for("id:issues-triage-decline")
+            .expect("1200px 3-column Triage must keep all 5 Decision Bar actions expanded");
+        assert!(
+            app1200
+                .screen()
+                .layout("id:issues-triage-props-docked")
+                .unwrap()
+                .is_none(),
+            "1200px Triage must NEVER mount a cramped 4th docked column"
+        );
+        let detail_1200 = app1200
+            .screen()
+            .layout("id:issues-triage-detail-pane")
+            .unwrap()
+            .expect("1200px detail pane laid out")
+            .bounds;
+        assert!(
+            detail_1200.origin.x.0 + detail_1200.size.width.0 <= 1200.5
+                && detail_1200.size.width.0 >= 660.0,
+            "1200px 3-column Detail Pane must stay strictly within window with spacious >= 660pt width (got {detail_1200:?})"
+        );
+        let accept_1200 = app1200
+            .screen()
+            .layout("id:issues-triage-accept")
+            .unwrap()
+            .expect("1200px accept button laid out")
+            .bounds;
+        let decline_1200 = app1200
+            .screen()
+            .layout("id:issues-triage-decline")
+            .unwrap()
+            .expect("1200px decline button laid out")
+            .bounds;
+        assert!(
+            (accept_1200.origin.y.0 - decline_1200.origin.y.0).abs() < 4.0
+                && decline_1200.origin.x.0 + decline_1200.size.width.0 <= 1200.5,
+            "1200px 3-column Decision Bar buttons must stay on one crisp row without clipping (accept={accept_1200:?}, decline={decline_1200:?})"
+        );
+        let q_1200 = app1200
+            .screen()
+            .layout("id:issues-triage-queue-pane")
+            .unwrap()
+            .expect("1200px queue laid out")
+            .bounds;
+        let chat_tab_1200 = app1200
+            .screen()
+            .layout("id:issues-triage-src-chat")
+            .unwrap()
+            .expect("1200px rightmost queue source tab laid out")
+            .bounds;
+        assert!(
+            chat_tab_1200.origin.x.0 + chat_tab_1200.size.width.0
+                <= q_1200.origin.x.0 + q_1200.size.width.0 + 0.5,
+            "1200px queue 4-cell segmented rail must fit strictly inside queue pane (tab={chat_tab_1200:?}, queue={q_1200:?})"
+        );
+
+        // 1b. Real desktop_island_shell at 1020px ZhCn (960..1079pt narrow desktop):
+        //     - Left Nav Sidebar auto-tucks for clean 2-column focus (Queue + Spacious Detail)
+        //     - Opening drawer & pressing Dock button pins sidebar inline into clean 3-column layout!
+        #[component]
+        fn Shell1020TriageFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1020.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(820.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::Triage);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg1020 = EngineConfig::new(windowed_root::<Shell1020TriageFixture>());
+        cfg1020.viewport = Size::new(Points(1020.0), Points(820.0));
+        let mut app1020 = Headless::start(cfg1020).expect("start Shell1020TriageFixture");
+        app1020
+            .wait_for("id:issues-triage-props-flow")
+            .expect("1020px real shell must mount Inline Triage Properties Bar");
+        assert!(
+            app1020
+                .screen()
+                .layout("id:apps-desktop-sidebar")
+                .unwrap()
+                .is_none(),
+            "1020px narrow Triage (< 1080pt) must auto-tuck static nav sidebar into slide-over drawer"
+        );
+        let detail_b = app1020
+            .screen()
+            .layout("id:issues-triage-detail-pane")
+            .unwrap()
+            .expect("1020px detail pane laid out")
+            .bounds;
+        assert!(
+            detail_b.origin.x.0 + detail_b.size.width.0 <= 1020.5 && detail_b.size.width.0 >= 660.0,
+            "1020px 2-column Detail Pane must stay strictly within window with generous reading width (got {detail_b:?})"
+        );
+
+        // Open slide-over drawer from Queue Header -> Dock sidebar -> clean 3-column layout (still zero 4th col!)
+        app1020
+            .press("id:apps-reopen-sidebar-btn")
+            .expect("open Triage nav drawer at 1020px");
+        app1020
+            .wait_for("id:pad-sidebar-drawer")
+            .expect("Triage nav slide-over drawer mounted at 1020px");
+        app1020
+            .press("id:apps-sidebar-dock-btn")
+            .expect("dock sidebar at 1020px");
+        app1020
+            .wait_for("id:apps-desktop-sidebar")
+            .expect("pinning sidebar at 1020px docks sidebar into 3-column layout");
+        app1020
+            .wait_for("id:issues-triage-props-flow")
+            .expect("3-column pinned layout keeps Inline Triage Properties Bar visible");
+        assert!(
+            app1020
+                .screen()
+                .layout("id:issues-triage-props-docked")
+                .unwrap()
+                .is_none(),
+            "docked 4th column must NEVER exist even when sidebar is pinned at 1020px"
+        );
+
+        // 2. Real desktop_island_shell at 700px ZhCn (tightest 2-pane boundary: 264px queue + 372px detail):
+        #[component]
+        fn Shell700TriageZhFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 700.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(800.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::Triage);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg700 = EngineConfig::new(windowed_root::<Shell700TriageZhFixture>());
+        cfg700.viewport = Size::new(Points(700.0), Points(800.0));
+        let mut app700 = Headless::start(cfg700).expect("start Shell700TriageZhFixture");
+        app700
+            .wait_for("id:issues-triage-props-flow")
+            .expect("700px ZhCn Triage mounts inline property bar");
+        let q700 = app700
+            .screen()
+            .layout("id:issues-triage-queue-pane")
+            .unwrap()
+            .expect("700 queue")
+            .bounds;
+        let chat700 = app700
+            .screen()
+            .layout("id:issues-triage-src-chat")
+            .unwrap()
+            .expect("700 rightmost tab")
+            .bounds;
+        let more700 = app700
+            .screen()
+            .layout("id:issues-triage-more-actions")
+            .unwrap()
+            .expect("700 more")
+            .bounds;
+        let step700 = app700
+            .screen()
+            .layout("id:issues-triage-stepper")
+            .unwrap()
+            .expect("700 stepper")
+            .bounds;
+        let next700 = app700
+            .screen()
+            .layout("id:issues-triage-next-btn")
+            .unwrap()
+            .expect("700 next stepper")
+            .bounds;
+        let flow700 = app700
+            .screen()
+            .layout("id:issues-triage-props-flow")
+            .unwrap()
+            .expect("700 props flow")
+            .bounds;
+        assert!(
+            chat700.origin.x.0 + chat700.size.width.0 <= q700.origin.x.0 + q700.size.width.0 + 0.5,
+            "700px ZhCn queue source rail must not overflow right edge (tab={chat700:?}, queue={q700:?})"
+        );
+        assert!(
+            more700.origin.x.0 + more700.size.width.0 <= step700.origin.x.0 + 0.5
+                && next700.origin.x.0 + next700.size.width.0 <= 700.5
+                && (next700.origin.y.0 - more700.origin.y.0).abs() < 12.0,
+            "700px ZhCn Decision Bar must fit cleanly on 1 line with zero collision/overflow (more={more700:?}, stepper={step700:?}, next={next700:?})"
+        );
+        assert!(
+            flow700.origin.x.0 + flow700.size.width.0 <= 700.5,
+            "700px ZhCn inline props flow must stay inside viewport (flow={flow700:?})"
+        );
+
+        // 3. Real desktop_island_shell at 520px ZhCn (OS minimum window width, single-pane detail):
+        #[component]
+        fn Shell520TriageZhFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 520.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(740.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::Triage);
+            store.issues.triage_narrow_detail_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg520 = EngineConfig::new(windowed_root::<Shell520TriageZhFixture>());
+        cfg520.viewport = Size::new(Points(520.0), Points(740.0));
+        let mut app520 = Headless::start(cfg520).expect("start Shell520TriageZhFixture");
+        app520
+            .wait_for("id:issues-triage-props-flow")
+            .expect("520px ZhCn single-pane detail mounts inline property bar");
+        let more520 = app520
+            .screen()
+            .layout("id:issues-triage-more-actions")
+            .unwrap()
+            .expect("520 more")
+            .bounds;
+        let step520 = app520
+            .screen()
+            .layout("id:issues-triage-stepper")
+            .unwrap()
+            .expect("520 stepper")
+            .bounds;
+        let next520 = app520
+            .screen()
+            .layout("id:issues-triage-next-btn")
+            .unwrap()
+            .expect("520 next")
+            .bounds;
+        assert!(
+            more520.origin.x.0 + more520.size.width.0 <= step520.origin.x.0 + 0.5
+                && next520.origin.x.0 + next520.size.width.0 <= 520.5
+                && (next520.origin.y.0 - more520.origin.y.0).abs() < 12.0,
+            "520px ZhCn Decision Bar must fit cleanly on 1 line with zero collision/overflow (more={more520:?}, stepper={step520:?}, next={next520:?})"
+        );
+
+        // 4. Real desktop_island_shell at 580px ZhCn in AllIssues + open Right Inspector:
+        //    - Inspector mounts as floating overlay sheet so header & `+ New` button NEVER clip!
+        #[component]
+        fn Shell580AllIssuesFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 580.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(760.0);
+            store.open_workspace_app(WorkspaceAppId::Issues);
+            store.issues.active_nav.set(IssuesNavSection::AllIssues);
+            if let Some(first_id) = store
+                .issues
+                .issues
+                .with_untracked(|l| l.iter().find(|i| i.status != "triage").map(|i| i.id))
+            {
+                store.issues.select_issue(first_id, true);
+            }
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg580 = EngineConfig::new(windowed_root::<Shell580AllIssuesFixture>());
+        cfg580.viewport = Size::new(Points(580.0), Points(760.0));
+        let mut app580 = Headless::start(cfg580).expect("start Shell580AllIssuesFixture");
+        app580
+            .wait_for("id:issues-right-inspector-overlay")
+            .expect("580px AllIssues must float right inspector as overlay sheet");
+        let new580 = app580
+            .screen()
+            .layout("id:issues-new-btn")
+            .unwrap()
+            .expect("580 new cta laid out")
+            .bounds;
+        assert!(
+            new580.origin.x.0 + new580.size.width.0 <= 580.5,
+            "580px AllIssues header +New CTA must stay strictly within window (got {new580:?})"
+        );
     }
 }

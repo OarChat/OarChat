@@ -12,6 +12,7 @@ use oarchat_protocol::imports::{
     ImportMemberPreviewDto, ImportPreviewResponse, ImportReportResponse, ImportSkippedItemDto,
     ImportTeamPreviewDto, PreviewImportRequest, StartImportRequest, WorkspaceImportsResponse,
 };
+use oarchat_protocol::issues::IssueDto;
 use oarchat_protocol::notebook::{
     NotebookBlobDto, NotebookCardDto, NotebookChannelMemberKeysResponse, NotebookFolderDto,
     NotebookListResponse, NotebookMemberKeyDto, NotebookNoteDto, NotebookNoteEnvelopeDto,
@@ -308,6 +309,52 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
             }),
             target_user_id: Some(user1),
         },
+        WsServerEvent::IssueUpserted {
+            workspace_id: workspace,
+            channel_id: Some(channel),
+            issue: Box::new(IssueDto {
+                id: msg_id,
+                workspace_id: workspace,
+                number: 1,
+                key: "OAR-1".to_string(),
+                title: "Sync contract snapshot".to_string(),
+                description: "Ensure realtime issue events match schema".to_string(),
+                status: "todo".to_string(),
+                priority: "high".to_string(),
+                assignee_id: Some(user1),
+                assignee_name: Some("Alice".to_string()),
+                creator_id: Some(user1),
+                creator_name: "Alice".to_string(),
+                channel_id: Some(channel),
+                channel_name: Some("engineering".to_string()),
+                project_id: None,
+                cycle_id: None,
+                cycle_name: None,
+                labels: vec!["bug".to_string()],
+                source_type: Some("chat".to_string()),
+                source_label: Some("#engineering".to_string()),
+                source_quote: None,
+                source_message_id: Some(msg_id),
+                source_beacon_node_id: None,
+                source_support_session_id: None,
+                notebook_note_id: None,
+                notebook_title: None,
+                git_branch: "fix/oar-1-sync-contract-snapshot".to_string(),
+                git_branch_custom: false,
+                pr_ref: None,
+                card_message_id: None,
+                snoozed_until: None,
+                subtasks: Vec::new(),
+                activities: Vec::new(),
+                created_at: ts,
+                updated_at: ts,
+            }),
+        },
+        WsServerEvent::IssueDeleted {
+            workspace_id: workspace,
+            channel_id: Some(channel),
+            issue_id: msg_id,
+        },
         WsServerEvent::Pong,
         WsServerEvent::Error {
             code: "rate_limited".to_string(),
@@ -394,8 +441,8 @@ fn every_ws_event_type_in_api_rs_is_registered_in_ws_server_event() {
             && let Some(end) = rest.find('"')
         {
             let event_name = &rest[..end];
-            if event_name == "server.resync" {
-                continue; // Internal hub-only control signal, never sent as `server.resync` frame.
+            if matches!(event_name, "server.resync" | "_ws_role_changed") {
+                continue; // Internal hub-only control signals, never sent as wire frames.
             }
             assert!(
                 registered.contains(event_name),

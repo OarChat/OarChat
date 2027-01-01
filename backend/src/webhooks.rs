@@ -1330,6 +1330,23 @@ pub fn normalize_slack_webhook_payload_with_opts(
     allow_blocks: bool,
     allow_http_local: bool,
 ) -> ApiResult<Value> {
+    normalize_slack_webhook_payload_with_limit(
+        payload,
+        def_name,
+        allow_blocks,
+        allow_http_local,
+        crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+    )
+}
+
+pub fn normalize_slack_webhook_payload_with_limit(
+    payload: &Value,
+    def_name: &str,
+    allow_blocks: bool,
+    allow_http_local: bool,
+    max_message_chars: usize,
+) -> ApiResult<Value> {
+    let max_chars = max_message_chars.clamp(1, 100_000);
     let Some(obj) = payload.as_object() else {
         return Err(bad_err(
             "webhook_payload_invalid",
@@ -1340,7 +1357,7 @@ pub fn normalize_slack_webhook_payload_with_opts(
         .get("text")
         .or_else(|| obj.get("content"))
         .and_then(Value::as_str)
-        .map(|s| trunc(&slack_mrkdwn_to_markdown(s.trim()), 4000))
+        .map(|s| trunc(&slack_mrkdwn_to_markdown(s.trim()), max_chars))
         .unwrap_or_default();
     let mut blocks: Vec<Value> = jarr(obj, "blocks", 16).filter_map(convert_block).collect();
     blocks.extend(
@@ -1391,7 +1408,7 @@ pub fn normalize_slack_webhook_payload_with_opts(
         &[],
         Some(&blocks),
         effective_card.is_some(),
-        4000,
+        max_chars,
         10,
     )?;
     if let Some(ref card) = effective_card {
@@ -1983,16 +2000,35 @@ pub fn normalize_provider_webhook_payload_with_opts(
     allow_blocks: bool,
     allow_http_local: bool,
 ) -> ApiResult<Value> {
+    normalize_provider_webhook_payload_with_limit(
+        hook,
+        headers,
+        payload,
+        allow_blocks,
+        allow_http_local,
+        crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+    )
+}
+
+pub fn normalize_provider_webhook_payload_with_limit(
+    hook: &ResolvedWebhook,
+    headers: &HeaderMap,
+    payload: &Value,
+    allow_blocks: bool,
+    allow_http_local: bool,
+    max_message_chars: usize,
+) -> ApiResult<Value> {
     match hook.provider.as_str() {
         "github" => format_github_webhook(headers, payload, &hook.name),
         "gitlab" => format_gitlab_webhook(headers, payload, &hook.name),
         "linear" => format_linear_webhook(payload, &hook.name),
         "sentry" => format_sentry_webhook(payload, &hook.name),
-        _ => normalize_slack_webhook_payload_with_opts(
+        _ => normalize_slack_webhook_payload_with_limit(
             payload,
             &hook.name,
             allow_blocks,
             allow_http_local,
+            max_message_chars,
         ),
     }
 }
@@ -2261,5 +2297,24 @@ mod tests {
         let body = normalize_slack_webhook_payload(&payload, "Hook").unwrap();
         assert_eq!(body["card"]["title"], "Unicode Color Test");
         assert_eq!(body["card"]["tone"], "neutral");
+    }
+
+    #[test]
+    fn incoming_webhook_preserves_long_messages_up_to_configured_40k_limit() {
+        let long_text = "w".repeat(18_500);
+        let payload = json!({ "text": long_text });
+        let body = normalize_slack_webhook_payload_with_limit(
+            &payload,
+            "Deploy Bot",
+            true,
+            false,
+            crate::models::DEFAULT_MAX_MESSAGE_CHARS,
+        )
+        .expect("18.5k webhook message must pass 40k limit");
+        assert_eq!(body["text"].as_str().unwrap().chars().count(), 18_500);
+        assert_eq!(
+            body["search_text"].as_str().unwrap().chars().count(),
+            crate::models::MAX_SEARCH_TEXT_INDEX_CHARS
+        );
     }
 }

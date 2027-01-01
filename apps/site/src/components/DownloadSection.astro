@@ -36,7 +36,7 @@ const downloadPageHref = localizePath('/download/', locale);
         <span class="dl-ver-pill mono" data-dl-version-badge>v{LATEST_VERSION}</span>
         <a href={downloadPageHref} class="dl-all-link">
           <span>{hs.allDownloadsLink}</span>
-          <span aria-hidden="true">→</span>
+          <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
         </a>
       </div>
     </div>
@@ -66,7 +66,9 @@ const downloadPageHref = localizePath('/download/', locale);
             data-track-label="home-macos-arm64"
           >
             <span>Apple Silicon</span>
-            <span aria-hidden="true">↓</span>
+            <span class="dl-arch-arrow dl-arch-arrow--down" aria-hidden="true">
+              <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+            </span>
           </a>
           <a
             href={RELEASE_ASSETS['macos-x64'].url}
@@ -75,7 +77,8 @@ const downloadPageHref = localizePath('/download/', locale);
             data-track-event="download_click"
             data-track-label="home-macos-x64"
           >
-            {isZh ? 'Intel / 通用版 →' : 'Intel / Universal →'}
+            <span>{isZh ? 'Intel / 通用版' : 'Intel / Universal'}</span>
+            <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
           </a>
         </div>
       </article>
@@ -104,10 +107,13 @@ const downloadPageHref = localizePath('/download/', locale);
             data-track-label="home-windows-x64"
           >
             <span>Windows (x64)</span>
-            <span aria-hidden="true">↓</span>
+            <span class="dl-arch-arrow dl-arch-arrow--down" aria-hidden="true">
+              <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+            </span>
           </a>
-          <a href={`${downloadPageHref}#windows`} class="dl-sub-link" data-dl-asset-opt="windows-arm64">
-            {isZh ? 'ARM64 与安装说明 →' : 'ARM64 & install guide →'}
+          <a href={`${downloadPageHref}#windows`} class="dl-sub-link">
+            <span>{isZh ? 'ARM64 与安装说明' : 'ARM64 & install guide'}</span>
+            <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
           </a>
         </div>
       </article>
@@ -139,10 +145,13 @@ const downloadPageHref = localizePath('/download/', locale);
             data-track-label="home-linux-x64"
           >
             <span>Linux (x64)</span>
-            <span aria-hidden="true">↓</span>
+            <span class="dl-arch-arrow dl-arch-arrow--down" aria-hidden="true">
+              <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+            </span>
           </a>
-          <a href={`${downloadPageHref}#linux`} class="dl-sub-link" data-dl-asset-opt="linux-arm64">
-            {isZh ? 'ARM64 与依赖说明 →' : 'ARM64 & runtime guide →'}
+          <a href={`${downloadPageHref}#linux`} class="dl-sub-link">
+            <span>{isZh ? 'ARM64 与依赖说明' : 'ARM64 & runtime guide'}</span>
+            <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
           </a>
         </div>
       </article>
@@ -173,7 +182,9 @@ const downloadPageHref = localizePath('/download/', locale);
             data-track-label="home-android-apk"
           >
             <span>{hs.androidDirectShort}</span>
-            <span aria-hidden="true">↓</span>
+            <span class="dl-arch-arrow dl-arch-arrow--down" aria-hidden="true">
+              <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+            </span>
           </a>
           {
             MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? (
@@ -185,11 +196,13 @@ const downloadPageHref = localizePath('/download/', locale);
                 data-track-event="download_click"
                 data-track-label="home-google-play"
               >
-                Google Play ↗
+                <span>Google Play</span>
+                <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
               </a>
             ) : (
               <a href={`${downloadPageHref}#android`} class="dl-sub-link">
-                {isZh ? 'Google Play 审核中 →' : 'Google Play in review →'}
+                <span>{isZh ? 'Google Play 审核中' : 'Google Play in review'}</span>
+                <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
               </a>
             )
           }
@@ -222,12 +235,16 @@ const downloadPageHref = localizePath('/download/', locale);
                 data-track-label="home-ios-app-store"
               >
                 <span>App Store</span>
-                <span aria-hidden="true">↗</span>
+                <span class="dl-arch-arrow dl-arch-arrow--ext" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
+                </span>
               </a>
             ) : (
               <a href={`${downloadPageHref}#ios`} class="dl-home-btn">
                 <span>{hs.iosStatusShort}</span>
-                <span aria-hidden="true">→</span>
+                <span class="dl-arch-arrow dl-arch-arrow--right" aria-hidden="true">
+                  <svg class="dl-arrow-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>
+                </span>
               </a>
             )
           }
@@ -237,7 +254,8 @@ const downloadPageHref = localizePath('/download/', locale);
             rel="noopener noreferrer"
             class="dl-sub-link"
           >
-            {isZh ? 'GitHub 版本动态 ↗' : 'GitHub Releases ↗'}
+            <span>{isZh ? 'GitHub 版本动态' : 'GitHub Releases'}</span>
+            <svg class="dl-arrow-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7" /><path d="M7 7h10v10" /></svg>
           </a>
         </div>
       </article>

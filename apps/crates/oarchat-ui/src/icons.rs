@@ -86,7 +86,7 @@ def_icons!(
     Trophy => r#"<path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>"#,
     Plane => r#"<path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/>"#,
     Lightbulb => r#"<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>"#,
-    Flag => r#"<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/>"#, Maximize2 => r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#,
+    Flag => r#"<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/>"#, Maximize2 => r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#, Minimize2 => r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#,
     FileArchive => r#"<path d="M10 12v-1"/><path d="M10 18v-2"/><path d="M10 7V6"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M15.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v16a2 2 0 0 0 .274 1.01"/><circle cx="10" cy="20" r="2"/>"#,
     FileCode => r#"<path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/>"#,
     FileSpreadsheet => r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>"#,
@@ -126,12 +126,15 @@ def_icons!(
     Terminal => r#"<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>"#,
     Send => r#"<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>"#,
     WifiOff => r#"<path d="M2 2l20 20"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M12 20h.01"/>"#,
+    Issues => r#"<rect x="3" y="3" width="18" height="18" rx="4.5"/><circle cx="8.5" cy="9.2" r="1.6"/><path d="M12.5 9.2h4.5"/><path d="m7.2 14.8 1.2 1.2 2.4-2.5"/><path d="M12.5 15h4.5"/>"#,
+    Calendar => r#"<rect width="18" height="18" x="3" y="4" rx="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/>"#,
+    GanttChart => r#"<path d="M3 6h9"/><path d="M7 12h12"/><path d="M11 18h10"/>"#,
 );
 
 const SVG_HDR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">"#;
 
 impl TideIcon {
-    pub const COUNT: usize = Self::WifiOff as usize + 1;
+    pub const COUNT: usize = Self::GanttChart as usize + 1;
     pub fn svg_src(self) -> ImageSrc {
         static C: [OnceLock<ImageSrc>; TideIcon::COUNT] =
             [const { OnceLock::new() }; TideIcon::COUNT];
@@ -210,6 +213,47 @@ pub fn oarchat_progress_ring(
         );
     }
     ring
+}
+
+/// Crisp vector dashed circle ring for unstarted (`planned`, 0%) roadmap projects.
+pub fn oarchat_dashed_ring(size_pt: f32, color: impl IntoReactive<AdaptiveColor>) -> View {
+    static DASHED: OnceLock<ImageSrc> = OnceLock::new();
+    let src = DASHED
+        .get_or_init(|| {
+            ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="3.8 3.6" stroke-linecap="round"><circle cx="12" cy="12" r="9.2"/></svg>"#,
+            )
+        })
+        .clone();
+    svg_box(src, size_pt).text_color(color)
+}
+
+/// Quiet Precision thin arc spinner (`12-16pt`) using NSH's native `.animate_spin()`.
+///
+/// Automatically degrades to a calm non-spinning circular dot when `reduce_motion` is active,
+/// and never blocks `Headless::settle()`.
+pub fn oarchat_loading_spinner(
+    size_pt: f32,
+    ring_color: impl IntoReactive<AdaptiveColor>,
+    track_color: impl IntoReactive<AdaptiveColor>,
+    reduce_motion: bool,
+) -> View {
+    if crate::motion::motion_reduced(reduce_motion) {
+        return view()
+            .flex_shrink_0()
+            .w(px(size_pt))
+            .h(px(size_pt))
+            .items_center()
+            .justify_center()
+            .child(
+                view()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(999.0))
+                    .bg(ring_color),
+            );
+    }
+    oarchat_progress_ring(28, size_pt, ring_color, track_color).animate_spin()
 }
 
 pub fn oarchat_brand_mark(size_pt: f32, color: impl IntoReactive<AdaptiveColor>) -> View {

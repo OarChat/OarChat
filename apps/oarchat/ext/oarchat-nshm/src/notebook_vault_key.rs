@@ -526,7 +526,17 @@ mod apple_biometrics {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use std::ffi::CString;
     use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    static BIOMETRIC_EVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    struct BiometricLockGuard;
+    impl Drop for BiometricLockGuard {
+        fn drop(&mut self) {
+            BIOMETRIC_EVAL_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
 
     #[link(name = "LocalAuthentication", kind = "framework")]
     unsafe extern "C" {}
@@ -569,6 +579,14 @@ mod apple_biometrics {
     type DoneCallback = Arc<Mutex<Option<Box<dyn FnOnce(Result<(), String>) + Send + 'static>>>>;
 
     pub fn evaluate(reason: &str, on_done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        if BIOMETRIC_EVAL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            on_done(Err("biometrics_cancelled".to_string()));
+            return;
+        }
+        let lock_guard = BiometricLockGuard;
         let cb: DoneCallback = Arc::new(Mutex::new(Some(Box::new(on_done))));
         let reason_trimmed = reason.trim();
         let reason_owned = if reason_trimmed.is_empty() {
@@ -578,6 +596,7 @@ mod apple_biometrics {
         };
 
         dispatch2::DispatchQueue::main().exec_async(move || {
+            let lock_guard = lock_guard;
             autoreleasepool(|_| {
                 let finish = |res: Result<(), String>| {
                     if let Some(f) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -637,8 +656,11 @@ mod apple_biometrics {
                     };
                     let ctx_guard = RetainedObj(nn_ctx);
                     let cb_reply = Arc::clone(&cb);
+                    let lock_slot = Mutex::new(Some(lock_guard));
                     let block = RcBlock::new(move |success: Bool, _error: *mut AnyObject| {
                         let _keep_ctx_alive = &ctx_guard;
+                        let _release_lock =
+                            lock_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let Some(f) =
                                 cb_reply.lock().unwrap_or_else(|e| e.into_inner()).take()

@@ -357,6 +357,11 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
         .into_iter()
         .find(|m| m.id == root_id);
     let Some(root) = root_opt else {
+        if store.overlay.get_untracked()
+            == Some(crate::state::ActiveOverlay::ThreadActionSheet(root_id))
+        {
+            store.overlay.set(None);
+        }
         return view();
     };
     let cid = root.channel_id;
@@ -1724,6 +1729,8 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
         .test_id("threads-pane-root")
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .bg(P::surface());
 
     // Keyboard ↑/↓ navigation scoped strictly to the master thread list column (excluding
@@ -1732,6 +1739,8 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
     let split_body = view()
         .flex_1()
         .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex_row()
         .child(
             view()
@@ -1923,7 +1932,18 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
                     .min_h(px(K_MOBILE_TOP_BAR_HEIGHT))
                     .justify_between()
                     .overflow_hidden()
-                    .child(view().flex_1().min_w(px(0.0)).child(ttl))
+                    .child(
+                        ui_row(8.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(ttl)
+                            .child(crate::workspace_chrome::render_header_connection_pill(
+                                store,
+                                "mobile-threads-connection-pill",
+                                false,
+                            )),
+                    )
                     .child(actions),
             )
     });

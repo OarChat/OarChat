@@ -16,7 +16,7 @@ use oarchat_ui::{
     BottomSheetSpec, OarChatButtonVariant as V, OarChatScrollExt, SheetBadgeTone, SheetHeader,
     SheetRow, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, oarchat_action_button,
     oarchat_bottom_sheet_overlay, oarchat_button, oarchat_dialog_dismissible, oarchat_filter_chip,
-    oarchat_input, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
+    oarchat_input, oarchat_textarea, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
 };
 
 fn rule_metric_meta(kind: &str) -> (&'static str, &'static str, &'static str) {
@@ -191,7 +191,7 @@ fn render_scrollable_alert_channel_chips(
             .w_full()
             .max_h(px(140.0))
             .bounces(false)
-            .oarchat_vertical_scroll(true)
+            .oarchat_vertical_scroll(false)
             .child(row)
     })
 }
@@ -1089,7 +1089,7 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                     .w_full()
                     .max_h(px(180.0))
                     .bounces(false)
-                    .oarchat_vertical_scroll(true)
+                    .oarchat_vertical_scroll(false)
                     .child(ch_list)
                     .into_element()
             });
@@ -1116,12 +1116,13 @@ fn render_modal_content(store: ClientStore, vp: ViewportProfile, modal: MonitorM
                             P::ink2(),
                         ))
                         .child(
-                            oarchat_input(
+                            oarchat_textarea(
                                 "beacon-share-note",
                                 mon.share_note,
                                 &store.tr("beaconShareNotePlaceholder"),
                                 vp,
-                                false,
+                                64.0,
+                                140.0,
                             )
                             .element_ref(&note_ref)
                             .w_full(),

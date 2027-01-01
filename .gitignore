@@ -7,6 +7,7 @@
 /docs/store/
 /docs/design/
 /docs/design-proposals/
+/docs/prototypes/
 
 # Environment secrets (Docker Compose, backup scripts & local overrides)
 .env

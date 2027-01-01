@@ -115,7 +115,7 @@ cfg_domains! {
         secret(secret_s3_secret_access_key, "cfg-secret-s3", "S3 / R2 Secret Access Key", "SK...", "s3_secret_access_key"),
     ];
     "messaging" => [
-        int(u64, messaging_max_chars, "cfg-msg-maxchars", "单条消息最大字符数", "10000", "max_message_chars", 1, "单条消息最大字符数"),
+        int(u64, messaging_max_chars, "cfg-msg-maxchars", "单条消息最大字符数", "40000", "max_message_chars", 1, "单条消息最大字符数"),
         int(u64, messaging_max_attachments, "cfg-msg-maxatt", "单条消息最大附件数", "10", "max_attachments_per_msg", 1, "单条消息最大附件数"),
         int(i64, messaging_presence_ttl, "cfg-msg-presence", "在线状态心跳 TTL（秒）", "90", "presence_ttl_secs", 1, "在线状态 TTL 秒"),
     ];

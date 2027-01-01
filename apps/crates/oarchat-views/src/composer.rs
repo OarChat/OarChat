@@ -40,6 +40,14 @@ pub enum ComposerBlockKind {
     Me,
     Remind,
     Note,
+    Issue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnippetDraftAction {
+    ClearAll,
+    StripExisting,
+    KeepUntouched,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +96,16 @@ enum SlashNavItem {
     Custom(oarchat_protocol::CustomSlashCommandDto),
 }
 
-const SLASH_MODES: [SlashSpec; 15] = [
+const SLASH_MODES: [SlashSpec; 16] = [
+    SlashSpec {
+        kind: ComposerBlockKind::Issue,
+        id: "slash-menu-item-issue",
+        icon: I::Issues,
+        tk: "slashCommandIssue",
+        dk: "slashCommandIssueDesc",
+        hint: "/issue",
+        aliases: &["issue", "issues", "task", "bug", "ticket", "linear"],
+    },
     SlashSpec {
         kind: ComposerBlockKind::Remind,
         id: "slash-menu-item-remind",
@@ -313,6 +330,8 @@ comp_fns! {
             ComposerBlockKind::Remind => format!("/remind 10m {selected}"),
             ComposerBlockKind::Note if selected.is_empty() => "/note ".to_string(),
             ComposerBlockKind::Note => format!("/note {selected}"),
+            ComposerBlockKind::Issue if selected.is_empty() => "/issue ".to_string(),
+            ComposerBlockKind::Issue => format!("/issue {selected}"),
         }
     };
     pub fn apply_block_format(draft: &str, sel: (usize, usize), kind: ComposerBlockKind) -> String => {
@@ -1053,7 +1072,7 @@ comp_fns! {
         #[cfg(not(target_arch = "wasm32"))]
         if !uris.is_empty() {
             let pairs: Vec<(String, String)> = uris.iter().map(|u| (u.clone(), String::new())).collect();
-            request_confirm_local_file_uris(store, scope, &pairs);
+            ingest_local_file_uris(store, scope, &pairs);
         }
     };
     pub(crate) fn check_workspace_upload_preconditions(store: ClientStore) -> Option<u64> => {
@@ -1104,12 +1123,17 @@ comp_fns! {
             return;
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return;
+        };
+        dismiss_keyboard();
         // Dispatch pick synchronously inside the click handler so browser user activation is preserved.
         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
             .max_size(max_bytes);
-        let pick_fut = nsh_core::prelude::pick_files(req);
+        let pick_handle = crate::media_staging::GuardedFilePick::start(req);
         crate::live_api::spawn_app(async move {
-            let picked = pick_fut.await;
+            let picked = pick_handle.finish().await;
+            drop(picker_guard);
             let in_edit_now = match scope {
                 ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
@@ -1149,67 +1173,44 @@ comp_fns! {
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         let filter_label = store.tr("photosAndVideos");
+        let append_sid = crate::media_staging::matching_append_session_id(store, target);
         // On iOS (`PHPickerViewController`) and Android (`MediaStore.ACTION_PICK_IMAGES`),
-        // launch the zero-permission native combined Photos & Videos picker and open
-        // the shared Pre-Send Media Staging Sheet with live loading/transcoding progress
-        // and Standard vs Original quality toggle.
+        // launch the zero-permission native combined Photos & Videos picker and route items
+        // straight into the inline composer attachment tray (zero blocking modal).
         if crate::media_staging::trigger_native_mobile_media_picker(
             store,
             scope,
             target,
             remaining,
             max_bytes,
-            None,
+            append_sid,
         ) {
             return;
         }
+        let Some(picker_guard) = store.try_acquire_native_picker_guard() else {
+            return;
+        };
+        dismiss_keyboard();
         // Desktop & Web: dispatch pick synchronously inside the click handler to preserve
-        // browser user activation, then route into the shared centered Pre-Send Media Staging dialog.
+        // browser user activation, then route straight into the inline composer attachment tray.
         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
             .max_size(max_bytes)
             .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
-        let pick_fut = nsh_core::prelude::pick_files(req);
+        let pick_handle = crate::media_staging::GuardedFilePick::start(req);
         crate::live_api::spawn_app(async move {
-            let picked = pick_fut.await;
+            let picked = pick_handle.finish().await;
+            drop(picker_guard);
             let in_edit_now = match scope {
                 ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
             };
             if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
+            let cur_append_sid = crate::media_staging::matching_append_session_id(store, target);
             crate::media_staging::ingest_picked_files_into_staging(
                 store,
                 target,
                 max_bytes,
-                None,
-                picked,
-            );
-        });
-    };
-    pub(crate) fn trigger_desktop_pick_more_media_for_staging(
-        store: ClientStore,
-        scope: ComposerScope,
-        target: crate::live_api_ext::AttachmentUploadTarget,
-        session_id: Uuid,
-        remaining_slots: usize,
-        max_bytes: u64,
-    ) => {
-        let filter_label = store.tr("photosAndVideos");
-        let req = nsh_core::picker::FilePickRequest::new(true, remaining_slots.clamp(1, MAX_ATTACHMENTS_PER_MSG) as u32)
-            .max_size(max_bytes)
-            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
-        let pick_fut = nsh_core::prelude::pick_files(req);
-        crate::live_api::spawn_app(async move {
-            let picked = pick_fut.await;
-            let in_edit_now = match scope {
-                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
-                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
-            };
-            if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-            crate::media_staging::ingest_picked_files_into_staging(
-                store,
-                target,
-                max_bytes,
-                Some(session_id),
+                cur_append_sid,
                 picked,
             );
         });
@@ -1351,6 +1352,7 @@ comp_fns! {
                 | ComposerBlockKind::Status
                 | ComposerBlockKind::Dnd
                 | ComposerBlockKind::Note
+                | ComposerBlockKind::Issue
                 | ComposerBlockKind::Me
                 | ComposerBlockKind::Meet
         )
@@ -1931,14 +1933,79 @@ comp_fns! {
         pasted: String,
         max_upload_bytes: u64,
     ) => {
+        let _ = convert_text_to_snippet_attachment_inner(
+            store,
+            pasted,
+            SnippetDraftAction::StripExisting,
+            false,
+            max_upload_bytes,
+        );
+    };
+    pub fn convert_composer_draft_to_snippet(store: ClientStore, record_undo: bool) -> bool => {
         if store.editing_message_id.get_untracked().is_some() {
-            return;
+            return false;
+        }
+        let draft = store.composer_draft.get_untracked();
+        if draft.trim().is_empty() {
+            return false;
+        }
+        let max_bytes = store.effective_max_upload_bytes_untracked();
+        let ok = convert_text_to_snippet_attachment_inner(
+            store,
+            draft,
+            SnippetDraftAction::ClearAll,
+            record_undo,
+            max_bytes,
+        );
+        if ok && store.viewport_flags_memo.get_untracked().is_compact_shell {
+            store.composer_expanded.set(false);
+        }
+        ok
+    };
+    pub fn undo_auto_converted_snippet(store: ClientStore) -> bool => {
+        let Some((att_id, orig_text)) = store.composer_auto_convert_undo.get_untracked() else {
+            return false;
+        };
+        let is_uploading = store
+            .upload_items
+            .with_untracked(|list| list.iter().any(|u| u.id == att_id));
+        if is_uploading {
+            crate::live_api_ext::cancel_composer_upload_item(store, ComposerScope::Main, att_id);
+        }
+        let restored = {
+            let cur = store.composer_draft.get_untracked();
+            if cur.trim().is_empty() {
+                orig_text
+            } else {
+                format!("{cur}\n{orig_text}")
+            }
+        };
+        let end_u16 = restored.encode_utf16().count();
+        batch(|| {
+            store.composer_auto_convert_undo.set(None);
+            store.composer_large_paste.set(None);
+            store.pending_attachments.update(|list| {
+                list.retain(|a| a.id != att_id);
+            });
+            apply_source_draft_update(store, restored, Some((end_u16, end_u16)));
+        });
+        true
+    };
+    fn convert_text_to_snippet_attachment_inner(
+        store: ClientStore,
+        pasted: String,
+        draft_action: SnippetDraftAction,
+        record_undo: bool,
+        max_upload_bytes: u64,
+    ) -> bool => {
+        if store.editing_message_id.get_untracked().is_some() {
+            return false;
         }
         let size_bytes = pasted.len() as u64;
         if size_bytes == 0 {
-            return;
+            return false;
         }
-        let filename = oarchat_markdown::suggest_code_filename(&pasted);
+        let (filename, mime) = crate::state::suggest_long_message_snippet_file(&pasted);
         let quota_snap = store.workspace_storage_quota_snapshot_untracked();
         if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
             store.present_upload_quota_blocked(
@@ -1953,7 +2020,7 @@ comp_fns! {
                 max_upload_bytes,
                 Some(size_bytes),
             );
-            return;
+            return false;
         }
         if size_bytes > max_upload_bytes {
             store.present_upload_quota_blocked(
@@ -1968,7 +2035,7 @@ comp_fns! {
                 max_upload_bytes,
                 Some(size_bytes),
             );
-            return;
+            return false;
         }
         if let Some(q) = quota_snap
             && q.quota_bytes > 0
@@ -1986,7 +2053,7 @@ comp_fns! {
                 max_upload_bytes,
                 Some(size_bytes),
             );
-            return;
+            return false;
         }
         if store.remaining_attachment_slots_untracked(ComposerScope::Main) == 0 {
             let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
@@ -1994,52 +2061,570 @@ comp_fns! {
                 store.tr_args("composerMaxAttachmentsError", &[("count", &max_s)]),
                 OpsToastTone::Error,
             );
-            return;
+            return false;
         }
         let upload_target = if store.live_mode.get_untracked() {
             let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture(store) else {
                 store.show_toast(store.tr("composerLargePasteOffline"), OpsToastTone::Error);
-                return;
+                return false;
             };
             Some(target)
         } else {
             None
         };
 
-        // Strip the pasted block from draft cleanly in both WYSIWYG and Source modes
         let cur = store.composer_draft.get_untracked();
-        let stripped = strip_pasted_from_draft(&cur, &pasted);
-        let stripped_u16 = stripped.encode_utf16().count();
+        let next_draft = match draft_action {
+            SnippetDraftAction::ClearAll => String::new(),
+            SnippetDraftAction::StripExisting => strip_pasted_from_draft(&cur, &pasted),
+            SnippetDraftAction::KeepUntouched => cur.clone(),
+        };
+        let next_u16 = next_draft.encode_utf16().count();
+        let undo_copy = record_undo.then(|| pasted.clone());
+        let preview_copy = pasted.clone();
         let bytes = pasted.into_bytes();
         batch(|| {
             store.composer_large_paste.set(None);
-            if cur != stripped {
-                apply_source_draft_update(store, stripped, Some((stripped_u16, stripped_u16)));
+            if cur != next_draft {
+                apply_source_draft_update(store, next_draft, Some((next_u16, next_u16)));
             }
         });
         if let Some(target) = upload_target {
-            crate::live_api_ext::upload_file_and_attach_to_target(
+            if let Some(upload_id) = crate::live_api_ext::upload_file_and_attach_to_target_returning_id(
                 store,
                 target,
                 filename,
-                "text/plain".to_string(),
+                mime,
                 bytes,
-            );
+            ) && let Some(orig) = undo_copy
+            {
+                store.composer_auto_convert_undo.set(Some((upload_id, orig)));
+            }
         } else {
-            store.pending_attachments.update(|list| {
-                list.push(AttachmentItem {
-                    id: Uuid::new_v4(),
-                    name: filename,
-                    mime: "text/plain".to_string(),
-                    size_bytes,
-                    width: None,
-                    height: None,
-                    thumbhash: None,
+            let att_id = Uuid::new_v4();
+            store.cache_inline_snippet_preview(att_id, &preview_copy);
+            store.cache_local_snippet_body(att_id, preview_copy);
+            batch(|| {
+                store.pending_attachments.update(|list| {
+                    list.push(AttachmentItem {
+                        id: att_id,
+                        name: filename,
+                        mime,
+                        size_bytes,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                    });
                 });
+                if let Some(orig) = undo_copy {
+                    store.composer_auto_convert_undo.set(Some((att_id, orig)));
+                }
             });
             store.show_toast(store.tr("composerLargePasteConverted"), OpsToastTone::Success);
         }
+        true
     };
+    pub(crate) fn render_quiet_char_counter(
+        store: ClientStore,
+        test_id: &'static str,
+        draft_sig: Signal<String>,
+        compact: bool,
+    ) -> View => {
+        view().flex_shrink_0().child(dynamic(move || {
+            let _loc = store.locale.get();
+            let max_chars = store.effective_max_message_chars();
+            let count = draft_sig.with(|d| d.trim().chars().count());
+            let warn_at = (max_chars * 4) / 5;
+            if count < warn_at {
+                return view().key("char-counter-hidden");
+            }
+            let over = count > max_chars;
+            let count_s = crate::state::format_grouped_usize(count);
+            let max_s = crate::state::format_grouped_usize(max_chars);
+            let label = if compact && over {
+                format!("+{}", crate::state::format_grouped_usize(count - max_chars))
+            } else {
+                format!("{count_s} / {max_s}")
+            };
+            if over {
+                view()
+                    .key("char-counter-over")
+                    .test_id(test_id)
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(R::FULL))
+                    .bg(P::amber_soft())
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(label)
+                            .font_family(TideFontFamilies::MONO)
+                            .tabular_nums()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(P::amber_text()),
+                    )
+            } else {
+                view()
+                    .key("char-counter-warn")
+                    .test_id(test_id)
+                    .px(px(4.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(label)
+                            .font_family(TideFontFamilies::MONO)
+                            .tabular_nums()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(P::ink3()),
+                    )
+            }
+        }))
+    };
+    fn render_over_limit_bar(
+        s: ClientStore,
+        compact: bool,
+        touch: bool,
+        in_focus_sheet: bool,
+    ) -> impl IntoElement => dynamic(move || {
+        let _loc = s.locale.get();
+        if compact && !in_focus_sheet && s.composer_expanded.get() {
+            return view().key("composer-over-limit-deferred-to-sheet");
+        }
+        let max_chars = s.effective_max_message_chars();
+        let (count, draft_snap) = s.composer_draft.with(|d| {
+            let trimmed = d.trim();
+            let c = trimmed.chars().count();
+            (c, (c > max_chars).then(|| trimmed.to_string()))
+        });
+        let Some(draft_text) = draft_snap else {
+            return view().key("composer-over-limit-none");
+        };
+        let over = count.saturating_sub(max_chars);
+        let max_s = crate::state::format_grouped_usize(max_chars);
+        let over_s = crate::state::format_grouped_usize(over);
+        let is_editing = s.editing_message_id.get().is_some();
+        let (suggested_name, _) = crate::state::suggest_long_message_snippet_file(&draft_text);
+        let chunk_budget = max_chars.saturating_sub(8).max(1);
+        let split_count = crate::state::split_long_message_chunks(&draft_text, chunk_budget).len().max(2);
+        let split_s = split_count.to_string();
+
+        let title_txt = if compact {
+            s.tr_args("composerOverLimitShort", &[("over", &over_s)])
+        } else {
+            s.tr_args("composerOverLimitTitle", &[("max", &max_s), ("over", &over_s)])
+        };
+        let file_chip = view()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded(px(4.0))
+            .bg(P::well())
+            .child(
+                text(suggested_name)
+                    .font_family(TideFontFamilies::MONO)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(P::ink2()),
+            );
+        let left_head = ui_row(6.0)
+            .w_full()
+            .items_center()
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(P::accent()),
+            )
+            .child(
+                text(title_txt)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(P::ink()),
+            )
+            .child(file_chip);
+        let mut left_col = ui_col(2.0).flex_1().min_w(px(0.0)).child(left_head);
+        if !compact {
+            left_col = left_col.child(
+                text(s.tr("composerOverLimitHint"))
+                    .pl(px(12.0))
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(P::ink3()),
+            );
+        }
+
+        let btn_h = [28.0, 36.0][touch as usize];
+        let hit_h = [28.0, 44.0][touch as usize];
+        let split_lbl = if compact {
+            s.tr_args("composerSplitSendShort", &[("count", &split_s)])
+        } else {
+            s.tr_args("composerSplitSend", &[("count", &split_s)])
+        };
+        let split_btn = ui_pressable("composer-split-send-btn", move || {
+            let _ = s.try_send_composer_split();
+        })
+        .flex_shrink_0()
+        .min_h(px(hit_h))
+        .items_center()
+        .justify_center()
+        .child(
+            ui_row(5.0)
+                .h(px(btn_h))
+                .px(px(10.0))
+                .rounded(px(R::SM))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line_strong())
+                .hover(|st| st.bg(P::well()))
+                .child(tide_icon(I::Scissors, 12.0, P::ink2()))
+                .child(ui_txt(split_lbl, 11.5, FontWeight::MEDIUM, P::ink())),
+        );
+        let conv_btn = ui_pressable("composer-convert-overflow-btn", move || {
+            let _ = convert_composer_draft_to_snippet(s, true);
+        })
+        .flex_shrink_0()
+        .min_h(px(hit_h))
+        .items_center()
+        .justify_center()
+        .child(
+            ui_row(5.0)
+                .h(px(btn_h))
+                .px(px(11.0))
+                .rounded(px(R::SM))
+                .bg(P::brand_surface())
+                .hover(|st| st.bg(P::brand_surface_deep()))
+                .child(tide_icon(I::FileCode, 12.5, P::on_brand()))
+                .child(ui_txt(
+                    s.tr("composerConvertToSnippet"),
+                    11.5,
+                    FontWeight::SEMIBOLD,
+                    P::on_brand(),
+                )),
+        );
+
+        let bar = if compact {
+            let mut c = ui_col(6.0)
+                .test_id("composer-over-limit-bar")
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .mb(px(7.0))
+                .rounded(px(R::MD))
+                .bg(P::sheet_bg())
+                .border_1()
+                .border_color(P::line())
+                .child(left_col);
+            if !is_editing {
+                c = c.child(
+                    ui_row(6.0)
+                        .w_full()
+                        .justify_end()
+                        .child(split_btn)
+                        .child(conv_btn),
+                );
+            }
+            c
+        } else {
+            let mut row = ui_row(10.0)
+                .test_id("composer-over-limit-bar")
+                .w_full()
+                .px(px(14.0))
+                .py(px(9.0))
+                .bg(P::sheet_bg())
+                .border_b_1()
+                .border_color(P::line())
+                .justify_between()
+                .items_center()
+                .child(left_col);
+            if !is_editing {
+                row = row.child(
+                    ui_row(6.0)
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(split_btn)
+                        .child(conv_btn),
+                );
+            }
+            row
+        };
+        bar.key("composer-over-limit-active")
+    });
+    fn render_auto_convert_undo_bar(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => dynamic(move || {
+        let _loc = s.locale.get();
+        if s.editing_message_id.get().is_some() {
+            return view().key("composer-undo-none");
+        }
+        let Some((att_id, _)) = s.composer_auto_convert_undo.get() else {
+            return view().key("composer-undo-none");
+        };
+        let still_present = s.pending_attachments.with(|l| l.iter().any(|a| a.id == att_id))
+            || s.upload_items.with(|l| l.iter().any(|u| u.id == att_id));
+        if !still_present {
+            return view().key("composer-undo-none");
+        }
+        let hit_h = [24.0, 40.0][touch as usize];
+        let undo_btn = ui_pressable("composer-undo-snippet-btn", move || {
+            let _ = undo_auto_converted_snippet(s);
+        })
+        .flex_shrink_0()
+        .min_h(px(hit_h))
+        .px(px(8.0))
+        .rounded(px(R::SM))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .hover(|st| st.bg(P::well()))
+        .items_center()
+        .justify_center()
+        .child(
+            ui_row(4.0)
+                .items_center()
+                .child(tide_icon(I::RotateCcw, 11.5, P::ink2()))
+                .child(ui_txt(s.tr("composerUndoToText"), 11.0, FontWeight::MEDIUM, P::ink())),
+        );
+        let dismiss_btn = ui_pressable("composer-undo-dismiss-btn", move || {
+            s.composer_auto_convert_undo.set(None);
+        })
+        .flex_shrink_0()
+        .w(px([22.0, 36.0][touch as usize]))
+        .h(px([22.0, 36.0][touch as usize]))
+        .rounded(px(R::XS))
+        .hover(|st| st.bg(P::well()))
+        .items_center()
+        .justify_center()
+        .child(tide_icon(I::Close, 12.0, P::ink3()));
+        let row = ui_row(8.0)
+            .test_id("composer-auto-convert-undo-bar")
+            .w_full()
+            .px(px(12.0))
+            .py(px([5.0, 4.0][touch as usize]))
+            .bg(P::sheet_bg())
+            .justify_between()
+            .items_center()
+            .child(
+                ui_row(6.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .child(tide_icon(I::FileCode, 13.0, P::accent()))
+                    .child(
+                        text(s.tr("composerAutoConvertedHint"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(P::ink2()),
+                    ),
+            )
+            .child(ui_row(4.0).flex_shrink_0().child(undo_btn).child(dismiss_btn));
+        if compact {
+            row.key("composer-undo-active")
+                .mb(px(6.0))
+                .rounded(px(R::MD))
+                .border_1()
+                .border_color(P::line())
+        } else {
+            row.key("composer-undo-active")
+                .border_b_1()
+                .border_color(P::line())
+        }
+    });
+    fn render_mobile_focus_sheet(
+        store: ClientStore,
+        profile: ViewportProfile,
+        composer_surface_active: Memo<bool>,
+        trigger_send: std::rc::Rc<dyn Fn()>,
+    ) -> impl IntoElement => when(
+        move || store.composer_expanded.get() && composer_surface_active.get(),
+        move || {
+            let send_cb = trigger_send.clone();
+            let focus_ref = element_ref();
+            let bsz = profile.chat_body_size();
+            let blh = (24.0 * profile.text_scale.clamp(1.0, 1.3)).round();
+            let can_send_focus = computed(move || {
+                let over = store.composer_draft.with(|d| d.trim().chars().count())
+                    > store.effective_max_message_chars();
+                if over {
+                    return false;
+                }
+                let text_ready = store.composer_draft.with(|d| !d.trim().is_empty())
+                    || store.composer_composing.get();
+                if store.editing_message_id.get().is_some() {
+                    text_ready
+                } else {
+                    text_ready
+                        || store.pending_attachments.with(|a| !a.is_empty())
+                        || crate::media_staging::has_stashed_media_for_scope(store, ComposerScope::Main)
+                }
+            });
+            let is_editing_focus = move || store.editing_message_id.get().is_some();
+            let is_up_focus = move || !is_editing_focus() && store.has_active_uploads(ComposerScope::Main);
+            let ch_title = move || {
+                store.active_channel_meta_memo.with(|m| {
+                    m.as_ref().map(|ch| {
+                        if ch.kind == "dm" {
+                            ch.name.clone()
+                        } else {
+                            format!("# {}", ch.name)
+                        }
+                    })
+                }).unwrap_or_else(|| store.tr("composerMobileFocusTitle"))
+            };
+            let close_btn = ui_pressable("composer-mobile-focus-close", move || {
+                store.composer_expanded.set(false);
+            })
+            .min_w(px(56.0))
+            .min_h(px(44.0))
+            .px(px(6.0))
+            .rounded(px(R::SM))
+            .hover(|st| st.bg(P::subtle()))
+            .items_center()
+            .justify_start()
+            .child(
+                ui_row(4.0)
+                    .items_center()
+                    .child(tide_icon(I::ChevronDown, 16.0, P::ink2()))
+                    .child(ui_txt(
+                        store.t("composerMobileFocusClose"),
+                        14.0,
+                        FontWeight::MEDIUM,
+                        P::ink2(),
+                    )),
+            );
+            let convert_btn = when(
+                move || !is_editing_focus() && store.composer_draft.with(|d| !d.trim().is_empty()),
+                move || {
+                    ui_pressable("composer-mobile-focus-convert", move || {
+                        let _ = convert_composer_draft_to_snippet(store, true);
+                    })
+                    .min_h(px(44.0))
+                    .px(px(10.0))
+                    .rounded(px(R::SM))
+                    .hover(|st| st.bg(P::subtle()))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        ui_row(4.0)
+                            .items_center()
+                            .child(tide_icon(I::FileCode, 14.0, P::accent()))
+                            .child(ui_txt(
+                                store.t("composerConvertShort"),
+                                13.0,
+                                FontWeight::SEMIBOLD,
+                                P::accent(),
+                            )),
+                    )
+                },
+            );
+            let header = ui_row(8.0)
+                .w_full()
+                .px(px(12.0))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top.max(8.0)))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(P::line())
+                .justify_between()
+                .items_center()
+                .child(close_btn)
+                .child(
+                    text(ch_title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(P::ink()),
+                )
+                .child(view().flex_shrink_0().min_w(px(56.0)).items_end().child(convert_btn));
+
+            let focus_input = input()
+                .test_id("composer-mobile-focus-input")
+                .element_ref(&focus_ref)
+                .multiline(true)
+                .auto_correct(true)
+                .flex_1()
+                .w_full()
+                .min_h(px(160.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .bg(P::transparent())
+                .text_size(px(bsz))
+                .line_height(px(blh))
+                .text_color(P::ink())
+                .value(move || store.composer_draft.get())
+                .placeholder(move || store.tr("composerMobileFocusTitle"))
+                .submit_behavior(|| SubmitBehavior::Newline)
+                .on_composition_change(move |c: &Composition| store.composer_composing.set(c.composing))
+                .on_change(move |v: &str| {
+                    apply_source_draft_update(store, v.to_string(), None);
+                });
+
+            let send_btn = crate::attachments::render_composer_send_button_ext(
+                "composer-mobile-focus-send",
+                store,
+                move || can_send_focus.get(),
+                is_up_focus,
+                is_editing_focus,
+                true,
+                move || {
+                    store.composer_expanded.set(false);
+                    send_cb();
+                },
+            );
+            let footer = ui_row(8.0)
+                .w_full()
+                .px(px(14.0))
+                .pt(px(8.0))
+                .pb(move || {
+                    let kb = keyboard_height().0.max(0.0);
+                    let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
+                    px(if kb > 0.0 { kb + 8.0 } else { 12.0 + sb })
+                })
+                .border_t_1()
+                .border_color(P::line())
+                .bg(P::surface())
+                .justify_between()
+                .items_center()
+                .child(render_quiet_char_counter(
+                    store,
+                    "composer-mobile-focus-counter",
+                    store.composer_draft,
+                    true,
+                ))
+                .child(send_btn);
+
+            let sheet = view()
+                .test_id("composer-mobile-focus-sheet")
+                .w(move || px(window().width.0.max(320.0)))
+                .h(move || px(window().height.0.max(480.0)))
+                .bg(P::surface())
+                .flex_col()
+                .child(header)
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .pt(px(6.0))
+                        .child(render_over_limit_bar(store, true, true, true)),
+                )
+                .child(focus_input)
+                .child(footer);
+
+            overlay()
+                .on_cancel(move |_: &()| {
+                    store.mark_escape_consumed();
+                    store.composer_expanded.set(false);
+                })
+                .child(sheet)
+        },
+    );
     fn render_large_paste_banner(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => dynamic(move || {
         if s.editing_message_id.get().is_some() {
             return view().key("composer-paste-none");
@@ -2297,10 +2882,17 @@ comp_fns! {
                     && store.overlay.get().is_none()
                     && store.active_reply_target().is_none()
                     && store.composer_draft.with(String::is_empty)
+                    && store.pending_attachments.with(Vec::is_empty)
+                    && !crate::media_staging::has_stashed_media_for_scope(store, ComposerScope::Main)
             },
             move || {
                 on_key_with("up", key_opts, move |_| {
                     if store.composer_draft.with_untracked(String::is_empty)
+                        && store.pending_attachments.with_untracked(Vec::is_empty)
+                        && crate::media_staging::stashed_media_count_untracked(
+                            store,
+                            ComposerScope::Main,
+                        ) == 0
                         && store.editing_message_id.get_untracked().is_none()
                         && store.inline_editing_message_id.get_untracked().is_none()
                         && store.overlay.with_untracked(Option::is_none)
@@ -2312,8 +2904,28 @@ comp_fns! {
             },
         );
 
-        let ed = input().test_id("composer-source-input").element_ref(&iref).multiline(true).auto_correct(false)
-            .w_full().min_h(px([44.0, 34.0][is_compact as usize])).max_h(px([220.0, 148.0][is_compact as usize]))
+        let ed = input()
+            .test_id("composer-source-input")
+            .element_ref(&iref)
+            .multiline(true)
+            .auto_correct(false)
+            .w_full()
+            .min_h(move || {
+                if !is_compact && store.composer_expanded.get() {
+                    px(190.0)
+                } else {
+                    px([44.0, 34.0][is_compact as usize])
+                }
+            })
+            .max_h(move || {
+                if !is_compact && store.composer_expanded.get() {
+                    let wh = window().height.0;
+                    let h = if wh > 0.0 { (wh * 0.44).clamp(240.0, 420.0) } else { 320.0 };
+                    px(h)
+                } else {
+                    px([220.0, 148.0][is_compact as usize])
+                }
+            })
             .bg(P::transparent()).font_family(TideFontFamilies::MONO)
             .text_size(px((body_size - 0.5).max(13.0))).line_height(px(body_lh)).text_color(P::ink())
             .paste_max_size(move || store.effective_max_upload_bytes())
@@ -2406,6 +3018,23 @@ comp_fns! {
                 let cur = store.composer_draft.get_untracked();
                 if let Some(url_paste) = prepare_source_url_wrap_paste(&cur, sel, &ev.text) {
                     pending_paste_tbl.replace(Some(url_paste));
+                } else if store.editing_message_id.get_untracked().is_none()
+                    && ev.text.chars().count() > store.effective_max_message_chars_untracked()
+                {
+                    let max_bytes = store.effective_max_upload_bytes_untracked();
+                    if convert_text_to_snippet_attachment_inner(
+                        store,
+                        ev.text.clone(),
+                        SnippetDraftAction::KeepUntouched,
+                        true,
+                        max_bytes,
+                    ) {
+                        pending_paste_tbl.replace(Some(PendingSourcePaste {
+                            start_u16: sel.0.min(sel.1),
+                            raw_pasted: ev.text.clone(),
+                            replacement: String::new(),
+                        }));
+                    }
                 } else if store.editing_message_id.get_untracked().is_none()
                     && oarchat_markdown::should_suggest_code_attachment(&ev.text)
                 {
@@ -2737,7 +3366,7 @@ comp_fns! {
             })))
     };
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn request_confirm_local_file_uris(
+    pub(crate) fn ingest_local_file_uris(
         s: ClientStore,
         scope: ComposerScope,
         uris_with_mimes: &[(String, String)],
@@ -2833,7 +3462,6 @@ comp_fns! {
                 .filter(|q| q.quota_bytes > 0)
                 .map(|q| q.remaining_bytes);
             let mut valid_paths: Vec<(String, String)> = Vec::new();
-            let mut valid_sizes: Vec<u64> = Vec::new();
             let mut quota_rejected: Vec<RejectedUploadFile> = Vec::new();
             let mut storage_required = 0u64;
             for item in checks {
@@ -2857,7 +3485,6 @@ comp_fns! {
                             *rem = rem.saturating_sub(size);
                         }
                         valid_paths.push((path, mime));
-                        valid_sizes.push(size);
                     }
                     LocalStatCheck::TooLarge { name, size } => {
                         quota_rejected.push(RejectedUploadFile {
@@ -2903,12 +3530,7 @@ comp_fns! {
                     };
                     s.show_toast(msg, OpsToastTone::Warning);
                 }
-                s.overlay.set(Some(crate::state::ActiveOverlay::ConfirmLocalFileUpload {
-                    scope,
-                    channel_id: target.channel_id,
-                    paths: valid_paths,
-                    file_sizes: valid_sizes,
-                }));
+                execute_local_file_upload(s, scope, target.channel_id, valid_paths);
             } else if !quota_rejected.is_empty() {
                 let has_storage = quota_rejected
                     .iter()
@@ -2933,7 +3555,7 @@ comp_fns! {
         });
     };
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn execute_confirmed_local_file_upload(
+    fn execute_local_file_upload(
         s: ClientStore,
         scope: ComposerScope,
         channel_id: Uuid,
@@ -3050,13 +3672,6 @@ comp_fns! {
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
         });
     };
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn execute_confirmed_local_file_upload(
-        _s: ClientStore,
-        _scope: ComposerScope,
-        _channel_id: Uuid,
-        _paths: Vec<(String, String)>,
-    ) => {};
     pub fn handle_file_drop_for_scope(s: ClientStore, scope: ComposerScope, ev: &FileDropEvent) => {
         use crate::live_api_ext::AttachmentUploadTarget;
         let in_edit_mode = match scope {
@@ -3109,7 +3724,7 @@ comp_fns! {
                 let m = ev.mime_types.get(i).cloned().unwrap_or_default();
                 (u.clone(), m)
             }).collect();
-            request_confirm_local_file_uris(s, scope, &pairs);
+            ingest_local_file_uris(s, scope, &pairs);
         }
     };
     fn handle_file_drop(s: ClientStore, ev: &FileDropEvent) => {
@@ -3218,7 +3833,30 @@ comp_fns! {
             }
             ComposerPluginEvent::LargePasteDetected(text) => {
                 if store.editing_message_id.get_untracked().is_none() {
-                    store.composer_large_paste.set(Some(text));
+                    if text.chars().count() > store.effective_max_message_chars_untracked() {
+                        let max_bytes = store.effective_max_upload_bytes_untracked();
+                        if !convert_text_to_snippet_attachment_inner(
+                            store,
+                            text.clone(),
+                            SnippetDraftAction::KeepUntouched,
+                            true,
+                            max_bytes,
+                        ) && text.chars().count() <= 100_000
+                        {
+                            // Fallback if snippet upload cannot proceed (e.g. offline or attachment
+                            // cap reached): restore into draft so user can split-send or trim.
+                            let cur = store.composer_draft.get_untracked();
+                            let merged = if cur.is_empty() {
+                                text
+                            } else {
+                                format!("{cur}\n{text}")
+                            };
+                            let end_u16 = merged.encode_utf16().count();
+                            apply_source_draft_update(store, merged, Some((end_u16, end_u16)));
+                        }
+                    } else if oarchat_markdown::should_suggest_code_attachment(&text) {
+                        store.composer_large_paste.set(Some(text));
+                    }
                 }
             }
         });
@@ -3364,7 +4002,9 @@ comp_fns! {
             }
         });
         let banner = render_mode_banner(store, compact, touch);
+        let over_limit_bar = render_over_limit_bar(store, compact, touch, false);
         let large_paste_banner = render_large_paste_banner(store, compact, touch);
+        let auto_convert_undo_bar = render_auto_convert_undo_bar(store, compact, touch);
         let d_fmt = render_desktop_fmt_bar(store, rh.clone(), source_iref, mask, compact);
         let m_fmt = render_mobile_fmt_strip(store, rh.clone(), source_iref, mask, compact);
         let code_bar = composer_code_context_bar(store, rh.clone(), compact);
@@ -3548,7 +4188,46 @@ comp_fns! {
         let bsz = profile.chat_body_size();
         let blh = (([23.0, 24.0][compact as usize]) * profile.text_scale.clamp(1.0, 1.3)).round();
         let ed_h = rh.clone();
-        let draft_in = view().w_full().px(px([14.0, 14.0][compact as usize])).pt(px([12.0, 10.0][compact as usize])).pb(px(6.0))
+        let desktop_expand_btn = when(
+            move || !compact && !store.composer_preview_mode.get(),
+            move || {
+                ui_pressable("composer-expand-btn", move || {
+                    store.composer_expanded.set(!store.composer_expanded.get_untracked());
+                })
+                .flex_shrink_0()
+                .w(px(24.0))
+                .h(px(24.0))
+                .mt(px(8.0))
+                .mr(px(8.0))
+                .rounded(px(6.0))
+                .bg(move || [P::transparent(), P::accent_soft()][store.composer_expanded.get() as usize])
+                .hover(|st| st.bg(P::subtle()))
+                .tooltip(oarchat_tooltip(move || {
+                    SharedString::from(store.tr(if store.composer_expanded.get() {
+                        "composerCollapseEditor"
+                    } else {
+                        "composerExpandEditor"
+                    }))
+                }))
+                .items_center()
+                .justify_center()
+                .child(dynamic(move || {
+                    let expanded = store.composer_expanded.get();
+                    tide_icon(
+                        if expanded { I::Minimize2 } else { I::Maximize2 },
+                        13.0,
+                        if expanded { P::accent() } else { P::ink3() },
+                    )
+                }))
+            },
+        );
+        let draft_field = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .pl(px(14.0))
+            .pr(px(if compact { 14.0 } else { 4.0 }))
+            .pt(px([12.0, 10.0][compact as usize]))
+            .pb(px(6.0))
             .child(when(move || store.composer_preview_mode.get(), move || render_preview_canvas(store, compact, bsz, blh)))
             .child(when(move || !store.composer_preview_mode.get() && store.markdown_source_mode.get(), move || {
                 render_source_mode_editor(store, source_iref, compact, bsz, blh, slash_open, slash_sel, slash_dis, ment_open, ment_sel, ment_dis)
@@ -3556,8 +4235,18 @@ comp_fns! {
             .child(when(move || !store.composer_preview_mode.get() && !store.markdown_source_mode.get(), move || {
                 composer_rich_editor_view(store, ed_h.clone(), compact, bsz, blh, slash_dis, slash_sel, ment_dis, ment_sel)
             }));
+        let draft_in = ui_row(0.0)
+            .w_full()
+            .items_start()
+            .child(draft_field)
+            .child(desktop_expand_btn);
 
         let has_c_memo = computed(move || {
+            let over_limit = store.composer_draft.with(|d| d.trim().chars().count())
+                > store.effective_max_message_chars();
+            if over_limit {
+                return false;
+            }
             let text_ready = store.composer_draft.with(|d| !d.trim().is_empty())
                 || store.composer_composing.get();
             if store.editing_message_id.get().is_some() {
@@ -3576,7 +4265,7 @@ comp_fns! {
         let hint_h = rh.clone();
         let send_h = rh;
         let ime_send_pending: Stored<bool> = stored(false);
-        let trigger_send = move || {
+        let trigger_send_rc: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
             if store.composer_preview_mode.get_untracked() {
                 store.composer_composing.set(false);
                 let _ = store.try_send_composer(true);
@@ -3608,7 +4297,20 @@ comp_fns! {
                     let _ = store.try_send_composer(true);
                 },
             );
-        };
+        });
+        let mobile_focus_sheet = render_mobile_focus_sheet(
+            store,
+            profile,
+            composer_surface_active,
+            trigger_send_rc.clone(),
+        );
+        let trigger_send = move || trigger_send_rc();
+        let char_counter = render_quiet_char_counter(
+            store,
+            "composer-char-counter",
+            store.composer_draft,
+            compact,
+        );
         let toolbar = if compact {
             let strip = ui_row(0.0)
                 .child(when(move || !is_editing(), move || {
@@ -3647,11 +4349,14 @@ comp_fns! {
                     mobile_thumb_icon_btn("composer-schedule-btn", I::Clock, 17.0, "scheduleSendTooltip", store, move || {
                         store.composer_schedule_menu_open.set(!store.composer_schedule_menu_open.get_untracked());
                     })
+                }))
+                .child(mobile_thumb_icon_btn("composer-expand-btn", I::Maximize2, 16.0, "composerExpandEditor", store, move || {
+                    store.composer_expanded.set(true);
                 }));
             let send_btn = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, true, trigger_send);
-            ui_row(0.0).w_full().pl(px(7.0)).pr(px(4.0)).pb(px(4.0)).justify_between()
+            ui_row(4.0).w_full().pl(px(7.0)).pr(px(4.0)).pb(px(4.0)).justify_between().items_center()
                 .child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().flex_1().min_w(px(0.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(strip))
-                .child(send_btn)
+                .child(ui_row(4.0).flex_shrink_0().items_center().child(char_counter).child(send_btn))
         } else {
             let mk_attach = move || if touch {
                 let circle = view()
@@ -3822,7 +4527,7 @@ comp_fns! {
             });
             let send = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, touch, trigger_send);
             ui_row(0.0).w_full().pl(px(if touch { 6.0 } else { 10.0 })).pr(px(8.0)).pt(px(2.0)).pb(px(if touch { 6.0 } else { 8.0 })).justify_between()
-                .child(left).child(ui_row(8.0).child(right_status).child(sched_btn).child(send))
+                .child(left).child(ui_row(8.0).items_center().child(char_counter).child(right_status).child(sched_btn).child(send))
         };
 
         let drop_zone = view().test_id("composer-drop-zone").element_ref(&box_ref).w_full().rounded(px(14.0))
@@ -3835,12 +4540,13 @@ comp_fns! {
                     let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
                     px(if kb > 0.0 { kb + 8.0 } else { 10.0 + sb })
                 }).flex_col()
-                .child(slash_pop).child(ment_pop).child(schedule_pop).child(banner).child(large_paste_banner).child(tray)
+                .child(slash_pop).child(ment_pop).child(schedule_pop).child(mobile_focus_sheet)
+                .child(banner).child(over_limit_bar).child(large_paste_banner).child(auto_convert_undo_bar).child(tray)
                 .child(drop_zone.on_file_drop(move |ev: &FileDropEvent| handle_file_drop(store, ev)).bg(P::subtle()).child(code_bar).child(tbl_bar).child(draft_in).child(m_fmt).child(toolbar))
         } else {
             view().w_full().px(px(20.0)).pt(px(6.0)).pb(px(14.0))
                 .child(slash_pop).child(ment_pop).child(plus_pop).child(emoji_pop).child(schedule_pop)
-                .child(drop_zone.bg(P::surface()).shadow_sm().child(banner).child(large_paste_banner).child(d_fmt).child(code_bar).child(tbl_bar).child(tray).child(draft_in).child(toolbar))
+                .child(drop_zone.bg(P::surface()).shadow_sm().child(banner).child(over_limit_bar).child(large_paste_banner).child(auto_convert_undo_bar).child(d_fmt).child(code_bar).child(tbl_bar).child(tray).child(draft_in).child(toolbar))
         }
     };
     fn render_desktop_plus_popover(
@@ -4486,5 +5192,599 @@ mod tests {
                 parsed_wysiwyg.blocks
             );
         }
+    }
+
+    #[test]
+    fn long_message_helpers_split_utf8_detect_snippets_and_extract_preview_lines() {
+        use crate::message_stream::{collapsed_long_message_excerpt, should_fold_long_message};
+        use crate::state::{
+            extract_snippet_preview_lines, format_grouped_usize, split_long_message_chunks,
+            suggest_long_message_snippet_file,
+        };
+
+        assert_eq!(format_grouped_usize(950), "950");
+        assert_eq!(format_grouped_usize(34_850), "34,850");
+        assert_eq!(format_grouped_usize(1_234_567), "1,234,567");
+
+        // Paragraph-preferred splitting + CJK UTF-8 safe hard boundary splitting
+        let para_a = "Alpha paragraph ".repeat(8);
+        let para_b = "Beta paragraph ".repeat(8);
+        let combined = format!("{para_a}\n\n{para_b}");
+        let chunks = split_long_message_chunks(&combined, 160);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 160));
+        assert!(chunks[0].starts_with("Alpha"));
+        assert!(chunks[1].starts_with("Beta"));
+
+        let cjk = "\u{4E2D}\u{6587}".repeat(120); // 240 chars, 720 UTF-8 bytes
+        let cjk_chunks = split_long_message_chunks(&cjk, 100);
+        assert_eq!(cjk_chunks.len(), 3);
+        assert_eq!(cjk_chunks[0].chars().count(), 100);
+        assert_eq!(cjk_chunks[1].chars().count(), 100);
+        assert_eq!(cjk_chunks[2].chars().count(), 40);
+        assert_eq!(cjk_chunks.concat(), cjk);
+
+        // Fenced code blocks split across chunks must close & reopen ```lang cleanly.
+        let code_lines: String = (0..12)
+            .map(|i| format!("let value_{i} = compute_step({i});\n"))
+            .collect();
+        let fenced = format!("```rust\n{code_lines}```");
+        let fenced_chunks = split_long_message_chunks(&fenced, 140);
+        assert!(fenced_chunks.len() >= 2);
+        for (idx, chunk) in fenced_chunks.iter().enumerate() {
+            assert!(
+                chunk.chars().count() <= 140,
+                "fenced chunk {idx} exceeded limit: {}",
+                chunk.chars().count()
+            );
+            assert!(
+                chunk.starts_with("```rust\n"),
+                "fenced chunk {idx} must reopen ```rust header, got: {chunk:?}"
+            );
+            assert!(
+                chunk.ends_with("\n```"),
+                "fenced chunk {idx} must close code fence, got: {chunk:?}"
+            );
+        }
+
+        // Smart snippet file detection
+        let (jn, jm) = suggest_long_message_snippet_file(r#"{"status":"ok","items":[1,2,3]}"#);
+        assert_eq!(jn, "payload.json");
+        assert_eq!(jm, "application/json");
+
+        let (dn, dm) = suggest_long_message_snippet_file(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,3 @@\n+let x = 1;",
+        );
+        assert_eq!(dn, "changes.diff");
+        assert_eq!(dm, "text/x-diff");
+
+        let (ln, _) = suggest_long_message_snippet_file(
+            "2026-12-31T10:00:01Z [ERROR] worker crashed\n2026-12-31T10:00:02Z [WARN] retrying job\nstack backtrace:",
+        );
+        assert_eq!(ln, "output.log");
+
+        let (mn, mm) = suggest_long_message_snippet_file(
+            "# Architecture Review\n\n## Goals\n- [ ] Raise limit to 40k\n- [x] Add fold",
+        );
+        assert_eq!(mn, "notes.md");
+        assert_eq!(mm, "text/markdown");
+
+        let (tn, tm) = suggest_long_message_snippet_file("Just a long plain message with prose.");
+        assert_eq!(tn, "message-snippet.txt");
+        assert_eq!(tm, "text/plain");
+
+        // 5-line inline preview extraction
+        let ten_lines = (1..=10)
+            .map(|i| format!("line-{i}: {}", "x".repeat(200)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (preview, total_lines) = extract_snippet_preview_lines(&ten_lines, 5);
+        assert_eq!(total_lines, 10);
+        assert_eq!(preview.lines().count(), 5);
+        assert!(preview.lines().all(|l| l.chars().count() <= 160));
+
+        // Seamless fold thresholds, no double-folding of short code blocks, & auto-closing fences
+        assert!(!should_fold_long_message(&"a".repeat(1_800), false));
+        assert!(should_fold_long_message(&"a".repeat(2_050), false));
+        assert!(should_fold_long_message(&"a".repeat(1_600), true));
+        let short_fenced = format!("```rust\n{}\n```", "let v = 1;\n".repeat(22));
+        assert!(
+            !should_fold_long_message(&short_fenced, false),
+            "short code block already has native code collapse and must not double-fold"
+        );
+        let fenced_long = format!(
+            "```rust\n{}",
+            "let detailed_long_statement_value = compute_metric(123456);\n".repeat(45)
+        );
+        assert!(should_fold_long_message(&fenced_long, false));
+        let excerpt = collapsed_long_message_excerpt(&fenced_long, false);
+        assert!(
+            excerpt.ends_with("```"),
+            "collapsed excerpt must close unclosed code fence: {excerpt:?}"
+        );
+
+        // Source-mode huge paste excision leaves pre-existing draft text untouched
+        let pasted_huge = "LINE\n".repeat(120);
+        let combined_input = format!("See attached: {pasted_huge} thanks");
+        let pending_excise = PendingSourcePaste {
+            start_u16: "See attached: ".encode_utf16().count(),
+            raw_pasted: pasted_huge,
+            replacement: String::new(),
+        };
+        let (after_excise, caret) = apply_pending_source_paste(&combined_input, pending_excise);
+        assert_eq!(after_excise, "See attached:  thanks");
+        assert_eq!(caret, Some((14, 14)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn long_message_desktop_composer_stream_fold_and_snippet_card_flow() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        use oarchat_protocol::models::{ClientConfigResponse, ClientMessagingLimitsDto};
+
+        #[component]
+        fn DesktopLongMsgFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.apply_locale_local(oarchat_i18n::Locale::En);
+            store.apply_client_config(&ClientConfigResponse {
+                messaging_limits: ClientMessagingLimitsDto {
+                    max_message_chars: 500,
+                    max_draft_chars: 500,
+                    max_attachments_per_msg: 10,
+                },
+                ..Default::default()
+            });
+            let long_msg_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_9101);
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = chrono::Utc::now();
+            let long_body = (1..=32)
+                .map(|i| format!("Section {i}: detailed architecture release note payload line."))
+                .collect::<Vec<_>>()
+                .join("\n");
+            store.messages.update(|all| {
+                all.push(crate::state::ChatMessageItem::new_base(
+                    long_msg_id,
+                    ch_id,
+                    store.current_user_id.get_untracked(),
+                    store.current_user_name.get_untracked(),
+                    long_body,
+                    now,
+                    store.format_date_group(now),
+                ));
+            });
+
+            let probe_status = signal(String::new());
+            let set_under_80 = ui_pressable("lm-set-under-80", move || {
+                store.composer_draft.set("a".repeat(300));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let set_warn_85 = ui_pressable("lm-set-warn-85", move || {
+                store.composer_draft.set("a".repeat(425));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let set_over_json = ui_pressable("lm-set-over-json", move || {
+                store.markdown_source_mode.set(true);
+                let items = (0..35)
+                    .map(|i| format!(r#"{{"id":{i},"note":"item-payload-{i}"}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",\n  ");
+                store
+                    .composer_draft
+                    .set(format!("{{\n  \"items\": [\n  {items}\n  ]\n}}"));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let set_over_split = ui_pressable("lm-set-over-split", move || {
+                let p1 = "Paragraph one text ".repeat(20);
+                let p2 = "Paragraph two text ".repeat(20);
+                store.composer_draft.set(format!("{p1}\n\n{p2}"));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let try_send_over = ui_pressable("lm-try-send-over", move || {
+                let ok = store.try_send_composer(true);
+                probe_status.set(format!("over_send={ok}"));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let send_staged_snippet = ui_pressable("lm-send-snippet", move || {
+                let ok = store.try_send_composer(true);
+                let att_id = store.messages.with_untracked(|all| {
+                    all.iter()
+                        .rev()
+                        .find_map(|m| m.attachments.first().map(|a| a.id))
+                });
+                probe_status.set(format!(
+                    "snippet_send={ok};att={}",
+                    att_id.map_or_else(String::new, |u| u.to_string())
+                ));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+            let snapshot_state = ui_pressable("lm-snapshot", move || {
+                let ch = store.active_channel_id.get_untracked();
+                let msgs = store.messages.with_untracked(|all| {
+                    all.iter()
+                        .filter(|m| m.channel_id == ch)
+                        .map(|m| m.body.chars().count())
+                        .collect::<Vec<_>>()
+                });
+                let expanded = store.composer_expanded.get_untracked();
+                let long_exp = store
+                    .expanded_long_messages
+                    .with_untracked(|s| s.contains(&long_msg_id));
+                let fp_structured = store.file_preview_parsed.with_untracked(|p| {
+                    matches!(
+                        p.as_ref().map(|(_, v)| v.as_ref()),
+                        Some(crate::file_preview::ParsedFilePreview::Structured(_))
+                    )
+                });
+                let draft_len = store.composer_draft.with_untracked(|d| d.chars().count());
+                let pending_n = store.pending_attachments.with_untracked(Vec::len);
+                probe_status.set(format!(
+                    "snap:msgs={};max_m={};exp={};long_exp={};fp_json={};draft={};att={}",
+                    msgs.len(),
+                    msgs.into_iter().max().unwrap_or(0),
+                    expanded,
+                    long_exp,
+                    fp_structured,
+                    draft_len,
+                    pending_n
+                ));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+
+            let probes = ui_row(2.0)
+                .child(set_under_80)
+                .child(set_warn_85)
+                .child(set_over_json)
+                .child(set_over_split)
+                .child(try_send_over)
+                .child(send_staged_snippet)
+                .child(snapshot_state)
+                .child(text(move || probe_status.get()).text_size(px(10.0)));
+
+            view()
+                .size_full()
+                .flex_col()
+                .bg(P::surface())
+                .child(probes)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(crate::message_stream::message_stream(store)),
+                )
+                .child(message_composer(store))
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopLongMsgFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopLongMsgFixture");
+        let long_msg_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_9101);
+
+        // 1. Under 80%: quiet counter stays hidden
+        app.wait_for("id:lm-set-under-80")
+            .expect("desktop fixture must mount");
+        app.press("id:lm-set-under-80").expect("set under 80%");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-char-counter")
+                .unwrap()
+                .is_none(),
+            "char counter must stay hidden below 80% threshold"
+        );
+
+        // 2. 80%..=100%: quiet tabular counter mounts, overflow bar hidden
+        app.press("id:lm-set-warn-85").expect("set 85%");
+        app.wait_for("id:composer-char-counter")
+            .expect("char counter must mount at >=80%");
+        assert!(
+            app.screen()
+                .layout("id:composer-over-limit-bar")
+                .unwrap()
+                .is_none(),
+            "overflow bar must not appear at <=100%"
+        );
+
+        // 3. > 100% JSON draft: calm stone overflow bar mounts, direct send blocked
+        app.press("id:lm-set-over-json")
+            .expect("set over limit JSON");
+        app.wait_for("id:composer-over-limit-bar")
+            .expect("calm overflow bar must mount when draft > limit");
+        app.press("id:lm-try-send-over")
+            .expect("attempt direct send over limit");
+        app.wait_for("text:over_send=false")
+            .expect("try_send_composer must reject draft > limit");
+
+        // 4. Convert to snippet + Undo back to text + Re-convert & send -> 5-line inline snippet card -> FilePreview modal
+        app.press("id:composer-convert-overflow-btn")
+            .expect("convert overflow JSON to snippet");
+        app.wait_for("id:composer-auto-convert-undo-bar")
+            .expect("auto-convert undo bar must appear");
+        app.press("id:composer-undo-snippet-btn")
+            .expect("undo snippet back to text");
+        app.wait_for("id:composer-over-limit-bar")
+            .expect("undo must restore over-limit draft");
+
+        app.press("id:composer-convert-overflow-btn")
+            .expect("re-convert overflow JSON to snippet");
+        app.wait_for("id:composer-auto-convert-undo-bar")
+            .expect("snippet staged again");
+        app.press("id:lm-send-snippet")
+            .expect("send staged snippet");
+        app.settle();
+        let snippet_line = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("snippet_send=true;att="))
+            .expect("snippet message must send");
+        let fid = snippet_line
+            .trim_start_matches("snippet_send=true;att=")
+            .to_string();
+        assert!(!fid.is_empty());
+        app.wait_for(&format!("id:att-snippet-card-{fid}"))
+            .expect("5-line inline snippet card must render in stream");
+        app.press(&format!("id:att-snippet-preview-{fid}"))
+            .expect("open local multi-format FilePreview from snippet card");
+        app.wait_for("id:file-preview-structured")
+            .expect("clicking JSON snippet card must open FilePreview Structured Tree view");
+        app.press("id:file-preview-close")
+            .expect("close file preview modal");
+        app.settle();
+
+        // 5. Split-send > 100% prose draft into 2 messages
+        app.press("id:lm-set-over-split")
+            .expect("set over limit prose");
+        app.wait_for("id:composer-split-send-btn")
+            .expect("split send button must mount");
+        app.press("id:composer-split-send-btn")
+            .expect("split send draft into sequential messages");
+        app.settle();
+        app.press("id:lm-snapshot").expect("snapshot after split");
+        app.settle();
+        assert!(
+            app.screen().texts().iter().any(|t| t.contains("draft=0")),
+            "split send must clear composer draft"
+        );
+
+        // 6. Desktop Expandable Editor toggle
+        app.press("id:composer-expand-btn")
+            .expect("expand desktop editor");
+        app.press("id:lm-snapshot").expect("snapshot expanded");
+        app.settle();
+        assert!(
+            app.screen().texts().iter().any(|t| t.contains("exp=true")),
+            "desktop expand button must set composer_expanded=true"
+        );
+        app.press("id:composer-expand-btn")
+            .expect("collapse desktop editor");
+
+        // 7. Seamless borderless fold/expand in stream
+        app.wait_for(&format!("id:msg-long-fold-{long_msg_id}"))
+            .expect("long message must render seamless fold wrapper");
+        app.press(&format!("id:msg-long-toggle-{long_msg_id}"))
+            .expect("expand long message");
+        app.press("id:lm-snapshot").expect("snapshot long expanded");
+        app.settle();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("long_exp=true")),
+            "toggling long message must mark it expanded"
+        );
+        app.press(&format!("id:msg-long-toggle-{long_msg_id}"))
+            .expect("collapse long message");
+        app.press("id:lm-snapshot")
+            .expect("snapshot long collapsed");
+        app.settle();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("long_exp=false")),
+            "toggling long message again must collapse it cleanly"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn long_message_mobile_focus_sheet_and_stream_fold_within_390px() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        use oarchat_protocol::models::{ClientConfigResponse, ClientMessagingLimitsDto};
+
+        #[component]
+        fn MobileLongMsgFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.apply_locale_local(oarchat_i18n::Locale::En);
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.mobile_chat_open.set(true);
+            store.apply_client_config(&ClientConfigResponse {
+                messaging_limits: ClientMessagingLimitsDto {
+                    max_message_chars: 400,
+                    max_draft_chars: 400,
+                    max_attachments_per_msg: 10,
+                },
+                ..Default::default()
+            });
+            let long_msg_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_9202);
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = chrono::Utc::now();
+            store.messages.update(|all| {
+                all.push(crate::state::ChatMessageItem::new_base(
+                    long_msg_id,
+                    ch_id,
+                    store.current_user_id.get_untracked(),
+                    store.current_user_name.get_untracked(),
+                    "Mobile long update line.\n".repeat(24),
+                    now,
+                    store.format_date_group(now),
+                ));
+            });
+            let set_over = ui_pressable("mob-lm-set-over", move || {
+                store.composer_draft.set("Mobile draft text ".repeat(30));
+            })
+            .w(px(8.0))
+            .h(px(8.0));
+
+            view()
+                .size_full()
+                .flex_col()
+                .bg(P::surface())
+                .child(set_over)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(crate::message_stream::message_stream(store)),
+                )
+                .child(message_composer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileLongMsgFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(780.0));
+        let mut app = Headless::start(cfg).expect("start MobileLongMsgFixture");
+        let long_msg_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_9202);
+
+        // 1. Mobile stream fold mounts within 390px
+        app.wait_for(&format!("id:msg-long-fold-{long_msg_id}"))
+            .expect("mobile long message fold must render");
+        let fold = app
+            .screen()
+            .layout(&format!("id:msg-long-fold-{long_msg_id}"))
+            .unwrap()
+            .expect("mobile fold layout");
+        assert!(
+            fold.bounds.origin.x.0 + fold.bounds.size.width.0 <= 390.5,
+            "mobile long message fold must fit within 390px: {:?}",
+            fold.bounds
+        );
+
+        // 2. Over-limit draft + Mobile full-height Focus Sheet via expand button
+        app.press("id:mob-lm-set-over")
+            .expect("set mobile over-limit draft");
+        app.wait_for("id:composer-over-limit-bar")
+            .expect("mobile overflow bar must render");
+        let over_bar = app
+            .screen()
+            .layout("id:composer-over-limit-bar")
+            .unwrap()
+            .expect("mobile over bar layout");
+        assert!(
+            over_bar.bounds.origin.x.0 + over_bar.bounds.size.width.0 <= 390.5,
+            "mobile overflow bar must fit within 390px: {:?}",
+            over_bar.bounds
+        );
+
+        app.press("id:composer-expand-btn")
+            .expect("open mobile full-height focus sheet");
+        app.wait_for("id:composer-mobile-focus-sheet")
+            .expect("mobile focus sheet must mount");
+        // Only the focus sheet's overflow bar should be mounted (no duplicate test_id underneath)
+        app.wait_for("id:composer-over-limit-bar")
+            .expect("focus sheet must render single over-limit bar");
+        let sheet = app
+            .screen()
+            .layout("id:composer-mobile-focus-sheet")
+            .unwrap()
+            .expect("mobile focus sheet layout");
+        assert!(
+            sheet.bounds.size.width.0 <= 390.5 && sheet.bounds.size.height.0 >= 700.0,
+            "mobile focus sheet must fill mobile viewport cleanly: {:?}",
+            sheet.bounds
+        );
+        app.wait_for("id:composer-mobile-focus-input")
+            .expect("mobile focus sheet input must mount");
+        app.press("id:composer-mobile-focus-close")
+            .expect("close mobile focus sheet");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-mobile-focus-sheet")
+                .unwrap()
+                .is_none(),
+            "closing mobile focus sheet must unmount it"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pasted_local_image_uri_goes_directly_to_media_staging_without_confirm_dialog() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        let tmp_path =
+            std::env::temp_dir().join(format!("oarchat-direct-paste-{}.png", Uuid::new_v4()));
+        // Minimal valid 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&tmp_path, png_bytes).expect("write temp png");
+        let file_uri = format!("file://{}", tmp_path.to_str().unwrap());
+
+        static TEST_URI: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        *TEST_URI.lock().unwrap() = file_uri;
+
+        #[component]
+        fn DirectUriPasteFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.live_mode.set(true);
+            store.current_user_id.set(Some(Uuid::new_v4()));
+            store.access_token.set(Some("test-tok".into()));
+            store.session_identity_verified.set(true);
+            let uri_c = TEST_URI.lock().unwrap().clone();
+            let trigger = ui_pressable("direct-uri-paste-trigger", move || {
+                handle_pasted_attachments_with_too_large(
+                    store,
+                    ComposerScope::Main,
+                    &[],
+                    std::slice::from_ref(&uri_c),
+                    &[],
+                );
+            })
+            .w(px(16.0))
+            .h(px(16.0));
+            let ov_txt = text(move || {
+                let stashed = store
+                    .stashed_media_staging
+                    .with(|list| list.iter().map(|st| st.items.len()).sum::<usize>());
+                let has_ov = store.overlay.with(Option::is_some);
+                format!("overlay={has_ov};stashed={stashed}")
+            });
+            view().size_full().child(trigger).child(ov_txt)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DirectUriPasteFixture>());
+        cfg.viewport = Size::new(Points(640.0), Points(480.0));
+        let mut app = Headless::start(cfg).expect("start DirectUriPasteFixture");
+        app.wait_for("id:direct-uri-paste-trigger")
+            .expect("trigger mounted");
+        app.press("id:direct-uri-paste-trigger")
+            .expect("paste local image URI");
+        app.wait_for("text:overlay=false;stashed=1").expect(
+            "pasted local image URI must stage directly into composer tray without confirm dialog",
+        );
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

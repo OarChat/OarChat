@@ -56,6 +56,7 @@ const HOST_PROVIDERS: &[(&str, bool, &str)] = &[
     ("linear.app", true, "linear"),
     ("notion.so", false, "notion"),
     ("notion.site", true, "notion"),
+    ("notion.com", true, "notion"),
     ("youtube.com", true, "youtube"),
     ("youtu.be", false, "youtube"),
     ("bilibili.com", true, "bilibili"),
@@ -100,6 +101,22 @@ const HOST_PROVIDERS: &[(&str, bool, &str)] = &[
     ("crates.io", false, "crates"),
     ("douban.com", true, "douban"),
     ("wikipedia.org", true, "wikipedia"),
+    ("bsky.app", true, "bluesky"),
+    ("news.ycombinator.com", false, "hackernews"),
+    ("threads.net", true, "threads"),
+    ("threads.com", true, "threads"),
+    ("instagram.com", true, "instagram"),
+    ("pypi.org", true, "pypi"),
+    ("store.steampowered.com", false, "steam"),
+    ("steamcommunity.com", false, "steam"),
+    ("linkedin.com", true, "linkedin"),
+    ("substack.com", true, "substack"),
+    ("medium.com", true, "medium"),
+    ("twitch.tv", true, "twitch"),
+    ("discord.com", true, "discord"),
+    ("discord.gg", false, "discord"),
+    ("music.163.com", false, "netease_music"),
+    ("y.music.163.com", false, "netease_music"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,16 +586,38 @@ pub fn format_compact_url_display(raw_url: &str, max_chars: usize) -> String {
         hp
     }
     .trim_end_matches('/');
-    let kept: Vec<&str> = q_opt
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .filter(|p| {
-            !p.is_empty() && {
-                let k = p.split('=').next().unwrap_or(p).to_ascii_lowercase();
-                !k.starts_with("utm_") && !TRACKING_KEYS.contains(&k.as_str())
-            }
-        })
-        .collect();
+    let is_x_cleanable_path = {
+        let h = extract_url_host(raw_url);
+        let h = h.strip_prefix("www.").unwrap_or(&h);
+        let h = h.strip_prefix("mobile.").unwrap_or(h);
+        matches!(h, "x.com" | "twitter.com") && {
+            let after_host = chp.split_once('/').map(|(_, r)| r).unwrap_or("");
+            let segs: Vec<&str> = after_host.split('/').filter(|p| !p.is_empty()).collect();
+            segs.windows(2).any(|w| {
+                (w[0].eq_ignore_ascii_case("status") || w[0].eq_ignore_ascii_case("statuses"))
+                    && !w[1].is_empty()
+                    && w[1].chars().all(|c| c.is_ascii_digit())
+            }) || (segs.len() == 1
+                && !matches!(
+                    segs[0].to_ascii_lowercase().as_str(),
+                    "home" | "explore" | "search" | "notifications" | "messages" | "i"
+                ))
+        }
+    };
+    let kept: Vec<&str> = if is_x_cleanable_path {
+        Vec::new()
+    } else {
+        q_opt
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter(|p| {
+                !p.is_empty() && {
+                    let k = p.split('=').next().unwrap_or(p).to_ascii_lowercase();
+                    !k.starts_with("utm_") && !TRACKING_KEYS.contains(&k.as_str())
+                }
+            })
+            .collect()
+    };
     let clean = if kept.is_empty() {
         chp.to_string()
     } else {
@@ -644,6 +683,18 @@ pub fn infer_link_provider(url: &str, declared: &str) -> &'static str {
         "npm" => return "npm",
         "douban" => return "douban",
         "wikipedia" => return "wikipedia",
+        "bluesky" => return "bluesky",
+        "hackernews" => return "hackernews",
+        "threads" => return "threads",
+        "instagram" => return "instagram",
+        "pypi" => return "pypi",
+        "steam" => return "steam",
+        "linkedin" => return "linkedin",
+        "substack" => return "substack",
+        "medium" => return "medium",
+        "twitch" => return "twitch",
+        "discord" => return "discord",
+        "netease_music" => return "netease_music",
         "douyin" => return "douyin",
         "tiktok" => return "tiktok",
         "csdn" => return "csdn",
@@ -754,6 +805,70 @@ fn strip_x_media_shortlinks_client(input: &str) -> String {
         }
     }
     tokens.join(" ")
+}
+
+/// Extracts `(display_author_label, optional_handle)` from X SSR titles like:
+/// - `"Shen Huang (@ShenHuang) on X"` / `"OpenBot (@OpenBot_) on X"`
+/// - `"X 上的 Shen Huang (@ShenHuang)"` / `"X 上的 OpenBot (@OpenBot_)"`
+/// - `"OpenBot (@OpenBot_) / X"`
+fn extract_x_ssr_author_header(title: &str) -> Option<(String, Option<String>)> {
+    let t = title.trim();
+    let core = if let Some(rest) = t
+        .strip_prefix('X')
+        .map(str::trim_start)
+        .and_then(|r| r.strip_prefix(X_ZH_ON_MARKER))
+    {
+        let r = rest.trim();
+        if r.contains(':') || r.contains('\u{FF1A}') {
+            return None;
+        }
+        r
+    } else if let Some(idx) = t.to_ascii_lowercase().rfind(" on x")
+        && idx + " on x".len() == t.len()
+    {
+        let before = t[..idx].trim();
+        if before.is_empty() {
+            return None;
+        }
+        before
+    } else if let Some(idx) = t.to_ascii_lowercase().rfind(" / x")
+        && idx + " / x".len() == t.len()
+    {
+        let before = t[..idx].trim();
+        if before.is_empty() || before.contains(':') || before.contains('"') {
+            return None;
+        }
+        before
+    } else {
+        return None;
+    };
+    if let Some(open) = core.rfind("(@")
+        && core.ends_with(')')
+    {
+        let name = core[..open].trim();
+        let handle = core[open + 1..core.len() - 1].trim();
+        if !name.is_empty() && handle.starts_with('@') && handle.len() > 1 {
+            return Some((name.to_string(), Some(handle.to_string())));
+        }
+    }
+    (!core.is_empty()).then(|| (core.to_string(), None))
+}
+
+fn is_x_status_url_client(url: &str) -> bool {
+    let s = strip_http_scheme_ci(url);
+    let path = s
+        .split_once('/')
+        .map(|(_, r)| r)
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    segs.windows(2).any(|w| {
+        (w[0].eq_ignore_ascii_case("status") || w[0].eq_ignore_ascii_case("statuses"))
+            && !w[1].is_empty()
+            && w[1].chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 fn extract_x_author_and_body(title: &str) -> Option<(String, String)> {
@@ -874,6 +989,34 @@ pub fn clean_link_preview_meta(p: &LinkPreviewItem, wechat_lbl: &str) -> Cleaned
             extracted_author = Some(author);
             let cleaned_body = strip_x_media_shortlinks_client(&body);
             clean_title = (!cleaned_body.is_empty()).then_some(cleaned_body);
+        } else if let Some(ref ct) = clean_title
+            && let Some((author, handle_opt)) = extract_x_ssr_author_header(ct)
+        {
+            let is_status = is_x_status_url_client(&p.url);
+            if is_status {
+                extracted_author = Some(match handle_opt {
+                    Some(ref h) if !author.eq_ignore_ascii_case(h.trim_start_matches('@')) => {
+                        format!("{author} · {h}")
+                    }
+                    _ => author,
+                });
+                if let Some(cd) = clean_desc.take() {
+                    let cleaned_body = strip_x_media_shortlinks_client(&cd);
+                    clean_title = (!cleaned_body.is_empty()).then_some(cleaned_body);
+                } else {
+                    clean_title = None;
+                }
+            } else {
+                // X profile page (e.g. `https://x.com/OpenBot_`): keep clean bold name + handle
+                // as title, show `X · @handle` in site line, and bio in description.
+                extracted_author = handle_opt.clone();
+                clean_title = Some(match handle_opt {
+                    Some(ref h) if !author.eq_ignore_ascii_case(h.trim_start_matches('@')) => {
+                        format!("{author} ({h})")
+                    }
+                    _ => author,
+                });
+            }
         } else if let Some(ref ct) = clean_title {
             let cleaned_body = strip_x_media_shortlinks_client(ct);
             clean_title = (!cleaned_body.is_empty()).then_some(cleaned_body);
@@ -977,6 +1120,30 @@ fn provider_micro_badge(s: ClientStore, provider: &str) -> View {
             Glyph::Label(s.t("linkBadgeDouban"), 9.0),
         ),
         "wikipedia" => (P::paper2(), P::ink(), Glyph::Label("W", 9.0)),
+        "bluesky" => (P::accent_soft(), P::accent(), Glyph::Label("B", 9.5)),
+        "hackernews" => (P::amber_soft(), P::amber_text(), Glyph::Label("Y", 9.5)),
+        "threads" => (P::ink(), P::on_ink(), Glyph::Label("@", 9.5)),
+        "instagram" => (
+            P::purple_soft(),
+            P::purple(),
+            Glyph::Icon(I::Sparkles, 10.0),
+        ),
+        "pypi" => (
+            P::accent_soft(),
+            P::accent(),
+            Glyph::Icon(I::FileCode, 10.0),
+        ),
+        "steam" => (P::ink(), P::on_ink(), Glyph::Icon(I::Play, 9.0)),
+        "linkedin" => (P::accent_soft(), P::accent(), Glyph::Label("in", 8.5)),
+        "substack" => (
+            P::amber_soft(),
+            P::amber_text(),
+            Glyph::Icon(I::FileText, 10.0),
+        ),
+        "medium" => (P::ink(), P::on_ink(), Glyph::Label("M", 9.0)),
+        "twitch" => (P::purple_soft(), P::purple(), Glyph::Icon(I::Play, 9.0)),
+        "discord" => (P::purple_soft(), P::purple(), Glyph::Icon(I::Chat, 10.0)),
+        "netease_music" => (P::red_soft(), P::red(), Glyph::Icon(I::Play, 9.0)),
         "douyin" | "tiktok" => (P::ink(), P::on_ink(), Glyph::Icon(I::Play, 9.0)),
         "csdn" | "cnblogs" | "v2ex" => (
             P::accent_soft(),
@@ -1242,7 +1409,11 @@ fn render_card(
     let has_title = meta.title.as_deref().is_some_and(|v| !v.is_empty());
     let has_desc = meta.description.as_deref().is_some_and(|v| !v.is_empty());
     let safe_img_opt = p.image_url.filter(|v| is_safe_preview_image_uri(v));
+    let safe_avatar_opt = p.avatar_url.filter(|v| is_safe_preview_image_uri(v));
     let has_image = safe_img_opt.is_some();
+    let img_kind = p.image_kind.as_deref().unwrap_or("");
+    let is_banner_card = has_image && img_kind == "banner";
+    let is_avatar_or_icon = matches!(img_kind, "avatar" | "icon");
 
     if hide_empty_fallback && !has_title && !has_desc && !has_image {
         return view();
@@ -1252,14 +1423,23 @@ fn render_card(
         is_wide_cover_dimensions(w, h) || (w >= 280 && h > 0 && (w as f32 / h as f32) >= 1.25)
     });
     let is_social_media_card = has_image
-        && matches!(meta.provider, "x" | "xiaohongshu" | "weibo" | "reddit")
+        && !is_banner_card
+        && !is_avatar_or_icon
+        && matches!(
+            meta.provider,
+            "x" | "xiaohongshu" | "weibo" | "reddit" | "bluesky" | "threads" | "instagram"
+        )
         && p.image_width.is_none_or(|w| w >= 180);
-    let use_wide_cover =
-        has_image && !is_social_media_card && (meta.is_video_provider || is_wide_img);
-    let is_social_body_only = matches!(meta.provider, "x" | "weibo") && has_title && !has_desc;
+    let use_wide_cover = has_image
+        && !is_banner_card
+        && !is_avatar_or_icon
+        && !is_social_media_card
+        && (meta.is_video_provider || is_wide_img);
+    let is_social_body_only =
+        matches!(meta.provider, "x" | "weibo" | "bluesky") && has_title && !has_desc;
 
     let (k_m, k_e, k_c) = (ck.clone(), ck.clone(), ck);
-    let (u_op, u_cp, img_opt) = (p.url.clone(), p.url, safe_img_opt);
+    let (u_op, u_cp, img_opt, avatar_opt) = (p.url.clone(), p.url, safe_img_opt, safe_avatar_opt);
     let is_col = computed(move || s.collapsed_link_previews.with(|set| set.contains(&k_m)));
     let menu_key = next_link_ctx_key();
 
@@ -1496,7 +1676,71 @@ fn render_card(
         }
 
         let img_broken = signal(false);
-        let card_body = if is_social_media_card && let Some(ref tu) = img_opt {
+        let av_broken = signal(false);
+        let card_body = if is_banner_card && let Some(ref tu) = img_opt {
+            let banner_h = [126.0, 108.0][t];
+            let banner_src = tu.clone();
+            let banner_slot = when(
+                move || !img_broken.get(),
+                move || {
+                    view()
+                        .test_id(&format!("link-preview-cover-{mid}"))
+                        .relative()
+                        .w_full()
+                        .h(px(banner_h))
+                        .bg(P::paper2())
+                        .border_b_1()
+                        .border_color(P::line())
+                        .overflow_hidden()
+                        .child(
+                            image(banner_src.clone())
+                                .w_full()
+                                .h(px(banner_h))
+                                .object_fit(ResizeMode::Cover)
+                                .on_error(move |_: &str| img_broken.set(true)),
+                        )
+                },
+            );
+            let mut body_row = view()
+                .w_full()
+                .pl(px(12.0))
+                .pr(px(12.0))
+                .pt(px(8.0))
+                .pb(px(11.0))
+                .flex_row()
+                .items_start()
+                .gap(px(10.0));
+            if let Some(ref av) = avatar_opt {
+                let av_src = av.clone();
+                body_row = body_row.child(when(
+                    move || !av_broken.get(),
+                    move || {
+                        view()
+                            .flex_shrink_0()
+                            .mt(px(2.0))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(px(R::SM))
+                            .overflow_hidden()
+                            .bg(P::paper2())
+                            .border_1()
+                            .border_color(P::line())
+                            .child(
+                                image(av_src.clone())
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .object_fit(ResizeMode::Cover)
+                                    .on_error(move |_: &str| av_broken.set(true)),
+                            )
+                    },
+                ));
+            }
+            view()
+                .w_full()
+                .flex_col()
+                .child(banner_slot)
+                .child(body_row.child(text_stack))
+        } else if is_social_media_card && let Some(ref tu) = img_opt {
             let media_h = [180.0, 152.0][t];
             let media_src = tu.clone();
             let media_box = when(

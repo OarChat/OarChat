@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use oarchat_protocol::{
-    AttachmentRequest, ChannelDto, DraftMentionDto, MessageDto, NotebookFolderDto, NotebookNoteDto,
-    NotebookVaultDto,
+    AttachmentRequest, ChannelDto, DraftMentionDto, IssueDto, MessageDto, NotebookFolderDto,
+    NotebookNoteDto, NotebookVaultDto,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -247,6 +247,43 @@ pub trait LocalStore {
         Ok(())
     }
     fn clear_notebook_cache(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Local SQLite WAL + FTS5 cache for 0ms offline Issues switching and Cmd+K search.
+    fn upsert_issues_cache(&self, _issues: &[IssueDto]) -> CoreResult<()> {
+        Ok(())
+    }
+    fn list_cached_issues(&self, _workspace_id: Uuid) -> CoreResult<Vec<IssueDto>> {
+        Ok(Vec::new())
+    }
+    fn search_cached_issues(
+        &self,
+        _workspace_id: Uuid,
+        _query: &str,
+        _limit: usize,
+    ) -> CoreResult<Vec<IssueDto>> {
+        Ok(Vec::new())
+    }
+    fn delete_cached_issue(&self, _issue_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    fn replace_workspace_issues_cache(
+        &self,
+        workspace_id: Uuid,
+        issues: &[IssueDto],
+    ) -> CoreResult<()> {
+        let keep: std::collections::HashSet<Uuid> = issues.iter().map(|i| i.id).collect();
+        for old in self.list_cached_issues(workspace_id)? {
+            if !keep.contains(&old.id) {
+                self.delete_cached_issue(old.id)?;
+            }
+        }
+        if !issues.is_empty() {
+            self.upsert_issues_cache(issues)?;
+        }
+        Ok(())
+    }
+    fn clear_issues_cache(&self) -> CoreResult<()> {
         Ok(())
     }
     fn clear_message_cache(&self) -> CoreResult<()>;

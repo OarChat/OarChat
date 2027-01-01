@@ -226,21 +226,28 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
         .justify_between();
 
         let cnt_txt = move || dir_stats_memo.with(count_fn).to_string();
-        let label_el = view().flex_1().min_w(px(0.0)).child(dynamic(move || {
-            let a = active.get() as usize;
-            ui_txt(
-                store.t(lbl_key),
-                T::SUBHEAD,
-                [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
-                [P::ink2(), P::ink()][a],
-            )
-            .truncate()
-        }));
+        let label_el = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(dynamic(move || {
+                let a = active.get() as usize;
+                ui_txt(
+                    store.t(lbl_key),
+                    T::SUBHEAD,
+                    [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
+                    [P::ink2(), P::ink()][a],
+                )
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+            }));
         btn.child(pill)
             .child(
                 ui_row(8.0)
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .items_center()
                     .child(tide_icon(ic, 14.5, move || {
                         [P::ink3(), P::ink()][active.get() as usize]
@@ -357,105 +364,112 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let folders_section = render_desktop_folders_section(store, dir_hover_gate, dir_stats_memo);
 
     let linked_channels_memo = computed(move || dir_stats_memo.with(|s| s.linked_channels.clone()));
-    let channels_section = dynamic(move || {
-        let linked = linked_channels_memo.get();
-        if linked.is_empty() {
-            return view().key("nb-dir-channels-empty");
-        }
-        let mut col = ui_col(2.0)
-            .key("nb-dir-channels-col")
-            .w_full()
-            .pt(px(10.0))
-            .child(
-                view()
-                    .key("nb-dir-channels-hdr")
+    let channels_section =
+        dynamic(move || {
+            let linked = linked_channels_memo.get();
+            if linked.is_empty() {
+                return view().key("nb-dir-channels-empty");
+            }
+            let mut col = ui_col(2.0)
+                .key("nb-dir-channels-col")
+                .w_full()
+                .pt(px(10.0))
+                .child(
+                    view()
+                        .key("nb-dir-channels-hdr")
+                        .px(px(10.0))
+                        .pb(px(4.0))
+                        .child(tm(store.t("notebookLinkedChannels"), T::MICRO, P::ink3())),
+                );
+            let touch = store.viewport.get_untracked().is_touch;
+            let row_h = if touch { 44.0 } else { 32.0 };
+            for (cid, cname, cnt) in linked {
+                let active = computed(move || {
+                    nb.scope_filter.get() == NotebookScopeFilter::Channel(cid)
+                        && nb.tag_filter.with(Option::is_none)
+                });
+                let hov = signal(false);
+                let row_uid = Uuid::new_v4();
+                let row =
+                    ui_pressable(&format!("nb-dir-ch-{cid}"), move || {
+                        notebook_api::flush_markdown_source_if_active(store, None);
+                        nb.mobile_active_folder_id.set(None);
+                        nb.scope_filter.set(NotebookScopeFilter::Channel(cid));
+                        nb.tag_filter.set(None);
+                        nb.desktop_dir_drawer_open.set(false);
+                        nb.sync_active_note_to_filtered();
+                    })
+                    .key(format!("nb-dir-ch-{cid}"))
+                    .w_full()
+                    .h(px(row_h))
                     .px(px(10.0))
-                    .pb(px(4.0))
-                    .child(tm(store.t("notebookLinkedChannels"), T::MICRO, P::ink3())),
-            );
-        let touch = store.viewport.get_untracked().is_touch;
-        let row_h = if touch { 44.0 } else { 32.0 };
-        for (cid, cname, cnt) in linked {
-            let active = computed(move || {
-                nb.scope_filter.get() == NotebookScopeFilter::Channel(cid)
-                    && nb.tag_filter.with(Option::is_none)
-            });
-            let hov = signal(false);
-            let row_uid = Uuid::new_v4();
-            let row = ui_pressable(&format!("nb-dir-ch-{cid}"), move || {
-                notebook_api::flush_markdown_source_if_active(store, None);
-                nb.mobile_active_folder_id.set(None);
-                nb.scope_filter.set(NotebookScopeFilter::Channel(cid));
-                nb.tag_filter.set(None);
-                nb.desktop_dir_drawer_open.set(false);
-                nb.sync_active_note_to_filtered();
-            })
-            .key(format!("nb-dir-ch-{cid}"))
-            .w_full()
-            .h(px(row_h))
-            .px(px(10.0))
-            .rounded(px(8.5))
-            .border_1()
-            .bg(move || {
-                if active.get() {
-                    P::active_pill()
-                } else if !touch && hov.get() {
-                    P::subtle()
-                } else {
-                    P::transparent()
-                }
-            })
-            .border_color(move || {
-                if active.get() {
-                    P::line()
-                } else {
-                    P::transparent()
-                }
-            })
-            .on_mouse_enter(move |_: &MouseEvent| {
-                if !touch {
-                    dir_hover_gate.enter_item(row_uid, hov);
-                }
-            })
-            .on_mouse_leave(move |_: &MouseEvent| {
-                if !touch {
-                    dir_hover_gate.leave_item(row_uid, hov);
-                }
-            })
-            .active(|s| s.opacity(0.86))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                ui_row(7.0)
-                    .flex_1()
-                    .min_w(px(0.0))
+                    .rounded(px(8.5))
+                    .border_1()
+                    .bg(move || {
+                        if active.get() {
+                            P::active_pill()
+                        } else if !touch && hov.get() {
+                            P::subtle()
+                        } else {
+                            P::transparent()
+                        }
+                    })
+                    .border_color(move || {
+                        if active.get() {
+                            P::line()
+                        } else {
+                            P::transparent()
+                        }
+                    })
+                    .on_mouse_enter(move |_: &MouseEvent| {
+                        if !touch {
+                            dir_hover_gate.enter_item(row_uid, hov);
+                        }
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        if !touch {
+                            dir_hover_gate.leave_item(row_uid, hov);
+                        }
+                    })
+                    .active(|s| s.opacity(0.86))
+                    .flex_row()
                     .items_center()
-                    .child(tide_icon(I::Hash, 13.5, move || {
-                        [P::ink3(), P::ink()][active.get() as usize]
-                    }))
-                    .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
-                        let a = active.get() as usize;
-                        ui_txt(
-                            cname.clone(),
-                            T::SUBHEAD,
-                            [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
-                            [P::ink2(), P::ink()][a],
-                        )
-                        .truncate()
-                    }))),
-            )
-            .child(
-                tm(cnt.to_string(), T::MICRO, move || {
-                    [P::ink3(), P::ink2()][active.get() as usize]
-                })
-                .flex_shrink_0()
-                .tabular_nums(),
-            );
-            col = col.child(row);
-        }
-        col
-    });
+                    .justify_between()
+                    .child(
+                        ui_row(7.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .items_center()
+                            .child(tide_icon(I::Hash, 13.5, move || {
+                                [P::ink3(), P::ink()][active.get() as usize]
+                            }))
+                            .child(view().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                dynamic(move || {
+                                    let a = active.get() as usize;
+                                    ui_txt(
+                                        cname.clone(),
+                                        T::SUBHEAD,
+                                        [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
+                                        [P::ink2(), P::ink()][a],
+                                    )
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                }),
+                            )),
+                    )
+                    .child(
+                        tm(cnt.to_string(), T::MICRO, move || {
+                            [P::ink3(), P::ink2()][active.get() as usize]
+                        })
+                        .flex_shrink_0()
+                        .tabular_nums(),
+                    );
+                col = col.child(row);
+            }
+            col
+        });
 
     let all_tags_memo = computed(move || dir_stats_memo.with(|s| s.all_tags.clone()));
     let tags_section = dynamic(move || {
@@ -702,298 +716,305 @@ pub(super) fn render_desktop_folders_section(
             )),
         );
 
-    let tree_body = dynamic(move || {
-        let all_folders = nb.folders.get();
-        let expanded = nb.expanded_folder_ids.get();
-        let touch = store.viewport.get_untracked().is_touch;
-        if all_folders.is_empty() {
-            return ui_pressable("nb-dir-empty-folder-btn", move || {
-                nb.desktop_dir_drawer_open.set(false);
-                nb_ctx::open_folder_editor_overlay(store, None, None, None);
-            })
-            .key("nb-folders-empty")
-            .w_full()
-            .h(px(if touch { 44.0 } else { 32.0 }))
-            .px(px(10.0))
-            .rounded(px(8.5))
-            .border_1()
-            .border_color(P::line())
-            .bg(P::transparent())
-            .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
-            .active(|s| s.opacity(0.84))
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .overflow_hidden()
-            .child(tide_icon(I::Plus, 13.0, P::ink3()))
-            .child(
-                tc(store.t("notebookFolderEmptyCreate"), T::CAPTION, P::ink3())
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate(),
-            );
-        }
-        let flat = NotebookClientState::visible_folders_with_depth(&all_folders, &expanded);
-
-        let row_h = if touch { 44.0 } else { 32.0 };
-        let mut col = ui_col(2.0).key("nb-folders-col").w_full();
-        for (folder, depth, has_children) in flat {
-            let fid = folder.id;
-            let is_expanded = expanded.contains(&fid);
-            let folder_name = folder.payload.name.clone();
-            let folder_color = nb_ctx::folder_color_adaptive(folder.payload.color);
-            let active = computed(move || {
-                nb.scope_filter.get() == NotebookScopeFilter::Folder(fid)
-                    && nb.tag_filter.with(Option::is_none)
-            });
-            let hov = signal(false);
-            let row_uid = Uuid::new_v4();
-            let indent_l = 6.0 + (depth as f32) * 14.0;
-
-            let pill = when(
-                move || active.get(),
-                move || {
-                    view()
-                        .test_id(&format!("nb-folder-active-pill-{fid}"))
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(8.5))
-                        .bg(P::active_pill())
-                        .border_1()
-                        .border_color(P::line())
-                        .shadow_2xs()
-                        .pointer_events(PointerEvents::None)
-                },
-            );
-            let drop_hl = when(
-                move || nb.drag_hover_folder.get() == Some(Some(fid)),
-                move || {
-                    view()
-                        .test_id(&format!("nb-folder-drop-hl-{fid}"))
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(8.5))
-                        .bg(P::accent_soft())
-                        .border_1()
-                        .border_color(P::accent_border())
-                        .pointer_events(PointerEvents::None)
-                },
-            );
-
-            let chevron = if has_children {
-                center_v(
-                    ui_pressable(&format!("nb-folder-toggle-{fid}"), move || {
-                        nb.toggle_folder_expanded(fid);
-                    })
-                    .flex_shrink_0()
-                    .w(px(if touch { 44.0 } else { 16.0 }))
-                    .h(px(if touch { 44.0 } else { 22.0 }))
-                    .rounded(px(4.0))
-                    .cursor(Cursor::Pointer)
-                    .hover(|s| s.bg(P::well())),
-                )
-                .child(tide_icon(
-                    if is_expanded {
-                        I::ChevronDown
-                    } else {
-                        I::ChevronRight
-                    },
-                    if touch { 14.0 } else { 11.0 },
-                    P::ink3(),
-                ))
-            } else {
-                view().flex_shrink_0().w(px(16.0)).h(px(16.0))
-            };
-
-            let count_txt = move || {
-                dir_stats_memo
-                    .with(|s| s.folder_counts.get(&fid).copied().unwrap_or(0))
-                    .to_string()
-            };
-
-            // Touch tablets have no mouse hover: render an always-visible >=44pt
-            // action button opening the folder actions sheet, plus long-press support (#072).
-            let trailing_slot = if touch {
-                ui_row(4.0)
-                    .flex_shrink_0()
-                    .items_center()
-                    .child(
-                        tm(count_txt, T::MICRO, move || {
-                            [P::ink3(), P::ink2()][active.get() as usize]
-                        })
-                        .tabular_nums(),
-                    )
-                    .child(
-                        view()
-                            .test_id(&format!("nb-folder-more-{fid}"))
-                            .w(px(44.0))
-                            .h(px(44.0))
-                            .rounded(px(R::SM))
-                            .items_center()
-                            .justify_center()
-                            .active(|s| s.bg(P::well()))
-                            .on_press(move |_: &PressEvent| {
-                                store.trigger_haptic(nsh_core::Haptic::Selection);
-                                nb.desktop_dir_drawer_open.set(false);
-                                store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
-                            })
-                            .child(tide_icon(I::MoreHoriz, 16.0, P::ink3())),
-                    )
-            } else {
-                let show_more = move || hov.get() || nb_ctx::is_folder_ctx_target(nb, fid);
-                let more_btn = view()
-                    .test_id(&format!("nb-folder-more-{fid}"))
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(5.0))
-                    .cursor(Cursor::Pointer)
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(P::well()))
-                    .opacity(move || if show_more() { 1.0_f32 } else { 0.0_f32 })
-                    .on_press(move |ev: &PressEvent| {
-                        nb.open_context_menu(
-                            NotebookContextTarget::Folder { folder_id: fid },
-                            ev.page_position.x.0,
-                            ev.page_position.y.0 + 6.0,
-                            false,
-                        );
-                    })
-                    .child(tide_icon(I::MoreHoriz, 13.0, P::ink3()));
-                view()
-                    .relative()
-                    .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(22.0))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        view()
-                            .opacity(move || if show_more() { 0.0_f32 } else { 1.0_f32 })
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                tm(count_txt, T::MICRO, move || {
-                                    [P::ink3(), P::ink2()][active.get() as usize]
-                                })
-                                .tabular_nums(),
-                            ),
-                    )
-                    .child(more_btn)
-            };
-
-            let mut row = ui_pressable(&format!("nb-folder-row-{fid}"), move || {
-                notebook_api::flush_markdown_source_if_active(store, None);
-                nb.mobile_active_folder_id.set(None);
-                nb.scope_filter.set(NotebookScopeFilter::Folder(fid));
-                nb.tag_filter.set(None);
-                if has_children {
-                    nb.ensure_folder_expanded(fid);
-                }
-                nb.desktop_dir_drawer_open.set(false);
-                nb.sync_active_note_to_filtered();
-            })
-            .key(format!("nb-folder-row-{fid}"))
-            .relative()
-            .w_full()
-            .h(px(row_h))
-            .pl(px(indent_l))
-            .pr(px(if touch { 2.0 } else { 6.0 }))
-            .rounded(px(8.5))
-            .bg(move || {
-                let ctx_hit = nb_ctx::is_folder_ctx_target(nb, fid);
-                if ctx_hit {
-                    P::accent_soft()
-                } else if !active.get() && !touch && hov.get() {
-                    P::subtle()
-                } else {
-                    P::transparent()
-                }
-            })
-            .on_mouse_enter(move |_: &MouseEvent| {
-                if !touch {
-                    dir_hover_gate.enter_item(row_uid, hov);
-                }
-            })
-            .on_mouse_leave(move |_: &MouseEvent| {
-                if !touch {
-                    dir_hover_gate.leave_item(row_uid, hov);
-                }
-            })
-            .on_context_menu(move |ev: &ContextMenuEvent| {
-                nb.open_context_menu(
-                    NotebookContextTarget::Folder { folder_id: fid },
-                    ev.page_position.x.0,
-                    ev.page_position.y.0,
-                    false,
-                );
-            });
-            if touch {
-                row = row.on_long_press(move |_: &PressEvent| {
-                    store.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+    let tree_body =
+        dynamic(move || {
+            let all_folders = nb.folders.get();
+            let expanded = nb.expanded_folder_ids.get();
+            let touch = store.viewport.get_untracked().is_touch;
+            if all_folders.is_empty() {
+                return ui_pressable("nb-dir-empty-folder-btn", move || {
                     nb.desktop_dir_drawer_open.set(false);
-                    store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
-                });
-            }
-            let row = row
-                .can_drop(CanDrop::new(|val: &DragValue| {
-                    val.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
-                        .is_some()
-                }))
-                .on_drag_over(move |ev: &DragEvent| {
-                    if ev
-                        .value
-                        .downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
-                        .is_some()
-                        && nb.drag_hover_folder.get_untracked() != Some(Some(fid))
-                    {
-                        nb.drag_hover_folder.set(Some(Some(fid)));
-                    }
+                    nb_ctx::open_folder_editor_overlay(store, None, None, None);
                 })
-                .on_drag_leave(move |_: &DragEvent| {
-                    if nb.drag_hover_folder.get_untracked() == Some(Some(fid)) {
-                        nb.drag_hover_folder.set(None);
-                    }
-                })
-                .on_drop(move |ev: &DragEvent| {
-                    nb.drag_hover_folder.set(None);
-                    nb.dragging_note_id.set(None);
-                    if let Some(payload) =
-                        ev.value.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
-                    {
-                        notebook_api::move_note_to_folder(store, payload.note_id, Some(fid));
-                    }
-                })
-                .active(|s| s.opacity(0.86))
+                .key("nb-folders-empty")
+                .w_full()
+                .h(px(if touch { 44.0 } else { 32.0 }))
+                .px(px(10.0))
+                .rounded(px(8.5))
+                .border_1()
+                .border_color(P::line())
+                .bg(P::transparent())
+                .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+                .active(|s| s.opacity(0.84))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .child(pill)
-                .child(drop_hl)
+                .gap(px(7.0))
+                .overflow_hidden()
+                .child(tide_icon(I::Plus, 13.0, P::ink3()))
                 .child(
-                    ui_row(5.0)
+                    tc(store.t("notebookFolderEmptyCreate"), T::CAPTION, P::ink3())
                         .flex_1()
                         .min_w(px(0.0))
-                        .overflow_hidden()
+                        .truncate(),
+                );
+            }
+            let flat = NotebookClientState::visible_folders_with_depth(&all_folders, &expanded);
+
+            let row_h = if touch { 44.0 } else { 32.0 };
+            let mut col = ui_col(2.0).key("nb-folders-col").w_full();
+            for (folder, depth, has_children) in flat {
+                let fid = folder.id;
+                let is_expanded = expanded.contains(&fid);
+                let folder_name = folder.payload.name.clone();
+                let folder_color = nb_ctx::folder_color_adaptive(folder.payload.color);
+                let active = computed(move || {
+                    nb.scope_filter.get() == NotebookScopeFilter::Folder(fid)
+                        && nb.tag_filter.with(Option::is_none)
+                });
+                let hov = signal(false);
+                let row_uid = Uuid::new_v4();
+                let indent_l = 6.0 + (depth as f32) * 14.0;
+
+                let pill = when(
+                    move || active.get(),
+                    move || {
+                        view()
+                            .test_id(&format!("nb-folder-active-pill-{fid}"))
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.5))
+                            .bg(P::active_pill())
+                            .border_1()
+                            .border_color(P::line())
+                            .shadow_2xs()
+                            .pointer_events(PointerEvents::None)
+                    },
+                );
+                let drop_hl = when(
+                    move || nb.drag_hover_folder.get() == Some(Some(fid)),
+                    move || {
+                        view()
+                            .test_id(&format!("nb-folder-drop-hl-{fid}"))
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.5))
+                            .bg(P::accent_soft())
+                            .border_1()
+                            .border_color(P::accent_border())
+                            .pointer_events(PointerEvents::None)
+                    },
+                );
+
+                let chevron = if has_children {
+                    center_v(
+                        ui_pressable(&format!("nb-folder-toggle-{fid}"), move || {
+                            nb.toggle_folder_expanded(fid);
+                        })
+                        .flex_shrink_0()
+                        .w(px(if touch { 44.0 } else { 16.0 }))
+                        .h(px(if touch { 44.0 } else { 22.0 }))
+                        .rounded(px(4.0))
+                        .cursor(Cursor::Pointer)
+                        .hover(|s| s.bg(P::well())),
+                    )
+                    .child(tide_icon(
+                        if is_expanded {
+                            I::ChevronDown
+                        } else {
+                            I::ChevronRight
+                        },
+                        if touch { 14.0 } else { 11.0 },
+                        P::ink3(),
+                    ))
+                } else {
+                    view().flex_shrink_0().w(px(16.0)).h(px(16.0))
+                };
+
+                let count_txt = move || {
+                    dir_stats_memo
+                        .with(|s| s.folder_counts.get(&fid).copied().unwrap_or(0))
+                        .to_string()
+                };
+
+                // Touch tablets have no mouse hover: render an always-visible >=44pt
+                // action button opening the folder actions sheet, plus long-press support (#072).
+                let trailing_slot = if touch {
+                    ui_row(4.0)
+                        .flex_shrink_0()
                         .items_center()
-                        .child(chevron)
-                        .child(tide_icon(I::Folder, 14.0, folder_color))
-                        .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
-                            let a = active.get() as usize;
-                            ui_txt(
-                                folder_name.clone(),
-                                T::SUBHEAD,
-                                [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
-                                [P::ink2(), P::ink()][a],
-                            )
-                            .truncate()
-                        }))),
-                )
-                .child(trailing_slot);
-            col = col.child(row);
-        }
-        col
-    });
+                        .child(
+                            tm(count_txt, T::MICRO, move || {
+                                [P::ink3(), P::ink2()][active.get() as usize]
+                            })
+                            .tabular_nums(),
+                        )
+                        .child(
+                            view()
+                                .test_id(&format!("nb-folder-more-{fid}"))
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded(px(R::SM))
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.bg(P::well()))
+                                .on_press(move |_: &PressEvent| {
+                                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                                    nb.desktop_dir_drawer_open.set(false);
+                                    store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
+                                })
+                                .child(tide_icon(I::MoreHoriz, 16.0, P::ink3())),
+                        )
+                } else {
+                    let show_more = move || hov.get() || nb_ctx::is_folder_ctx_target(nb, fid);
+                    let more_btn = view()
+                        .test_id(&format!("nb-folder-more-{fid}"))
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(5.0))
+                        .cursor(Cursor::Pointer)
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(P::well()))
+                        .opacity(move || if show_more() { 1.0_f32 } else { 0.0_f32 })
+                        .on_press(move |ev: &PressEvent| {
+                            nb.open_context_menu(
+                                NotebookContextTarget::Folder { folder_id: fid },
+                                ev.page_position.x.0,
+                                ev.page_position.y.0 + 6.0,
+                                false,
+                            );
+                        })
+                        .child(tide_icon(I::MoreHoriz, 13.0, P::ink3()));
+                    view()
+                        .relative()
+                        .flex_shrink_0()
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .opacity(move || if show_more() { 0.0_f32 } else { 1.0_f32 })
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    tm(count_txt, T::MICRO, move || {
+                                        [P::ink3(), P::ink2()][active.get() as usize]
+                                    })
+                                    .tabular_nums(),
+                                ),
+                        )
+                        .child(more_btn)
+                };
+
+                let mut row = ui_pressable(&format!("nb-folder-row-{fid}"), move || {
+                    notebook_api::flush_markdown_source_if_active(store, None);
+                    nb.mobile_active_folder_id.set(None);
+                    nb.scope_filter.set(NotebookScopeFilter::Folder(fid));
+                    nb.tag_filter.set(None);
+                    if has_children {
+                        nb.ensure_folder_expanded(fid);
+                    }
+                    nb.desktop_dir_drawer_open.set(false);
+                    nb.sync_active_note_to_filtered();
+                })
+                .key(format!("nb-folder-row-{fid}"))
+                .relative()
+                .w_full()
+                .h(px(row_h))
+                .pl(px(indent_l))
+                .pr(px(if touch { 2.0 } else { 6.0 }))
+                .rounded(px(8.5))
+                .bg(move || {
+                    let ctx_hit = nb_ctx::is_folder_ctx_target(nb, fid);
+                    if ctx_hit {
+                        P::accent_soft()
+                    } else if !active.get() && !touch && hov.get() {
+                        P::subtle()
+                    } else {
+                        P::transparent()
+                    }
+                })
+                .on_mouse_enter(move |_: &MouseEvent| {
+                    if !touch {
+                        dir_hover_gate.enter_item(row_uid, hov);
+                    }
+                })
+                .on_mouse_leave(move |_: &MouseEvent| {
+                    if !touch {
+                        dir_hover_gate.leave_item(row_uid, hov);
+                    }
+                })
+                .on_context_menu(move |ev: &ContextMenuEvent| {
+                    nb.open_context_menu(
+                        NotebookContextTarget::Folder { folder_id: fid },
+                        ev.page_position.x.0,
+                        ev.page_position.y.0,
+                        false,
+                    );
+                });
+                if touch {
+                    row = row.on_long_press(move |_: &PressEvent| {
+                        store.trigger_haptic(nsh_core::Haptic::Impact(
+                            nsh_core::HapticImpact::Medium,
+                        ));
+                        nb.desktop_dir_drawer_open.set(false);
+                        store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
+                    });
+                }
+                let row = row
+                    .can_drop(CanDrop::new(|val: &DragValue| {
+                        val.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                            .is_some()
+                    }))
+                    .on_drag_over(move |ev: &DragEvent| {
+                        if ev
+                            .value
+                            .downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                            .is_some()
+                            && nb.drag_hover_folder.get_untracked() != Some(Some(fid))
+                        {
+                            nb.drag_hover_folder.set(Some(Some(fid)));
+                        }
+                    })
+                    .on_drag_leave(move |_: &DragEvent| {
+                        if nb.drag_hover_folder.get_untracked() == Some(Some(fid)) {
+                            nb.drag_hover_folder.set(None);
+                        }
+                    })
+                    .on_drop(move |ev: &DragEvent| {
+                        nb.drag_hover_folder.set(None);
+                        nb.dragging_note_id.set(None);
+                        if let Some(payload) =
+                            ev.value.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                        {
+                            notebook_api::move_note_to_folder(store, payload.note_id, Some(fid));
+                        }
+                    })
+                    .active(|s| s.opacity(0.86))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(pill)
+                    .child(drop_hl)
+                    .child(
+                        ui_row(5.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .items_center()
+                            .child(chevron)
+                            .child(tide_icon(I::Folder, 14.0, folder_color))
+                            .child(view().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                dynamic(move || {
+                                    let a = active.get() as usize;
+                                    ui_txt(
+                                        folder_name.clone(),
+                                        T::SUBHEAD,
+                                        [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
+                                        [P::ink2(), P::ink()][a],
+                                    )
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                }),
+                            )),
+                    )
+                    .child(trailing_slot);
+                col = col.child(row);
+            }
+            col
+        });
 
     ui_col(2.0)
         .test_id("nb-dir-folders-section")
@@ -2145,6 +2166,8 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
                 return view()
                     .flex_1()
                     .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .flex_col()
                     .child(
                         ui_row(8.0)
@@ -2912,7 +2935,7 @@ pub(super) fn render_desktop_editor_for_note(
                         .horizontal()
                         .bounces(false)
                         .oarchat_horizontal_scroll()
-                        .scrollbar(ScrollbarSetting::Hidden)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                         .child(
                             ui_row(6.0)
                                 .items_center()
@@ -2990,7 +3013,7 @@ pub(super) fn render_desktop_editor_for_note(
                         .horizontal()
                         .bounces(false)
                         .oarchat_horizontal_scroll()
-                        .scrollbar(ScrollbarSetting::Hidden)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
                         .child(
                             ui_row(3.0)
                                 .items_center()
@@ -3244,44 +3267,8 @@ pub(super) fn render_desktop_editor_for_note(
                     .child(tide_icon(ic, 14.0, P::accent()))
                     .child(tm(store.t(key), T::CAPTION, P::ink()))
             };
-            let card = view()
-                .test_id("nb-slash-popover")
-                .w(px(228.0))
-                .p(px(8.0))
-                .rounded(px(R::MD))
-                .bg(P::menu_surface())
-                .border_1()
-                .border_color(P::menu_border())
-                .shadow_lg()
-                .cursor(Cursor::Default)
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    ui_row(6.0)
-                        .w_full()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .items_center()
-                        .justify_between()
-                        .child(tb(store.t("notebookSlashTitle"), T::MICRO, P::ink3()))
-                        .child(
-                            ui_pressable("nb-slash-close", move || {
-                                nb.slash_popover_open.set(false)
-                            })
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(R::XS))
-                            .cursor(Cursor::Pointer)
-                            .hover(|s| s.bg(P::subtle()))
-                            .items_center()
-                            .justify_center()
-                            .child(tide_icon(
-                                I::Close,
-                                11.0,
-                                P::ink3(),
-                            )),
-                        ),
-                )
+            let slash_items = ui_col(2.0)
+                .w_full()
                 .child(item(
                     "nb-slash-image",
                     I::Image,
@@ -3334,6 +3321,52 @@ pub(super) fn render_desktop_editor_for_note(
                     "notebookInsertDivider",
                     Box::new(move || notebook_api::insert_block_into_note(store, nid, "divider")),
                 ));
+            let card = view()
+                .test_id("nb-slash-popover")
+                .w(px(228.0))
+                .p(px(8.0))
+                .rounded(px(R::MD))
+                .bg(P::menu_surface())
+                .border_1()
+                .border_color(P::menu_border())
+                .shadow_lg()
+                .cursor(Cursor::Default)
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    ui_row(6.0)
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .items_center()
+                        .justify_between()
+                        .child(tb(store.t("notebookSlashTitle"), T::MICRO, P::ink3()))
+                        .child(
+                            ui_pressable("nb-slash-close", move || {
+                                nb.slash_popover_open.set(false)
+                            })
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(R::XS))
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.bg(P::subtle()))
+                            .items_center()
+                            .justify_center()
+                            .child(tide_icon(
+                                I::Close,
+                                11.0,
+                                P::ink3(),
+                            )),
+                        ),
+                )
+                .child(
+                    scroll()
+                        .w_full()
+                        .max_h(px(280.0))
+                        .bounces(false)
+                        .oarchat_vertical_scroll(false)
+                        .child(slash_items),
+                );
             overlay()
                 .anchor(&slash_btn_ref)
                 .placement(Placement::Top)

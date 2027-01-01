@@ -27,9 +27,9 @@ use oarchat_ui::{
     TideAdaptivePalette as P, TideIcon as I, ViewportProfile, WindowControlsSide,
     bottom_scrollbar_inset, enter_modal_sheet, enter_popover, fade_backdrop,
     mobile_avatar_stack_views, oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button,
-    oarchat_confirm_dialog, oarchat_tooltip, tide_avatar, tide_avatar_status_recoverable,
-    tide_icon, ui_col, ui_divider, ui_eyebrow, ui_heading, ui_pressable, ui_row, ui_txt,
-    vertical_feed_fade,
+    oarchat_confirm_dialog, oarchat_loading_spinner, oarchat_tooltip, tide_avatar,
+    tide_avatar_status_recoverable, tide_icon, ui_col, ui_divider, ui_eyebrow, ui_heading,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -248,8 +248,260 @@ fn user_status_text(st: ClientStore) -> String {
     }
     match st.connection_ui_state() {
         ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => st.tr("online"),
-        ConnectionUiState::ConnectingVisible => st.tr("statusConnecting"),
+        ConnectionUiState::ConnectingVisible => st.tr("statusConnectingEllipsis"),
+        ConnectionUiState::SyncingVisible => st.tr("statusSyncing"),
         ConnectionUiState::Offline => st.tr("offline"),
+    }
+}
+
+/// Shared Quiet Precision inline connection status pill (Scheme A: preserve title, 0px layout shift).
+/// Hidden during `Online` and `ConnectingQuiet` so normal launches and quick reconnects never flicker.
+pub(crate) fn render_header_connection_pill(
+    store: ClientStore,
+    test_id: &'static str,
+    desktop_toolbar: bool,
+) -> View {
+    view().flex_shrink_0().child(when(
+        move || {
+            matches!(
+                store.connection_ui_state(),
+                ConnectionUiState::ConnectingVisible
+                    | ConnectionUiState::SyncingVisible
+                    | ConnectionUiState::Offline
+            )
+        },
+        move || {
+            dynamic(move || {
+                let _loc = store.locale.get();
+                let conn = store.connection_ui_state();
+                let rm = store.reduce_motion_memo.get();
+                match conn {
+                    ConnectionUiState::ConnectingVisible => {
+                        let mut pill = ui_row(5.0)
+                            .test_id(test_id)
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.5))
+                            .rounded(px(R::FULL))
+                            .bg(if desktop_toolbar {
+                                P::subtle()
+                            } else {
+                                P::surface()
+                            })
+                            .border_1()
+                            .border_color(P::line())
+                            .child(oarchat_loading_spinner(
+                                12.0,
+                                P::ink2(),
+                                P::line_strong(),
+                                rm,
+                            ))
+                            .child(
+                                ui_txt(
+                                    store.t("statusConnectingEllipsis"),
+                                    T::MICRO,
+                                    FontWeight::MEDIUM,
+                                    P::ink2(),
+                                )
+                                .line_height(px(14.0)),
+                            );
+                        if desktop_toolbar {
+                            pill = pill.mr(px(4.0));
+                        }
+                        pill
+                    }
+                    ConnectionUiState::SyncingVisible => {
+                        let mut pill = ui_row(5.0)
+                            .test_id(test_id)
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.5))
+                            .rounded(px(R::FULL))
+                            .bg(P::accent_soft())
+                            .border_1()
+                            .border_color(P::accent_border())
+                            .child(oarchat_loading_spinner(
+                                12.0,
+                                P::accent(),
+                                P::accent_border(),
+                                rm,
+                            ))
+                            .child(
+                                ui_txt(
+                                    store.t("statusSyncing"),
+                                    T::MICRO,
+                                    FontWeight::MEDIUM,
+                                    P::accent(),
+                                )
+                                .line_height(px(14.0)),
+                            );
+                        if desktop_toolbar {
+                            pill = pill.mr(px(4.0));
+                        }
+                        pill
+                    }
+                    ConnectionUiState::Offline => {
+                        let dot = view()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::amber());
+                        let visual_pill = ui_row(5.0)
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.5))
+                            .rounded(px(R::FULL))
+                            .bg(P::amber_soft())
+                            .border_1()
+                            .border_color(P::amber_border())
+                            .child(dot)
+                            .child(
+                                ui_txt(
+                                    store.t("statusOfflineRetryShort"),
+                                    T::MICRO,
+                                    FontWeight::MEDIUM,
+                                    P::amber_text(),
+                                )
+                                .line_height(px(14.0)),
+                            );
+                        if desktop_toolbar {
+                            ui_pressable(test_id, move || {
+                                store.trigger_haptic(Haptic::Selection);
+                                crate::live_api::trigger_manual_reconnect(store);
+                            })
+                            .flex_shrink_0()
+                            .mr(px(4.0))
+                            .rounded(px(R::FULL))
+                            .hover(|s| s.opacity(0.90))
+                            .active(|s| s.opacity(0.80))
+                            .tooltip(oarchat_tooltip(store.t("statusReconnectTooltip")))
+                            .child(visual_pill)
+                        } else {
+                            center_v(
+                                ui_pressable(test_id, move || {
+                                    store.trigger_haptic(Haptic::Selection);
+                                    crate::live_api::trigger_manual_reconnect(store);
+                                })
+                                .flex_shrink_0()
+                                .min_h(px(44.0))
+                                .rounded(px(R::FULL))
+                                .active(|s| s.opacity(0.80)),
+                            )
+                            .child(visual_pill)
+                        }
+                    }
+                    ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => view(),
+                }
+            })
+        },
+    ))
+}
+
+/// Shared Quiet Precision inline subtitle connection indicator for 2-line mobile headers
+/// (Channel Chat subtitle & Home Hub workspace subtitle), keeping the title untouched.
+/// Pass `interactive = false` when hosted inside an already-pressable 44pt header title block
+/// (such as Mobile Channel Chat) so there are zero nested pressables.
+fn render_inline_connection_subtitle(
+    store: ClientStore,
+    test_id: &'static str,
+    font_size: f32,
+    line_h: f32,
+    sync_key: &'static str,
+    interactive: bool,
+) -> View {
+    let conn = store.connection_ui_state();
+    let rm = store.reduce_motion_memo.get();
+    match conn {
+        ConnectionUiState::ConnectingVisible => ui_row(5.0)
+            .test_id(test_id)
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(oarchat_loading_spinner(
+                11.5,
+                P::ink2(),
+                P::line_strong(),
+                rm,
+            ))
+            .child(
+                ui_txt(
+                    store.t("statusConnectingEllipsis"),
+                    font_size,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                )
+                .flex_1()
+                .min_w(px(0.0))
+                .line_height(px(line_h))
+                .truncate(),
+            ),
+        ConnectionUiState::SyncingVisible => ui_row(5.0)
+            .test_id(test_id)
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(oarchat_loading_spinner(
+                11.5,
+                P::accent(),
+                P::accent_border(),
+                rm,
+            ))
+            .child(
+                ui_txt(
+                    store.t(sync_key),
+                    font_size,
+                    FontWeight::MEDIUM,
+                    P::accent(),
+                )
+                .flex_1()
+                .min_w(px(0.0))
+                .line_height(px(line_h))
+                .truncate(),
+            ),
+        ConnectionUiState::Offline => {
+            let dot = view()
+                .flex_shrink_0()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(P::amber());
+            let lbl = ui_txt(
+                store.t("statusOfflineRetry"),
+                font_size,
+                FontWeight::MEDIUM,
+                P::amber_text(),
+            )
+            .flex_1()
+            .min_w(px(0.0))
+            .line_height(px(line_h))
+            .truncate();
+            if interactive {
+                ui_pressable(test_id, move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    crate::live_api::trigger_manual_reconnect(store);
+                })
+                .w_full()
+                .min_w(px(0.0))
+                .py(px(2.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .active(|s| s.opacity(0.75))
+                .child(dot)
+                .child(lbl)
+            } else {
+                ui_row(5.0)
+                    .test_id(test_id)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(dot)
+                    .child(lbl)
+            }
+        }
+        ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => view(),
     }
 }
 
@@ -391,7 +643,14 @@ fn desktop_user_menu_overlay(store: ClientStore, anchor: &ElementRef, align: Ali
         .shadow_lg()
         .flex_col()
         .on_press(|_: &()| {})
-        .child(col);
+        .child(
+            scroll()
+                .w_full()
+                .max_h(px(360.0))
+                .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .child(col),
+        );
 
     overlay()
         .anchor(anchor)
@@ -449,7 +708,17 @@ fn anchored_end_popover(
 ) -> Overlay {
     let m = ui_col(2.0).test_id(tid).w(px(w)).p(px(5.0));
     let m = m.rounded(px(12.0)).bg(P::menu_surface()).border_1();
-    let m = enter_popover(m.shadow_md().border_color(P::menu_border()).child(body), rm);
+    let m = enter_popover(
+        m.shadow_md().border_color(P::menu_border()).child(
+            scroll()
+                .w_full()
+                .max_h(px(320.0))
+                .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .child(body),
+        ),
+        rm,
+    );
     let ov = overlay().anchor(anchor).placement(Placement::Bottom);
     let ov = ov.align(Align::End).offset(Points(4.0)).margin(Points(8.0));
     let ov = ov.on_press_outside(move |_: &Point<Points>| open.set(false));
@@ -470,14 +739,19 @@ fn mobile_sheet_overlay(
 ) -> View {
     let rm = store.viewport.get_untracked().reduce_motion;
     let grab = view().w(px(36.0)).h(px(4.0)).rounded(px(R::FULL));
-    let grab_r = view().w_full().pb(px(pads.1)).items_center();
+    let grab_r = view()
+        .flex_shrink_0()
+        .w_full()
+        .pb(px(pads.1))
+        .items_center();
     let grab_r = grab_r.child(grab.bg(P::line_strong()));
     let sh = view()
         .test_id(tids.0)
         .relative()
         .w_full()
         .max_w(px(520.0))
-        .max_h(nsh_core::geometry::relative(0.88));
+        .max_h(nsh_core::geometry::relative(0.88))
+        .overflow_hidden();
     let sh = sh.rounded_t(px(24.0)).bg(bg).border_t_1();
     let sh = sh.border_color(P::line()).shadow_lg().px(px(pads.0));
     let sh = sh.pt(px(10.0)).flex_col().on_press(|_: &()| {});
@@ -955,11 +1229,7 @@ impl SidebarChromeLayout {
 fn navigate_rail_view(store: ClientStore, dst: RV) {
     store.close_pad_sidebar_drawer();
     if dst != RV::Apps && dst != RV::Analytics {
-        store.monitor.close_modal();
-        store.monitor.dismiss_popovers();
-        store.monitor.mobile_node_open.set(false);
-        store.analytics.close_modal();
-        store.analytics.dismiss_popovers();
+        store.dismiss_workspace_app_transient_overlays(true);
     }
     if dst == RV::Files {
         store.support.dismiss_all_popovers();
@@ -1082,7 +1352,49 @@ fn rail_pinned_app_button(desc: WorkspaceAppDescriptor, store: ClientStore, touc
     let icon = tide_icon(desc.icon, ic_sz, move || {
         [P::ink3(), P::accent()][act() as usize]
     });
-    b.child(pill).child(icon)
+    let triage_bdg = when(
+        move || {
+            app_id == crate::state::WorkspaceAppId::Issues
+                && !act()
+                && store.issues.triage_count() > 0
+        },
+        move || {
+            let lbl = move || SharedString::from(fmt_cap99(store.issues.triage_count() as usize));
+            let (bt, br) = if touch { (3.0, 2.0) } else { (-2.0, -3.0) };
+            let p = view().absolute().top(px(bt)).right(px(br));
+            let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
+            let p = center_v(p.rounded(px(R::FULL)).bg(P::amber()));
+            p.child(tb(lbl, 11.0, P::on_brand()).tabular_nums())
+        },
+    );
+    let beacon_alert_bdg = when(
+        move || {
+            app_id == crate::state::WorkspaceAppId::Beacon
+                && !act()
+                && store
+                    .monitor
+                    .overview
+                    .with(|ov| ov.as_ref().is_some_and(|o| o.active_incident_count > 0))
+        },
+        move || {
+            let lbl = move || {
+                let n = store
+                    .monitor
+                    .overview
+                    .with(|ov| ov.as_ref().map_or(0, |o| o.active_incident_count));
+                SharedString::from(fmt_cap99(n as usize))
+            };
+            let (bt, br) = if touch { (3.0, 2.0) } else { (-2.0, -3.0) };
+            let p = view().absolute().top(px(bt)).right(px(br));
+            let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
+            let p = center_v(p.rounded(px(R::FULL)).bg(P::danger_surface()));
+            p.child(tb(lbl, 11.0, P::on_brand()).tabular_nums())
+        },
+    );
+    b.child(pill)
+        .child(icon)
+        .child(triage_bdg)
+        .child(beacon_alert_bdg)
 }
 
 fn header_tool_btn(
@@ -1230,6 +1542,7 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         .min_h(px(0.0))
         .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll(false)
         .child(navs);
     let top_col = view()
         .flex_1()
@@ -2608,55 +2921,103 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
         }
 
         let conn = store.connection_ui_state();
+        let rm = store.reduce_motion_memo.get();
         let (online_text, conn_dot_color) = match conn {
             ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => {
                 (store.tr("online"), P::green_dot())
             }
-            ConnectionUiState::ConnectingVisible => (store.tr("statusConnecting"), P::amber()),
+            ConnectionUiState::ConnectingVisible => {
+                (store.tr("statusConnectingEllipsis"), P::amber())
+            }
+            ConnectionUiState::SyncingVisible => (store.tr("statusSyncing"), P::accent()),
             ConnectionUiState::Offline => (store.tr("offline"), P::ink4()),
         };
         let status = store.active_user_status();
-        let inner = match status {
-            Some((em, tx, _)) if !em.is_empty() => {
-                let label = if tx.is_empty() {
-                    format!("{em} {online_text}")
-                } else {
-                    format!("{em} {tx}")
-                };
-                view()
-                    .min_w(px(0.0))
-                    .flex_shrink(1.0)
-                    .child(tm(label, 12.0, P::ink2()).truncate())
-            }
-            Some((_, tx, _)) => {
-                let dot = view()
-                    .flex_shrink_0()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded(px(R::FULL))
-                    .bg(conn_dot_color);
-                let label = if tx.is_empty() { online_text } else { tx };
-                ui_row(5.0).min_w(px(0.0)).child(dot).child(
-                    view()
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .child(tm(label, 12.0, P::ink2()).truncate()),
-                )
-            }
-            None => {
-                let dot = view()
-                    .flex_shrink_0()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded(px(R::FULL))
-                    .bg(conn_dot_color);
-                ui_row(5.0).min_w(px(0.0)).child(dot).child(
+        let inner = match conn {
+            ConnectionUiState::ConnectingVisible => ui_row(5.0)
+                .min_w(px(0.0))
+                .child(oarchat_loading_spinner(
+                    11.5,
+                    P::ink2(),
+                    P::line_strong(),
+                    rm,
+                ))
+                .child(
                     view()
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
                         .child(tm(online_text, 12.0, P::ink2()).truncate()),
+                ),
+            ConnectionUiState::SyncingVisible => ui_row(5.0)
+                .min_w(px(0.0))
+                .child(oarchat_loading_spinner(
+                    11.5,
+                    P::accent(),
+                    P::accent_border(),
+                    rm,
+                ))
+                .child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(tm(online_text, 12.0, P::accent()).truncate()),
+                ),
+            ConnectionUiState::Offline => {
+                let dot = view()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(P::amber());
+                ui_row(5.0).min_w(px(0.0)).child(dot).child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(tm(online_text, 12.0, P::amber_text()).truncate()),
                 )
             }
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => match status {
+                Some((em, tx, _)) if !em.is_empty() => {
+                    let label = if tx.is_empty() {
+                        format!("{em} {online_text}")
+                    } else {
+                        format!("{em} {tx}")
+                    };
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(tm(label, 12.0, P::ink2()).truncate())
+                }
+                Some((_, tx, _)) => {
+                    let dot = view()
+                        .flex_shrink_0()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(R::FULL))
+                        .bg(conn_dot_color);
+                    let label = if tx.is_empty() { online_text } else { tx };
+                    ui_row(5.0).min_w(px(0.0)).child(dot).child(
+                        view()
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .child(tm(label, 12.0, P::ink2()).truncate()),
+                    )
+                }
+                None => {
+                    let dot = view()
+                        .flex_shrink_0()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(R::FULL))
+                        .bg(conn_dot_color);
+                    ui_row(5.0).min_w(px(0.0)).child(dot).child(
+                        view()
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .child(tm(online_text, 12.0, P::ink2()).truncate()),
+                    )
+                }
+            },
         };
 
         let b = ui_pressable("rail-focus-toggle", move || {
@@ -3193,6 +3554,17 @@ fn render_island_more_pop(
         None,
         c_nb,
     );
+    let c_iss = Box::new(move || {
+        store.set_right_panel_adaptive(RP::ChannelIssues);
+        crate::issues_api::hydrate_issues(store, false);
+    });
+    let r_iss = more_item(
+        "header-more-issues",
+        I::Issues,
+        "issuesChannelPanelTitle",
+        None,
+        c_iss,
+    );
     let (is_dm, is_group_dm) = store.channels.with_untracked(|cs| {
         let cid = store.active_channel_id.get_untracked();
         cs.iter()
@@ -3292,7 +3664,7 @@ fn render_island_more_pop(
     }
     col = col.child([r_th, r_fl]);
     if !is_dm {
-        col = col.child(r_nb);
+        col = col.child([r_nb, r_iss]);
     }
     let col = col.child([mk_sep(), r_ex, r_st]);
     anchored_end_popover(
@@ -3480,6 +3852,35 @@ pub fn channel_island_header(store: ClientStore) -> View {
         },
     );
 
+    let iss_act = move || store.right_panel.get() == RP::ChannelIssues;
+    let iss_sp = (
+        "header-btn-channel-issues",
+        I::Issues,
+        "issuesChannelPanelTooltip",
+    );
+    let issues_btn = when(
+        move || {
+            !compact_hdr_memo.get()
+                && !store.viewport_flags_memo.get().is_narrow_header
+                && !store
+                    .active_channel_meta_memo
+                    .get()
+                    .is_some_and(|m| m.kind == "dm")
+        },
+        move || {
+            let iss_cb = move || {
+                more_open.set(false);
+                if iss_act() {
+                    store.set_right_panel_adaptive(RP::None);
+                } else {
+                    store.set_right_panel_adaptive(RP::ChannelIssues);
+                    crate::issues_api::hydrate_issues(store, false);
+                }
+            };
+            header_tool_btn(iss_sp, store, iss_act, iss_cb)
+        },
+    );
+
     let more_act = move || {
         more_open.get()
             || matches!(
@@ -3489,10 +3890,13 @@ pub fn channel_island_header(store: ClientStore) -> View {
             || (compact_hdr_memo.get()
                 && matches!(
                     store.right_panel.get(),
-                    RP::Members | RP::Pinned | RP::ChannelNotebook
+                    RP::Members | RP::Pinned | RP::ChannelNotebook | RP::ChannelIssues
                 ))
             || (store.viewport_flags_memo.get().is_narrow_header
-                && store.right_panel.get() == RP::ChannelNotebook)
+                && matches!(
+                    store.right_panel.get(),
+                    RP::ChannelNotebook | RP::ChannelIssues
+                ))
     };
     let m_sp = (
         "header-btn-ch-settings",
@@ -3509,53 +3913,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
         move || render_island_more_pop(store, &more_anch, more_open, compact_hdr_memo.get()),
     );
 
-    let offline_pill = when(
-        move || {
-            matches!(
-                store.connection_ui_state(),
-                ConnectionUiState::ConnectingVisible | ConnectionUiState::Offline
-            )
-        },
-        move || {
-            let is_connecting =
-                move || store.connection_ui_state() == ConnectionUiState::ConnectingVisible;
-            let d = view()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded(px(R::FULL))
-                .bg(move || {
-                    if is_connecting() {
-                        P::amber()
-                    } else {
-                        P::ink4()
-                    }
-                });
-            let lbl = text(move || {
-                store.t(if is_connecting() {
-                    "statusConnecting"
-                } else {
-                    "offline"
-                })
-            })
-            .text_size(px(T::MICRO))
-            .text_color(move || {
-                if is_connecting() {
-                    P::ink2()
-                } else {
-                    P::ink3()
-                }
-            });
-            ui_row(4.0)
-                .test_id("channel-connection-pill")
-                .h(px(24.0))
-                .px(px(8.0))
-                .mr(px(4.0))
-                .rounded(px(R::FULL))
-                .bg(P::subtle())
-                .child(d)
-                .child(lbl)
-        },
-    );
+    let offline_pill = render_header_connection_pill(store, "channel-connection-pill", true);
     let s_sp = ("header-btn-search", I::Search, "search");
     let s_act = move || store.command_palette_open.get();
     let s_cb = move || {
@@ -3570,6 +3928,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
         .child(offline_pill)
         .child(full_tools_group)
         .child(notebook_btn)
+        .child(issues_btn)
         .child(search_btn)
         .child(view().child(more_trig).child(more_pop));
 
@@ -4020,27 +4379,46 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
             st_s
         }
     };
-    let status_dot = view()
-        .flex_shrink_0()
-        .w(px(6.0))
-        .h(px(6.0))
-        .rounded(px(R::FULL))
-        .bg(move || match store.connection_ui_state() {
-            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => P::green_dot(),
-            ConnectionUiState::ConnectingVisible => P::amber(),
-            ConnectionUiState::Offline => P::ink4(),
-        });
-    let ws_sub_row = ui_row(5.0)
+    let ws_sub_row = view()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(status_dot)
-        .child(
-            tc(ws_sub_s, T::CAPTION, P::ink3())
-                .flex_1()
+        .child(dynamic(move || {
+            let _loc = store.locale.get();
+            let conn = store.connection_ui_state();
+            if matches!(
+                conn,
+                ConnectionUiState::ConnectingVisible
+                    | ConnectionUiState::SyncingVisible
+                    | ConnectionUiState::Offline
+            ) {
+                return render_inline_connection_subtitle(
+                    store,
+                    "mobile-home-connection-status",
+                    T::CAPTION,
+                    16.0,
+                    "statusSyncing",
+                    true,
+                );
+            }
+            let status_dot = view()
+                .flex_shrink_0()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(P::green_dot());
+            ui_row(5.0)
+                .w_full()
                 .min_w(px(0.0))
-                .truncate(),
-        );
+                .overflow_hidden()
+                .child(status_dot)
+                .child(
+                    tc(ws_sub_s, T::CAPTION, P::ink3())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                )
+        }));
     let ws_title = flex_min0(view().test_id("mobile-ws-title-static"))
         .min_h(px(44.0))
         .overflow_hidden()
@@ -4225,6 +4603,81 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         crate::with_row_press_feedback(row, store)
     };
 
+    let issues_row = when(
+        move || !store.is_workspace_guest(),
+        move || {
+            let row = ui_pressable("mobile-quick-issues", move || {
+                store.trigger_haptic(Haptic::Selection);
+                store.open_workspace_app(crate::state::WorkspaceAppId::Issues);
+            })
+            .w_full()
+            .min_h(px(54.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                ui_row(10.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .child(app_icon_tile(I::Issues, true))
+                    .child(
+                        ui_col(2.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                tsb(move || store.tr("issuesTitle"), T::SUBHEAD, P::ink())
+                                    .truncate(),
+                            )
+                            .child(
+                                tc(
+                                    move || store.tr("issuesMobileQuickSub"),
+                                    T::CAPTION,
+                                    P::ink3(),
+                                )
+                                .truncate(),
+                            ),
+                    ),
+            )
+            .child(
+                ui_row(6.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(when(
+                        move || store.issues.triage_count() > 0,
+                        move || {
+                            view()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::amber_soft())
+                                .child(
+                                    tm(
+                                        move || {
+                                            SharedString::from(
+                                                store.issues.triage_count().to_string(),
+                                            )
+                                        },
+                                        T::MICRO,
+                                        P::amber_text(),
+                                    )
+                                    .tabular_nums(),
+                                )
+                        },
+                    ))
+                    .child(shrink_el(tide_icon(I::ChevronRight, 15.0, P::ink4()))),
+            );
+            view()
+                .w_full()
+                .flex_col()
+                .child(inset_div())
+                .child(crate::with_row_press_feedback(row, store))
+        },
+    );
+
     let support_row = crate::support_view::mobile_hub_support_group_row(store);
 
     // Unified Apps Center entry row inside Workspace Apps card (Option A: mirrors Desktop's
@@ -4325,6 +4778,7 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         .flex_col()
         .child(apps_hdr)
         .child(notebook_row)
+        .child(issues_row)
         .child(support_row)
         .child(apps_row);
 
@@ -4678,11 +5132,20 @@ fn render_mobile_ws_sheet(store: ClientStore) -> View {
         .child([ws_group, manage_group, dual_row]);
     let sc = scroll()
         .w_full()
-        .max_h(px(460.0))
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
         .bounces(false)
         .oarchat_vertical_scroll(false)
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
         .child(sc_body);
-    let body = view().flex_col().w_full().child(header).child(sc);
+    let body = view()
+        .flex_col()
+        .w_full()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(view().flex_shrink_0().w_full().child(header))
+        .child(sc);
     let tids = ("mobile-ws-switcher-sheet", "mobile-ws-sheet-backdrop");
     let open = store.workspace_menu_open;
     mobile_sheet_overlay(tids, store, open, P::sheet_canvas(), (14.0, 4.0), body)
@@ -4741,16 +5204,34 @@ fn render_mobile_chat_title(store: ClientStore) -> View {
                     "mobile-channel-title-btn"
                 },
             );
-            inn = inn.on_press(move |_: &()| store.open_channel_settings(cid));
+            inn = inn.on_press(move |_: &()| {
+                if store.connection_ui_state() == ConnectionUiState::Offline {
+                    store.trigger_haptic(Haptic::Selection);
+                    crate::live_api::trigger_manual_reconnect(store);
+                } else {
+                    store.open_channel_settings(cid);
+                }
+            });
         } else if let Some(uid) = pid {
             inn = btn_style(inn, "mobile-dm-profile-btn");
             inn = inn.on_press(move |_: &()| {
                 store.trigger_haptic(Haptic::Selection);
-                store.overlay.set(Some(Ov::MemberProfile(uid)));
+                if store.connection_ui_state() == ConnectionUiState::Offline {
+                    crate::live_api::trigger_manual_reconnect(store);
+                } else {
+                    store.overlay.set(Some(Ov::MemberProfile(uid)));
+                }
             });
         } else if is_dm && !cid.is_nil() {
             inn = btn_style(inn, "mobile-dm-profile-btn");
-            inn = inn.on_press(move |_: &()| store.open_channel_settings(cid));
+            inn = inn.on_press(move |_: &()| {
+                if store.connection_ui_state() == ConnectionUiState::Offline {
+                    store.trigger_haptic(Haptic::Selection);
+                    crate::live_api::trigger_manual_reconnect(store);
+                } else {
+                    store.open_channel_settings(cid);
+                }
+            });
         }
 
         let unset = store.tr("settingsAccountTitleUnset");
@@ -4791,9 +5272,29 @@ fn render_mobile_chat_title(store: ClientStore) -> View {
         );
         let r1 = ui_row(0.0).w_full().min_w(px(0.0)).overflow_hidden();
         let group_total_s = group_part_ids.len().to_string();
-        let sub = tc(
-            move || {
-                if is_group_dm {
+        let sub = view()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(dynamic(move || {
+                let _loc = store.locale.get();
+                let conn = store.connection_ui_state();
+                if matches!(
+                    conn,
+                    ConnectionUiState::ConnectingVisible
+                        | ConnectionUiState::SyncingVisible
+                        | ConnectionUiState::Offline
+                ) {
+                    return render_inline_connection_subtitle(
+                        store,
+                        "mobile-chat-connection-status",
+                        T::MICRO,
+                        13.0,
+                        "statusSyncingMessages",
+                        false,
+                    );
+                }
+                let txt = if is_group_dm {
                     let on = group_part_ids
                         .iter()
                         .filter(|id| store.watch_user_online(**id))
@@ -4812,13 +5313,15 @@ fn render_mobile_chat_title(store: ClientStore) -> View {
                     let on_cnt = store.online_user_ids.with(HashSet::len);
                     let (os, ps) = (on_cnt.to_string(), pins.to_string());
                     store.tr_args("nshMobileChannelMeta", &[("online", &os), ("pinned", &ps)])
-                }
-            },
-            T::MICRO,
-            P::ink3(),
-        )
-        .line_height(px(13.0))
-        .truncate();
+                };
+                view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                    tc(txt, T::MICRO, P::ink3())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .line_height(px(13.0))
+                        .truncate(),
+                )
+            }));
         inn.key(if is_dm {
             "mobile-hdr-dm"
         } else {
@@ -4907,6 +5410,20 @@ fn render_mobile_chat_more_pop(
         0,
         c_nb,
     );
+    let c_iss = Box::new(move || {
+        let cid = store.active_channel_id.get_untracked();
+        if !cid.is_nil() {
+            crate::issues_api::hydrate_issues(store, false);
+            store.issues.mobile_channel_issues_id.set(Some(cid));
+        }
+    });
+    let i_iss = more_item(
+        "mobile-more-issues",
+        I::Issues,
+        "issuesChannelPanelTitle",
+        0,
+        c_iss,
+    );
     let c5 = Box::new(move || store.open_channel_settings(store.active_channel_id.get()));
     let i5 = more_item("mobile-more-settings", I::Settings, k_cs, 0, c5);
     let c6 = Box::new(move || {
@@ -4941,7 +5458,7 @@ fn render_mobile_chat_more_pop(
     }
     col = col.child([i3, i4]);
     if !is_dm {
-        col = col.child(i_nb);
+        col = col.child([i_nb, i_iss]);
     }
     let col = col.child([sep, i6, i5]);
     anchored_end_popover(
@@ -5052,11 +5569,63 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
         },
     );
 
+    let ch_issues_b = when(
+        move || {
+            !store
+                .active_channel_meta_memo
+                .get()
+                .is_some_and(|m| m.kind == "dm")
+        },
+        move || {
+            let iss_cb = Box::new(move || {
+                more_open.set(false);
+                let cid = store.active_channel_id.get_untracked();
+                if !cid.is_nil() {
+                    crate::issues_api::hydrate_issues(store, false);
+                    store.issues.mobile_channel_issues_id.set(Some(cid));
+                }
+            });
+            let cnt_badge = dynamic(move || {
+                let cid = store.active_channel_id.get();
+                let is_guest = store.is_workspace_guest();
+                let n = store.issues.issues.with(|list| {
+                    list.iter()
+                        .filter(|i| {
+                            i.channel_id == Some(cid)
+                                && (!is_guest
+                                    || (i.status != oarchat_protocol::ISSUE_STATUS_TRIAGE
+                                        && i.source_type.as_deref() != Some("beacon")))
+                        })
+                        .count()
+                });
+                if n == 0 {
+                    return view();
+                }
+                view().child(
+                    ui_txt(n.to_string(), T::MICRO, FontWeight::SEMIBOLD, P::accent())
+                        .tabular_nums(),
+                )
+            });
+            let btn = ui_pressable("mobile-chat-issues-btn", iss_cb)
+                .min_w(px(44.0))
+                .h(px(44.0))
+                .px(px(6.0))
+                .rounded(px(R::MD))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(3.0))
+                .child(tide_icon(I::Issues, 18.0, P::accent()))
+                .child(cnt_badge);
+            with_icon_btn_feedback_store(btn, store)
+        },
+    );
+
     let t_left = flex_min0(ui_row(6.0)).child(back_b);
     let t_left = t_left.child(render_mobile_chat_title(store));
     let more_w = view().child(more_trig).child(more_pop);
     let t_right = ui_row(0.0).flex_shrink_0().child(av_slot);
-    let t_right = t_right.child(srch_b).child(more_w);
+    let t_right = t_right.child(ch_issues_b).child(srch_b).child(more_w);
     let top_bar = ui_row(4.0)
         .test_id("mobile-top-bar")
         .flex_shrink_0()
@@ -5720,8 +6289,18 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
     });
     let hdr = ui_row(8.0).w_full().min_h(px(K_MOBILE_TOP_BAR_HEIGHT));
     let hdr = hdr.overflow_hidden().justify_between();
+    let title_grp = ui_row(8.0)
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .child(ttl.min_w(px(0.0)).truncate())
+        .child(render_header_connection_pill(
+            store,
+            "mobile-messages-connection-pill",
+            false,
+        ));
     let hdr = hdr
-        .child(trunc_f(ttl))
+        .child(title_grp)
         .child(ui_row(8.0).flex_shrink_0().child(search_b).child(new_b));
 
     let prev_seg_idx: Stored<usize> = stored(usize::from(
@@ -6114,7 +6693,21 @@ fn render_notify_menu_overlay(store: ClientStore) -> View {
     let open = store.channel_notify_menu_open;
     if mob {
         let tids = ("channel-notify-menu", "channel-notify-menu-scrim");
-        let body = view().flex_col().w_full().child(items_body);
+        let body = view()
+            .flex_col()
+            .w_full()
+            .flex_shrink(1.0)
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(
+                scroll()
+                    .w_full()
+                    .flex_shrink(1.0)
+                    .min_h(px(0.0))
+                    .bounces(false)
+                    .oarchat_vertical_scroll(false)
+                    .child(items_body),
+            );
         mobile_sheet_overlay(tids, store, open, P::sheet_canvas(), (14.0, 10.0), body)
     } else {
         let scrim = view().test_id("channel-notify-menu-scrim").absolute();
@@ -6212,7 +6805,17 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
                 34.0
             })
         })
-        .child(tb(move || store.tr("mobileProfileTitle"), T::DISPLAY, P::ink()).truncate());
+        .overflow_hidden()
+        .child(
+            tb(move || store.tr("mobileProfileTitle"), T::DISPLAY, P::ink())
+                .min_w(px(0.0))
+                .truncate(),
+        )
+        .child(render_header_connection_pill(
+            store,
+            "mobile-profile-connection-pill",
+            false,
+        ));
     let header = view()
         .test_id("mobile-profile-header")
         .flex_shrink_0()
@@ -6330,23 +6933,57 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
             .child(name_row)
             .child(sub_el);
 
-        let (pill_bg, pill_fg, pill_lbl) = match conn_state {
-            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => {
-                (P::green_soft(), P::green(), store.tr("online"))
-            }
-            ConnectionUiState::ConnectingVisible => {
-                (P::amber_soft(), P::amber(), store.tr("statusConnecting"))
-            }
-            ConnectionUiState::Offline => (P::well(), P::ink3(), store.tr("offline")),
+        let rm = store.reduce_motion_memo.get();
+        let online_pill = match conn_state {
+            ConnectionUiState::Online | ConnectionUiState::ConnectingQuiet => view()
+                .test_id("mobile-profile-online-pill")
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(R::FULL))
+                .bg(P::green_soft())
+                .child(tsb(store.tr("online"), 11.0, P::green())),
+            ConnectionUiState::ConnectingVisible => ui_row(5.0)
+                .test_id("mobile-profile-online-pill")
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(R::FULL))
+                .bg(P::amber_soft())
+                .child(oarchat_loading_spinner(
+                    11.0,
+                    P::amber_text(),
+                    P::amber_border(),
+                    rm,
+                ))
+                .child(tsb(
+                    store.tr("statusConnectingEllipsis"),
+                    11.0,
+                    P::amber_text(),
+                )),
+            ConnectionUiState::SyncingVisible => ui_row(5.0)
+                .test_id("mobile-profile-online-pill")
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(R::FULL))
+                .bg(P::accent_soft())
+                .child(oarchat_loading_spinner(
+                    11.0,
+                    P::accent(),
+                    P::accent_border(),
+                    rm,
+                ))
+                .child(tsb(store.tr("statusSyncing"), 11.0, P::accent())),
+            ConnectionUiState::Offline => view()
+                .test_id("mobile-profile-online-pill")
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(R::FULL))
+                .bg(P::well())
+                .child(tsb(store.tr("offline"), 11.0, P::ink3())),
         };
-        let online_pill = view()
-            .test_id("mobile-profile-online-pill")
-            .flex_shrink_0()
-            .px(px(9.0))
-            .py(px(4.0))
-            .rounded(px(R::FULL))
-            .bg(pill_bg)
-            .child(tsb(pill_lbl, 11.0, pill_fg));
 
         let profile_main = with_row_press_feedback(
             ui_pressable("mobile-profile-card", move || {

@@ -17,10 +17,16 @@ macro_rules! fwd {
     };
 }
 
+pub const DEFAULT_MAX_MESSAGE_CHARS: usize = 40_000;
+/// Cap `messages.body["search_text"]` indexed by PostgreSQL `gin_trgm_ops` so
+/// 40,000-char messages or pasted logs never bloat trigram inverted lists while
+/// preserving full lossless text in `body["text"]`.
+pub const MAX_SEARCH_TEXT_INDEX_CHARS: usize = 16_000;
+
 fwd! {
     pub fn normalize_body(text: &str) -> ApiResult<Value> => normalize_body_with_attachments(text, &[]);
     pub fn normalize_body_with_attachments(text: &str, att: &[AttachmentRequest]) -> ApiResult<Value> => normalize_body_full(text, att, None);
-    pub fn normalize_body_full(t: &str, att: &[AttachmentRequest], blk: Option<&[Value]>) -> ApiResult<Value> => normalize_body_full_with_limits(t, att, blk, 4000, 10);
+    pub fn normalize_body_full(t: &str, att: &[AttachmentRequest], blk: Option<&[Value]>) -> ApiResult<Value> => normalize_body_full_with_limits(t, att, blk, DEFAULT_MAX_MESSAGE_CHARS, 10);
     pub fn attach_mention_user_ids(body: &mut Value, ids: &[Uuid]) => if !ids.is_empty() && let Some(m) = body.as_object_mut() { m.insert("mention_user_ids".into(), Value::Array(ids.iter().take(50).map(|id| json!(id.to_string())).collect())); };
     pub fn attach_mention_all(body: &mut Value, all: bool) => if all && let Some(m) = body.as_object_mut() { m.insert("mention_all".into(), Value::Bool(true)); };
     pub fn attach_reply_to_message_id(body: &mut Value, rid: Option<Uuid>) => if let (Some(id), Some(m)) = (rid, body.as_object_mut()) { m.insert("reply_to_message_id".into(), Value::String(id.to_string())); };
@@ -91,8 +97,8 @@ pub fn normalize_body_full_with_limits_and_card(
     }
     if !blocks.is_empty() {
         body["blocks"] = Value::Array(blocks.to_vec());
-        refresh_message_search_text(&mut body);
     }
+    refresh_message_search_text(&mut body);
     Ok(body)
 }
 
@@ -217,6 +223,43 @@ pub fn redact_monitor_card_in_body(body: &mut Value) -> bool {
         return true;
     }
     false
+}
+
+pub fn attach_issue_card(body: &mut Value, card: &oarchat_protocol::IssueCardDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(card)
+    {
+        m.insert("issue_card".into(), v);
+        refresh_message_search_text(body);
+    }
+}
+
+/// Redacts internal Beacon-sourced, Triage, or workspace-unscoped `issue_card` payloads
+/// for Guest viewers while preserving channel-scoped normal issue cards.
+/// Always refreshes `search_text` after redaction so no restricted issue title/key leaks.
+pub fn redact_issue_card_in_body(body: &mut Value) -> bool {
+    let mut needs_refresh = false;
+    let mut replaced = false;
+    if let Some(m) = body.as_object_mut()
+        && let Some(card_val) = m.get("issue_card")
+        && let Ok(card) = serde_json::from_value::<oarchat_protocol::IssueCardDto>(card_val.clone())
+        && card.is_restricted_for_guest()
+    {
+        if !card.redacted
+            && let Ok(v) =
+                serde_json::to_value(oarchat_protocol::IssueCardDto::redacted_placeholder())
+        {
+            m.insert("issue_card".into(), v);
+            replaced = true;
+            needs_refresh = true;
+        } else if m.contains_key("search_text") {
+            needs_refresh = true;
+        }
+    }
+    if needs_refresh {
+        refresh_message_search_text(body);
+    }
+    replaced
 }
 
 fn detect_meeting_provider(host: &str) -> &'static str {
@@ -406,6 +449,13 @@ pub(crate) fn refresh_message_search_text(body: &mut Value) {
     if let Some(mt) = body.get("meeting").and_then(Value::as_object) {
         push_fields(mt, &["title", "provider", "host_name"], &mut terms);
     }
+    if let Some(ic_val) = body.get("issue_card")
+        && let Ok(card) = serde_json::from_value::<oarchat_protocol::IssueCardDto>(ic_val.clone())
+        && !card.is_restricted_for_guest()
+        && let Some(ic) = ic_val.as_object()
+    {
+        push_fields(ic, &["issue_key", "title", "status", "pr_ref"], &mut terms);
+    }
     if let Some(card_val) = body.get("card")
         && let Ok(card) =
             serde_json::from_value::<oarchat_protocol::StructuredCardDto>(card_val.clone())
@@ -425,20 +475,28 @@ pub(crate) fn refresh_message_search_text(body: &mut Value) {
     let Some(m) = body.as_object_mut() else {
         return;
     };
+    let txt = m.get("text").and_then(Value::as_str).unwrap_or_default();
+    let txt_chars = txt.chars().count();
+    let bounded_txt: String = if txt_chars > MAX_SEARCH_TEXT_INDEX_CHARS {
+        txt.chars().take(MAX_SEARCH_TEXT_INDEX_CHARS).collect()
+    } else {
+        txt.to_string()
+    };
     if terms.is_empty() {
-        m.remove("search_text");
+        if txt_chars > MAX_SEARCH_TEXT_INDEX_CHARS {
+            m.insert("search_text".into(), Value::String(bounded_txt));
+        } else {
+            m.remove("search_text");
+        }
         return;
     }
-    let (txt, joined) = (
-        m.get("text").and_then(Value::as_str).unwrap_or_default(),
-        terms.join(" "),
-    );
+    let joined = terms.join(" ");
     m.insert(
         "search_text".into(),
-        Value::String(if txt.is_empty() {
+        Value::String(if bounded_txt.is_empty() {
             joined
         } else {
-            format!("{txt} {joined}")
+            format!("{bounded_txt} {joined}")
         }),
     );
 }
@@ -457,7 +515,21 @@ mod tests {
     fn body_is_trimmed_and_limited() {
         let value = normalize_body("  hello  ").expect("valid body");
         assert_eq!(value["text"], "hello");
-        let too_long = "x".repeat(4001);
+        assert!(value.get("search_text").is_none());
+
+        let exact_max = "x".repeat(DEFAULT_MAX_MESSAGE_CHARS);
+        let ok_max = normalize_body(&exact_max).expect("40,000-char body must succeed");
+        assert_eq!(
+            ok_max["text"].as_str().unwrap().chars().count(),
+            DEFAULT_MAX_MESSAGE_CHARS
+        );
+        assert_eq!(
+            ok_max["search_text"].as_str().unwrap().chars().count(),
+            MAX_SEARCH_TEXT_INDEX_CHARS,
+            "gin_trgm_ops search_text must be bounded at 16,000 chars while text stays lossless"
+        );
+
+        let too_long = "x".repeat(DEFAULT_MAX_MESSAGE_CHARS + 1);
         assert!(normalize_body(&too_long).is_err());
     }
 
@@ -625,5 +697,91 @@ mod tests {
         .expect("empty q with sender_id should deserialize");
         assert!(empty.q.is_empty());
         assert_eq!(empty.sender_id, Some(sender));
+    }
+
+    #[test]
+    fn redact_issue_card_protects_beacon_and_triage_while_preserving_channel_issue() {
+        let mut beacon_body = json!({ "text": "" });
+        attach_issue_card(
+            &mut beacon_body,
+            &oarchat_protocol::IssueCardDto {
+                redacted: false,
+                issue_id: Uuid::new_v4(),
+                issue_key: "OAR-151".into(),
+                title: "prod-eu-01 WAL stall".into(),
+                status: "todo".into(),
+                priority: "urgent".into(),
+                assignee_id: None,
+                assignee_name: Some("Lin Su".into()),
+                channel_id: None,
+                channel_name: None,
+                cycle_name: Some("Cycle 12".into()),
+                pr_ref: None,
+                source_type: Some("beacon".into()),
+                subtask_done: 0,
+                subtask_total: 1,
+                updated_at: None,
+            },
+        );
+        assert!(
+            beacon_body.get("search_text").is_none(),
+            "restricted Beacon issue_card must never populate search_text"
+        );
+        // Even if legacy rows had pre-populated search_text, redaction strips it.
+        beacon_body["search_text"] = json!("OAR-151 prod-eu-01 WAL stall");
+        assert!(redact_issue_card_in_body(&mut beacon_body));
+        assert_eq!(beacon_body["issue_card"]["redacted"], true);
+        assert_eq!(beacon_body["issue_card"]["title"], "");
+        assert_eq!(beacon_body["issue_card"]["issue_key"], "");
+        assert!(beacon_body["issue_card"].get("source_type").is_none());
+        assert!(
+            beacon_body.get("search_text").is_none(),
+            "redact_issue_card_in_body must strip leaked search_text"
+        );
+
+        let mut ch_body = json!({ "text": "" });
+        attach_issue_card(
+            &mut ch_body,
+            &oarchat_protocol::IssueCardDto {
+                redacted: false,
+                issue_id: Uuid::new_v4(),
+                issue_key: "OAR-142".into(),
+                title: "Fix WAL race".into(),
+                status: "in_progress".into(),
+                priority: "urgent".into(),
+                assignee_id: None,
+                assignee_name: Some("Alex Chen".into()),
+                channel_id: Some(Uuid::new_v4()),
+                channel_name: Some("engineering".into()),
+                cycle_name: Some("Cycle 12".into()),
+                pr_ref: Some("PR #418".into()),
+                source_type: Some("chat".into()),
+                subtask_done: 2,
+                subtask_total: 3,
+                updated_at: None,
+            },
+        );
+        assert!(
+            ch_body["search_text"]
+                .as_str()
+                .is_some_and(|s| s.contains("OAR-142") && s.contains("Fix WAL race"))
+        );
+        assert!(!redact_issue_card_in_body(&mut ch_body));
+        assert_eq!(ch_body["issue_card"]["redacted"], false);
+        assert_eq!(ch_body["issue_card"]["title"], "Fix WAL race");
+    }
+
+    #[test]
+    fn refresh_search_text_caps_oversized_text_and_blocks_at_16k_chars() {
+        let mut body = json!({
+            "text": "a".repeat(25_000),
+            "blocks": [
+                { "type": "section", "text": { "type": "mrkdwn", "text": "b".repeat(8_000) } }
+            ]
+        });
+        refresh_message_search_text(&mut body);
+        let st = body["search_text"].as_str().expect("search_text present");
+        assert_eq!(st.chars().count(), MAX_SEARCH_TEXT_INDEX_CHARS);
+        assert_eq!(body["text"].as_str().unwrap().chars().count(), 25_000);
     }
 }

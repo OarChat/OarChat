@@ -897,7 +897,10 @@ pub fn parse_inbound_email_payload(
             .map(sanitize_email_html_to_text)
             .unwrap_or_default(),
     };
-    let cleaned_text: String = raw_body.chars().take(4000).collect();
+    let cleaned_text: String = raw_body
+        .chars()
+        .take(crate::models::DEFAULT_MAX_MESSAGE_CHARS)
+        .collect();
 
     let external_message_id = first_str(obj, &["message_id", "MessageID", "Message-Id", "id"])
         .or_else(|| header_from_json(obj, "message-id"))
