@@ -1788,9 +1788,7 @@ pub fn check_backend_security_and_error_hygiene(repo_root: &Path) -> Vec<String>
                 if let Some(arrow_rest) = tail.strip_prefix("=>") {
                     // Extract the full handler chain for this route (up to the next `,`, `;`, or `}`)
                     // so chained `.post(...)` / `.patch(...)` / `.delete(...)` handlers are audited too.
-                    let chain_end = arrow_rest
-                        .find(|c| matches!(c, ',' | ';' | '}'))
-                        .unwrap_or(arrow_rest.len());
+                    let chain_end = arrow_rest.find([',', ';', '}']).unwrap_or(arrow_rest.len());
                     let mut chain = arrow_rest[..chain_end].trim();
                     while !chain.is_empty() {
                         chain = chain.trim_start_matches(|c: char| c.is_whitespace() || c == '.');

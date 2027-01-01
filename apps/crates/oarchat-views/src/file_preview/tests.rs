@@ -1924,7 +1924,7 @@ fn file_preview_hardening_sparse_xlsx_svg_use_bomb_pdf_flate_and_cjk_utf8_trunca
     assert!(
         decoded_cjk.starts_with(cjk_phrase),
         "truncated UTF-8 Chinese text must not turn into GB18030 mojibake, got: {:?}",
-        &decoded_cjk.chars().take(24).collect::<String>()
+        decoded_cjk.chars().take(24).collect::<String>()
     );
     assert!(
         !decoded_cjk.contains('\u{FFFD}'),

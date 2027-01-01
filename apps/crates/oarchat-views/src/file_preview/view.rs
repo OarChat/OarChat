@@ -545,12 +545,11 @@ pub(crate) fn render_file_preview_overlay(
         let m_eff = mime.clone();
         let sn_eff = snip.clone();
         effect(move || {
-            if let Some(id) = fid {
-                if s.file_preview_parsed.get().is_some_and(|(k, _)| k == id)
-                    || s.file_preview_loading_id.get() == Some(id)
-                {
-                    return;
-                }
+            if let Some(id) = fid
+                && (s.file_preview_parsed.get().is_some_and(|(k, _)| k == id)
+                    || s.file_preview_loading_id.get() == Some(id))
+            {
+                return;
             }
             if !fmt.is_text_based()
                 || fmt == PreviewFormat::Markdown

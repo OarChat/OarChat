@@ -4544,8 +4544,7 @@ mod android_picker {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            let fallback =
-                build_get_content_media_intent(env, options.limit, options.images_only)?;
+            let fallback = build_get_content_media_intent(env, options.limit, options.images_only)?;
             let fut = activity::start_for_result(env, &fallback);
             block_on(fut).map_err(|e| e.to_string())
         })

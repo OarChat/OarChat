@@ -611,7 +611,7 @@ fn parse_ods_spreadsheet_bounded(
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "table-row")
         {
-            if grid.len() >= MAX_SHEET_ROWS + 1 {
+            if grid.len() > MAX_SHEET_ROWS {
                 sheet_truncated = true;
                 break;
             }
@@ -2349,7 +2349,7 @@ fn verify_pdf_flate_budget(bytes: &[u8]) -> Result<(), FilePreviewDecodeError> {
                 } else {
                     // Multi-layer / indirect-filter stream: iteratively inflate up to
                     // `MAX_PDF_FLATE_LAYERS` layers under strict per-stream and total budgets.
-                    let max_layers = declared_layers.max(2).min(MAX_PDF_FLATE_LAYERS);
+                    let max_layers = declared_layers.clamp(2, MAX_PDF_FLATE_LAYERS);
                     let mut cur_buf: Option<Vec<u8>> = None;
                     for layer in 0..max_layers {
                         let input: &[u8] = match cur_buf.as_deref() {

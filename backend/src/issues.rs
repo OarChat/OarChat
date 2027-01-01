@@ -994,6 +994,20 @@ async fn broadcast_issue_deleted(
     crate::api::publish_event(state, ev).await;
 }
 
+/// Builds the canceled card snapshot for a deleted or declined issue while preserving
+/// Guest restriction when the issue was previously restricted (e.g. Triage or Beacon) so
+/// switching status to `canceled` never flips `is_restricted_for_guest()` to `false`.
+fn canceled_card_snapshot_for_deleted_issue(current: &IssueDto) -> IssueDto {
+    let was_restricted = current.to_card().is_restricted_for_guest();
+    let mut canceled_view = current.clone();
+    canceled_view.status = oarchat_protocol::ISSUE_STATUS_CANCELED.to_string();
+    if was_restricted {
+        canceled_view.channel_id = None;
+        canceled_view.channel_name = None;
+    }
+    canceled_view
+}
+
 async fn sync_linked_channel_card(state: &AppState, issue: &IssueDto) {
     let Some(msg_id) = issue.card_message_id else {
         return;
@@ -2153,8 +2167,7 @@ pub async fn delete_issue(
     tx.commit().await?;
 
     if current.card_message_id.is_some() {
-        let mut canceled_view = current.clone();
-        canceled_view.status = oarchat_protocol::ISSUE_STATUS_CANCELED.to_string();
+        let canceled_view = canceled_card_snapshot_for_deleted_issue(&current);
         sync_linked_channel_card(&state, &canceled_view).await;
     }
     broadcast_issue_deleted(&state, current.workspace_id, current.channel_id, issue_id).await;
@@ -2409,10 +2422,10 @@ pub async fn batch_delete_issues(
         deleted_ids.push(id);
         broadcast_issue_deleted(&state, workspace_id, ch, id).await;
     }
-    for mut card_iss in snapshot_cards {
+    for card_iss in snapshot_cards {
         if deleted_ids.contains(&card_iss.id) {
-            card_iss.status = oarchat_protocol::ISSUE_STATUS_CANCELED.to_string();
-            sync_linked_channel_card(&state, &card_iss).await;
+            let canceled_view = canceled_card_snapshot_for_deleted_issue(&card_iss);
+            sync_linked_channel_card(&state, &canceled_view).await;
         }
     }
     Ok(Json(BatchDeleteIssuesResponse { deleted_ids }))
@@ -3740,61 +3753,60 @@ fn parse_git_webhook_payload(headers: &HeaderMap, raw: &Value) -> ParsedGitWebho
         .map(|s| s.trim().to_ascii_lowercase());
 
     // 1. GitLab Merge Request Hook
-    if obj_kind.as_deref() == Some("merge_request")
-        || gl_event.as_deref() == Some("merge request hook")
+    if (obj_kind.as_deref() == Some("merge_request")
+        || gl_event.as_deref() == Some("merge request hook"))
+        && let Some(attrs) = raw.get("object_attributes").and_then(Value::as_object)
     {
-        if let Some(attrs) = raw.get("object_attributes").and_then(Value::as_object) {
-            let gl_action = attrs
-                .get("action")
+        let gl_action = attrs
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let gl_state = attrs
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let is_draft = attrs.get("draft").and_then(Value::as_bool).unwrap_or(false)
+            || attrs
+                .get("work_in_progress")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let action = if gl_action == "merge" || gl_state == "merged" {
+            "merged"
+        } else if matches!(gl_action.as_str(), "open" | "reopen") && !is_draft {
+            "opened"
+        } else if gl_action == "open" && is_draft {
+            "push"
+        } else {
+            ""
+        };
+        let pr_ref = attrs
+            .get("iid")
+            .and_then(Value::as_u64)
+            .map(|n| format!("MR !{n}"));
+        return ParsedGitWebhook {
+            action: action.to_string(),
+            branch: attrs
+                .get("source_branch")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .trim()
-                .to_ascii_lowercase();
-            let gl_state = attrs
-                .get("state")
+                .to_string(),
+            title: attrs
+                .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let is_draft = attrs.get("draft").and_then(Value::as_bool).unwrap_or(false)
-                || attrs
-                    .get("work_in_progress")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            let action = if gl_action == "merge" || gl_state == "merged" {
-                "merged"
-            } else if matches!(gl_action.as_str(), "open" | "reopen") && !is_draft {
-                "opened"
-            } else if gl_action == "open" && is_draft {
-                "push"
-            } else {
-                ""
-            };
-            let pr_ref = attrs
-                .get("iid")
-                .and_then(Value::as_u64)
-                .map(|n| format!("MR !{n}"));
-            return ParsedGitWebhook {
-                action: action.to_string(),
-                branch: attrs
-                    .get("source_branch")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-                title: attrs
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                body: attrs
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                pr_ref,
-            };
-        }
+                .to_string(),
+            body: attrs
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            pr_ref,
+        };
     }
 
     // 2. GitLab Push Hook
@@ -3821,55 +3833,55 @@ fn parse_git_webhook_payload(headers: &HeaderMap, raw: &Value) -> ParsedGitWebho
     }
 
     // 3. GitHub Pull Request event
-    if gh_event.as_deref() == Some("pull_request") || raw.get("pull_request").is_some() {
-        if let Some(pr) = raw.get("pull_request").and_then(Value::as_object) {
-            let gh_action = raw
-                .get("action")
+    if (gh_event.as_deref() == Some("pull_request") || raw.get("pull_request").is_some())
+        && let Some(pr) = raw.get("pull_request").and_then(Value::as_object)
+    {
+        let gh_action = raw
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
+        let draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false);
+        let action = if gh_action == "closed" && merged {
+            "merged"
+        } else if gh_action == "ready_for_review" {
+            "ready_for_review"
+        } else if matches!(gh_action.as_str(), "opened" | "reopened") && !draft {
+            "opened"
+        } else if gh_action == "opened" && draft {
+            "push"
+        } else {
+            ""
+        };
+        let branch = pr
+            .get("head")
+            .and_then(|h| h.get("ref"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let pr_ref = pr
+            .get("number")
+            .or_else(|| raw.get("number"))
+            .and_then(Value::as_u64)
+            .map(|n| format!("PR #{n}"));
+        return ParsedGitWebhook {
+            action: action.to_string(),
+            branch,
+            title: pr
+                .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
-            let draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false);
-            let action = if gh_action == "closed" && merged {
-                "merged"
-            } else if gh_action == "ready_for_review" {
-                "ready_for_review"
-            } else if matches!(gh_action.as_str(), "opened" | "reopened") && !draft {
-                "opened"
-            } else if gh_action == "opened" && draft {
-                "push"
-            } else {
-                ""
-            };
-            let branch = pr
-                .get("head")
-                .and_then(|h| h.get("ref"))
+                .to_string(),
+            body: pr
+                .get("body")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_string();
-            let pr_ref = pr
-                .get("number")
-                .or_else(|| raw.get("number"))
-                .and_then(Value::as_u64)
-                .map(|n| format!("PR #{n}"));
-            return ParsedGitWebhook {
-                action: action.to_string(),
-                branch,
-                title: pr
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                body: pr
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                pr_ref,
-            };
-        }
+                .to_string(),
+            pr_ref,
+        };
     }
 
     // 4. GitHub Push event
